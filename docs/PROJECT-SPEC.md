@@ -4,7 +4,7 @@ Status: accepted product direction; implementation and feasibility not yet estab
 
 ## Purpose
 
-Telyx is an independently installable Telegram development, testing and automation toolkit for human operators, software and AI agents. It uses actual Telegram clients/protocol libraries and the official Telegram Test Network for genuine bot interaction, rather than implementing another Telegram network simulator. AChBot is the initial real consumer; the toolkit must not depend on its language, database or business rules.
+Telyx is an independently installable Telegram development, testing and automation toolkit for human operators, software and AI agents. It uses actual Telegram clients/protocol libraries and the official Telegram Test Network for genuine bot interaction, rather than implementing another Telegram network simulator. AChBot is a potential future consumer, not a development or acceptance dependency. Qualify Telyx using its own dedicated minimal test bot; it must not depend on another bot project's language, database or business rules.
 
 ## Required operating paths
 
@@ -15,7 +15,7 @@ Telyx is an independently installable Telegram development, testing and automati
 
 ## Core behavior
 
-Use one authoritative core for accounts, sessions, projects, bot targets, operations and events. Human/CLI, API and MCP should share that core; clients must not contend for the same session database or silently duplicate external actions. Support multiple explicitly configured accounts and bot targets, including concurrent customer/admin scenarios, isolated project context and exact account/chat/message/button identity. Present actual message/edit/delete events, keyboards, callback interaction, text and media, waiting/assertions, history and meaningful diagnostic outcomes. Provide reusable deterministic scenario definitions, structured results and CI-friendly execution; integrate product-owned backend assertions by explicit documented hooks rather than embedding AChBot business logic. Optional offline simulator integration (e.g. tgfake) and real-client visual/Mini App acceptance can complement genuine network tests where justified; do not build a new general-purpose Telegram simulator or promise production-equivalent behavior of Test Network.
+Use one authoritative core for accounts, sessions, projects, bot targets, operations and events. Human/CLI, API and MCP should share that core; clients must not contend for the same session database or silently duplicate external actions. Support multiple explicitly configured accounts and bot targets, including concurrent customer/admin scenarios, isolated project context and exact account/chat/message/button identity. Present actual message/edit/delete events, keyboards, callback interaction, text and media, waiting/assertions, history and meaningful diagnostic outcomes. Provide reusable deterministic scenario definitions, structured results and CI-friendly execution; integrate product-owned backend assertions by explicit documented hooks rather than embedding any consumer's business logic. Optional offline simulator integration (e.g. tgfake) and real-client visual/Mini App acceptance can complement genuine network tests where justified; do not build a new general-purpose Telegram simulator or promise production-equivalent behavior of Test Network.
 
 ## Reliability and trust
 
@@ -33,5 +33,4 @@ First establish actual authenticated interaction on official Test Network using 
 - [Telegram test accounts](https://core.telegram.org/api/auth#test-accounts)
 - [TDLib](https://core.telegram.org/tdlib/)
 - [AI Server Agent](https://github.com/ach1992/ai-server-agent)
-- [AChBot current acceptance work](https://github.com/ach1992/bot-refactor/issues/252)
 - [Koinon intake](https://github.com/AChWorks/koinon/blob/main/docs/workflows/new-project-intake.md) and [external effect safety](https://github.com/AChWorks/koinon/blob/main/docs/contracts/external-effect-safety.md)
