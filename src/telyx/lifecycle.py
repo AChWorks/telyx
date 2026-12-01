@@ -1,0 +1,430 @@
+"""Dedicated bot lifecycle through the existing user owner and native Bot API.
+
+BotFather is a conversational provider, not a transactional API. Every
+outbound step is journaled first; unknown outcomes are never auto-replayed.
+"""
+from __future__ import annotations
+
+import asyncio
+import os
+import re
+from pathlib import Path
+
+from telethon import functions, types
+
+from .bot_api import BotAPI, TOKEN_PATTERN, read_token, redact, redact_json, stage_token, sync_directory
+from .config import TelyxError, private_stat
+from .store import binding_scope, digest
+from .telegram import button_rows
+
+
+SETTINGS = {
+    "name": "Name",
+    "description": "Description",
+    "short_description": "ShortDescription",
+    "commands": "Commands",
+}
+
+
+def username_key(value):
+    return value.lstrip("@").casefold()
+
+
+def lifecycle_intent(method, req, target):
+    # Capture the original private *file association*, not its contents.
+    # A later registry edit must not relocate or reinterpret a historical effect.
+    path = Path(target.token_file)
+    credential = {"destination": str(path)}
+    if method in ("bot_create", "bot_rotate"):
+        credential["staged"] = str(token_stage_path(path, req.operation_id))
+    intent = {"action": method, "username": username_key(target.username),
+              "credential": credential}
+    if method == "bot_create":
+        intent["name_sha256"] = digest(req.name)
+    if method == "bot_configure":
+        intent.update(setting=req.setting, language_code=redact(req.language_code),
+                      value_sha256=digest(req.model_dump()["value"]))
+    return intent
+
+
+def token_stage_path(path, operation_id):
+    return path.parent / (".telyx-token-" + digest([str(path), operation_id]))
+
+
+def absent(path):
+    return not path.exists() and not path.is_symlink()
+
+
+def normalized_prompt(text):
+    # Normalize display-only whitespace and English quote variants; never
+    # treat arbitrary substrings or a prompt for another command as evidence.
+    return " ".join(text.replace("‘", "'").replace("’", "'")
+                    .replace("“", '"').replace("”", '"').split()).casefold()
+
+
+NAME_PROMPTS = {
+    "alright, a new bot. how are we going to call it? please choose a name for your bot.",
+    "please choose a name for your bot.",
+}
+USERNAME_PROMPT = re.compile(
+    r"good\. now let's choose a username for your bot\. it must end in "
+    r"""(?:bot|`bot`|'bot'|"bot")\."""
+    r"(?: like this, for example: [a-z0-9_]+bot or [a-z0-9_]+bot\.)?"
+    # The retained December 2026 prompt includes the provider's optional
+    # Premium suffix explanation. Validate its grammar, not an invented
+    # allowlist of username suffixes (the provider owns those rules).
+    r"(?: with telegram premium, it can also end in '[a-z0-9_]+'"
+    r"(?:, '[a-z0-9_]+')* or '[a-z0-9_]+'\.)?"
+)
+SELECTION_PROMPTS = {
+    "revoke": {
+        "choose a bot to generate a new token. warning: your old token will stop working.",
+        "choose a bot to revoke access token.",
+    },
+    "deletebot": {"choose a bot to delete."},
+}
+DELETE_SUCCESS = {"done! the bot is gone. /help", "done! the bot is gone.",
+                  "bot deleted", "the bot was deleted."}
+CONFIRM_DELETE = "Yes, I am totally sure."
+
+
+class BotFather:
+    def __init__(self, client, entity, conversation, progress):
+        self.client, self.entity, self.conversation = client, entity, conversation
+        self.progress = progress
+
+    @staticmethod
+    def unexpected(kind, message):
+        # Only correlation metadata, never provider message text or token.
+        return TelyxError(kind, message_id=message.id)
+
+    def validate_response(self, message, after):
+        if (message.chat_id != self.entity.id or message.sender_id != self.entity.id
+                or message.out or message.id <= after.id or not isinstance(message.raw_text, str)):
+            raise self.unexpected("unexpected_botfather_response", message)
+        reply_id = message.reply_to_msg_id
+        reply_peer = getattr(getattr(message, "reply_to", None), "reply_to_peer_id", None)
+        if (reply_id is not None and reply_id != after.id
+                or reply_peer is not None and
+                (not isinstance(reply_peer, types.PeerUser) or reply_peer.user_id != self.entity.id)):
+            raise TelyxError("botfather_reply_mismatch", message_id=message.id,
+                             expected_reply_to=after.id, reply_to=reply_id)
+        return message
+
+    async def require_current(self, prompt):
+        # get_response only selects a later incoming message. A second,
+        # read-only check before advancing catches queued/intervening messages
+        # and edits/replaced keyboards without guessing or auto-cancelling.
+        latest = await self.client.get_messages(self.entity, limit=1)
+        if (len(latest) != 1 or latest[0].id != prompt.id
+                or latest[0].chat_id != self.entity.id or latest[0].sender_id != self.entity.id
+                or latest[0].out or latest[0].raw_text != prompt.raw_text
+                or latest[0].reply_markup != prompt.reply_markup):
+            raise TelyxError("botfather_dialogue_changed", message_id=prompt.id,
+                             latest_message_id=latest[0].id if latest else None)
+
+    async def exchange(self, stage, text, *, prompt=None):
+        if prompt is not None:
+            await self.require_current(prompt)
+        self.progress(stage)
+        sent = await self.conversation.send_message(text, parse_mode=None)
+        if (sent.chat_id != self.entity.id or not sent.out or sent.raw_text != text
+                or prompt is not None and sent.id <= prompt.id):
+            raise self.unexpected("unconfirmed_botfather_send", sent)
+        response = await self.conversation.get_response(sent)
+        return self.validate_response(response, sent)
+
+    async def select(self, action, username, *, previous=None):
+        prompt = await self.exchange(action + "_command_intent", "/" + action, prompt=previous)
+        if normalized_prompt(prompt.raw_text) not in SELECTION_PROMPTS[action]:
+            raise self.unexpected("unexpected_botfather_selection", prompt)
+        options = [username_key(button.text) for row in button_rows(prompt) for button in row]
+        if options and options.count(username_key(username)) != 1:
+            raise self.unexpected("botfather_target_selection_unconfirmed", prompt)
+        return await self.exchange(action + "_target_intent", "@" + username, prompt=prompt)
+
+    async def create(self, username, name):
+        prompt = await self.exchange("create_command_intent", "/newbot")
+        if normalized_prompt(prompt.raw_text) not in NAME_PROMPTS:
+            raise self.unexpected("unexpected_botfather_name_prompt", prompt)
+        prompt = await self.exchange("create_name_intent", name, prompt=prompt)
+        if not USERNAME_PROMPT.fullmatch(normalized_prompt(prompt.raw_text)):
+            raise self.unexpected("unexpected_botfather_username_prompt", prompt)
+        result = await self.exchange("create_username_intent", username, prompt=prompt)
+        text = normalized_prompt(result.raw_text)
+        expected = "done! congratulations on your new bot. you will find it at "
+        link = r"(?:https://)?(?:t\.me|telegram\.me)/" + re.escape(username_key(username))
+        # The actual target is the success message's bot link, not a username
+        # mentioned somewhere in explanatory or negative text.
+        if not re.match(re.escape(expected) + link + r"(?:\.?(?: |$))", text):
+            raise self.unexpected("bot_creation_unconfirmed", result)
+        return self.success_token(result, "bot_creation_unconfirmed",
+                                  r"(?:^|[.!?]\s+)use this token to access the http api:")
+
+    async def rotate(self, username, old):
+        help_message = await self.exchange("revoke_help_intent", "/help")
+        # Match an advertised command entry, not a mention in an error.
+        if not re.search(r"(?im)^\s*/revoke\s*[-–—]\s*revoke bot access token\s*$",
+                         help_message.raw_text):
+            raise self.unexpected("botfather_revoke_unavailable", help_message)
+        result = await self.select("revoke", username, previous=help_message)
+        text = normalized_prompt(result.raw_text)
+        if not re.match(r"your token was replaced with a new one\. "
+                        r"you can use this token to access (?:the )?http api:", text):
+            raise self.unexpected("bot_rotation_unconfirmed", result)
+        token = self.success_token(result, "bot_rotation_unconfirmed",
+                                   r"^your token was replaced with a new one\.\s+"
+                                   r"you can use this token to access (?:the )?http api:")
+        if token == old:
+            raise self.unexpected("bot_rotation_unconfirmed", result)
+        return token
+
+    def success_token(self, message, kind, marker):
+        # Only the credential in the expected success field is a candidate.
+        # A token elsewhere in an error, warning or unrelated message is not.
+        match = re.search(marker + r"\s*(" + TOKEN_PATTERN.pattern + r")(?=\s|$)",
+                          message.raw_text, re.IGNORECASE | re.MULTILINE)
+        tokens = TOKEN_PATTERN.findall(message.raw_text)
+        if match is None or tokens != [match.group(1)]:
+            raise self.unexpected(kind, message)
+        return match.group(1)
+
+    async def delete(self, username):
+        confirm = await self.select("deletebot", username)
+        text = normalized_prompt(confirm.raw_text)
+        selected = "ok, you selected @" + username_key(username) + ". "
+        # Exact target-bearing forms: a documented text confirmation, or
+        # an explicit deletion question with a confirmation keyboard.
+        instruction = ("are you sure? send 'yes, i am totally sure.' to confirm "
+                       "you really want to delete this bot.")
+        if text not in {selected + instruction,
+                        selected + "are you sure you want to delete this bot?",
+                        "delete @" + username_key(username) + "?"}:
+            raise self.unexpected("bot_delete_target_unconfirmed", confirm)
+        phrase = CONFIRM_DELETE
+        buttons = [button for row in button_rows(confirm) for button in row if button.text == phrase]
+        if len(buttons) > 1:
+            raise self.unexpected("ambiguous_bot_delete_confirmation", confirm)
+        if buttons and isinstance(buttons[0].type, types.InlineButtonTypeCallback):
+            if buttons[0].type.requires_password:
+                raise self.unexpected("unsupported_bot_delete_confirmation", confirm)
+            peer = await self.client.get_input_entity(self.entity)
+            await self.require_current(confirm)
+            self.progress("delete_confirmation_intent")
+            answer = await self.client(functions.messages.GetBotCallbackAnswerRequest(
+                peer=peer, msg_id=confirm.id, data=buttons[0].type.data))
+            if not isinstance(answer, types.messages.BotCallbackAnswer):
+                raise self.unexpected("bot_delete_callback_unconfirmed", confirm)
+            result = self.validate_response(await self.conversation.get_response(confirm), confirm)
+        elif ((buttons and isinstance(buttons[0].type, types.ButtonTypeDefault))
+              or (not buttons and text == selected + instruction)):
+            result = await self.exchange("delete_confirmation_intent", phrase, prompt=confirm)
+        else:
+            raise self.unexpected("unsupported_bot_delete_confirmation", confirm)
+        if normalized_prompt(result.raw_text) not in DELETE_SUCCESS:
+            raise self.unexpected("bot_deletion_unconfirmed", result)
+
+
+class ConfigurationRejected(TelyxError):
+    """Definitive rejection of the single configuration setter."""
+
+
+class Lifecycle:
+    def __init__(self, core, api=BotAPI):
+        self.core = core
+        self.api = api
+        # BotFather state is per actual user, not per configured alias.
+        # A bot token/settings can also be shared across aliases.
+        self.account_locks = {}
+        self.bot_locks = {}
+
+    def target(self, req):
+        return self.core.accounts[req.account].targets[req.target]
+
+    def token_path(self, req):
+        target = self.target(req)
+        if target.token_file is None:
+            raise TelyxError("private_token_file_required")
+        path = Path(target.token_file)
+        private_stat(path.parent, directory=True)
+        return path
+
+    def client(self, token, req):
+        return self.api(token, req.network, req.timeout_seconds)
+
+    async def verified_bot(self, api, target, expected_id=None):
+        bot = await api.call("getMe")
+        if (not isinstance(bot, dict) or bot.get("is_bot") is not True
+                or type(bot.get("id")) is not int or bot["id"] <= 0
+                or not isinstance(bot.get("username"), str)
+                or username_key(bot["username"]) != username_key(target.username)
+                or (expected_id is not None and bot["id"] != expected_id)
+                or (target.bot_id is not None and bot["id"] != target.bot_id)):
+            raise TelyxError("bot_token_identity_mismatch")
+        return {"bot_id": bot["id"], "username": bot["username"]}
+
+    async def existing(self, req, session):
+        identity = await session.identity(req.target)
+        token = read_token(self.token_path(req))
+        api = self.client(token, req)
+        bot = await self.verified_bot(api, self.target(req), identity["bot_id"])
+        return token, api, bot
+
+    def account_lock(self, req, session):
+        return self.account_locks.setdefault((req.network, session.user_id), asyncio.Lock())
+
+    def locks(self, req, session):
+        return (
+            self.account_lock(req, session),
+            self.bot_locks.setdefault((req.network, username_key(self.target(req).username)), asyncio.Lock()),
+        )
+
+    @staticmethod
+    def setting_params(req):
+        return {} if req.language_code is None else {"language_code": req.language_code}
+
+    async def read_setting(self, api, setting, params):
+        result = await api.call("getMy" + SETTINGS[setting], **params)
+        if setting == "commands":
+            if (not isinstance(result, list) or any(not isinstance(item, dict)
+                    or not isinstance(item.get("command"), str)
+                    or not isinstance(item.get("description"), str) for item in result)):
+                raise TelyxError("unconfirmed_bot_setting")
+            return [{"command": item["command"], "description": item["description"]} for item in result]
+        if not isinstance(result, dict) or not isinstance(result.get(setting), str):
+            raise TelyxError("unconfirmed_bot_setting")
+        return result[setting]
+
+    async def inspect(self, req, session):
+        await session.connect()
+        account_lock, bot_lock = self.locks(req, session)
+        async with account_lock, bot_lock:
+            self.core.check_session_file(req.account)
+            _, api, bot = await self.existing(req, session)
+            settings = {key: await self.read_setting(api, key, self.setting_params(req))
+                        for key in SETTINGS}
+            return redact_json({**bot, "settings": settings, "language_code": req.language_code})
+
+    def check_create(self, req, target, path):
+        # A creation intent targets a preconfigured username, never an
+        # arbitrary command or a previously bound, potentially different bot.
+        username = target.username.lstrip("@")
+        if (username_key(req.username) != username_key(username)
+                or not re.fullmatch(r"[A-Za-z0-9_]+", username)):
+            raise TelyxError("bot_creation_target_mismatch")
+        if req.name.lstrip().startswith("/"):
+            raise TelyxError("bot_name_not_plain_text")
+        binding = self.core.journal.binding(binding_scope(req.network, req.account, ("target", req.target)))
+        if binding is not None or target.bot_id is not None:
+            raise TelyxError("bot_identity_already_bound")
+        if not absent(path):
+            raise TelyxError("private_token_already_exists")
+
+    async def prepare(self, method, req, session):
+        target = self.target(req)
+        path = self.token_path(req)
+        stage = token_stage_path(path, req.operation_id)
+        await session.connect()
+        if method == "bot_create":
+            self.check_create(req, target, path)
+        else:
+            await self.existing(req, session)
+        if method in ("bot_create", "bot_rotate") and not absent(stage):
+            raise TelyxError("staged_token_requires_reconciliation")
+
+        def progress(value):
+            self.core.journal.progress(req.operation_id, value)
+
+        async def invoke():
+            account_lock, bot_lock = self.locks(req, session)
+            async with account_lock, bot_lock:
+                self.core.guard_evidence(req)
+                await session.connect()
+                if method == "bot_create":
+                    self.check_create(req, target, path)
+                    old, api, bot = None, None, None
+                else:
+                    old, api, bot = await self.existing(req, session)
+                if method == "bot_configure":
+                    return await self.configure(req, api, bot, progress)
+                if method in ("bot_create", "bot_rotate") and not absent(stage):
+                    raise TelyxError("staged_token_requires_reconciliation")
+                client = session.client
+                bf = await client.get_entity("BotFather")
+                if (not isinstance(bf, types.User) or not bf.bot or not bf.verified
+                        or username_key(bf.username or "") != "botfather"):
+                    raise TelyxError("unexpected_botfather_identity")
+                username = target.username.lstrip("@")
+                async with client.conversation(bf, timeout=req.timeout_seconds, exclusive=True) as conv:
+                    father = BotFather(client, bf, conv, progress)
+                    if method == "bot_delete":
+                        await father.delete(username)
+                        await self.rejected_token(api, (401, 404))
+                        progress("deletion_verified")
+                        # Preserve historical bindings, but do not keep serving
+                        # the deleted entity as a currently resolved target.
+                        for alias, other in self.core.sessions.items():
+                            if self.core.accounts[alias].network == req.network:
+                                for key, entity in list(other.targets.items()):
+                                    if entity.id == bot["bot_id"]:
+                                        other.targets.pop(key, None)
+                        if read_token(path) != old:
+                            raise TelyxError("private_token_changed")
+                        path.unlink()
+                        sync_directory(path.parent)
+                        return {**bot, "deleted": True}
+                    token = (await father.create(username, req.name) if method == "bot_create"
+                             else await father.rotate(username, old))
+                    # Persist privately before any subsequent remote verification.
+                    stage_token(stage, token)
+                    progress("replacement_token_staged" if old else "created_token_staged")
+                fresh = await self.verified_bot(self.client(token, req), target,
+                                                bot["bot_id"] if bot else None)
+                if old is not None:
+                    await self.rejected_token(api, (401,))
+                    progress("rotation_verified")
+                    if read_token(path) != old:
+                        raise TelyxError("private_token_changed")
+                    os.replace(stage, path)
+                else:
+                    # Do not overwrite even if an unrelated file appeared
+                    # after the initial absence check.
+                    progress("creation_verified")
+                    session.bind(("target", req.target), fresh["bot_id"])
+                    os.link(stage, path, follow_symlinks=False)
+                    stage.unlink()
+                sync_directory(path.parent)
+                return {**fresh, "token_retained": True, "credential_basis": "historical"}
+        return invoke
+
+    async def configure(self, req, api, bot, progress):
+        params = self.setting_params(req)
+        value = req.model_dump()["value"]
+        progress("configuration_intent")
+        try:
+            result = await api.call("setMy" + SETTINGS[req.setting], **params, **{req.setting: value})
+        except TelyxError as exc:
+            if exc.details["kind"] == "provider_rejected":
+                raise ConfigurationRejected("provider_rejected",
+                                            **{k: v for k, v in exc.details.items() if k != "kind"}) from None
+            raise
+        if result is not True:
+            raise TelyxError("bot_configuration_unconfirmed")
+        progress("configuration_acknowledged")
+        try:
+            observed = await self.read_setting(api, req.setting, params)
+        except Exception:
+            raise TelyxError("bot_configuration_readback_unavailable") from None
+        if observed != value:
+            raise TelyxError("bot_configuration_readback_mismatch")
+        return redact_json({**bot, "setting": req.setting, "value": observed,
+                         "language_code": req.language_code})
+
+    @staticmethod
+    async def rejected_token(api, codes):
+        try:
+            await api.call("getMe")
+        except TelyxError as exc:
+            if exc.details.get("kind") == "provider_rejected" and exc.details.get("provider_code") in codes:
+                return
+        raise TelyxError("old_token_rejection_unconfirmed")

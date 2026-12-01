@@ -9,10 +9,11 @@ from pathlib import Path
 from pydantic import ValidationError
 
 from .config import FileLease, TelyxError, load_accounts, state_directory, private_stat
-from .models import REQUESTS
+from .models import REQUESTS, LIFECYCLE_MUTATIONS, MUTATIONS
 from .store import Journal, binding_scope, digest, encode
 from .telegram import TelegramAccount, provider_error
 from .scenario import ScenarioRunner, ScenarioRun, ScenarioStatus
+from .lifecycle import ConfigurationRejected, Lifecycle, lifecycle_intent, username_key
 
 
 def binding_config(account, kind, session_file):
@@ -68,6 +69,7 @@ class Core:
                     self.journal.observe(encode([account.network, alias, target]), payload)
                 self.sessions[alias] = adapter(account, bind, observe)
             self.scenarios = ScenarioRunner(self)
+            self.lifecycle = Lifecycle(self)
         except BaseException:
             if self.journal is not None:
                 self.journal.close()
@@ -80,14 +82,18 @@ class Core:
             name: {"network": account.network, "targets": list(account.targets)}
             for name, account in self.accounts.items()}}
 
-    def select(self, req):
+    def select_account(self, req):
         account = self.accounts.get(req.account)
         if account is None or account.network != req.network:
             raise TelyxError("account_network_mismatch")
-        if req.target not in account.targets:
-            raise TelyxError("unknown_target")
         self.check_session_file(req.account)
-        return self.sessions[req.account], encode([req.network, req.account, req.target])
+        return self.sessions[req.account]
+
+    def select(self, req):
+        session = self.select_account(req)
+        if req.target not in self.accounts[req.account].targets:
+            raise TelyxError("unknown_target")
+        return session, encode([req.network, req.account, req.target])
 
     def check_session_file(self, alias):
         info = private_stat(self.accounts[alias].session)
@@ -118,6 +124,8 @@ class Core:
         if kind in ("network_mismatch", "authorized_user_required", "user_identity_mismatch"):
             identity = "user"
         elif kind in ("bot_identity_required", "bot_username_mismatch", "bot_identity_mismatch"):
+            if not hasattr(req, "target"):
+                return
             identity = ("target", req.target)
         else:
             return
@@ -138,6 +146,9 @@ class Core:
             if model is None:
                 raise TelyxError("unknown_method")
             req = model.model_validate(payload)
+            if method == "account_identity":
+                session = self.select_account(req)
+                return {"ok": True, "result": await session.account_identity()}
             session, scope = self.select(req)
             if method == "identity":
                 return {"ok": True, "result": await session.identity(req.target)}
@@ -151,7 +162,9 @@ class Core:
                 if result is None:
                     raise TelyxError("unknown_operation")
                 return result
-            if method in ("send", "click"):
+            if method == "bot_inspect":
+                return {"ok": True, "result": await self.lifecycle.inspect(req, session)}
+            if method in MUTATIONS:
                 return await self.mutate(method, req, session, scope)
             raise TelyxError("unknown_method")
         except ValidationError:
@@ -170,7 +183,7 @@ class Core:
 
     def _finalize(self, op_id, record, response):
         try:
-            self.journal.finish(op_id, response)
+            response = self.journal.finish(op_id, response)
             return self._terminal(record, response)
         except Exception:
             # Never repeat a remote effect to repair a local write failure.
@@ -185,10 +198,14 @@ class Core:
         if record is None:
             return None
         self.guard_evidence(req)
+        intent = record.get("intent") or {}
+        if intent.get("action") in LIFECYCLE_MUTATIONS:
+            if intent["username"] != username_key(self.accounts[req.account].targets[req.target].username):
+                raise TelyxError("identity_configuration_changed")
         if op_id in self.unfinalized:
             unknown = self.unfinalized[op_id]
             try:
-                self.journal.finish(op_id, unknown)
+                unknown = self.journal.finish(op_id, unknown)
             except Exception:
                 pass
             else:
@@ -211,20 +228,41 @@ class Core:
         existing = self.operation_result(req, scope, fingerprint)
         if existing is not None:
             return existing
-        invoke = await session.prepare(method, req)
+        try:
+            if method in LIFECYCLE_MUTATIONS:
+                invoke = await self.lifecycle.prepare(method, req, session)
+                intent = lifecycle_intent(method, req, self.accounts[req.account].targets[req.target])
+            else:
+                invoke = await session.prepare(method, req)
+                intent = operation_intent(method, req)
+                if username_key(self.accounts[req.account].targets[req.target].username) == "botfather":
+                    # A normal call to the same chat must not interleave with
+                    # the stateful provider dialog. Recheck its button after waiting.
+                    async def invoke():
+                        async with self.lifecycle.account_lock(req, session):
+                            self.guard_evidence(req)
+                            action = await session.prepare(method, req)
+                            return await action()
+        except Exception:
+            # A concurrent identical request may have completed while this
+            # preflight was awaiting the provider. Prefer its durable outcome.
+            existing = self.operation_result(req, scope, fingerprint)
+            if existing is not None:
+                return existing
+            raise
         if not self.accepting:
             raise TelyxError("core_stopping")
         self.guard_evidence(req)
         created, record = self.journal.begin(req.operation_id, scope, fingerprint,
-                                             operation_intent(method, req))
+                                             intent, account_only=method == "bot_create")
         if not created:
             return self.operation_result(req, scope, fingerprint)
-        task = asyncio.create_task(self._run_mutation(req.operation_id, record, invoke))
+        task = asyncio.create_task(self._run_mutation(req.operation_id, record, invoke, method))
         self.mutations[req.operation_id] = task
         task.add_done_callback(lambda _: self.mutations.pop(req.operation_id, None))
         return await asyncio.shield(task)
 
-    async def _run_mutation(self, op_id, record, invoke):
+    async def _run_mutation(self, op_id, record, invoke, method):
         response = {"ok": False, "operation_id": op_id, "outcome": "outcome_unknown"}
         try:
             value = await invoke()
@@ -233,11 +271,16 @@ class Core:
             response["error"] = {"kind": "interrupted_operation"}
             self._finalize(op_id, record, response)
             raise
+        except ConfigurationRejected as exc:
+            response.update(outcome="provider_rejected", error=exc.details)
         except TelyxError as exc:
             response["error"] = exc.details
         except Exception as exc:
             error = provider_error(exc)
-            response.update(outcome=error["kind"], error=error)
+            # A rejected later BotFather step says nothing conclusive about
+            # earlier accepted steps in the same lifecycle operation.
+            response.update(outcome="outcome_unknown" if method in LIFECYCLE_MUTATIONS
+                            else error["kind"], error=error)
         return self._finalize(op_id, record, response)
 
     async def close(self):

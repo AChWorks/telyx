@@ -11,6 +11,7 @@ from typing import Literal
 from pydantic import ConfigDict, Field, JsonValue, TypeAdapter, model_validator
 
 from .config import StrictModel, TelyxError
+from .bot_api import contains_token, redact_json
 from .models import Scope, REQUESTS
 from .store import digest, encode, now
 
@@ -82,6 +83,8 @@ def resolve(value, results):
         if "$ref" in value:
             current = results[value["$ref"]]
             for key in value["path"]:
+                if contains_token(key):
+                    raise TelyxError("scenario_sensitive_reference")
                 try:
                     if isinstance(current, dict) and type(key) is str:
                         current = current[key]
@@ -91,6 +94,11 @@ def resolve(value, results):
                         raise KeyError()
                 except (KeyError, IndexError):
                     raise TelyxError("scenario_reference_missing", step_id=value["$ref"]) from None
+            # Preserve the original private step for history, but never
+            # propagate a retained credential or silently replace it with a
+            # placeholder in a new assertion, send or other action.
+            if contains_token(current):
+                raise TelyxError("scenario_sensitive_reference", step_id=redact_json(value["$ref"]))
             # Returned Telegram data is a value, never a new reference or instruction.
             return current
         return {key: resolve(item, results) for key, item in value.items()}
@@ -258,7 +266,7 @@ class ScenarioRunner:
                   "status": row[2], "created_at": row[1], "steps": steps}
         if row[3] is not None:
             result["error"] = json.loads(row[3])
-        return result
+        return redact_json(result)
 
     async def run(self, plan):
         # Validate all scope selectors and literal-only steps before any effects.

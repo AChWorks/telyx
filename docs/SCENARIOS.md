@@ -111,6 +111,18 @@ stable operation ID derived from run ID and step ID. If a remote result
 was recorded but scenario-step persistence failed, resume reconciles the
 same operation instead of sending again. A pending mutation cannot advance
 the scenario until its result is known; unknown outcomes stop execution.
+
+Historical scenario responses, including nested assertion values, use the
+same token-shaped text redaction as other results. The original private
+journal rows and completed step outcomes are retained, and terminal replay
+does not re-evaluate a stored assertion. If recovery would resolve a
+credential-bearing value from an earlier step, the unfinished step fails
+with `scenario_sensitive_reference` rather than forwarding the secret or
+substituting a placeholder as a new operation/assertion input. Non-sensitive
+references (including scoped callback keys) continue to work. If an earlier
+remote effect was already attempted, its durable operation remains
+inspectable; this error is not evidence that no previous effect occurred.
+
 Do not generate another run ID just to repeat an uncertain effect.
 
 A checkpoint and the original wait start time survive interruptions.

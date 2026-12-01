@@ -5,6 +5,7 @@ import fcntl
 import json
 import os
 import stat
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -55,6 +56,7 @@ Network = Literal["main", "test"]
 class TargetConfig(StrictModel):
     username: str = Field(min_length=1)
     bot_id: int | None = Field(default=None, gt=0)
+    token_file: str | None = Field(default=None, min_length=1)
 
 
 class AccountConfig(StrictModel):
@@ -83,9 +85,10 @@ class Account:
     targets: dict[str, TargetConfig]
 
 
-def load_accounts(state: Path) -> dict[str, Account]:
+def load_accounts(state: Path, config: Config | None = None) -> dict[str, Account]:
     try:
-        config = Config.model_validate(read_private_json(state / "config.json"))
+        if config is None:
+            config = Config.model_validate(read_private_json(state / "config.json"))
         accounts = {}
         inodes = set()
         for name, account in config.accounts.items():
@@ -102,8 +105,17 @@ def load_accounts(state: Path) -> dict[str, Account]:
                 raise TelyxError("duplicate_session")
             inodes.add(identity)
             api = APIConfig.model_validate(read_private_json(locate(account.api_file)))
+            targets = {}
+            for alias, target in account.targets.items():
+                if target.token_file is not None:
+                    token = locate(target.token_file)
+                    private_stat(token.parent, directory=True)
+                    if token.exists() or token.is_symlink():
+                        private_stat(token)
+                    target = target.model_copy(update={"token_file": str(token.parent.resolve() / token.name)})
+                targets[alias] = target
             accounts[name] = Account(account.network, api, session.resolve(),
-                                     account.user_id, account.targets)
+                                     account.user_id, targets)
         return accounts
     except ValidationError:
         raise TelyxError("invalid_account_config") from None
@@ -133,3 +145,45 @@ class FileLease:
         if self.fd is not None:
             os.close(self.fd)
             self.fd = None
+
+
+def configure(state: Path, source: Path):
+    """Validate and atomically install an operator-provided configuration offline.
+
+    Never authenticate, copy, rewrite or remove a session/token. The same
+    owner locks used by the core prevent conflicting local configuration work.
+    """
+    leases = []
+    try:
+        leases.append(FileLease(state / "core.lock", create=True))
+        try:
+            config = Config.model_validate(read_private_json(source))
+        except ValidationError:
+            raise TelyxError("invalid_account_config") from None
+        accounts = load_accounts(state, config)
+        for account in accounts.values():
+            leases.append(FileLease(account.session))
+        destination = state / "config.json"
+        if destination.exists() or destination.is_symlink():
+            private_stat(destination)
+        fd, name = tempfile.mkstemp(prefix=".config-", dir=state)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                stream.write(config.model_dump_json(indent=2, exclude_none=True) + "\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(name, destination)
+            directory = os.open(state, os.O_DIRECTORY | os.O_RDONLY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        finally:
+            if os.path.exists(name):
+                os.unlink(name)
+        return {"ok": True, "accounts": {
+            alias: {"network": account.network, "targets": list(account.targets)}
+            for alias, account in accounts.items()}}
+    finally:
+        for lease in reversed(leases):
+            lease.close()
