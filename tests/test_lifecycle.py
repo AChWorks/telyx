@@ -564,6 +564,16 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.provider.confirmation_effects, 1)
         self.assertIn(("BotFather", CONFIRM_DELETE), self.provider.actions)
 
+    async def test_current_provider_username_prompt_with_premium_suffix_explanation(self):
+        self.provider.overrides["name"] = (
+            "Good. Now let's choose a username for your bot. It must end in `bot`. "
+            "Like this, for example: TetrisBot or tetris_bot. "
+            "With Telegram Premium, it can also end in 'agent', 'ai', 'app' or 'game'.")
+        result = await self.call("bot_create", "current-english-prompt",
+                                 username="synthetic_bot", name="Synthetic")
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["progress"], "creation_verified")
+
     async def test_username_prompt_for_other_stage_does_not_advance(self):
         self.provider.overrides["name"] = "Could not change the username of this bot."
         result = await self.call("bot_create", "unexpected", username="synthetic_bot", name="Synthetic")

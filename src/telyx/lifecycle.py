@@ -70,6 +70,11 @@ USERNAME_PROMPT = re.compile(
     r"good\. now let's choose a username for your bot\. it must end in "
     r"""(?:bot|`bot`|'bot'|"bot")\."""
     r"(?: like this, for example: [a-z0-9_]+bot or [a-z0-9_]+bot\.)?"
+    # The retained December 2026 prompt includes the provider's optional
+    # Premium suffix explanation. Validate its grammar, not an invented
+    # allowlist of username suffixes (the provider owns those rules).
+    r"(?: with telegram premium, it can also end in '[a-z0-9_]+'"
+    r"(?:, '[a-z0-9_]+')* or '[a-z0-9_]+'\.)?"
 )
 SELECTION_PROMPTS = {
     "revoke": {
