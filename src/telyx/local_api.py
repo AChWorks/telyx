@@ -1,0 +1,132 @@
+"""Private Unix-socket HTTP API. No TCP listener or public exposure."""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import socket
+import stat
+from pathlib import Path
+
+import httpx2 as httpx
+import uvicorn
+from starlette.applications import Starlette
+from starlette.responses import JSONResponse
+from starlette.routing import Route
+
+from .config import TelyxError, state_directory
+from .core import Core
+
+API_SOCKET = "api.sock"
+MCP_SOCKET = "mcp.sock"
+
+
+class PrivateSocket:
+    """Bind a socket within an operator-owned private directory."""
+    def __init__(self, path: Path):
+        self.path = path
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.identity = None
+        try:
+            if path.exists() or path.is_symlink():
+                info = path.lstat()
+                if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid():
+                    raise TelyxError("socket_path_conflict")
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+                    probe.settimeout(1)
+                    try:
+                        probe.connect(str(path))
+                    except ConnectionRefusedError:
+                        current = path.lstat()
+                        if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
+                            raise TelyxError("socket_identity_changed") from None
+                        path.unlink()
+                    except OSError:
+                        raise TelyxError("socket_state_unknown") from None
+                    else:
+                        raise TelyxError("socket_already_active")
+            old_umask = os.umask(0o077)
+            try:
+                self.sock.bind(str(path))
+            finally:
+                os.umask(old_umask)
+            info = path.lstat()
+            self.identity = (info.st_dev, info.st_ino)
+            path.chmod(0o600)
+            self.sock.listen()
+            self.sock.setblocking(False)
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self):
+        self.sock.close()
+        if self.identity is not None:
+            try:
+                info = self.path.lstat()
+                if (info.st_dev, info.st_ino) == self.identity and stat.S_ISSOCK(info.st_mode):
+                    self.path.unlink()
+            except FileNotFoundError:
+                pass
+
+
+def api_app(core):
+    async def status(request):
+        return JSONResponse(await core.dispatch("status", {}))
+
+    async def invoke(request):
+        try:
+            payload = await request.json()
+            if not isinstance(payload, dict):
+                raise ValueError()
+        except (ValueError, UnicodeError):
+            return JSONResponse({"ok": False, "error": {"kind": "invalid_request"}}, status_code=400)
+        return JSONResponse(await core.dispatch(request.path_params["method"], payload))
+
+    return Starlette(routes=[
+        Route("/v1/status", status, methods=["GET"]),
+        Route("/v1/{method}", invoke, methods=["POST"]),
+    ])
+
+
+async def run_private_http(app, path, *, lifespan="auto"):
+    listener = PrivateSocket(path)
+    try:
+        server = uvicorn.Server(uvicorn.Config(app, lifespan=lifespan,
+                                               log_level="warning", access_log=False))
+        await server.serve(sockets=[listener.sock])
+        if not server.started:
+            raise TelyxError("http_service_not_started")
+    finally:
+        listener.close()
+
+
+async def serve(state):
+    core = Core(state)
+    try:
+        await run_private_http(api_app(core), core.state / API_SOCKET, lifespan="off")
+    finally:
+        await core.close()
+
+
+async def request(state, method, payload=None):
+    payload = payload if payload is not None else {}
+    # No retries across transport uncertainty. Mutations must retain their operation ID.
+    unknown = method in ("send", "click")
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.AsyncHTTPTransport(uds=str(state / API_SOCKET), retries=0),
+            base_url="http://localhost", timeout=httpx.Timeout(None, connect=5.0),
+            trust_env=False,
+        ) as client:
+            response = (await client.get("/v1/status") if method == "status"
+                        else await client.post("/v1/" + method, json=payload))
+            value = response.json()
+            if not isinstance(value, dict) or type(value.get("ok")) is not bool:
+                raise ValueError()
+            return value
+    except (httpx.HTTPError, ValueError, OSError):
+        value = {"ok": False, "error": {"kind": "core_transport_unavailable"}}
+        if unknown:
+            value.update(outcome="outcome_unknown", operation_id=payload.get("operation_id"))
+        return value

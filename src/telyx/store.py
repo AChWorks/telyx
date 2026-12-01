@@ -1,0 +1,203 @@
+"""Durable observations, verified identities and operation recovery."""
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+from datetime import datetime, timezone
+from pathlib import Path
+
+from .config import TelyxError, private_stat
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def encode(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def digest(value):
+    return hashlib.sha256(encode(value).encode()).hexdigest()
+
+
+def binding_scope(network, account, kind):
+    return encode([network, account, kind])
+
+
+def historical_message(payload):
+    # Old unscoped button keys remain in the original stored payload, but are
+    # never presented as usable scoped keys.
+    for row in payload.get("buttons", []):
+        for button in row:
+            key = button.get("callback_key")
+            if isinstance(key, str) and not key.startswith("v2:"):
+                button["legacy_callback_key"] = button.pop("callback_key")
+    return payload
+
+
+class Journal:
+    def __init__(self, path: Path):
+        if path.exists() or path.is_symlink():
+            private_stat(path)
+        self.db = sqlite3.connect(path)
+        try:
+            private_stat(path)
+            if self.db.execute("PRAGMA user_version").fetchone()[0] not in (0, 1):
+                raise TelyxError("unsupported_journal_version")
+            self.db.executescript("""
+                PRAGMA journal_mode=WAL;
+                PRAGMA synchronous=FULL;
+                CREATE TABLE IF NOT EXISTS identities (
+                    scope TEXT PRIMARY KEY, remote_id INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS operations (
+                    id TEXT PRIMARY KEY, scope TEXT NOT NULL, fingerprint TEXT NOT NULL,
+                    outcome TEXT NOT NULL, response TEXT NOT NULL, updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS events (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL,
+                    payload TEXT NOT NULL, observed_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS events_scope_seq ON events(scope, seq);
+            """)
+            self._migrate()
+            with self.db:
+                for op_id, response in self.db.execute(
+                        "SELECT id,response FROM operations WHERE outcome='pending'").fetchall():
+                    value = json.loads(response)
+                    value.update(ok=False, outcome="outcome_unknown",
+                                 error={"kind": "interrupted_operation"})
+                    self.db.execute("UPDATE operations SET outcome=?,response=?,updated_at=? WHERE id=?",
+                                    (value["outcome"], encode(value), now(), op_id))
+        except BaseException:
+            self.db.close()
+            raise
+
+    def _migrate(self):
+        version = self.db.execute("PRAGMA user_version").fetchone()[0]
+        if version == 1:
+            return
+        if version != 0:
+            raise TelyxError("unsupported_journal_version")
+        # v0 had immutable remote bindings but no recorded configuration
+        # association or complete intent. Preserve the existing data; never
+        # infer an old submission time from a terminal update timestamp.
+        self.db.execute("BEGIN IMMEDIATE")
+        with self.db:
+            for sql in (
+                "ALTER TABLE identities ADD COLUMN config_key TEXT",
+                "ALTER TABLE identities ADD COLUMN invalid INTEGER NOT NULL DEFAULT 0",
+                "ALTER TABLE operations ADD COLUMN identity TEXT",
+                "ALTER TABLE operations ADD COLUMN intent TEXT",
+                "ALTER TABLE operations ADD COLUMN submitted_at TEXT",
+                "ALTER TABLE events ADD COLUMN identity TEXT",
+            ):
+                self.db.execute(sql)
+            for table in ("operations", "events"):
+                scopes = self.db.execute(f"SELECT DISTINCT scope FROM {table}").fetchall()
+                for (scope,) in scopes:
+                    identity = self.recorded_identity(scope)
+                    if identity is not None:
+                        self.db.execute(f"UPDATE {table} SET identity=? WHERE scope=?",
+                                        (encode(identity), scope))
+            self.db.execute("UPDATE operations SET submitted_at=updated_at WHERE outcome='pending'")
+            self.db.execute("PRAGMA user_version=1")
+
+    def binding(self, scope):
+        return self.db.execute("SELECT remote_id,config_key,invalid FROM identities WHERE scope=?",
+                               (scope,)).fetchone()
+
+    def bind_identity(self, scope, remote_id, config_key=None):
+        row = self.binding(scope)
+        if row is not None and row[0] != remote_id:
+            self.invalidate(scope)
+            raise TelyxError("identity_changed")
+        with self.db:
+            if row is None:
+                self.db.execute("INSERT INTO identities(scope,remote_id,config_key) VALUES (?,?,?)",
+                                (scope, remote_id, config_key))
+            else:
+                self.db.execute("UPDATE identities SET config_key=?,invalid=0 WHERE scope=?",
+                                (config_key, scope))
+
+    def invalidate(self, scope):
+        with self.db:
+            self.db.execute("UPDATE identities SET invalid=1 WHERE scope=?", (scope,))
+
+    def recorded_identity(self, scope, *, verified=False):
+        network, account, target = json.loads(scope)
+        user = self.binding(binding_scope(network, account, "user"))
+        bot = self.binding(binding_scope(network, account, ("target", target)))
+        if user is None or bot is None or (verified and (user[2] or bot[2])):
+            if verified:
+                raise TelyxError("identity_verification_required")
+            return None
+        return {"network": network, "account": account, "target": target,
+                "user_id": user[0], "bot_id": bot[0]}
+
+    @staticmethod
+    def _metadata(identity, intent, submitted_at):
+        return {
+            "identity": json.loads(identity) if identity is not None else None,
+            "identity_basis": "historical" if identity is not None else "unavailable",
+            "intent": json.loads(intent) if intent is not None else None,
+            "submitted_at": submitted_at,
+        }
+
+    def lookup(self, op_id, scope, fingerprint=None):
+        row = self.db.execute(
+            "SELECT scope,fingerprint,response,identity,intent,submitted_at FROM operations WHERE id=?",
+            (op_id,)).fetchone()
+        if not row:
+            return None
+        if row[0] != scope or (fingerprint is not None and row[1] != fingerprint):
+            raise TelyxError("operation_identity_conflict")
+        value = json.loads(row[2])
+        if isinstance(value.get("result"), dict):
+            historical_message(value["result"])
+        return {**value, **self._metadata(*row[3:])}
+
+    def begin(self, op_id, scope, fingerprint, intent):
+        """Return (created, record); reserve before the remote effect."""
+        existing = self.lookup(op_id, scope, fingerprint)
+        if existing is not None:
+            return False, existing
+        identity = encode(self.recorded_identity(scope, verified=True))
+        intent = encode(intent)
+        stamp = now()
+        pending = {"ok": False, "operation_id": op_id, "outcome": "pending"}
+        with self.db:
+            self.db.execute(
+                "INSERT INTO operations(id,scope,fingerprint,outcome,response,updated_at,"
+                "identity,intent,submitted_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                (op_id, scope, fingerprint, "pending", encode(pending), stamp,
+                 identity, intent, stamp))
+        return True, {**pending, **self._metadata(identity, intent, stamp)}
+
+    def finish(self, op_id, value):
+        with self.db:
+            cursor = self.db.execute("UPDATE operations SET outcome=?,response=?,updated_at=? WHERE id=?",
+                                     (value["outcome"], encode(value), now(), op_id))
+            if cursor.rowcount != 1:
+                raise TelyxError("operation_record_missing")
+        return value
+
+    def observe(self, scope, payload):
+        identity = encode(self.recorded_identity(scope, verified=True))
+        with self.db:
+            self.db.execute("INSERT INTO events(scope,payload,observed_at,identity) VALUES (?,?,?,?)",
+                            (scope, encode(payload), now(), identity))
+
+    def events(self, scope, after, limit):
+        rows = self.db.execute(
+            "SELECT seq,payload,observed_at,identity FROM events WHERE scope=? AND seq>? ORDER BY seq LIMIT ?",
+            (scope, after, limit)).fetchall()
+        return [{"seq": seq, "observed_at": stamp, **historical_message(json.loads(value)),
+                 "identity": json.loads(identity) if identity is not None else None,
+                 "identity_basis": "historical" if identity is not None else "unavailable"}
+                for seq, value, stamp, identity in rows]
+
+    def close(self):
+        self.db.close()

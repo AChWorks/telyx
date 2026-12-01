@@ -1,0 +1,64 @@
+"""Machine-oriented qualification CLI; interactive operator UX is separate."""
+import argparse
+import asyncio
+import json
+import os
+from pathlib import Path
+import sys
+
+from .config import TelyxError, state_directory
+from .models import REQUESTS
+from .local_api import request, serve
+from .mcp_adapter import make_mcp, serve_mcp
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--state", type=Path,
+                        default=Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "telyx")
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("serve", help="Run the shared session core and private HTTP API")
+    sub.add_parser("status", help="Discover the running core and configured identities")
+    call = sub.add_parser("call", help="Invoke a method with a JSON object on stdin")
+    call.add_argument("method", choices=sorted(REQUESTS))
+    mcp = sub.add_parser("mcp", help="Run an independent MCP adapter to the local core")
+    mcp.add_argument("--transport", choices=("stdio", "streamable-http"), default="stdio")
+    args = parser.parse_args()
+    try:
+        # All task-created state and sidecars should be private by default.
+        os.umask(0o077)
+        state = state_directory(args.state)
+        if args.command == "serve":
+            asyncio.run(serve(state))
+            return 0
+        if args.command == "mcp":
+            if args.transport == "stdio":
+                make_mcp(state).run(transport="stdio")
+            else:
+                asyncio.run(serve_mcp(state))
+            return 0
+        if args.command == "status":
+            result = asyncio.run(request(state, "status"))
+        else:
+            try:
+                payload = json.load(sys.stdin)
+                if not isinstance(payload, dict):
+                    raise ValueError()
+            except (ValueError, UnicodeError):
+                raise TelyxError("invalid_request") from None
+            result = asyncio.run(request(state, args.method, payload))
+        print(json.dumps(result, ensure_ascii=False), flush=True)
+        return 0 if result.get("ok") is True else 1
+    except TelyxError as exc:
+        result = {"ok": False, "error": exc.details}
+    except KeyboardInterrupt:
+        result = {"ok": False, "error": {"kind": "interrupted"}}
+    except Exception as exc:
+        result = {"ok": False, "error": {"kind": "local_failure", "type": type(exc).__name__}}
+    print(json.dumps(result), file=sys.stderr if args.command in ("serve", "mcp") else sys.stdout,
+          flush=True)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -4,7 +4,9 @@ Telegram development, testing and automation toolkit for humans, software and AI
 
 Telyx aims to make genuine Telegram bot interaction and repeatable testing available through a Linux terminal, API and standalone MCP server, including use through an existing AI Server Agent connection without a second MCP connection.
 
-**Status:** planning and feasibility. No installable implementation or release yet.
+**Status:** initial installable shared-session runtime candidate; not a published release.
 
 - [Project specification](docs/PROJECT-SPEC.md) — scope, integration paths and delivery criteria.
+- [Runtime guide](docs/RUNTIME.md) — local install, CLI/API/MCP, state and validation.
+- [Qualification fixture](qualification/README.md) — independent bot-side evidence.
 - [Issues](https://github.com/AChWorks/telyx/issues) — current work and evidence.

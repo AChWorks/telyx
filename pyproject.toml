@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "telyx"
+version = "0.0.1.dev0"
+description = "Telegram development and qualification toolkit"
+requires-python = ">=3.11"
+dependencies = [
+    "Telethon==1.45.0",
+    "mcp==2.3.0",
+    "httpx2>=2.10,<3",
+    "starlette>=1.0,<2",
+    "uvicorn>=0.40,<1",
+    "pydantic>=2,<3",
+]
+
+[project.scripts]
+telyx = "telyx.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

@@ -1,0 +1,254 @@
+"""Shared session owner and durable mutation/observation semantics."""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import os
+from pathlib import Path
+
+from pydantic import ValidationError
+
+from .config import FileLease, TelyxError, load_accounts, state_directory, private_stat
+from .models import REQUESTS
+from .store import Journal, binding_scope, digest, encode
+from .telegram import TelegramAccount, provider_error
+
+
+def binding_config(account, kind, session_file):
+    if kind == "user":
+        return digest(["session", str(account.session), *session_file])
+    return digest(["bot_username", account.targets[kind[1]].username.lstrip("@").casefold()])
+
+
+def binding_pin(account, kind):
+    return account.user_id if kind == "user" else account.targets[kind[1]].bot_id
+
+
+def operation_intent(method, req):
+    if method == "send":
+        # Match a candidate in actual history without duplicating the message text.
+        return {"action": method, "text_sha256": hashlib.sha256(req.text.encode()).hexdigest()}
+    return {"action": method, "message_id": req.message_id, "row": req.row,
+            "column": req.column, "callback_key": req.callback_key}
+
+
+class Core:
+    def __init__(self, state: Path, *, adapter=TelegramAccount):
+        self.state = state_directory(state)
+        self.leases = []
+        self.journal = None
+        self.sessions = {}
+        self.session_files = {}
+        self.mutations = {}
+        self.unfinalized = {}
+        self.accepting = True
+        try:
+            self.leases.append(FileLease(self.state / "core.lock", create=True))
+            self.accounts = load_accounts(self.state)
+            for alias, account in self.accounts.items():
+                lease = FileLease(account.session)
+                self.leases.append(lease)
+                info = os.fstat(lease.fd)
+                self.session_files[alias] = (info.st_dev, info.st_ino)
+            old_umask = os.umask(0o077)
+            try:
+                self.journal = Journal(self.state / "journal.sqlite3")
+            finally:
+                os.umask(old_umask)
+            for alias, account in self.accounts.items():
+                def bind(kind, remote_id, alias=alias, account=account):
+                    self.check_session_file(alias)
+                    key = binding_scope(account.network, alias, kind)
+                    pin = binding_pin(account, kind)
+                    if pin is not None and pin != remote_id:
+                        raise TelyxError("user_identity_mismatch" if kind == "user" else "bot_identity_mismatch")
+                    self.journal.bind_identity(key, remote_id, binding_config(account, kind, self.session_files[alias]))
+                def observe(target, payload, alias=alias, account=account):
+                    self.journal.observe(encode([account.network, alias, target]), payload)
+                self.sessions[alias] = adapter(account, bind, observe)
+        except BaseException:
+            if self.journal is not None:
+                self.journal.close()
+            for lease in reversed(self.leases):
+                lease.close()
+            raise
+
+    def status(self):
+        return {"ok": True, "accounts": {
+            name: {"network": account.network, "targets": list(account.targets)}
+            for name, account in self.accounts.items()}}
+
+    def select(self, req):
+        account = self.accounts.get(req.account)
+        if account is None or account.network != req.network:
+            raise TelyxError("account_network_mismatch")
+        if req.target not in account.targets:
+            raise TelyxError("unknown_target")
+        self.check_session_file(req.account)
+        return self.sessions[req.account], encode([req.network, req.account, req.target])
+
+    def check_session_file(self, alias):
+        info = private_stat(self.accounts[alias].session)
+        if (info.st_dev, info.st_ino) != self.session_files[alias]:
+            raise TelyxError("identity_configuration_changed")
+
+    def guard_evidence(self, req):
+        # This is a local association check, not a live identity assertion.
+        # Legacy bindings have no config snapshot. Returned records explicitly
+        # describe historical remote identities, never the current remote user.
+        account = self.accounts[req.account]
+        self.check_session_file(req.account)
+        for kind in ("user", ("target", req.target)):
+            row = self.journal.binding(binding_scope(req.network, req.account, kind))
+            if row is None:
+                continue
+            remote_id, config_key, invalid = row
+            pin = binding_pin(account, kind)
+            if invalid or (pin is not None and pin != remote_id):
+                raise TelyxError("identity_verification_required")
+            if config_key is not None and config_key != binding_config(account, kind, self.session_files[req.account]):
+                raise TelyxError("identity_configuration_changed")
+
+    def invalidate_detected(self, req, error):
+        if req is None:
+            return
+        kind = error.details["kind"]
+        if kind in ("network_mismatch", "authorized_user_required", "user_identity_mismatch"):
+            identity = "user"
+        elif kind in ("bot_identity_required", "bot_username_mismatch", "bot_identity_mismatch"):
+            identity = ("target", req.target)
+        else:
+            return
+        self.journal.invalidate(binding_scope(req.network, req.account, identity))
+
+    async def dispatch(self, method, payload):
+        req = None
+        try:
+            if not self.accepting:
+                raise TelyxError("core_stopping")
+            if method == "status":
+                return self.status()
+            model = REQUESTS.get(method)
+            if model is None:
+                raise TelyxError("unknown_method")
+            req = model.model_validate(payload)
+            session, scope = self.select(req)
+            if method == "identity":
+                return {"ok": True, "result": await session.identity(req.target)}
+            if method == "history":
+                return {"ok": True, "result": await session.history(req.target, req.limit, req.before_id)}
+            if method == "events":
+                self.guard_evidence(req)
+                return {"ok": True, "result": self.journal.events(scope, req.after, req.limit)}
+            if method == "operation":
+                result = self.operation_result(req, scope)
+                if result is None:
+                    raise TelyxError("unknown_operation")
+                return result
+            if method in ("send", "click"):
+                return await self.mutate(method, req, session, scope)
+            raise TelyxError("unknown_method")
+        except ValidationError:
+            return {"ok": False, "error": {"kind": "invalid_request"}}
+        except TelyxError as exc:
+            self.invalidate_detected(req, exc)
+            return {"ok": False, "error": exc.details}
+        except Exception as exc:
+            error = provider_error(exc)
+            error["kind"] = "request_unavailable"
+            return {"ok": False, "error": error}
+
+    @staticmethod
+    def _terminal(record, response):
+        return {**record, **response}
+
+    def _finalize(self, op_id, record, response):
+        try:
+            self.journal.finish(op_id, response)
+            return self._terminal(record, response)
+        except Exception:
+            # Never repeat a remote effect to repair a local write failure.
+            unknown = {"ok": False, "operation_id": op_id, "outcome": "outcome_unknown",
+                       "error": {"kind": "journal_write_failed"}}
+            self.unfinalized[op_id] = unknown
+            return self._terminal(record, unknown)
+
+    def operation_result(self, req, scope, fingerprint=None):
+        op_id = req.operation_id
+        record = self.journal.lookup(op_id, scope, fingerprint)
+        if record is None:
+            return None
+        self.guard_evidence(req)
+        if op_id in self.unfinalized:
+            unknown = self.unfinalized[op_id]
+            try:
+                self.journal.finish(op_id, unknown)
+            except Exception:
+                pass
+            else:
+                self.unfinalized.pop(op_id, None)
+            # A write may have committed before raising. Do not keep a stale
+            # confirmed result when the authoritative local outcome is unknown.
+            record.pop("result", None)
+            return self._terminal(record, unknown)
+        task = self.mutations.get(op_id)
+        if record["outcome"] == "pending" and (task is None or task.done()):
+            unknown = {"ok": False, "operation_id": op_id, "outcome": "outcome_unknown",
+                       "error": {"kind": "interrupted_operation"}}
+            return self._finalize(op_id, record, unknown)
+        return record
+
+    async def mutate(self, method, req, session, scope):
+        fingerprint = digest([method, req.model_dump()])
+        # Do not reconcile a journal-only replay under an incompatible current
+        # configuration; new requests may verify a relocated/renamed identity.
+        existing = self.operation_result(req, scope, fingerprint)
+        if existing is not None:
+            return existing
+        invoke = await session.prepare(method, req)
+        if not self.accepting:
+            raise TelyxError("core_stopping")
+        self.guard_evidence(req)
+        created, record = self.journal.begin(req.operation_id, scope, fingerprint,
+                                             operation_intent(method, req))
+        if not created:
+            return self.operation_result(req, scope, fingerprint)
+        task = asyncio.create_task(self._run_mutation(req.operation_id, record, invoke))
+        self.mutations[req.operation_id] = task
+        task.add_done_callback(lambda _: self.mutations.pop(req.operation_id, None))
+        return await asyncio.shield(task)
+
+    async def _run_mutation(self, op_id, record, invoke):
+        response = {"ok": False, "operation_id": op_id, "outcome": "outcome_unknown"}
+        try:
+            value = await invoke()
+            response.update(ok=True, outcome="confirmed", result=value)
+        except asyncio.CancelledError:
+            response["error"] = {"kind": "interrupted_operation"}
+            self._finalize(op_id, record, response)
+            raise
+        except TelyxError as exc:
+            response["error"] = exc.details
+        except Exception as exc:
+            error = provider_error(exc)
+            response.update(outcome=error["kind"], error=error)
+        return self._finalize(op_id, record, response)
+
+    async def close(self):
+        self.accepting = False
+        if self.mutations:
+            await asyncio.gather(*list(self.mutations.values()), return_exceptions=True)
+        results = await asyncio.gather(*(session.close() for session in self.sessions.values()),
+                                       return_exceptions=True)
+        # Best effort local reconciliation on shutdown; unresolved pending
+        # records are conservatively recovered at the next startup.
+        for op_id, unknown in self.unfinalized.items():
+            try:
+                self.journal.finish(op_id, unknown)
+            except Exception:
+                pass
+        self.journal.close()
+        for lease in reversed(self.leases):
+            lease.close()
+        if any(isinstance(value, BaseException) for value in results):
+            raise TelyxError("session_close_failed")
