@@ -32,6 +32,9 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(value["operation_id"], "one")
             self.assertFalse(value["ok"])
             self.assertNotIn("outcome", await request(state, "status"))
+            scenario = await request(state, "scenario_run", {"run_id": "run"})
+            self.assertEqual(scenario["status"], "outcome_unknown")
+            self.assertEqual(scenario["run_id"], "run")
 
     async def test_mcp_native_sdk_tools_and_arguments(self):
         with patch("telyx.mcp_adapter.request", new_callable=AsyncMock) as invoke:
@@ -41,13 +44,23 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                 tools = await client.list_tools()
                 self.assertEqual({tool.name for tool in tools.tools},
                                  {"telyx_status", "telyx_identity", "telyx_history",
-                                  "telyx_events", "telyx_operation", "telyx_send", "telyx_click"})
+                                  "telyx_events", "telyx_operation", "telyx_send", "telyx_click",
+                                  "telyx_scenario_run", "telyx_scenario_status"})
                 args = {"network": "main", "account": "a", "target": "b",
                         "operation_id": "abc", "text": "synthetic"}
                 result = await client.call_tool("telyx_send", args)
                 self.assertFalse(result.is_error)
                 self.assertEqual(result.structured_content, {"ok": True, "result": "synthetic"})
                 invoke.assert_awaited_with(state, "send", args)
+                plan = {"run_id": "example", "steps": [{"id": "check", "action": "assert",
+                            "scope": None, "args": {"actual": 1, "equals": 1}}]}
+                result = await client.call_tool("telyx_scenario_run", plan)
+                self.assertFalse(result.is_error)
+                self.assertEqual(result.structured_content, {"ok": True, "result": "synthetic"})
+                invoke.assert_awaited_with(state, "scenario_run", plan)
+                result = await client.call_tool("telyx_scenario_status", {"run_id": "example"})
+                self.assertFalse(result.is_error)
+                invoke.assert_awaited_with(state, "scenario_status", {"run_id": "example"})
 
     async def test_socket_lifecycle_and_live_conflict(self):
         with tempfile.TemporaryDirectory() as directory:

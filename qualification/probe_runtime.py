@@ -7,6 +7,7 @@ import os
 import secrets
 from pathlib import Path
 import sys
+from contextlib import asynccontextmanager
 
 import httpx2
 from mcp.client import Client
@@ -58,12 +59,12 @@ def stdio(args):
                     args=["--state", str(args.state), "mcp", "--transport", "stdio"]))
 
 
-def evidence_file(args):
-    return args.state / "qualification-last.json"
+def evidence_file(args, name="qualification-last.json"):
+    return args.state / name
 
 
-def save_evidence(args, evidence):
-    path = evidence_file(args)
+def save_evidence(args, evidence, name="qualification-last.json"):
+    path = evidence_file(args, name)
     if path.exists() or path.is_symlink():
         private_stat(path)
     temporary = path.with_suffix("." + secrets.token_hex(6) + ".tmp")
@@ -76,7 +77,8 @@ def save_evidence(args, evidence):
             temporary.unlink()
 
 
-async def actual_journey(args, stdio_client, http_client):
+@asynccontextmanager
+async def fixture(args, stdio_client, challenge):
     sc = scope(args)
     ident = await tool(stdio_client, "identity", sc)
     require(ident.get("ok"), "actual_user_identity")
@@ -85,8 +87,6 @@ async def actual_journey(args, stdio_client, http_client):
     bot = await asyncio.to_thread(api.call, "getMe")
     require(bot["id"] == ident["result"]["bot_id"] and bot.get("is_bot")
             and bot["username"].casefold() == bot_meta["username"].casefold(), "cross_protocol_bot_identity")
-    challenge = secrets.token_hex(8)
-    command = "/telyx " + challenge
     readiness = asyncio.Event()
     loop = asyncio.get_running_loop()
     observed = []
@@ -99,6 +99,26 @@ async def actual_journey(args, stdio_client, http_client):
 
     worker = asyncio.create_task(asyncio.to_thread(run_probe, api, bot_meta["username"],
                                                    challenge, args.seconds, report))
+    ready = asyncio.create_task(readiness.wait())
+    try:
+        done, _ = await asyncio.wait({ready, worker}, timeout=args.seconds,
+                                     return_when=asyncio.FIRST_COMPLETED)
+        if worker in done:
+            await worker
+            raise QualificationError("fixture_ended_before_ready")
+        if ready not in done:
+            ready.cancel()
+            raise QualificationError("fixture_not_ready")
+        yield ident, worker, observed
+    finally:
+        ready.cancel()
+        await asyncio.gather(ready, worker, return_exceptions=True)
+
+
+async def actual_journey(args, stdio_client, http_client):
+    sc = scope(args)
+    challenge = secrets.token_hex(8)
+    command = "/telyx " + challenge
     cursor = 0
 
     async def observe(kind, text):
@@ -113,16 +133,7 @@ async def actual_journey(args, stdio_client, http_client):
                         return event
                 await asyncio.sleep(0.1)
 
-    try:
-        ready = asyncio.create_task(readiness.wait())
-        done, _ = await asyncio.wait({ready, worker}, timeout=args.seconds,
-                                     return_when=asyncio.FIRST_COMPLETED)
-        if worker in done:
-            await worker
-            raise QualificationError("fixture_ended_before_ready")
-        if ready not in done:
-            ready.cancel()
-            raise QualificationError("fixture_not_ready")
+    async with fixture(args, stdio_client, challenge) as (ident, worker, observed):
         send_args = {**sc, "operation_id": secrets.token_hex(16), "text": command}
         sent = await cli_call(args, "send", send_args)
         require(sent.get("ok") and sent.get("outcome") == "confirmed", "actual_cli_send")
@@ -177,12 +188,6 @@ async def actual_journey(args, stdio_client, http_client):
         save_evidence(args, {"scope": sc, "identity": ident, "send": send_args, "sent": sent,
                              "click": click_args, "clicked": clicked, "edited": edited})
         print("INSTALLED LIVE JOURNEY PASS", flush=True)
-    finally:
-        if not worker.done():
-            try:
-                await worker
-            except Exception:
-                pass
 
 
 async def recover(args, stdio_client, http_client):
@@ -217,6 +222,101 @@ async def recover(args, stdio_client, http_client):
     print("REOPENED SESSION, DURABLE OPERATIONS AND HISTORY PASS", flush=True)
 
 
+def scenario_reference(step, *path):
+    return {"$ref": step, "path": list(path)}
+
+
+def scenario_plan(args, challenge):
+    sc = scope(args)
+    ref = scenario_reference
+    def step(name, action, params=None):
+        result = {"id": name, "action": action, "args": params or {}}
+        if action != "assert":
+            result["scope"] = sc
+        return result
+    return {"run_id": secrets.token_hex(16), "steps": [
+        step("before", "checkpoint"),
+        step("send", "send", {"text": "/telyx " + challenge}),
+        step("reply", "wait_event", {"after": ref("before", "result", "cursor"),
+            "match": {"kind": "message", "text": "telyx:" + challenge + ":ready",
+                      "reply_to": ref("send", "result", "message_id"), "outgoing": False},
+            "timeout_seconds": args.seconds}),
+        step("click", "click", {"message_id": ref("reply", "result", "message_id"),
+            "row": 0, "column": 0,
+            "callback_key": ref("reply", "result", "buttons", 0, 0, "callback_key")}),
+        step("edit", "wait_event", {"after": ref("reply", "result", "seq"),
+            "match": {"kind": "edit", "message_id": ref("reply", "result", "message_id"),
+                      "text": "telyx:" + challenge + ":confirmed", "buttons": []},
+            "timeout_seconds": args.seconds}),
+        step("assert", "assert", {"actual": ref("click", "result", "callback_acknowledged"),
+                                   "equals": True}),
+    ]}
+
+
+async def verify_scenario(args, stdio_client, http_client, plan, result):
+    require(result.get("ok") and result.get("status") == "passed", "scenario_passed")
+    steps = {step["id"]: step for step in result["steps"]}
+    require(list(steps) == ["before", "send", "reply", "click", "edit", "assert"],
+            "scenario_sequence")
+    send = steps["send"]["response"]
+    click = steps["click"]["response"]
+    reply = steps["reply"]["response"]["result"]
+    edited = steps["edit"]["response"]["result"]
+    require(send["outcome"] == click["outcome"] == "confirmed"
+            and reply["reply_to"] == send["result"]["message_id"]
+            and reply["message_id"] == edited["message_id"] == click["result"]["message_id"]
+            and click["result"]["callback_acknowledged"]
+            and not edited["buttons"], "scenario_correlation")
+    require(reply["buttons"][0][0]["callback_key"].startswith("v2:"), "scenario_scoped_key")
+    for name in ("before", "send", "reply", "click", "edit"):
+        require(steps[name]["identity"] == steps["send"]["identity"]
+                and steps[name]["identity_basis"] == "historical", "scenario_recorded_scope")
+    status = {"run_id": plan["run_id"]}
+    cli, http, stdio_replay, api_replay = await asyncio.gather(
+        cli_call(args, "scenario_status", status),
+        tool(http_client, "scenario_status", status),
+        tool(stdio_client, "scenario_run", plan),
+        request(args.state, "scenario_run", plan),
+    )
+    require(all(item == result for item in (cli, http, stdio_replay, api_replay)),
+            "scenario_cross_adapter_replay")
+    history = await tool(stdio_client, "history", {**scope(args), "limit": 30})
+    require(history.get("ok"), "scenario_history")
+    messages = history["result"]
+    require(sum(m["outgoing"] and m["text"] == send["result"]["text"] for m in messages) == 1,
+            "scenario_no_duplicate_send")
+    require(any(m["message_id"] == edited["message_id"] and m["text"] == edited["text"]
+                for m in messages), "scenario_edit_in_history")
+    print("SCENARIO CORRELATION, CLI/API/MCP STATUS AND REPLAY PASS", flush=True)
+
+
+async def scenario_journey(args, stdio_client, http_client):
+    challenge = secrets.token_hex(8)
+    plan = scenario_plan(args, challenge)
+    # Save the exact submitted definition before dispatch, so even a failed
+    # qualification can be reconciled by run ID without repeating effects.
+    save_evidence(args, {"scope": scope(args), "plan": plan}, "scenario-last.json")
+    async with fixture(args, stdio_client, challenge) as (ident, worker, observed):
+        result = await tool(http_client, "scenario_run", plan)
+        require(result.get("ok") and result.get("status") == "passed", "scenario_run")
+        bot_result = await worker
+        require(bot_result["user_id"] == ident["result"]["user_id"], "scenario_actual_user")
+        require([event for event, _ in observed] == ["ready", "command_observed", "reply_confirmed",
+                "callback_observed", "complete"], "scenario_bot_event_sequence")
+        await verify_scenario(args, stdio_client, http_client, plan, result)
+        save_evidence(args, {"scope": scope(args), "plan": plan, "result": result}, "scenario-last.json")
+        print("INSTALLED REAL SCENARIO JOURNEY PASS", flush=True)
+
+
+async def scenario_recover(args, stdio_client, http_client):
+    saved = read_private_json(evidence_file(args, "scenario-last.json"))
+    require(saved["scope"] == scope(args) and "result" in saved, "scenario_saved_evidence")
+    current = await tool(http_client, "scenario_status", {"run_id": saved["plan"]["run_id"]})
+    require(current == saved["result"], "scenario_restart_result")
+    await verify_scenario(args, stdio_client, http_client, saved["plan"], current)
+    print("DURABLE SCENARIO RESTART AND EXACT REPLAY PASS", flush=True)
+
+
 async def main(args):
     args.state = state_directory(args.state)
     status = await cli_call(args, "status")
@@ -234,17 +334,17 @@ async def main(args):
                     require({x.name for x in http_tools.tools} == {x.name for x in stdio_tools.tools},
                             "same_mcp_contract")
                     print("INSTALLED CLI AND BOTH MCP TRANSPORTS READY", flush=True)
-                    if args.mode == "journey":
+                    if args.mode in ("journey", "scenario"):
                         require(args.bot_meta is not None and args.token_file is not None, "bot_metadata_required")
-                        await actual_journey(args, stdio_client, http_client)
-                    else:
-                        await recover(args, stdio_client, http_client)
+                    handlers = {"journey": actual_journey, "recover": recover,
+                                "scenario": scenario_journey, "scenario-recover": scenario_recover}
+                    await handlers[args.mode](args, stdio_client, http_client)
 
 
 if __name__ == "__main__":
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("journey", "recover"))
+    parser.add_argument("mode", choices=("journey", "recover", "scenario", "scenario-recover"))
     parser.add_argument("--state", required=True, type=Path)
     parser.add_argument("--network", required=True, choices=("main", "test"))
     parser.add_argument("--account", required=True)

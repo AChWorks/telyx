@@ -190,6 +190,10 @@ class Journal:
             self.db.execute("INSERT INTO events(scope,payload,observed_at,identity) VALUES (?,?,?,?)",
                             (scope, encode(payload), now(), identity))
 
+    def event_cursor(self, scope):
+        return self.db.execute("SELECT COALESCE(MAX(seq),0) FROM events WHERE scope=?",
+                               (scope,)).fetchone()[0]
+
     def events(self, scope, after, limit):
         rows = self.db.execute(
             "SELECT seq,payload,observed_at,identity FROM events WHERE scope=? AND seq>? ORDER BY seq LIMIT ?",

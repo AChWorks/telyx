@@ -12,6 +12,7 @@ from .config import FileLease, TelyxError, load_accounts, state_directory, priva
 from .models import REQUESTS
 from .store import Journal, binding_scope, digest, encode
 from .telegram import TelegramAccount, provider_error
+from .scenario import ScenarioRunner, ScenarioRun, ScenarioStatus
 
 
 def binding_config(account, kind, session_file):
@@ -66,6 +67,7 @@ class Core:
                 def observe(target, payload, alias=alias, account=account):
                     self.journal.observe(encode([account.network, alias, target]), payload)
                 self.sessions[alias] = adapter(account, bind, observe)
+            self.scenarios = ScenarioRunner(self)
         except BaseException:
             if self.journal is not None:
                 self.journal.close()
@@ -128,6 +130,10 @@ class Core:
                 raise TelyxError("core_stopping")
             if method == "status":
                 return self.status()
+            if method == "scenario_run":
+                return await self.scenarios.run(ScenarioRun.model_validate(payload))
+            if method == "scenario_status":
+                return self.scenarios.status(ScenarioStatus.model_validate(payload).run_id)
             model = REQUESTS.get(method)
             if model is None:
                 raise TelyxError("unknown_method")
@@ -236,6 +242,7 @@ class Core:
 
     async def close(self):
         self.accepting = False
+        await self.scenarios.close()
         if self.mutations:
             await asyncio.gather(*list(self.mutations.values()), return_exceptions=True)
         results = await asyncio.gather(*(session.close() for session in self.sessions.values()),

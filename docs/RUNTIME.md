@@ -97,8 +97,8 @@ a fresh key from history when a previously observed keyboard is stale.
 After reconnect, use actual history to reconcile missing/uncertain events.
 This slice displays other keyboard types/media presence but only supports text
 send and ordinary inline callback actions. Delete events, other action types,
-media transfer, enrollment, lifecycle automation and higher-level reusable
-scenario definitions remain outside this initial candidate.
+media transfer, enrollment and lifecycle automation remain outside this
+initial candidate. Reusable scenario definitions are described separately.
 
 ## MCP paths
 
@@ -115,12 +115,18 @@ Or run the official SDK Streamable HTTP server on its separate owner-only
 .venv/bin/telyx --state /private/telyx mcp --transport streamable-http
 ```
 
-Both adapters expose the same seven tools (telyx_status, telyx_identity,
-telyx_history, telyx_events, telyx_send, telyx_click, telyx_operation), with
-structured application results. Neither owns another Telegram session.
+Both adapters expose the same core tools (telyx_status, telyx_identity,
+telyx_history, telyx_events, telyx_send, telyx_click, telyx_operation), plus the
+[scenario tools](SCENARIOS.md), with structured application results. Neither owns another Telegram session.
 An approved authenticated remote connector/tunnel would expose only the MCP
 adapter, not the local API. Local stdio/HTTP tests do not prove ChatGPT client
 compatibility; no public endpoint is created by these commands.
+
+## Scenario execution
+
+Use the [declarative scenario guide](SCENARIOS.md) for reusable ordered
+steps, scoped waits, assertions, durable run results and recovery through
+CLI/API/MCP.
 
 ## Uncertainty and state
 
