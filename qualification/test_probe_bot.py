@@ -6,17 +6,19 @@ from pathlib import Path
 import unittest
 from unittest.mock import MagicMock, patch
 
-from probe_bot import ProbeError, TestBotAPI, read_token, run_probe
+from probe_bot import ProbeError, BotAPI, read_token, run_probe
 
 
 class FixtureAPI:
     """Only unit-test data; not a Telegram simulator."""
-    def __init__(self, updates, *, bot="probe_bot", webhook="", fail=None):
+    def __init__(self, updates, *, bot="probe_bot", webhook="", fail=None, results=None, network="test"):
         self.updates = iter(updates)
         self.bot = bot
         self.webhook = webhook
         self.fail = fail
         self.calls = []
+        self.network = network
+        self.results = results or {}
 
     def call(self, method, **params):
         self.calls.append((method, params))
@@ -28,8 +30,12 @@ class FixtureAPI:
             return {"url": self.webhook}
         if method == "getUpdates":
             return next(self.updates)
-        if method in ("sendMessage", "editMessageText"):
-            return {"message_id": 50}
+        if method in self.results:
+            return self.results[method]
+        if method == "sendMessage":
+            return sent_message()
+        if method == "editMessageText":
+            return edited_message()
         if method == "answerCallbackQuery":
             return True
         raise AssertionError(method)
@@ -47,6 +53,22 @@ def callback(update_id, *, chat=20, user=20, msg=50, data="telyx:abc:ok"):
         "id": str(update_id), "from": {"id": user}, "data": data,
         "message": {"chat": {"id": chat}, "message_id": msg},
     }}
+
+
+def sent_message():
+    return {"message_id": 50, "date": 1700000000,
+            "chat": {"id": 20, "type": "private"},
+            "from": {"id": 90, "is_bot": True, "first_name": "Probe", "username": "probe_bot"},
+            "text": "telyx:abc:ready", "reply_to_message": command()["message"],
+            "reply_markup": {"inline_keyboard": [[{"text": "Confirm", "callback_data": "telyx:abc:ok"}]]}}
+
+
+def edited_message():
+    result = sent_message()
+    result["text"] = "telyx:abc:confirmed"
+    del result["reply_markup"]
+    result["edit_date"] = 1700000001
+    return result
 
 
 class ProbeTests(unittest.TestCase):
@@ -101,6 +123,95 @@ class ProbeTests(unittest.TestCase):
         self.assertNotIn("complete", events)
         self.assertEqual([m for m, _ in api.calls].count("editMessageText"), 1)
 
+    def test_invalid_send_results_cannot_confirm_or_retry(self):
+        good = sent_message()
+        variants = [
+            None, True, [], {"message_id": 50},
+            {**good, "message_id": True}, {**good, "message_id": 0},
+            {**good, "chat": {"id": 21, "type": "private"}},
+            {**good, "text": "wrong"}, {**good, "reply_to_message": None},
+            {**good, "reply_to_message": {"message_id": 13, "chat": {"id": 20}}},
+            {**good, "reply_to_message": {"message_id": 12, "chat": {"id": 21}}},
+            {**good, "reply_markup": {"inline_keyboard": [[{"text": "Confirm", "callback_data": "wrong"}]]}},
+        ]
+        for result in variants:
+            with self.subTest(result=result):
+                api = FixtureAPI([[command()]], results={"sendMessage": result})
+                events = []
+                with self.assertRaises(ProbeError) as cm:
+                    run_probe(api, "probe_bot", "abc", 10, lambda event, **kw: events.append(event))
+                self.assertEqual(cm.exception.details["kind"], "outcome_unknown")
+                self.assertEqual(cm.exception.details["method"], "sendMessage")
+                self.assertEqual(cm.exception.details["chat_id"], 20)
+                self.assertEqual(cm.exception.details["command_message_id"], 12)
+                self.assertEqual(cm.exception.details["update_id"], 1)
+                self.assertNotIn("reply_confirmed", events)
+                self.assertNotIn("complete", events)
+                self.assertEqual([m for m, _ in api.calls].count("sendMessage"), 1)
+                self.assertEqual(api.calls[-1][0], "sendMessage")
+
+    def test_invalid_callback_ack_stops_before_edit(self):
+        for result in (False, None, 1, "true", {}):
+            with self.subTest(result=result):
+                api = FixtureAPI([[command(), callback(2)]], results={"answerCallbackQuery": result})
+                events = []
+                with self.assertRaises(ProbeError) as cm:
+                    run_probe(api, "probe_bot", "abc", 10, lambda event, **kw: events.append(event))
+                self.assertEqual(cm.exception.details["kind"], "outcome_unknown")
+                self.assertEqual(cm.exception.details["method"], "answerCallbackQuery")
+                self.assertEqual(cm.exception.details["callback_query_id"], "2")
+                self.assertEqual(cm.exception.details["reply_message_id"], 50)
+                self.assertNotIn("complete", events)
+                self.assertEqual([m for m, _ in api.calls].count("answerCallbackQuery"), 1)
+                self.assertNotIn("editMessageText", [m for m, _ in api.calls])
+
+    def test_invalid_edit_results_cannot_complete_or_retry(self):
+        good = edited_message()
+        for result in (None, True, [], {"message_id": 50},
+                       {**good, "message_id": 51},
+                       {**good, "chat": {"id": 21, "type": "private"}},
+                       {**good, "text": "wrong"},
+                       {**good, "reply_markup": sent_message()["reply_markup"]}):
+            with self.subTest(result=result):
+                api = FixtureAPI([[command(), callback(2)]], results={"editMessageText": result})
+                events = []
+                with self.assertRaises(ProbeError) as cm:
+                    run_probe(api, "probe_bot", "abc", 10, lambda event, **kw: events.append(event))
+                self.assertEqual(cm.exception.details["kind"], "outcome_unknown")
+                self.assertEqual(cm.exception.details["method"], "editMessageText")
+                self.assertEqual(cm.exception.details["reply_message_id"], 50)
+                self.assertEqual(cm.exception.details["chat_id"], 20)
+                self.assertNotIn("complete", events)
+                self.assertEqual([m for m, _ in api.calls].count("editMessageText"), 1)
+
+    def test_transport_unknown_retains_operation_correlation(self):
+        api = FixtureAPI([[command()]], fail="sendMessage")
+        with self.assertRaises(ProbeError) as cm:
+            run_probe(api, "probe_bot", "abc", 10, lambda *a, **kw: None)
+        self.assertEqual(cm.exception.details, {
+            "kind": "outcome_unknown", "method": "sendMessage", "chat_id": 20,
+            "user_id": 20, "command_message_id": 12, "update_id": 1,
+        })
+
+    def test_network_evidence_follows_selected_network(self):
+        for network in ("main", "test"):
+            api = FixtureAPI([[command(), callback(2)]], network=network)
+            events = []
+            run_probe(api, "probe_bot", "abc", 10, lambda event, **kw: events.append((event, kw)))
+            self.assertEqual([data["network"] for event, data in events if event in ("ready", "complete")],
+                             [network, network])
+
+    @patch("probe_bot.http.client.HTTPSConnection")
+    def test_main_route_and_invalid_network(self, connect):
+        response = MagicMock(status=200)
+        response.read.return_value = b'{"ok":true,"result":true}'
+        connect.return_value.getresponse.return_value = response
+        self.assertIs(BotAPI("1:fixture", "main").call("getMe"), True)
+        self.assertEqual(connect.return_value.request.call_args.args, ("POST", "/bot1:fixture/getMe"))
+        with self.assertRaisesRegex(ProbeError, "network_invalid"):
+            BotAPI("1:fixture", "unknown")
+        self.assertEqual(connect.call_count, 1)
+
     def test_private_token_file_and_symlink(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "fixture-token"
@@ -131,7 +242,7 @@ class ProbeTests(unittest.TestCase):
         }).encode()
         connect.return_value.getresponse.return_value = response
         with self.assertRaises(ProbeError) as cm:
-            TestBotAPI("1:fixture").call("getMe")
+            BotAPI("1:fixture", "test").call("getMe")
         self.assertEqual(cm.exception.details, {"kind": "provider_rejected",
                          "method": "getMe", "http_status": 429, "error_code": 429, "retry_after": 3})
         self.assertEqual(connect.call_args.args, ("api.telegram.org",))
@@ -142,7 +253,7 @@ class ProbeTests(unittest.TestCase):
     def test_transport_error_never_exposes_request_details(self, connect):
         connect.return_value.request.side_effect = OSError("secret-like fixture detail")
         with self.assertRaises(ProbeError) as cm:
-            TestBotAPI("1:fixture").call("sendMessage", chat_id=20)
+            BotAPI("1:fixture", "test").call("sendMessage", chat_id=20)
         self.assertEqual(cm.exception.details, {"kind": "outcome_unknown", "method": "sendMessage"})
         connect.return_value.close.assert_called_once()
 

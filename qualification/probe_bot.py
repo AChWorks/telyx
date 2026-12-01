@@ -1,6 +1,6 @@
-"""One-shot, operator-authorized Telegram Test Network qualification bot.
+"""One-shot, operator-authorized Telegram network qualification bot.
 
-Not a Telyx runtime or a simulator. The only live endpoint is the Test Bot API.
+Not a Telyx runtime or a simulator. Uses the explicitly selected Main or Test Bot API route.
 No authentication of user accounts is performed by this fixture.
 """
 import argparse
@@ -22,21 +22,24 @@ class ProbeError(Exception):
         super().__init__(kind)
 
 
-class TestBotAPI:
-    def __init__(self, token):
+class BotAPI:
+    def __init__(self, token, network):
+        if network not in ("main", "test"):
+            raise ProbeError("network_invalid")
+        self.network = network
         if not token:
             raise ProbeError("token_missing")
         self._token = token
 
     def call(self, method, **params):
-        # Fixed HTTPS host and /test/ route. No redirects or token-bearing logs.
+        # Fixed HTTPS host, explicit network route; no redirects or token-bearing logs.
         conn = http.client.HTTPSConnection(
             "api.telegram.org", timeout=max(20, params.get("timeout", 0) + 10)
         )
         try:
             conn.request(
                 "POST",
-                "/bot" + quote(self._token, safe=":") + "/test/" + method,
+                "/bot" + quote(self._token, safe=":") + ("/test/" if self.network == "test" else "/") + method,
                 body=json.dumps(params).encode(),
                 headers={"Content-Type": "application/json"},
             )
@@ -56,7 +59,8 @@ class TestBotAPI:
             code = data.get("error_code")
             if isinstance(code, int):
                 details["error_code"] = code
-            retry = (data.get("parameters") or {}).get("retry_after")
+            parameters = data.get("parameters")
+            retry = parameters.get("retry_after") if isinstance(parameters, dict) else None
             if isinstance(retry, int):
                 details["retry_after"] = retry
             raise ProbeError("provider_rejected", **details)
@@ -70,7 +74,7 @@ def read_token(path):
         with warnings.catch_warnings():
             warnings.simplefilter("error", getpass.GetPassWarning)
             try:
-                return getpass.getpass("Dedicated Test Bot token: ").strip()
+                return getpass.getpass("Dedicated bot token: ").strip()
             except getpass.GetPassWarning:
                 raise ProbeError("secure_terminal_unavailable") from None
     # The operator provisions this file locally, not through an AI conversation.
@@ -86,6 +90,46 @@ def emit(event, **details):
     print(json.dumps({"event": event, **details}, sort_keys=True), flush=True)
 
 
+def mapping(value):
+    return value if isinstance(value, dict) else {}
+
+
+def message_id(value):
+    return type(value) is int and value > 0
+
+
+def matches_message(result, chat_id, text, expected_id=None):
+    result = mapping(result)
+    identity = result.get("message_id")
+    chat = mapping(result.get("chat"))
+    return (message_id(identity)
+            and (expected_id is None or identity == expected_id)
+            and type(chat.get("id")) is int and chat["id"] == chat_id
+            and chat.get("type") == "private"
+            and result.get("text") == text)
+
+
+def mutation(api, method, correlation, validate, **params):
+    """Report only confirmed results; a malformed response cannot undo a remote effect."""
+    try:
+        result = api.call(method, **params)
+    except ProbeError as error:
+        details = {**correlation, **error.details}
+        kind = details.pop("kind")
+        raise ProbeError(kind, **details) from None
+    if not validate(result):
+        details = dict(correlation)
+        observed = mapping(result).get("message_id")
+        if message_id(observed):
+            details["observed_message_id"] = observed
+        observed_chat = mapping(mapping(result).get("chat")).get("id")
+        if type(observed_chat) is int:
+            details["observed_chat_id"] = observed_chat
+        raise ProbeError("outcome_unknown", method=method,
+                         reason="invalid_mutation_result", **details)
+    return result
+
+
 def run_probe(api, expected_bot, challenge, seconds, report=emit):
     """Perform exactly one correlated command/button/edit journey."""
     bot = api.call("getMe")
@@ -93,7 +137,7 @@ def run_probe(api, expected_bot, challenge, seconds, report=emit):
         raise ProbeError("bot_identity_mismatch")
     if api.call("getWebhookInfo").get("url"):
         raise ProbeError("existing_webhook", bot_id=bot["id"])
-    report("ready", network="test", bot_id=bot["id"], bot=bot["username"],
+    report("ready", network=api.network, bot_id=bot["id"], bot=bot["username"],
            command="/telyx " + challenge)
     deadline = time.monotonic() + seconds
     offset = None
@@ -119,10 +163,27 @@ def run_probe(api, expected_bot, challenge, seconds, report=emit):
                     and message.get("text") == "/telyx " + challenge):
                 report("command_observed", update_id=update_id, chat_id=chat["id"],
                        user_id=sender["id"], message_id=message["message_id"])
-                reply = api.call(
-                    "sendMessage", chat_id=chat["id"], text="telyx:" + challenge + ":ready",
+                correlation = {
+                    "chat_id": chat["id"], "user_id": sender["id"],
+                    "command_message_id": message["message_id"], "update_id": update_id,
+                }
+                reply_text = "telyx:" + challenge + ":ready"
+                keyboard = {"inline_keyboard": [[{"text": "Confirm", "callback_data": callback_data}]]}
+
+                def valid_reply(result):
+                    if not matches_message(result, chat["id"], reply_text):
+                        return False
+                    original = mapping(result.get("reply_to_message"))
+                    return (type(original.get("message_id")) is int
+                            and original["message_id"] == message["message_id"]
+                            and mapping(original.get("chat")).get("id") == chat["id"]
+                            and result.get("reply_markup") == keyboard)
+
+                reply = mutation(
+                    api, "sendMessage", correlation, valid_reply,
+                    chat_id=chat["id"], text=reply_text,
                     reply_parameters={"message_id": message["message_id"]},
-                    reply_markup={"inline_keyboard": [[{"text": "Confirm", "callback_data": callback_data}]]},
+                    reply_markup=keyboard,
                 )
                 journey = {
                     "chat_id": chat["id"], "user_id": sender["id"],
@@ -138,21 +199,29 @@ def run_probe(api, expected_bot, challenge, seconds, report=emit):
                     and (source.get("chat") or {}).get("id") == journey["chat_id"]
                     and source.get("message_id") == journey["reply_message_id"]):
                 report("callback_observed", update_id=update_id, **journey)
-                api.call("answerCallbackQuery", callback_query_id=callback["id"])
-                edited = api.call(
-                    "editMessageText", chat_id=journey["chat_id"],
-                    message_id=journey["reply_message_id"], text="telyx:" + challenge + ":confirmed",
-                    reply_markup={"inline_keyboard": []},
+                correlation = {**journey, "update_id": update_id, "callback_query_id": callback["id"]}
+                mutation(api, "answerCallbackQuery", correlation,
+                         lambda result: result is True, callback_query_id=callback["id"])
+                confirmed_text = "telyx:" + challenge + ":confirmed"
+
+                def valid_edit(result):
+                    return (matches_message(result, journey["chat_id"], confirmed_text,
+                                            journey["reply_message_id"])
+                            and result.get("reply_markup") in (None, {"inline_keyboard": []}))
+
+                mutation(
+                    api, "editMessageText", correlation, valid_edit,
+                    chat_id=journey["chat_id"], message_id=journey["reply_message_id"],
+                    text=confirmed_text, reply_markup={"inline_keyboard": []},
                 )
-                if not isinstance(edited, dict) or edited.get("message_id") != journey["reply_message_id"]:
-                    raise ProbeError("unexpected_edit_result")
-                report("complete", network="test", bot_id=bot["id"], update_id=update_id, **journey)
+                report("complete", network=api.network, bot_id=bot["id"], update_id=update_id, **journey)
                 return journey
     raise ProbeError("probe_timeout", stage="callback" if journey else "command")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--network", choices=("main", "test"), required=True)
     parser.add_argument("--bot", required=True, help="Expected dedicated test bot username")
     parser.add_argument("--seconds", type=float, default=300, help="Qualification polling window")
     parser.add_argument("--token-file", help="Operator-provisioned owner-only file (omit for local prompt)")
@@ -160,7 +229,7 @@ def main():
     if not 0 < args.seconds < float("inf"):
         parser.error("--seconds must be finite and positive")
     try:
-        api = TestBotAPI(read_token(args.token_file))
+        api = BotAPI(read_token(args.token_file), args.network)
         run_probe(api, args.bot, secrets.token_hex(8), args.seconds)
         return 0
     except ProbeError as error:
