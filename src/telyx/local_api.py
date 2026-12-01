@@ -129,4 +129,6 @@ async def request(state, method, payload=None):
         value = {"ok": False, "error": {"kind": "core_transport_unavailable"}}
         if unknown:
             value.update(outcome="outcome_unknown", operation_id=payload.get("operation_id"))
+        if method == "scenario_run":
+            value.update(status="outcome_unknown", run_id=payload.get("run_id"))
         return value

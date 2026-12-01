@@ -20,7 +20,7 @@ def main():
     sub.add_parser("serve", help="Run the shared session core and private HTTP API")
     sub.add_parser("status", help="Discover the running core and configured identities")
     call = sub.add_parser("call", help="Invoke a method with a JSON object on stdin")
-    call.add_argument("method", choices=sorted(REQUESTS))
+    call.add_argument("method", choices=sorted([*REQUESTS, "scenario_run", "scenario_status"]))
     mcp = sub.add_parser("mcp", help="Run an independent MCP adapter to the local core")
     mcp.add_argument("--transport", choices=("stdio", "streamable-http"), default="stdio")
     args = parser.parse_args()

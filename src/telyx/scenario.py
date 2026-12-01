@@ -1,0 +1,422 @@
+"""Declarative scenarios over the existing core, with durable step recovery."""
+from __future__ import annotations
+
+import asyncio
+import json
+import math
+import time
+from datetime import datetime
+from typing import Literal
+
+from pydantic import ConfigDict, Field, JsonValue, TypeAdapter, model_validator
+
+from .config import StrictModel, TelyxError
+from .models import Scope, REQUESTS
+from .store import digest, encode, now
+
+
+Action = Literal["checkpoint", "identity", "history", "send", "click", "wait_event", "assert"]
+
+
+class Step(StrictModel):
+    id: str = Field(min_length=1)
+    action: Action
+    scope: Scope | None = None
+    args: dict[str, JsonValue] = Field(default_factory=dict)
+
+
+class ScenarioStatus(StrictModel):
+    run_id: str = Field(min_length=1)
+
+
+class ScenarioRun(ScenarioStatus):
+    steps: list[Step] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def validate_plan(self):
+        known = set()
+        for step in self.steps:
+            if step.id in known:
+                raise ValueError("duplicate step id")
+            if (step.action == "assert") != (step.scope is None):
+                raise ValueError("scoped actions require an explicit scope")
+            required, optional = ARGUMENTS[step.action]
+            if not required <= step.args.keys() or step.args.keys() - required - optional:
+                raise ValueError("incorrect step arguments")
+            check_references(step.args, known)
+            known.add(step.id)
+        return self
+
+
+ARGUMENTS = {
+    "checkpoint": (set(), set()),
+    "identity": (set(), set()),
+    "history": (set(), {"limit", "before_id"}),
+    "send": ({"text"}, set()),
+    "click": ({"message_id", "row", "column", "callback_key"}, set()),
+    "wait_event": ({"after", "match", "timeout_seconds"}, set()),
+    "assert": ({"actual", "equals"}, set()),
+}
+
+
+def check_references(value, known):
+    if isinstance(value, dict):
+        if "$ref" in value:
+            if (value.keys() != {"$ref", "path"} or not isinstance(value["$ref"], str)
+                    or value["$ref"] not in known or not isinstance(value["path"], list)
+                    or any(type(item) not in (str, int) or
+                           (type(item) is int and item < 0) for item in value["path"])):
+                raise ValueError("invalid or forward step reference")
+        else:
+            for item in value.values():
+                check_references(item, known)
+    elif isinstance(value, list):
+        for item in value:
+            check_references(item, known)
+    elif type(value) is float and not math.isfinite(value):
+        raise ValueError("non-finite JSON value")
+
+
+def resolve(value, results):
+    if isinstance(value, dict):
+        if "$ref" in value:
+            current = results[value["$ref"]]
+            for key in value["path"]:
+                try:
+                    if isinstance(current, dict) and type(key) is str:
+                        current = current[key]
+                    elif isinstance(current, list) and type(key) is int:
+                        current = current[key]
+                    else:
+                        raise KeyError()
+                except (KeyError, IndexError):
+                    raise TelyxError("scenario_reference_missing", step_id=value["$ref"]) from None
+            # Returned Telegram data is a value, never a new reference or instruction.
+            return current
+        return {key: resolve(item, results) for key, item in value.items()}
+    if isinstance(value, list):
+        return [resolve(item, results) for item in value]
+    return value
+
+
+def operation_id(run_id, step_id):
+    return "scenario:" + digest([run_id, step_id])
+
+
+class WaitArgs(StrictModel):
+    after: int = Field(ge=0)
+    match: dict[str, JsonValue] = Field(min_length=1)
+    timeout_seconds: float = Field(ge=0, allow_inf_nan=False)
+
+
+def wait_args(args):
+    # No artificial maximum; use caller's finite observation budget.
+    if type(args.get("timeout_seconds")) not in (int, float):
+        raise TelyxError("invalid_scenario_step")
+    return WaitArgs.model_validate(args)
+
+
+def is_reference_free(value):
+    if isinstance(value, dict):
+        return "$ref" not in value and all(is_reference_free(item) for item in value.values())
+    if isinstance(value, list):
+        return all(is_reference_free(item) for item in value)
+    return True
+
+
+def validate_literals(step, run_id):
+    if step.action == "wait_event":
+        model = WaitArgs
+        if is_reference_free(step.args):
+            wait_args(step.args)
+            return
+    elif step.action in ("identity", "history", "send", "click"):
+        model = REQUESTS[step.action]
+        if is_reference_free(step.args):
+            payload = {**step.scope.model_dump(), **step.args}
+            if step.action in ("send", "click"):
+                payload["operation_id"] = operation_id(run_id, step.id)
+            model.model_validate(payload)
+            return
+    else:
+        return
+    # Check literal fields even when another argument depends on a prior step.
+    for key, value in step.args.items():
+        if is_reference_free(value):
+            field = model.model_fields[key]
+            TypeAdapter(field.rebuild_annotation(), config=ConfigDict(strict=True)).validate_python(value)
+
+
+class ScenarioStore:
+    """Additive v1 journal tables. No changes to existing operation/event rows."""
+
+    def __init__(self, db):
+        self.db = db
+        with self.db:
+            self.db.execute("""
+                CREATE TABLE IF NOT EXISTS scenario_runs (
+                    id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL,
+                    created_at TEXT NOT NULL, status TEXT NOT NULL, error TEXT
+                )
+            """)
+            self.db.execute("""
+                CREATE TABLE IF NOT EXISTS scenario_steps (
+                    run_id TEXT NOT NULL, position INTEGER NOT NULL,
+                    step_id TEXT NOT NULL, action TEXT NOT NULL,
+                    scope TEXT, started_at TEXT NOT NULL, record TEXT,
+                    PRIMARY KEY (run_id, position)
+                )
+            """)
+            self.db.execute("UPDATE scenario_runs SET status='interrupted',error=? WHERE status='running'",
+                            (encode({"kind": "core_restart"}),))
+
+    def run(self, run_id):
+        return self.db.execute(
+            "SELECT fingerprint,created_at,status,error FROM scenario_runs WHERE id=?", (run_id,)).fetchone()
+
+    def reserve(self, plan):
+        fingerprint = digest([step.model_dump(mode="json") for step in plan.steps])
+        row = self.run(plan.run_id)
+        if row is not None and row[0] != fingerprint:
+            raise TelyxError("scenario_identity_conflict")
+        if row is None:
+            with self.db:
+                self.db.execute("INSERT INTO scenario_runs VALUES (?,?,?,?,?)",
+                                (plan.run_id, fingerprint, now(), "interrupted",
+                                 encode({"kind": "not_started"})))
+        return self.run(plan.run_id)
+
+    def running(self, run_id):
+        with self.db:
+            self.db.execute("UPDATE scenario_runs SET status='running',error=NULL WHERE id=?", (run_id,))
+
+    def interrupt(self, run_id, kind):
+        with self.db:
+            self.db.execute("UPDATE scenario_runs SET status='interrupted',error=? "
+                            "WHERE id=? AND status='running'", (encode({"kind": kind}), run_id))
+
+    def rows(self, run_id):
+        return self.db.execute(
+            "SELECT position,step_id,action,scope,started_at,record FROM scenario_steps "
+            "WHERE run_id=? ORDER BY position", (run_id,)).fetchall()
+
+    def start_step(self, run_id, position, step):
+        stamp = now()
+        with self.db:
+            self.db.execute(
+                "INSERT OR IGNORE INTO scenario_steps VALUES (?,?,?,?,?,?,NULL)",
+                (run_id, position, step.id, step.action,
+                 encode(step.scope.model_dump()) if step.scope else None, stamp))
+        return self.db.execute(
+            "SELECT started_at FROM scenario_steps WHERE run_id=? AND position=?",
+            (run_id, position)).fetchone()[0]
+
+    def finish_step(self, run_id, position, record, status):
+        with self.db:
+            cursor = self.db.execute(
+                "UPDATE scenario_steps SET record=? WHERE run_id=? AND position=? AND record IS NULL",
+                (encode(record), run_id, position))
+            if cursor.rowcount != 1:
+                raise TelyxError("scenario_step_state_conflict")
+            self.db.execute("UPDATE scenario_runs SET status=?,error=NULL WHERE id=?", (status, run_id))
+
+
+class ScenarioRunner:
+    def __init__(self, core):
+        self.core = core
+        self.store = ScenarioStore(core.journal.db)
+        self.tasks = {}
+
+    def checked_scope(self, scope):
+        _, key = self.core.select(scope)
+        self.core.guard_evidence(scope)
+        return key
+
+    def status(self, run_id):
+        row = self.store.run(run_id)
+        if row is None:
+            raise TelyxError("unknown_scenario")
+        task = self.tasks.get(run_id)
+        if row[2] == "running" and (task is None or task.done()):
+            self.store.interrupt(run_id, "inactive_run")
+            row = self.store.run(run_id)
+        steps = []
+        for _, step_id, action, scope_json, stamp, record in self.store.rows(run_id):
+            scope = Scope.model_validate_json(scope_json) if scope_json else None
+            if scope:
+                self.checked_scope(scope)
+            if record is None:
+                item = {"id": step_id, "action": action,
+                        "scope": scope.model_dump() if scope else None,
+                        "started_at": stamp, "response": None}
+                if action in ("send", "click"):
+                    item["operation_id"] = operation_id(run_id, step_id)
+                steps.append(item)
+            else:
+                steps.append(json.loads(record))
+        result = {"ok": row[2] == "passed", "run_id": run_id,
+                  "status": row[2], "created_at": row[1], "steps": steps}
+        if row[3] is not None:
+            result["error"] = json.loads(row[3])
+        return result
+
+    async def run(self, plan):
+        # Validate all scope selectors and literal-only steps before any effects.
+        for step in plan.steps:
+            if step.scope:
+                self.core.select(step.scope)
+            validate_literals(step, plan.run_id)
+        self.store.reserve(plan)
+        current = self.status(plan.run_id)
+        if current["status"] in ("passed", "failed", "running"):
+            return current
+        self.store.running(plan.run_id)
+        task = asyncio.create_task(self.execute(plan))
+        self.tasks[plan.run_id] = task
+        task.add_done_callback(lambda done: self.tasks.pop(plan.run_id, None)
+                               if self.tasks.get(plan.run_id) is done else None)
+        return await asyncio.shield(task)
+
+    async def execute(self, plan):
+        results = {}
+        try:
+            for _, step_id, _, _, _, record in self.store.rows(plan.run_id):
+                if record is not None:
+                    response = json.loads(record)["response"]
+                    results[step_id] = response
+            for position, step in enumerate(plan.steps):
+                if step.id in results:
+                    continue
+                if not self.core.accepting:
+                    raise asyncio.CancelledError()
+                stamp = self.store.start_step(plan.run_id, position, step)
+                try:
+                    args = resolve(step.args, results)
+                    response = await self.execute_step(plan.run_id, step, args, stamp)
+                except TelyxError as exc:
+                    response = {"ok": False, "error": exc.details}
+                except (ValueError, TypeError, OverflowError):
+                    response = {"ok": False, "error": {"kind": "invalid_scenario_step"}}
+                if response.get("outcome") == "pending":
+                    # A previously interrupted scenario may encounter an active
+                    # mutation. Preserve its ID and allow explicit reconciliation.
+                    self.store.interrupt(plan.run_id, "operation_pending")
+                    return self.status(plan.run_id)
+                scope = step.scope.model_dump() if step.scope else None
+                identity = None
+                if step.scope:
+                    key = encode([step.scope.network, step.scope.account, step.scope.target])
+                    identity = self.core.journal.recorded_identity(key)
+                record = {"id": step.id, "action": step.action, "scope": scope,
+                          "started_at": stamp, "identity": identity,
+                          "identity_basis": "historical" if identity else "unavailable",
+                          "response": response}
+                status = ("failed" if not response.get("ok") else
+                          "passed" if position == len(plan.steps) - 1 else "running")
+                self.store.finish_step(plan.run_id, position, record, status)
+                results[step.id] = response
+                if status == "failed":
+                    break
+            return self.status(plan.run_id)
+        except asyncio.CancelledError:
+            try:
+                self.store.interrupt(plan.run_id, "core_stopping")
+            except Exception:
+                # Startup recovery handles a durable running row.
+                pass
+            raise
+        except TelyxError as exc:
+            # Identity/association errors must not expose historical data
+            # for an incompatible identity.
+            try:
+                self.store.interrupt(plan.run_id, "identity_or_state_error")
+            except Exception:
+                pass
+            return {"ok": False, "run_id": plan.run_id, "error": exc.details}
+        except Exception:
+            # A failed step-state write never justifies another remote effect.
+            # Resume the same plan/ID; the core's operation journal owns replay.
+            try:
+                self.store.interrupt(plan.run_id, "scenario_execution_interrupted")
+                return self.status(plan.run_id)
+            except TelyxError as exc:
+                return {"ok": False, "run_id": plan.run_id, "error": exc.details}
+            except Exception:
+                return {"ok": False, "run_id": plan.run_id,
+                        "status": "outcome_unknown",
+                        "error": {"kind": "scenario_journal_unavailable"}}
+
+    async def execute_step(self, run_id, step, args, stamp):
+        if step.action == "assert":
+            passed = encode(args["actual"]) == encode(args["equals"])
+            result = {"ok": passed, "result": {"actual": args["actual"], "expected": args["equals"]}}
+            if not passed:
+                result["error"] = {"kind": "assertion_failed"}
+            return result
+        scope = step.scope.model_dump()
+        if step.action == "checkpoint":
+            identity = await self.core.dispatch("identity", scope)
+            if not identity["ok"]:
+                return identity
+            key = self.checked_scope(step.scope)
+            cursor = self.core.journal.event_cursor(key)
+            return {"ok": True, "result": {"cursor": cursor, **identity["result"]}}
+        if step.action == "wait_event":
+            return await self.wait(step.scope, wait_args(args), stamp)
+        payload = {**scope, **args}
+        if step.action in ("send", "click"):
+            payload["operation_id"] = operation_id(run_id, step.id)
+        return await self.core.dispatch(step.action, payload)
+
+    async def wait(self, scope, args, stamp):
+        start = datetime.fromisoformat(stamp).timestamp()
+        cursor = args.after
+        connected = False
+        while True:
+            key = self.checked_scope(scope)
+            identity = self.core.journal.recorded_identity(key)
+            upper = self.core.journal.event_cursor(key)
+            while cursor < upper:
+                self.checked_scope(scope)
+                page = self.core.journal.events(key, cursor, 100)
+                if not page:
+                    break
+                for event in page:
+                    if event["seq"] > upper:
+                        break
+                    cursor = event["seq"]
+                    elapsed = datetime.fromisoformat(event["observed_at"]).timestamp() - start
+                    if (identity is not None and event["identity"] == identity
+                            and elapsed <= args.timeout_seconds and all(
+                            field in event and encode(event[field]) == encode(value)
+                            for field, value in args.match.items())):
+                        return {"ok": True, "result": event}
+                if len(page) < 100:
+                    break
+                # Internal pagination, not a cap on observation count.
+                await asyncio.sleep(0)
+            remaining = args.timeout_seconds - (time.time() - start)
+            if remaining <= 0:
+                return {"ok": False, "error": {"kind": "event_timeout"},
+                        "result": {"after": args.after, "last_cursor": cursor}}
+            if not connected:
+                try:
+                    async with asyncio.timeout(remaining):
+                        verified = await self.core.dispatch("identity", scope.model_dump())
+                except TimeoutError:
+                    # Scan once more for observations recorded within the
+                    # original budget, rather than resetting the timeout.
+                    connected = True
+                    continue
+                if not verified["ok"]:
+                    return verified
+                connected = True
+            else:
+                await asyncio.sleep(min(0.2, remaining))
+
+    async def close(self):
+        tasks = list(self.tasks.values())
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)

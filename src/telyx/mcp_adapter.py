@@ -4,6 +4,7 @@ from typing import Any, Literal
 from mcp.server.mcpserver import MCPServer
 
 from .config import FileLease
+from .scenario import Step
 from .local_api import MCP_SOCKET, request, run_private_http
 
 Network = Literal["main", "test"]
@@ -62,6 +63,17 @@ def make_mcp(state):
         return await request(state, "click", {"network": network, "account": account, "target": target,
                                                "operation_id": operation_id, "message_id": message_id,
                                                "row": row, "column": column, "callback_key": callback_key})
+
+    @mcp.tool(structured_output=True)
+    async def telyx_scenario_run(run_id: str, steps: list[Step]) -> dict[str, Any]:
+        """Execute or recover an exact declarative scenario using a stable run ID."""
+        return await request(state, "scenario_run", {"run_id": run_id,
+            "steps": [step.model_dump(mode="json") for step in steps]})
+
+    @mcp.tool(structured_output=True)
+    async def telyx_scenario_status(run_id: str) -> dict[str, Any]:
+        """Inspect durable scenario progress and outcomes without executing a step."""
+        return await request(state, "scenario_status", {"run_id": run_id})
 
     return mcp
 

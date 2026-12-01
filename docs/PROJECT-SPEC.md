@@ -1,6 +1,6 @@
 # Telyx — Project specification
 
-Status: accepted product direction; implementation and feasibility not yet established.
+Status: accepted product direction; current implementation and qualification are tracked in the open work items.
 
 ## Purpose
 
