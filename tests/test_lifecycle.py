@@ -227,7 +227,7 @@ class FakeClient:
 
 
 class LifecycleSession:
-    def __init__(self, provider, account, bind, observe):
+    def __init__(self, provider, account, bind, observe, deleted):
         self.provider, self.account, self.bind = provider, account, bind
         self.client = FakeClient(provider)
         self.user_id = 101

@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .config import TelyxError, private_stat
+from .models import MESSAGE_MUTATIONS
 from .bot_api import redact_json
 
 
@@ -64,6 +65,7 @@ class Journal:
                 CREATE INDEX IF NOT EXISTS events_scope_seq ON events(scope, seq);
             """)
             self._migrate()
+            self._initialize_message_peers()
             with self.db:
                 for op_id, response in self.db.execute(
                         "SELECT id,response FROM operations WHERE outcome='pending'").fetchall():
@@ -105,6 +107,80 @@ class Journal:
                                         (encode(identity), scope))
             self.db.execute("UPDATE operations SET submitted_at=updated_at WHERE outcome='pending'")
             self.db.execute("PRAGMA user_version=1")
+
+    def _initialize_message_peers(self):
+        # Private/small-group message IDs are unique per actual user/network,
+        # not per chat. Persist only the previously observed peer association;
+        # never guess a peer from a bare deletion update. Account aliases
+        # stay isolated. Channel IDs live in a different namespace.
+        if self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                           "AND name='message_peers'").fetchone():
+            return
+        self.db.execute("BEGIN IMMEDIATE")
+        with self.db:
+            self.db.execute("""
+                CREATE TABLE message_peers (
+                    network TEXT NOT NULL, account TEXT NOT NULL,
+                    user_id INTEGER NOT NULL, message_id INTEGER NOT NULL,
+                    bot_id INTEGER NOT NULL,
+                    PRIMARY KEY(network,account,user_id,message_id,bot_id)
+                )
+            """)
+            # Additive index: derive from evidence already carrying an
+            # explicit historical identity. Original rows are untouched.
+            for scope, payload, identity in self.db.execute(
+                    "SELECT scope,payload,identity FROM events WHERE identity IS NOT NULL"):
+                value = json.loads(payload)
+                if value.get("kind") in ("message", "edit"):
+                    self._remember_message(scope, json.loads(identity), value.get("message_id"))
+            for scope, response, identity, intent in self.db.execute(
+                    "SELECT scope,response,identity,intent FROM operations "
+                    "WHERE outcome='confirmed' AND identity IS NOT NULL AND intent IS NOT NULL"):
+                if json.loads(intent).get("action") in MESSAGE_MUTATIONS:
+                    result = json.loads(response).get("result")
+                    if isinstance(result, dict):
+                        self._remember_message(scope, json.loads(identity), result.get("message_id"))
+
+    def _remember_message(self, scope, identity, message_id):
+        if (not isinstance(identity, dict) or type(message_id) is not int or message_id <= 0
+                or [identity.get(k) for k in ("network", "account", "target")] != json.loads(scope)
+                or any(type(identity.get(k)) is not int or identity[k] <= 0
+                       for k in ("user_id", "bot_id"))):
+            return
+        self.db.execute("INSERT OR IGNORE INTO message_peers VALUES (?,?,?,?,?)",
+                        (identity["network"], identity["account"], identity["user_id"],
+                         message_id, identity["bot_id"]))
+
+    def remember_history(self, scope, messages):
+        identity = self.recorded_identity(scope, verified=True)
+        with self.db:
+            for message in messages:
+                self._remember_message(scope, identity, message.get("message_id"))
+
+    def observe_deletions(self, network, account, user_id, targets, message_ids):
+        # The caller passes only currently verified/resolved target peers.
+        # Conflicting prior associations (including inactive targets) make
+        # that message ID unassignable, not a reason to pick a likely chat.
+        scopes = {}
+        for alias, bot_id in targets.items():
+            scope = encode([network, account, alias])
+            identity = self.recorded_identity(scope, verified=True)
+            if identity["user_id"] == user_id and identity["bot_id"] == bot_id:
+                scopes.setdefault(bot_id, []).append((scope, encode(identity)))
+        with self.db:
+            for message_id in dict.fromkeys(message_ids):
+                if type(message_id) is not int or message_id <= 0:
+                    continue
+                peers = self.db.execute(
+                    "SELECT bot_id FROM message_peers WHERE network=? AND account=? "
+                    "AND user_id=? AND message_id=?", (network, account, user_id, message_id)).fetchall()
+                if len(peers) != 1:
+                    continue
+                for scope, identity in scopes.get(peers[0][0], ()):
+                    payload = {"kind": "delete", "message_id": message_id,
+                               "correlation_basis": "prior_message_identity"}
+                    self.db.execute("INSERT INTO events(scope,payload,observed_at,identity) VALUES (?,?,?,?)",
+                                    (scope, encode(payload), now(), identity))
 
     def binding(self, scope):
         return self.db.execute("SELECT remote_id,config_key,invalid FROM identities WHERE scope=?",
@@ -192,7 +268,8 @@ class Journal:
 
     def finish(self, op_id, value):
         with self.db:
-            row = self.db.execute("SELECT response FROM operations WHERE id=?", (op_id,)).fetchone()
+            row = self.db.execute("SELECT response,scope,identity,intent FROM operations WHERE id=?",
+                                  (op_id,)).fetchone()
             if row is None:
                 raise TelyxError("operation_record_missing")
             progress = json.loads(row[0]).get("progress")
@@ -202,13 +279,20 @@ class Journal:
                                      (value["outcome"], encode(value), now(), op_id))
             if cursor.rowcount != 1:
                 raise TelyxError("operation_record_missing")
+            if (value["outcome"] == "confirmed" and row[2] is not None and row[3] is not None
+                    and json.loads(row[3]).get("action") in MESSAGE_MUTATIONS):
+                result = value.get("result")
+                if isinstance(result, dict):
+                    self._remember_message(row[1], json.loads(row[2]), result.get("message_id"))
         return value
 
     def observe(self, scope, payload):
-        identity = encode(self.recorded_identity(scope, verified=True))
+        identity = self.recorded_identity(scope, verified=True)
         with self.db:
             self.db.execute("INSERT INTO events(scope,payload,observed_at,identity) VALUES (?,?,?,?)",
-                            (scope, encode(payload), now(), identity))
+                            (scope, encode(payload), now(), encode(identity)))
+            if payload.get("kind") in ("message", "edit"):
+                self._remember_message(scope, identity, payload.get("message_id"))
 
     def event_cursor(self, scope):
         return self.db.execute("SELECT COALESCE(MAX(seq),0) FROM events WHERE scope=?",

@@ -1,7 +1,9 @@
 """One request contract shared by the local API and AI adapters."""
+import base64
+import binascii
 from typing import Literal
 
-from pydantic import Field, model_validator
+from pydantic import Field, PrivateAttr, model_validator
 from .config import StrictModel, Network
 
 
@@ -30,6 +32,30 @@ class Operation(Scope):
 
 class Send(Operation):
     text: str = Field(min_length=1)
+
+
+def decode_media_content(value):
+    try:
+        return base64.b64decode(value, validate=True)
+    except (ValueError, binascii.Error):
+        raise ValueError("invalid base64 media content") from None
+
+
+class SendMedia(Operation):
+    filename: str = Field(min_length=1)
+    content_base64: str
+    caption: str = ""
+    force_document: bool = False
+    _content: bytes = PrivateAttr()
+
+    @model_validator(mode="after")
+    def decode_content(self):
+        self._content = decode_media_content(self.content_base64)
+        return self
+
+    @property
+    def content(self):
+        return self._content
 
 
 class Click(Operation):
@@ -73,8 +99,9 @@ class BotConfigure(BotOperation):
         return self
 
 
+MESSAGE_MUTATIONS = frozenset(("send", "send_media", "click"))
 LIFECYCLE_MUTATIONS = frozenset(("bot_create", "bot_configure", "bot_rotate", "bot_delete"))
-MUTATIONS = LIFECYCLE_MUTATIONS | {"send", "click"}
+MUTATIONS = LIFECYCLE_MUTATIONS | MESSAGE_MUTATIONS
 
 
 REQUESTS = {
@@ -82,5 +109,5 @@ REQUESTS = {
     "bot_create": BotCreate, "bot_configure": BotConfigure,
     "bot_rotate": BotOperation, "bot_delete": BotOperation,
     "identity": Scope, "history": History, "events": Events, "operation": Operation,
-    "send": Send, "click": Click,
+    "send": Send, "send_media": SendMedia, "click": Click,
 }

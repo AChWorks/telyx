@@ -22,6 +22,12 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
             response = await client.post("/v1/history", json={"account": "a"})
             self.assertEqual(response.json(), {"ok": True, "result": [1]})
             core.dispatch.assert_awaited_with("history", {"account": "a"})
+            media = {"network": "main", "account": "a", "target": "b",
+                     "operation_id": "media", "filename": "fixture.bin",
+                     "content_base64": "eA==", "force_document": True}
+            response = await client.post("/v1/send_media", json=media)
+            self.assertEqual(response.json(), {"ok": True, "result": [1]})
+            core.dispatch.assert_awaited_with("send_media", media)
             response = await client.post("/v1/history", json=[1])
             self.assertEqual(response.status_code, 400)
             self.assertEqual(response.json()["error"]["kind"], "invalid_request")
@@ -34,7 +40,7 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(value["operation_id"], "one")
             self.assertFalse(value["ok"])
             self.assertNotIn("outcome", await request(state, "status"))
-            for method in ("bot_create", "bot_configure", "bot_rotate", "bot_delete"):
+            for method in ("bot_create", "bot_configure", "bot_rotate", "bot_delete", "send_media"):
                 value = await request(state, method, {"operation_id": "lifecycle"})
                 self.assertEqual(value["outcome"], "outcome_unknown")
                 self.assertEqual(value["operation_id"], "lifecycle")
@@ -50,7 +56,7 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                 tools = await client.list_tools()
                 self.assertEqual({tool.name for tool in tools.tools},
                                  {"telyx_status", "telyx_identity", "telyx_history",
-                                  "telyx_events", "telyx_operation", "telyx_send", "telyx_click",
+                                  "telyx_events", "telyx_operation", "telyx_send", "telyx_send_media", "telyx_click",
                                   "telyx_scenario_run", "telyx_scenario_status",
                                   "telyx_account_identity", "telyx_bot_inspect", "telyx_bot_create",
                                   "telyx_bot_configure", "telyx_bot_rotate", "telyx_bot_delete"})
@@ -60,6 +66,13 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(result.is_error)
                 self.assertEqual(result.structured_content, {"ok": True, "result": "synthetic"})
                 invoke.assert_awaited_with(state, "send", args)
+                media = {"network": "main", "account": "a", "target": "b",
+                         "operation_id": "media", "filename": "fixture.bin",
+                         "content_base64": "eA==", "force_document": True}
+                result = await client.call_tool("telyx_send_media", media)
+                self.assertFalse(result.is_error)
+                self.assertEqual(result.structured_content, {"ok": True, "result": "synthetic"})
+                invoke.assert_awaited_with(state, "send_media", {**media, "caption": ""})
                 account = {"network": "main", "account": "a"}
                 result = await client.call_tool("telyx_account_identity", account)
                 self.assertFalse(result.is_error)
