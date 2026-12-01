@@ -16,6 +16,7 @@ from starlette.routing import Route
 
 from .config import TelyxError, state_directory
 from .core import Core
+from .models import MUTATIONS
 
 API_SOCKET = "api.sock"
 MCP_SOCKET = "mcp.sock"
@@ -112,7 +113,7 @@ async def serve(state):
 async def request(state, method, payload=None):
     payload = payload if payload is not None else {}
     # No retries across transport uncertainty. Mutations must retain their operation ID.
-    unknown = method in ("send", "click")
+    unknown = method in MUTATIONS
     try:
         async with httpx.AsyncClient(
             transport=httpx.AsyncHTTPTransport(uds=str(state / API_SOCKET), retries=0),

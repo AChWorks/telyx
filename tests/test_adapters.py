@@ -32,6 +32,10 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(value["operation_id"], "one")
             self.assertFalse(value["ok"])
             self.assertNotIn("outcome", await request(state, "status"))
+            for method in ("bot_create", "bot_configure", "bot_rotate", "bot_delete"):
+                value = await request(state, method, {"operation_id": "lifecycle"})
+                self.assertEqual(value["outcome"], "outcome_unknown")
+                self.assertEqual(value["operation_id"], "lifecycle")
             scenario = await request(state, "scenario_run", {"run_id": "run"})
             self.assertEqual(scenario["status"], "outcome_unknown")
             self.assertEqual(scenario["run_id"], "run")
@@ -45,13 +49,26 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual({tool.name for tool in tools.tools},
                                  {"telyx_status", "telyx_identity", "telyx_history",
                                   "telyx_events", "telyx_operation", "telyx_send", "telyx_click",
-                                  "telyx_scenario_run", "telyx_scenario_status"})
+                                  "telyx_scenario_run", "telyx_scenario_status",
+                                  "telyx_account_identity", "telyx_bot_inspect", "telyx_bot_create",
+                                  "telyx_bot_configure", "telyx_bot_rotate", "telyx_bot_delete"})
                 args = {"network": "main", "account": "a", "target": "b",
                         "operation_id": "abc", "text": "synthetic"}
                 result = await client.call_tool("telyx_send", args)
                 self.assertFalse(result.is_error)
                 self.assertEqual(result.structured_content, {"ok": True, "result": "synthetic"})
                 invoke.assert_awaited_with(state, "send", args)
+                account = {"network": "main", "account": "a"}
+                result = await client.call_tool("telyx_account_identity", account)
+                self.assertFalse(result.is_error)
+                invoke.assert_awaited_with(state, "account_identity", account)
+                lifecycle = {"network": "main", "account": "a", "target": "b",
+                             "operation_id": "configure", "setting": "commands",
+                             "value": [{"command": "start", "description": "Start"}]}
+                result = await client.call_tool("telyx_bot_configure", lifecycle)
+                self.assertFalse(result.is_error)
+                invoke.assert_awaited_with(state, "bot_configure",
+                                           {**lifecycle, "language_code": None, "timeout_seconds": 30})
                 plan = {"run_id": "example", "steps": [{"id": "check", "action": "assert",
                             "scope": None, "args": {"actual": 1, "equals": 1}}]}
                 result = await client.call_tool("telyx_scenario_run", plan)

@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 import sys
 
-from .config import TelyxError, state_directory
+from .config import TelyxError, configure, state_directory
 from .models import REQUESTS
 from .local_api import request, serve
 from .mcp_adapter import make_mcp, serve_mcp
@@ -19,6 +19,8 @@ def main():
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("serve", help="Run the shared session core and private HTTP API")
     sub.add_parser("status", help="Discover the running core and configured identities")
+    edit = sub.add_parser("configure", help="Validate and install a private account configuration with the core stopped")
+    edit.add_argument("file", type=Path)
     call = sub.add_parser("call", help="Invoke a method with a JSON object on stdin")
     call.add_argument("method", choices=sorted([*REQUESTS, "scenario_run", "scenario_status"]))
     mcp = sub.add_parser("mcp", help="Run an independent MCP adapter to the local core")
@@ -27,7 +29,10 @@ def main():
     try:
         # All task-created state and sidecars should be private by default.
         os.umask(0o077)
-        state = state_directory(args.state)
+        state = state_directory(args.state, create=args.command == "configure")
+        if args.command == "configure":
+            print(json.dumps(configure(state, args.file.expanduser().absolute()), ensure_ascii=False))
+            return 0
         if args.command == "serve":
             asyncio.run(serve(state))
             return 0

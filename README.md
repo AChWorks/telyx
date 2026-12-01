@@ -8,6 +8,7 @@ Telyx aims to make genuine Telegram bot interaction and repeatable testing avail
 
 - [Project specification](docs/PROJECT-SPEC.md) — scope, integration paths and delivery criteria.
 - [Runtime guide](docs/RUNTIME.md) — local install, CLI/API/MCP, state and validation.
+- [Account and bot lifecycle](docs/LIFECYCLE.md) — private registry, dedicated bot management and recovery.
 - [Scenario execution](docs/SCENARIOS.md) — reusable definitions, results and recovery.
 - [Qualification fixture](qualification/README.md) — independent bot-side evidence.
 - [Issues](https://github.com/AChWorks/telyx/issues) — current work and evidence.

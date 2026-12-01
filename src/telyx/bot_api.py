@@ -1,0 +1,99 @@
+"""Narrow native Bot API transport; never return provider text or token-bearing URLs."""
+from __future__ import annotations
+
+import asyncio
+import http.client
+import json
+import os
+import re
+import stat
+from pathlib import Path
+from urllib.parse import quote
+
+from .config import TelyxError, private_stat
+
+# Token format observed in BotFather and the independently qualified fixture.
+TOKEN_PATTERN = re.compile(r"(?<!\d)\d{5,}:[A-Za-z0-9_-]{25,}")
+REDACT_PATTERN = re.compile(r"(?<!\d)\d{5,}(?::|%3[aA])[A-Za-z0-9_-]{25,}")
+
+
+def redact(value):
+    return REDACT_PATTERN.sub("[redacted bot token]", value) if isinstance(value, str) else value
+
+
+def read_token(path: Path):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "r", encoding="utf-8") as stream:
+            meta = os.fstat(stream.fileno())
+            if not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.getuid() or meta.st_mode & 0o077:
+                raise TelyxError("private_state_permissions")
+            token = stream.read().strip()
+    except (OSError, UnicodeError):
+        raise TelyxError("private_token_unavailable") from None
+    # Do not send accidentally referenced API JSON/session/other secrets
+    # to Telegram as a URL. Validate the intrinsic token shape, not a length.
+    if not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]+", token):
+        raise TelyxError("invalid_private_token")
+    return token
+
+
+def sync_directory(path: Path):
+    fd = os.open(path, os.O_DIRECTORY | os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def stage_token(path: Path, token: str):
+    private_stat(path.parent, directory=True)
+    if not TOKEN_PATTERN.fullmatch(token):
+        raise TelyxError("unconfirmed_token_format")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        stream.write(token + "\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+    sync_directory(path.parent)
+
+
+class BotAPI:
+    def __init__(self, token, network, timeout_seconds):
+        if network not in ("main", "test"):
+            raise TelyxError("network_mismatch")
+        self._token = token
+        self.network = network
+        self.timeout = timeout_seconds
+
+    async def call(self, method, **params):
+        # The shared owner waits for mutation tasks on shutdown. No application
+        # retries or redirects; http.client does not log token-bearing paths.
+        return await asyncio.to_thread(self._request, method, params)
+
+    def _request(self, method, params):
+        conn = http.client.HTTPSConnection("api.telegram.org", timeout=self.timeout)
+        try:
+            route = "/test/" if self.network == "test" else "/"
+            conn.request("POST", "/bot" + quote(self._token, safe=":") + route + method,
+                         body=json.dumps(params).encode(),
+                         headers={"Content-Type": "application/json"})
+            response = conn.getresponse()
+            status = response.status
+            data = json.loads(response.read())
+        except (OSError, http.client.HTTPException, ValueError):
+            raise TelyxError("outcome_unknown", method=method) from None
+        finally:
+            conn.close()
+        if isinstance(data, dict):
+            if 200 <= status < 300 and data.get("ok") is True and "result" in data:
+                return data["result"]
+            if 400 <= status < 500 and data.get("ok") is False:
+                details = {"method": method, "http_status": status}
+                if type(data.get("error_code")) is int:
+                    details["provider_code"] = data["error_code"]
+                retry = data.get("parameters")
+                if isinstance(retry, dict) and type(retry.get("retry_after")) is int:
+                    details["retry_after"] = retry["retry_after"]
+                raise TelyxError("provider_rejected", **details)
+        raise TelyxError("outcome_unknown", method=method, http_status=status)

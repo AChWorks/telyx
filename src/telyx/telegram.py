@@ -8,6 +8,7 @@ from functools import partial
 from telethon import TelegramClient, events, errors, functions, types
 
 from .config import TelyxError
+from .bot_api import redact
 from .store import encode
 
 
@@ -27,7 +28,7 @@ def serialize_message(message, network, user_id, chat_id):
     for r, row in enumerate(button_rows(message)):
         items = []
         for c, btn in enumerate(row):
-            item = {"row": r, "column": c, "text": getattr(btn, "text", ""),
+            item = {"row": r, "column": c, "text": redact(getattr(btn, "text", "")),
                     "kind": type(btn.type).__name__}
             if isinstance(btn.type, types.InlineButtonTypeCallback):
                 item["callback_key"] = callback_key(network, user_id, chat_id, message.id, r, c, btn)
@@ -35,7 +36,7 @@ def serialize_message(message, network, user_id, chat_id):
         buttons.append(items)
     return {
         "message_id": message.id, "outgoing": bool(message.out),
-        "text": message.raw_text or "", "reply_to": message.reply_to_msg_id,
+        "text": redact(message.raw_text or ""), "reply_to": message.reply_to_msg_id,
         "date": message.date.isoformat() if message.date else None,
         "edit_date": message.edit_date.isoformat() if message.edit_date else None,
         "buttons": buttons, "has_media": bool(message.media),
@@ -124,6 +125,10 @@ class TelegramAccount:
             await self.client.catch_up()
             return self.client, entity
 
+    async def account_identity(self):
+        await self.connect()
+        return {"user_id": self.user_id}
+
     async def identity(self, target):
         _, bot = await self.resolve(target)
         return {"user_id": self.user_id, "bot_id": bot.id}
@@ -167,7 +172,7 @@ class TelegramAccount:
             if not isinstance(result, types.messages.BotCallbackAnswer):
                 raise TelyxError("unconfirmed_callback_result")
             return {"message_id": message.id, "callback_acknowledged": True,
-                    "alert": bool(result.alert), "message": result.message}
+                    "alert": bool(result.alert), "message": redact(result.message)}
         return invoke
 
     async def close(self):

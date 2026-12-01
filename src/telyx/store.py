@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .config import TelyxError, private_stat
+from .bot_api import redact
 
 
 def now():
@@ -29,8 +30,13 @@ def binding_scope(network, account, kind):
 def historical_message(payload):
     # Old unscoped button keys remain in the original stored payload, but are
     # never presented as usable scoped keys.
+    for key in ("text", "message"):
+        if key in payload:
+            payload[key] = redact(payload[key])
     for row in payload.get("buttons", []):
         for button in row:
+            if "text" in button:
+                button["text"] = redact(button["text"])
             key = button.get("callback_key")
             if isinstance(key, str) and not key.startswith("v2:"):
                 button["legacy_callback_key"] = button.pop("callback_key")
@@ -126,16 +132,17 @@ class Journal:
         with self.db:
             self.db.execute("UPDATE identities SET invalid=1 WHERE scope=?", (scope,))
 
-    def recorded_identity(self, scope, *, verified=False):
+    def recorded_identity(self, scope, *, verified=False, account_only=False):
         network, account, target = json.loads(scope)
         user = self.binding(binding_scope(network, account, "user"))
         bot = self.binding(binding_scope(network, account, ("target", target)))
-        if user is None or bot is None or (verified and (user[2] or bot[2])):
+        if (user is None or (not account_only and bot is None)
+                or (verified and (user[2] or (not account_only and bot[2])))):
             if verified:
                 raise TelyxError("identity_verification_required")
             return None
         return {"network": network, "account": account, "target": target,
-                "user_id": user[0], "bot_id": bot[0]}
+                "user_id": user[0], "bot_id": None if account_only else bot[0]}
 
     @staticmethod
     def _metadata(identity, intent, submitted_at):
@@ -159,12 +166,12 @@ class Journal:
             historical_message(value["result"])
         return {**value, **self._metadata(*row[3:])}
 
-    def begin(self, op_id, scope, fingerprint, intent):
+    def begin(self, op_id, scope, fingerprint, intent, *, account_only=False):
         """Return (created, record); reserve before the remote effect."""
         existing = self.lookup(op_id, scope, fingerprint)
         if existing is not None:
             return False, existing
-        identity = encode(self.recorded_identity(scope, verified=True))
+        identity = encode(self.recorded_identity(scope, verified=True, account_only=account_only))
         intent = encode(intent)
         stamp = now()
         pending = {"ok": False, "operation_id": op_id, "outcome": "pending"}
@@ -176,8 +183,26 @@ class Journal:
                  identity, intent, stamp))
         return True, {**pending, **self._metadata(identity, intent, stamp)}
 
+    def progress(self, op_id, stage):
+        """Persist the next lifecycle effect or local milestone, without secrets."""
+        with self.db:
+            row = self.db.execute("SELECT response FROM operations WHERE id=? AND outcome='pending'",
+                                  (op_id,)).fetchone()
+            if row is None:
+                raise TelyxError("operation_record_missing")
+            value = json.loads(row[0])
+            value["progress"] = stage
+            self.db.execute("UPDATE operations SET response=?,updated_at=? WHERE id=?",
+                            (encode(value), now(), op_id))
+
     def finish(self, op_id, value):
         with self.db:
+            row = self.db.execute("SELECT response FROM operations WHERE id=?", (op_id,)).fetchone()
+            if row is None:
+                raise TelyxError("operation_record_missing")
+            progress = json.loads(row[0]).get("progress")
+            if progress is not None:
+                value = {**value, "progress": progress}
             cursor = self.db.execute("UPDATE operations SET outcome=?,response=?,updated_at=? WHERE id=?",
                                      (value["outcome"], encode(value), now(), op_id))
             if cursor.rowcount != 1:

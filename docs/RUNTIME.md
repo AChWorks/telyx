@@ -17,9 +17,10 @@ python3 -m venv .venv
 
 Use an operator-enrolled Telethon SQLite session for each account. Enrollment
 and bot lifecycle qualification are described in [the fixture guide](../qualification/README.md)
-and [Issue #1](https://github.com/AChWorks/telyx/issues/1). The runtime does not
-enroll accounts, copy sessions, log in using chat-supplied secrets, or provision
-bots. Existing authorized sessions can be used in place. Keep configuration,
+and [Issue #1](https://github.com/AChWorks/telyx/issues/1). The runtime does not enroll accounts, copy sessions or log in using
+chat-supplied secrets. Existing authorized sessions can be used in place.
+Use the [account configuration and bot lifecycle guide](LIFECYCLE.md)
+for atomic registry updates, targetless identity checks and managed bots. Keep configuration,
 API credentials and sessions owner-only (directories 0700, files 0600).
 Example structure (all values below are illustrative, not real credentials):
 
@@ -97,8 +98,10 @@ a fresh key from history when a previously observed keyboard is stale.
 After reconnect, use actual history to reconcile missing/uncertain events.
 This slice displays other keyboard types/media presence but only supports text
 send and ordinary inline callback actions. Delete events, other action types,
-media transfer, enrollment and lifecycle automation remain outside this
-initial candidate. Reusable scenario definitions are described separately.
+media transfer and guided enrollment remain outside this candidate.
+Account configuration and dedicated bot lifecycle use the same core and
+operation journal; see [the lifecycle guide](LIFECYCLE.md). Reusable scenario
+definitions are described separately.
 
 ## MCP paths
 
@@ -117,7 +120,8 @@ Or run the official SDK Streamable HTTP server on its separate owner-only
 
 Both adapters expose the same core tools (telyx_status, telyx_identity,
 telyx_history, telyx_events, telyx_send, telyx_click, telyx_operation), plus the
-[scenario tools](SCENARIOS.md), with structured application results. Neither owns another Telegram session.
+[scenario tools](SCENARIOS.md) and [account/lifecycle tools](LIFECYCLE.md),
+with structured application results. Neither owns another Telegram session.
 An approved authenticated remote connector/tunnel would expose only the MCP
 adapter, not the local API. Local stdio/HTTP tests do not prove ChatGPT client
 compatibility; no public endpoint is created by these commands.
