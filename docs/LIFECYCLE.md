@@ -85,9 +85,20 @@ slice. See the [native configuration methods](https://core.telegram.org/bots/api
 No generic arbitrary Bot API proxy is added.
 
 Creation, rotation and deletion use the verified BotFather identity on the
-selected network, the previously qualified English prompt flow and exact
-target selection. Unexpected provider responses stop the sequence as
-uncertain instead of guessing or retrying; other prompt variants and Test
+selected network and the English command flow established by the earlier
+provider-feasibility experiments. Each stage checks the expected action-specific
+prompt, not generic keywords. When Telegram supplies a reply reference, it
+must identify the particular preceding message; before advancing, the latest
+dialogue message must still match the accepted prompt and keyboard. Target
+selection checks the requested username and any provided options; deletion
+requires an unambiguous target-bearing confirmation and a recognized positive
+terminal response. Provider success is separately reconciled against Bot API
+identity and credential rejection where applicable. Unexpected or intervening
+messages stop the sequence as uncertain, preserving the last durable stage and
+safe message correlation where available; no automatic cancel or retry occurs.
+A later unthreaded message with indistinguishable content or an external
+client changing the dialogue after the read-only check cannot be ruled out
+by Telegram's conversational protocol. Other prompt variants and Test
 Network lifecycle remain unqualified. The shared owner serializes lifecycle
 dialogs by verified user/network and token/settings operations by target
 network/username, including direct send/click to a configured BotFather
@@ -111,6 +122,12 @@ and intended target before creation; bot_id is null in that historical
 submission identity until the separate confirmed result identifies the new
 bot. Existing-bot mutations retain the verified user/bot IDs. Configuration
 values are fingerprinted in the intent, not duplicated in plaintext.
+Before dispatch, the journal also captures the original non-secret absolute
+credential destination as `intent.credential.destination` and, for creation
+or rotation, `intent.credential.staged`. These are historical file associations,
+not token values. Use ordinary non-secret paths (never a token in a filename).
+An older development record without this association remains historical; do
+not infer its original path from a newer configuration.
 
 Inspect `operation` using the same scope and ID. A pending record is active
 only while the core owns its task. The progress field records the last
@@ -125,13 +142,18 @@ file in the configured token directory, before remote identity verification.
 Its name is `.telyx-token-` followed by the SHA-256 of the canonical JSON
 array [absolute configured token path, operation_id] (UTF-8, compact
 separators, no ASCII escaping, as in telyx.store.digest). A failure may leave
-this file or an already-published final token. Never overwrite or delete
-these files to make a retry possible. Keep the original target/config
-association and privately inspect the stage, actual BotFather dialog and
-native identity; do not paste tokens into a chat. If the operator verifies
-the staged token is the correct current credential, they can safely reconcile
-the file with the core stopped, then use bot_inspect after restart. An
-operation ID still replays the historical outcome; it does not rewrite it.
+this file or an already-published final token. Retrieve the original locator
+from the operation intent even if the configured token reference has since
+changed. Never overwrite or delete these files to make a retry possible.
+Privately inspect the stage, actual BotFather dialog and native identity;
+do not paste tokens into a chat. If the operator verifies the staged token
+is the correct current credential, reconcile or relocate the file with the
+core stopped, then use bot_inspect after restart to verify the current
+configuration. An operation ID still replays the historical outcome and
+original association, not the new location. A confirmed result with
+`token_retained: true` and `credential_basis: historical` describes the original
+publication, not present file availability; it does not rewrite history or
+prevent legitimate registry edits.
 Use a new operation only for a newly authorized intended effect after
 reconciliation, not as a retry of an unknown outcome.
 

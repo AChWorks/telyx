@@ -7,7 +7,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 from telyx.core import Core
-from telyx.scenario import operation_id
+from telyx.scenario import ScenarioRun, operation_id
+from telyx.bot_api import contains_token
+from telyx.store import encode
 from test_core import config, private_write, FakeSession, SCOPE
 
 
@@ -340,6 +342,131 @@ class ScenarioTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["steps"][0]["response"]["error"]["kind"], "event_timeout")
         self.assertEqual(self.effects(), [])
         self.assertEqual(self.core.sessions["alice"].identity_calls, 0)
+
+    async def seed_legacy_records(self, plan, responses, terminal_status="passed"):
+        """Simulate an earlier v1 journal, before the token-safe projection."""
+        model = ScenarioRun.model_validate(plan)
+        store = self.core.scenarios.store
+        await self.core.sessions["alice"].identity("probe")
+        store.reserve(model)
+        store.running(model.run_id)
+        for index, response in enumerate(responses):
+            entry = model.steps[index]
+            stamp = store.start_step(model.run_id, index, entry)
+            scope = entry.scope.model_dump() if entry.scope else None
+            identity = {**scope, "user_id": 101, "bot_id": 202} if scope else None
+            record = {"id": entry.id, "action": entry.action, "scope": scope,
+                      "started_at": stamp, "identity": identity,
+                      "identity_basis": "historical" if identity else "unavailable",
+                      "response": response}
+            store.finish_step(model.run_id, index, record,
+                              terminal_status if index == len(responses) - 1 else "running")
+        return store.rows(model.run_id)
+
+    async def test_legacy_terminal_scenario_projection_preserves_original_rows(self):
+        token = "123456789:" + "x" * 35
+        second = "987654321:" + "y" * 35
+        encoded = second.replace(":", "%3A")
+        placeholder = "[redacted bot token]"
+        plan = {"run_id": "legacy-terminal", "steps": [
+            step("history", "history"),
+            step("wait", "wait_event", {"after": 0, "match": {"kind": "message"}, "timeout_seconds": 1}),
+            step("send", "send", {"text": "ordinary"}),
+            step("click", "click", {"message_id": 21, "row": 0, "column": 0, "callback_key": "v2:synthetic"}),
+            step("assert", "assert", {"actual": 1, "equals": 1}),
+        ]}
+        responses = [
+            {"ok": True, "result": [{"message_id": 21, "text": "credential: " + token,
+                "buttons": [[{"text": "Confirm " + second, "callback_key": "v2:synthetic"}]]}]},
+            {"ok": True, "result": {"kind": "message", "seq": 1, "text": token}},
+            {"ok": True, "outcome": "confirmed", "result": {"message_id": 20, "text": second}},
+            {"ok": True, "outcome": "confirmed", "result": {"message_id": 21,
+                "message": "https://api.telegram.org/bot" + encoded + "/getMe",
+                "callback_acknowledged": True}},
+            {"ok": True, "result": {
+                "actual": {placeholder: "ordinary value", token: {"value": second},
+                           second: "second distinct entry"},
+                "expected": {"nested": [token, {"callback_key": "v2:synthetic"}]}}},
+        ]
+        before = await self.seed_legacy_records(plan, responses)
+        status = await self.status(plan["run_id"])
+        self.assertTrue(status["ok"], status)
+        self.assertFalse(contains_token(status))
+        self.assertEqual(status["steps"][0]["response"]["result"][0]["text"], "credential: " + placeholder)
+        self.assertEqual(status["steps"][0]["response"]["result"][0]["buttons"][0][0],
+                         {"text": "Confirm " + placeholder, "callback_key": "v2:synthetic"})
+        self.assertEqual(status["steps"][3]["response"]["result"]["callback_acknowledged"], True)
+        actual = status["steps"][4]["response"]["result"]["actual"]
+        self.assertEqual(actual[placeholder], "ordinary value")
+        self.assertEqual(len(actual), 3)
+        self.assertIn("second distinct entry", actual.values())
+        self.assertEqual(await self.run_plan(plan), status)
+        self.assertEqual(self.core.scenarios.store.rows(plan["run_id"]), before)
+        await self.restart()
+        self.assertEqual(await self.run_plan(plan), status)
+        self.assertEqual(await self.status(plan["run_id"]), status)
+        self.assertEqual(self.core.scenarios.store.rows(plan["run_id"]), before)
+        self.assertEqual(self.effects(), [])
+
+    async def test_legacy_interrupted_sensitive_reference_stops_without_effect(self):
+        token = "123456789:" + "x" * 35
+        plan = {"run_id": "legacy-sensitive-ref", "steps": [
+            step("history", "history"),
+            step("send", "send", {"text": ref("history", "result", 0, "text")}),
+        ]}
+        before = await self.seed_legacy_records(plan, [
+            {"ok": True, "result": [{"message_id": 21, "text": token}]},
+        ], "interrupted")
+        await self.restart()
+        result = await self.run_plan(plan)
+        self.assertFalse(result["ok"], result)
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["steps"][1]["response"]["error"]["kind"], "scenario_sensitive_reference")
+        self.assertFalse(contains_token(result))
+        self.assertEqual(self.effects(), [])
+        self.assertEqual(self.core.journal.db.execute("SELECT count(*) FROM operations").fetchone()[0], 0)
+        self.assertEqual(self.core.scenarios.store.rows(plan["run_id"])[0], before[0])
+        self.assertEqual(await self.run_plan(plan), result)
+
+    async def test_legacy_sensitive_assertion_reference_is_not_compared_as_placeholder(self):
+        token = "123456789:" + "x" * 35
+        other = "987654321:" + "y" * 35
+        plan = {"run_id": "legacy-assert-ref", "steps": [
+            step("before", "assert", {"actual": 1, "equals": 1}),
+            step("compare", "assert", {"actual": ref("before", "result", "actual"),
+                                        "equals": ref("before", "result", "expected")}),
+        ]}
+        before = await self.seed_legacy_records(plan, [
+            {"ok": True, "result": {"actual": token, "expected": other}},
+        ], "interrupted")
+        await self.restart()
+        result = await self.run_plan(plan)
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["steps"][1]["response"]["error"]["kind"], "scenario_sensitive_reference")
+        self.assertFalse(contains_token(result))
+        self.assertEqual(self.core.scenarios.store.rows(plan["run_id"])[0], before[0])
+
+    async def test_legacy_recovery_allows_nonsensitive_reference_and_callback(self):
+        token = "123456789:" + "x" * 35
+        plan = {"run_id": "legacy-safe-ref", "steps": [
+            step("history", "history"),
+            step("click", "click", {"message_id": ref("history", "result", 0, "message_id"),
+                                   "row": 0, "column": 0,
+                                   "callback_key": ref("history", "result", 0, "buttons", 0, 0, "callback_key")}),
+        ]}
+        before = await self.seed_legacy_records(plan, [
+            {"ok": True, "result": [{"message_id": 21, "text": token,
+                "buttons": [[{"text": "Confirm", "callback_key": "v2:synthetic"}]]}]},
+        ], "interrupted")
+        await self.restart()
+        result = await self.run_plan(plan)
+        self.assertTrue(result["ok"], result)
+        self.assertFalse(contains_token(result))
+        self.assertEqual(self.effects(), [operation_id(plan["run_id"], "click")])
+        self.assertEqual(self.core.scenarios.store.rows(plan["run_id"])[0], before[0])
+        await self.restart()
+        self.assertEqual(await self.run_plan(plan), result)
+        self.assertEqual(self.effects(), [])
 
     async def test_historical_scenario_status_checks_reconfigured_identity(self):
         plan = {"run_id": "old", "steps": [step("send", "send", {"text": "one"})]}

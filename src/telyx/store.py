@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .config import TelyxError, private_stat
-from .bot_api import redact
+from .bot_api import redact_json
 
 
 def now():
@@ -30,17 +30,12 @@ def binding_scope(network, account, kind):
 def historical_message(payload):
     # Old unscoped button keys remain in the original stored payload, but are
     # never presented as usable scoped keys.
-    for key in ("text", "message"):
-        if key in payload:
-            payload[key] = redact(payload[key])
     for row in payload.get("buttons", []):
         for button in row:
-            if "text" in button:
-                button["text"] = redact(button["text"])
             key = button.get("callback_key")
             if isinstance(key, str) and not key.startswith("v2:"):
                 button["legacy_callback_key"] = button.pop("callback_key")
-    return payload
+    return redact_json(payload)
 
 
 class Journal:
@@ -163,7 +158,7 @@ class Journal:
             raise TelyxError("operation_identity_conflict")
         value = json.loads(row[2])
         if isinstance(value.get("result"), dict):
-            historical_message(value["result"])
+            value["result"] = historical_message(value["result"])
         return {**value, **self._metadata(*row[3:])}
 
     def begin(self, op_id, scope, fingerprint, intent, *, account_only=False):

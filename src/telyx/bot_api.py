@@ -21,6 +21,40 @@ def redact(value):
     return REDACT_PATTERN.sub("[redacted bot token]", value) if isinstance(value, str) else value
 
 
+def contains_token(value):
+    if isinstance(value, str):
+        return REDACT_PATTERN.search(value) is not None
+    if isinstance(value, dict):
+        return any(contains_token(key) or contains_token(item) for key, item in value.items())
+    if isinstance(value, list):
+        return any(contains_token(item) for item in value)
+    return False
+
+
+def redact_json(value):
+    """Project JSON results without modifying the underlying evidence.
+
+    Sensitive keys in arbitrary assertion data must be redacted as well;
+    preserve ordinary keys and avoid collisions with other projected keys.
+    """
+    if isinstance(value, dict):
+        result = {}
+        reserved = {key for key in value if not contains_token(key)}
+        for key, item in value.items():
+            projected = redact(key)
+            if projected != key:
+                base = projected
+                suffix = 2
+                while projected in reserved or projected in result:
+                    projected = f"{base} #{suffix}"
+                    suffix += 1
+            result[projected] = redact_json(item)
+        return result
+    if isinstance(value, list):
+        return [redact_json(item) for item in value]
+    return redact(value)
+
+
 def read_token(path: Path):
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)

@@ -7,12 +7,12 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch, MagicMock
 
-from telethon import types, errors
+from telethon import types, errors, functions
 
 from telyx.bot_api import BotAPI, read_token, redact
 from telyx.config import TelyxError, configure
 from telyx.core import Core
-from telyx.lifecycle import token_stage_path
+from telyx.lifecycle import token_stage_path, CONFIRM_DELETE, lifecycle_intent
 from telyx.store import binding_scope, digest, encode
 from test_core import private_write, config, SCOPE
 
@@ -39,6 +39,15 @@ class FakeProvider:
         self.bad_readback = False
         self.bad_confirmation = False
         self.wrong_rotation_identity = False
+        self.overrides = {}
+        self.reply_overrides = {}
+        self.explicit_reply = False
+        self.latest = None
+        self.changed_dialogue = False
+        self.inline_confirmation = False
+        self.text_confirmation = False
+        self.omit_selection_keyboard = False
+        self.confirmation_effects = 0
 
     def add(self, username, token=None):
         bot_id = 123450 + len(self.bots)
@@ -90,13 +99,35 @@ class FakeConversation:
     async def __aexit__(self, *args):
         self.p.active -= 1
 
-    def message(self, text, out=False, options=()):
+    def message(self, text, out=False, options=(), inline=False):
         self.p.sequence += 1
         return SimpleNamespace(id=self.p.sequence, chat_id=self.entity.id,
                                sender_id=101 if out else self.entity.id, out=out,
-                               raw_text=text, reply_markup=SimpleNamespace(rows=[
-                                   SimpleNamespace(buttons=[SimpleNamespace(text=x, type=types.ButtonTypeDefault())
-                                                            for x in options])]))
+                               raw_text=text, reply_to_msg_id=None, reply_to=None,
+                               reply_markup=SimpleNamespace(rows=[
+                                   SimpleNamespace(buttons=[SimpleNamespace(text=x,
+                                      type=(types.InlineButtonTypeCallback(data=b"confirm")
+                                            if inline else types.ButtonTypeDefault()))
+                                      for x in options])]))
+
+    def complete_delete(self):
+        self.p.confirmation_effects += 1
+        self.state = None
+        for token, owner in list(self.p.tokens.items()):
+            if owner == self.username:
+                del self.p.tokens[token]
+        del self.p.bots[self.username]
+        self.reply = self.message("Done! The bot is gone. /help")
+
+    def publish(self, action, sent):
+        if action in self.p.overrides:
+            self.reply.raw_text = self.p.overrides[action]
+        if self.p.explicit_reply:
+            self.reply.reply_to_msg_id = sent.id
+        if action in self.p.reply_overrides:
+            self.reply.reply_to_msg_id = self.p.reply_overrides[action]
+        self.p.latest = self.reply
+        return sent
 
     async def send_message(self, text, **kwargs):
         self.p.actions.append(("BotFather", text))
@@ -105,21 +136,26 @@ class FakeConversation:
         sent = self.message(text, True)
         if self.p.failure is not None:
             raise self.p.failure
+        action = text if text.startswith("/") else self.state
         if text == "/help":
-            self.reply = self.message("Available commands /revoke")
+            self.reply = self.message("You can control me by sending these commands:\n/revoke - revoke bot access token")
         elif text == "/newbot":
             self.state = "name"
-            self.reply = self.message("Please choose a name for your bot.")
+            self.reply = self.message("Alright, a new bot. How are we going to call it? Please choose a name for your bot.")
         elif self.state == "name":
             self.state = "username"
-            self.reply = self.message("Choose a username for your bot.")
+            self.reply = self.message("Good. Now let's choose a username for your bot. It must end in `bot`. Like this, for example: TetrisBot or tetris_bot.")
         elif self.state == "username":
             self.state = None
             token = self.p.add(text)
-            self.reply = self.message("Done! @" + text + "\n" + token)
+            self.reply = self.message("Done! Congratulations on your new bot. You will find it at t.me/" + text
+                                      + ". You can now add a description.\nUse this token to access the HTTP API:\n" + token)
         elif text in ("/revoke", "/deletebot"):
             self.state = text[1:]
-            self.reply = self.message("Choose a bot to " + self.state, options=list(self.p.bots))
+            message = ("Choose a bot to generate a new token. Warning: your old token will stop working."
+                       if text == "/revoke" else "Choose a bot to delete.")
+            self.reply = self.message(message,
+                options=() if self.p.omit_selection_keyboard else list(self.p.bots))
         elif self.state == "revoke":
             username = text.lstrip("@")
             self.state = None
@@ -131,24 +167,23 @@ class FakeConversation:
             else:
                 token = synthetic_token(self.p.bots[username], "b")
                 self.p.tokens[token] = username
-            self.reply = self.message("New token:\n" + token)
+            self.reply = self.message("Your token was replaced with a new one. You can use this token to access HTTP API:\n" + token)
         elif self.state == "deletebot":
             self.username = text.lstrip("@")
             self.state = "confirm"
             name = "unrelated_bot" if self.p.bad_confirmation else self.username
-            self.reply = self.message("Delete @" + name + "?", options=["Yes, I am totally sure."])
+            if self.p.text_confirmation:
+                self.reply = self.message("OK, you selected @" + name + ". Are you sure? Send 'Yes, I am totally sure.' to confirm you really want to delete this bot.")
+            else:
+                self.reply = self.message("OK, you selected @" + name + ". Are you sure you want to delete this bot?",
+                    options=[CONFIRM_DELETE], inline=self.p.inline_confirmation)
         elif self.state == "confirm":
-            if text != "Yes, I am totally sure.":
+            if text != CONFIRM_DELETE:
                 raise AssertionError("wrong confirmation")
-            self.state = None
-            for token, owner in list(self.p.tokens.items()):
-                if owner == self.username:
-                    del self.p.tokens[token]
-            del self.p.bots[self.username]
-            self.reply = self.message("Bot deleted")
+            self.complete_delete()
         else:
             raise AssertionError("unexpected command")
-        return sent
+        return self.publish(action, sent)
 
     async def get_response(self, message):
         return self.reply
@@ -158,14 +193,37 @@ class FakeClient:
     def __init__(self, provider):
         self.provider = provider
         self.entity = types.User(id=900, bot=True, verified=True, username="BotFather")
+        self.active_conversation = None
 
     async def get_entity(self, username):
         if username != "BotFather":
             raise AssertionError("unexpected peer")
         return self.entity
 
+    async def get_input_entity(self, entity):
+        return types.InputPeerUser(entity.id, 0)
+
+    async def get_messages(self, entity, limit):
+        if self.provider.changed_dialogue is True or self.provider.changed_dialogue == self.active_conversation.state:
+            changed = self.active_conversation.message("Choose a bot to delete.")
+            return [changed]
+        return [self.provider.latest] if self.provider.latest else []
+
+    async def __call__(self, request):
+        if not isinstance(request, functions.messages.GetBotCallbackAnswerRequest):
+            raise AssertionError("unexpected RPC")
+        conv = self.active_conversation
+        confirm = conv.reply
+        assert request.msg_id == confirm.id and request.data == b"confirm"
+        assert conv.state == "confirm" and self.provider.inline_confirmation
+        self.provider.actions.append(("BotFather", "inline confirmation"))
+        conv.complete_delete()
+        conv.publish("confirm", confirm)
+        return types.messages.BotCallbackAnswer(cache_time=0)
+
     def conversation(self, entity, **kwargs):
-        return FakeConversation(self.provider, entity)
+        self.active_conversation = FakeConversation(self.provider, entity)
+        return self.active_conversation
 
 
 class LifecycleSession:
@@ -240,6 +298,10 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(create["ok"], create)
         self.assertIsNone(create["identity"]["bot_id"])
         self.assertEqual(create["progress"], "creation_verified")
+        self.assertEqual(create["result"]["credential_basis"], "historical")
+        self.assertEqual(create["intent"]["credential"], {
+            "destination": str(self.state / "probe.token"),
+            "staged": str(token_stage_path(self.state / "probe.token", "create"))})
         old = read_token(self.state / "probe.token")
         self.assertEqual((self.state / "probe.token").stat().st_mode & 0o777, 0o600)
         self.assertEqual(await self.call("bot_create", "create", username="synthetic_bot", name="Synthetic"), create)
@@ -342,11 +404,172 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
         stage = token_stage_path(self.state / "probe.token", "interrupted")
         self.assertTrue(stage.exists())
         self.assertFalse((self.state / "probe.token").exists())
-        await self.core.close()
-        self.core = self.make_core()
+        self.assertEqual(result["intent"]["credential"], {
+            "destination": str(self.state / "probe.token"), "staged": str(stage)})
+        self.assertNotIn(read_token(stage), encode(result))
+        await self.reconfigure_token("relocated.token")
+        self.assertEqual(await self.call("operation", "interrupted"), result)
         self.assertEqual(await self.call("bot_create", "interrupted", username="synthetic_bot", name="Synthetic"), result)
         self.assertEqual(len([a for a in self.provider.actions if a == ("BotFather", "/newbot")]), 1)
-        self.assertTrue(stage.exists())
+        self.assertTrue(Path(result["intent"]["credential"]["staged"]).exists())
+        self.assertFalse((self.state / "relocated.token").exists())
+        # Operator-managed recovery can publish the verified credential at
+        # the new location without reinterpreting the old durable result.
+        await self.reconfigure_token("relocated.token", move_from=stage)
+        self.assertTrue((await self.call("bot_inspect"))["ok"])
+        self.assertEqual(await self.call("operation", "interrupted"), result)
+
+    async def reconfigure_token(self, filename, *, move_from=None):
+        await self.core.close()
+        self.core = None
+        if move_from is not None:
+            move_from.rename(self.state / filename)
+        path = self.state / "config.json"
+        data = json.loads(path.read_text())
+        data["accounts"]["alice"]["targets"]["probe"]["token_file"] = filename
+        candidate = self.state / "candidate.json"
+        private_write(candidate, data)
+        configure(self.state, candidate)
+        self.core = self.make_core()
+
+    async def test_rotation_recovery_retains_original_locator_after_registry_edit(self):
+        old = self.token()
+        with patch("telyx.lifecycle.os.replace", side_effect=OSError("synthetic")):
+            result = await self.call("bot_rotate", "rotation-interrupted")
+        self.assertEqual(result["outcome"], "outcome_unknown")
+        self.assertEqual(result["progress"], "rotation_verified")
+        stage = token_stage_path(self.state / "probe.token", "rotation-interrupted")
+        new = read_token(stage)
+        association = {"destination": str(self.state / "probe.token"), "staged": str(stage)}
+        self.assertEqual(result["intent"]["credential"], association)
+        self.assertNotIn(old, encode(result))
+        self.assertNotIn(new, encode(result))
+        await self.reconfigure_token("new-location.token")
+        self.assertEqual(await self.call("operation", "rotation-interrupted"), result)
+        self.assertEqual(await self.call("bot_rotate", "rotation-interrupted"), result)
+        self.assertEqual(read_token(Path(association["staged"])), new)
+        self.assertFalse((self.state / "new-location.token").exists())
+        self.assertFalse((await self.call("bot_inspect"))["ok"])
+        await self.reconfigure_token("new-location.token", move_from=stage)
+        self.assertTrue((await self.call("bot_inspect"))["ok"])
+        self.assertEqual(len([a for a in self.provider.actions if a == ("BotFather", "/revoke")]), 1)
+        self.assertEqual(await self.call("operation", "rotation-interrupted"), result)
+        self.assertNotIn(new, encode(self.core.journal.db.execute("SELECT response,intent FROM operations").fetchall()))
+
+    async def test_confirmed_credential_publication_replays_historically_after_relocation(self):
+        result = await self.call("bot_create", "created", username="synthetic_bot", name="Synthetic")
+        self.assertTrue(result["ok"], result)
+        original_path = self.state / "probe.token"
+        self.assertEqual(result["intent"]["credential"]["destination"], str(original_path))
+        await self.reconfigure_token("new-location.token", move_from=original_path)
+        self.assertTrue((await self.call("bot_inspect"))["ok"])
+        self.assertEqual(await self.call("bot_create", "created", username="synthetic_bot", name="Synthetic"), result)
+        self.assertEqual(result["result"]["credential_basis"], "historical")
+        self.assertFalse(original_path.exists())
+        self.assertEqual(len([a for a in self.provider.actions if a == ("BotFather", "/newbot")]), 1)
+
+    async def test_delayed_explicit_reply_from_earlier_dialogue_cannot_advance(self):
+        self.provider.reply_overrides["/newbot"] = 1
+        result = await self.call("bot_create", "stale", username="synthetic_bot", name="Synthetic")
+        self.assertEqual(result["error"]["kind"], "botfather_reply_mismatch")
+        self.assertEqual(result["progress"], "create_command_intent")
+        self.assertEqual(self.provider.actions, [("BotFather", "/newbot")])
+        self.assertEqual(await self.call("bot_create", "stale", username="synthetic_bot", name="Synthetic"), result)
+
+    async def test_intervening_provider_message_stops_before_next_input(self):
+        self.provider.changed_dialogue = True
+        result = await self.call("bot_create", "changed", username="synthetic_bot", name="Synthetic")
+        self.assertEqual(result["error"]["kind"], "botfather_dialogue_changed")
+        self.assertEqual(self.provider.actions, [("BotFather", "/newbot")])
+
+    async def test_other_action_prompt_without_keyboard_cannot_select_target(self):
+        self.token()
+        self.provider.omit_selection_keyboard = True
+        self.provider.overrides["/revoke"] = "Choose a bot to delete."
+        rotate = await self.call("bot_rotate", "wrong-dialogue")
+        self.assertEqual(rotate["error"]["kind"], "unexpected_botfather_selection")
+        self.assertNotIn(("BotFather", "@synthetic_bot"), self.provider.actions)
+        self.assertEqual(rotate["progress"], "revoke_command_intent")
+        self.provider.overrides["/deletebot"] = "Choose a bot to generate a new token. Warning: your old token will stop working."
+        delete = await self.call("bot_delete", "other-dialogue")
+        self.assertEqual(delete["error"]["kind"], "unexpected_botfather_selection")
+        self.assertNotIn(("BotFather", "@synthetic_bot"), self.provider.actions)
+
+    async def test_ambiguous_confirmation_does_not_delete(self):
+        token = self.token()
+        self.provider.overrides["deletebot"] = (
+            "OK, you selected @unrelated_bot. Are you sure? Do not delete @synthetic_bot.")
+        result = await self.call("bot_delete", "ambiguous")
+        self.assertEqual(result["error"]["kind"], "bot_delete_target_unconfirmed")
+        self.assertEqual(self.provider.confirmation_effects, 0)
+        self.assertIn(token, self.provider.tokens)
+
+    async def test_negative_terminal_response_not_confirmed_even_if_token_revoked(self):
+        token = self.token()
+        self.provider.overrides["confirm"] = "Not done. The bot could not be deleted."
+        result = await self.call("bot_delete", "negative")
+        self.assertEqual(result["outcome"], "outcome_unknown")
+        self.assertEqual(result["error"]["kind"], "bot_deletion_unconfirmed")
+        self.assertEqual(result["progress"], "delete_confirmation_intent")
+        self.assertEqual(self.provider.confirmation_effects, 1)
+        self.assertEqual(read_token(self.state / "probe.token"), token)
+        self.assertEqual(await self.call("bot_delete", "negative"), result)
+        self.assertEqual(self.provider.confirmation_effects, 1)
+
+    async def test_unrelated_terminal_response_not_confirmed(self):
+        token = self.token()
+        self.provider.overrides["confirm"] = "Success! Name updated. /help"
+        result = await self.call("bot_delete", "unrelated-terminal")
+        self.assertEqual(result["outcome"], "outcome_unknown")
+        self.assertEqual(result["error"]["kind"], "bot_deletion_unconfirmed")
+        self.assertEqual(read_token(self.state / "probe.token"), token)
+        self.assertEqual(self.provider.confirmation_effects, 1)
+
+    async def test_changed_dialogue_before_inline_confirmation_cannot_delete(self):
+        token = self.token()
+        self.provider.inline_confirmation = True
+        self.provider.changed_dialogue = "confirm"
+        result = await self.call("bot_delete", "changed-confirmation")
+        self.assertEqual(result["error"]["kind"], "botfather_dialogue_changed")
+        self.assertEqual(result["progress"], "deletebot_target_intent")
+        self.assertEqual(self.provider.confirmation_effects, 0)
+        self.assertIn(token, self.provider.tokens)
+
+    async def test_creation_success_requires_token_in_expected_field(self):
+        self.provider.overrides["username"] = (
+            "Done! Congratulations on your new bot. You will find it at t.me/synthetic_bot. "
+            "Do not use this token to access the HTTP API: " + synthetic_token(123456, "s"))
+        result = await self.call("bot_create", "unconfirmed-token-field",
+                                 username="synthetic_bot", name="Synthetic")
+        self.assertEqual(result["error"]["kind"], "bot_creation_unconfirmed")
+        self.assertFalse((self.state / "probe.token").exists())
+        self.assertEqual(list(self.state.glob(".telyx-token-*")), [])
+
+    async def test_inline_confirmation_with_explicit_reply(self):
+        self.token()
+        self.provider.inline_confirmation = True
+        self.provider.explicit_reply = True
+        result = await self.call("bot_delete", "inline")
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(self.provider.confirmation_effects, 1)
+        self.assertIn(("BotFather", "inline confirmation"), self.provider.actions)
+        self.assertNotIn(("BotFather", CONFIRM_DELETE), self.provider.actions)
+
+    async def test_explicit_text_confirmation_without_keyboard(self):
+        self.token()
+        self.provider.text_confirmation = True
+        self.provider.omit_selection_keyboard = True
+        result = await self.call("bot_delete", "text")
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(self.provider.confirmation_effects, 1)
+        self.assertIn(("BotFather", CONFIRM_DELETE), self.provider.actions)
+
+    async def test_username_prompt_for_other_stage_does_not_advance(self):
+        self.provider.overrides["name"] = "Could not change the username of this bot."
+        result = await self.call("bot_create", "unexpected", username="synthetic_bot", name="Synthetic")
+        self.assertEqual(result["error"]["kind"], "unexpected_botfather_username_prompt")
+        self.assertEqual(result["progress"], "create_name_intent")
+        self.assertEqual(self.provider.actions, [("BotFather", "/newbot"), ("BotFather", "Synthetic")])
 
     async def test_shared_user_serialization_pending_and_cancellation(self):
         self.provider.release.clear()
@@ -375,7 +598,7 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
         req = BotCreate.model_validate({**SCOPE, "operation_id": "pending",
                                         "username": "synthetic_bot", "name": "Synthetic"})
         self.core.journal.begin("pending", scope, digest(["bot_create", req.model_dump()]),
-                                {"action": "bot_create", "username": "synthetic_bot"},
+                                lifecycle_intent("bot_create", req, self.core.accounts["alice"].targets["probe"]),
                                 account_only=True)
         self.core.journal.progress("pending", "create_username_intent")
         await self.core.close()
@@ -383,6 +606,7 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
         result = await self.call("operation", "pending")
         self.assertEqual(result["outcome"], "outcome_unknown")
         self.assertEqual(result["progress"], "create_username_intent")
+        self.assertEqual(result["intent"]["credential"]["destination"], str(self.state / "probe.token"))
         self.assertEqual(await self.call("bot_create", "pending", username="synthetic_bot", name="Synthetic"), result)
         self.assertFalse(self.provider.actions)
         await self.core.close()
