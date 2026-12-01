@@ -43,7 +43,14 @@ JSON holds the Telegram `api_id` and `api_hash` and must be operator-provisioned
 Optional `user_id` and target `bot_id` pin a known remote identity; otherwise
 the first verified identity is durably bound in the journal. Reconfiguration
 must preserve account/target identity semantics; use a new alias for a different
-identity. Each account explicitly selects main or test and uses a separate
+identity. The journal associates each verified binding with the local session
+path/file identity or normalized bot username. Changed configurations or
+conflicting pins cannot retrieve/replay evidence under the old alias until
+the same remote identity is verified again; detected identity mismatches
+remain invalid across restarts. A session-file replacement while the core
+is running requires restarting the owner. Local association checks are not
+proof of current remote identity, and routine historical reconciliation
+does not contact Telegram. Each account explicitly selects main or test and uses a separate
 session. A Test Network session must already have been enrolled on that network.
 The core checks the actual network and never switches to another implicitly.
 
@@ -82,7 +89,11 @@ JSON request/result. CLI and API operations:
 Only previously resolved bot targets are observed by the current live event
 handler. Call identity to establish observation; history and mutations also
 connect/resolve as needed. The journal records message/edit observations with
-sequence cursors; it is not a guaranteed complete Telegram event stream.
+sequence cursors and the actual network/user/bot identity at recording; it is
+not a guaranteed complete Telegram event stream. Callback correlation keys
+include the verified network, user, bot/chat, message ID, position, label and
+callback data. They are correlation values, not authorization tokens; obtain
+a fresh key from history when a previously observed keyboard is stale.
 After reconnect, use actual history to reconcile missing/uncertain events.
 This slice displays other keyboard types/media presence but only supports text
 send and ordinary inline callback actions. Delete events, other action types,
@@ -115,9 +126,25 @@ compatibility; no public endpoint is created by these commands.
 
 Use stable operation IDs unique to each intended effect. Identical requests
 return the durable result; conflicting reuse returns operation_identity_conflict.
-Before any mutation, the core journals intent. A pending duplicate returns
-pending, and a pending operation after process interruption is recovered as
-outcome_unknown; there is no application retry. Native Telegram transport can
+Before any mutation, the core journals the action, verified remote scope,
+original UTC submission time and correlation intent. Sends retain a SHA-256
+digest of the UTF-8 message text (not a second plaintext copy); use it and
+the submission time to compare candidate messages in history. A matching
+digest alone does not establish uniqueness or prove delivery. Clicks retain
+the message ID, row, column and scoped callback key. The original request
+fingerprint still prevents conflicting reuse.
+
+Operation lookup and events return the recorded remote identity with
+`identity_basis: historical`. This identifies the evidence's original
+identity, not an assertion that the currently configured session or username
+still resolves to it. Use identity for a current provider verification.
+A pending duplicate returns pending only while the operation is active.
+Interrupted or inactive pending operations become outcome_unknown. If local
+finalization fails, the live core retains the conservative unknown outcome
+and retries only the local journal write on reconciliation or shutdown;
+it never re-invokes the Telegram mutation. A pending record left after a
+process interruption is recovered as unknown on startup. There is no
+application retry. Native Telegram transport can
 reconnect/retransmit, so this is not an exactly-once guarantee across Telegram.
 The existing authorized-session adapter uses zero application RPC retries,
 not the enrollment helper's retry policy. Explicit provider rejections and
@@ -129,6 +156,25 @@ reconciled with the core. Journal and event/message contents are private state;
 do not put them or tokens into logs, GitHub or chat. Keep that state across
 restarts; intentionally deleting it also removes the operation evidence.
 No automatic retention deletion is performed in this candidate.
+
+### Existing development journal
+
+With all owners stopped, retain a private SQLite backup before updating
+from the earlier development candidate. The core migrates the existing
+journal transactionally without deleting operations, events or bindings.
+Historical identities are reconstructed only from the earlier immutable
+verified bindings; missing identity evidence remains unavailable. Old
+records lack recoverable full intent, and old terminal records lack a
+separate original submission timestamp: these fields remain null rather
+than being guessed. An old pending record's existing timestamp is retained
+as its submission time before recovery. Old bindings do not have a verified
+configuration snapshot; their records are explicitly historical, and a
+successful live identity check establishes the new association. Old
+unscoped callback keys are exposed as legacy_callback_key for historical
+inspection only; retrieve a fresh scoped callback_key from live history
+before any new click. Exact replay of an already recorded operation remains
+non-mutating, including an older click request. Use the retained backup
+if rollback to the earlier development candidate is required.
 
 ## Validation
 

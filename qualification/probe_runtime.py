@@ -2,6 +2,7 @@
 import argparse
 import asyncio
 import json
+import hashlib
 import os
 import secrets
 from pathlib import Path
@@ -125,22 +126,36 @@ async def actual_journey(args, stdio_client, http_client):
         send_args = {**sc, "operation_id": secrets.token_hex(16), "text": command}
         sent = await cli_call(args, "send", send_args)
         require(sent.get("ok") and sent.get("outcome") == "confirmed", "actual_cli_send")
+        recorded_identity = {**sc, **ident["result"]}
+        require(sent.get("identity") == recorded_identity
+                and sent.get("identity_basis") == "historical"
+                and sent.get("submitted_at")
+                and sent.get("intent") == {"action": "send", "text_sha256":
+                    hashlib.sha256(command.encode()).hexdigest()}, "actual_send_intent")
         # A confirmed operation must return its durable result, not another Telegram send.
         require(await request(args.state, "send", send_args) == sent, "cross_adapter_replay")
         print("CLI SEND AND API REPLAY PASS", flush=True)
         reply = await observe("message", "telyx:" + challenge + ":ready")
-        require(reply["reply_to"] == sent["result"]["message_id"], "actual_reply_identity")
+        require(reply["reply_to"] == sent["result"]["message_id"]
+                and reply["identity"] == recorded_identity, "actual_reply_identity")
         require(len(reply["buttons"]) == 1 and len(reply["buttons"][0]) == 1, "actual_keyboard")
         button = reply["buttons"][0][0]
-        require(button["text"] == "Confirm" and button.get("callback_key"), "actual_callback_identity")
+        require(button["text"] == "Confirm" and button.get("callback_key", "").startswith("v2:"),
+                "actual_callback_identity")
         click_args = {**sc, "operation_id": secrets.token_hex(16),
                       "message_id": reply["message_id"], "row": button["row"],
                       "column": button["column"], "callback_key": button["callback_key"]}
         clicked = await tool(http_client, "click", click_args)
         require(clicked.get("ok") and clicked["outcome"] == "confirmed"
                 and clicked["result"]["callback_acknowledged"], "actual_http_mcp_callback")
+        require(clicked.get("identity") == recorded_identity and clicked.get("submitted_at")
+                and clicked.get("identity_basis") == "historical"
+                and clicked.get("intent") == {"action": "click", **{
+                    key: click_args[key] for key in ("message_id", "row", "column", "callback_key")}},
+                "actual_click_intent")
         edited = await observe("edit", "telyx:" + challenge + ":confirmed")
-        require(edited["message_id"] == reply["message_id"] and not edited["buttons"], "actual_edit_identity")
+        require(edited["message_id"] == reply["message_id"] and not edited["buttons"]
+                and edited["identity"] == recorded_identity, "actual_edit_identity")
         bot_result = await worker
         require(bot_result["user_id"] == ident["result"]["user_id"], "cross_protocol_user_identity")
         require([event for event, _ in observed] == ["ready", "command_observed", "reply_confirmed",
@@ -179,7 +194,18 @@ async def recover(args, stdio_client, http_client):
     for operation, result in (("send", "sent"), ("click", "clicked")):
         # Query before any replay; absent/unknown durable state is not permission to send.
         previous = await tool(http_client, "operation", {**sc, "operation_id": saved[operation]["operation_id"]})
-        require(previous == saved[result] and previous.get("outcome") == "confirmed", "recovered_operation")
+        expected = saved[result]
+        # Pre-intent journal records keep their original outcome and payload,
+        # but acquire explicit historical identity metadata on migration.
+        if "identity_basis" not in expected:
+            require(previous.get("identity_basis") == "historical"
+                    and previous.get("identity") == {**sc, **ident["result"]},
+                    "recovered_legacy_identity")
+            require(all(previous.get(key) == value for key, value in expected.items()),
+                    "recovered_legacy_result")
+        else:
+            require(previous == expected, "recovered_operation")
+        require(previous.get("outcome") == "confirmed", "recovered_confirmed_operation")
         require(await request(args.state, operation, saved[operation]) == previous, "recovered_replay")
     history = await cli_call(args, "history", {**sc, "limit": 30})
     require(history.get("ok"), "recovered_history")

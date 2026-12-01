@@ -8,12 +8,13 @@ from functools import partial
 from telethon import TelegramClient, events, errors, functions, types
 
 from .config import TelyxError
+from .store import encode
 
 
-def callback_key(message_id, row, column, button):
-    text = button.text.encode()
-    header = f"{message_id}:{row}:{column}:{len(text)}:".encode()
-    return hashlib.sha256(header + text + button.type.data).hexdigest()
+def callback_key(network, user_id, chat_id, message_id, row, column, button):
+    payload = [network, user_id, chat_id, message_id, row, column,
+               button.text, button.type.data.hex(), bool(button.type.requires_password)]
+    return "v2:" + hashlib.sha256(encode(payload).encode()).hexdigest()
 
 
 def button_rows(message):
@@ -21,7 +22,7 @@ def button_rows(message):
     return [list(row.buttons) for row in getattr(markup, "rows", [])]
 
 
-def serialize_message(message):
+def serialize_message(message, network, user_id, chat_id):
     buttons = []
     for r, row in enumerate(button_rows(message)):
         items = []
@@ -29,7 +30,7 @@ def serialize_message(message):
             item = {"row": r, "column": c, "text": getattr(btn, "text", ""),
                     "kind": type(btn.type).__name__}
             if isinstance(btn.type, types.InlineButtonTypeCallback):
-                item["callback_key"] = callback_key(message.id, r, c, btn)
+                item["callback_key"] = callback_key(network, user_id, chat_id, message.id, r, c, btn)
             items.append(item)
         buttons.append(items)
     return {
@@ -88,8 +89,6 @@ class TelegramAccount:
                 me = await client.get_me()
                 if me is None or me.bot:
                     raise TelyxError("authorized_user_required")
-                if self.account.user_id is not None and me.id != self.account.user_id:
-                    raise TelyxError("user_identity_mismatch")
                 self.bind("user", me.id)
                 if self.client is None:
                     client.add_event_handler(partial(self._observe, "message"), events.NewMessage())
@@ -105,7 +104,8 @@ class TelegramAccount:
     async def _observe(self, kind, event):
         for alias, bot in self.targets.items():
             if event.chat_id == bot.id:
-                self.observe(alias, {"kind": kind, **serialize_message(event.message)})
+                payload = serialize_message(event.message, self.account.network, self.user_id, bot.id)
+                self.observe(alias, {"kind": kind, **payload})
 
     async def resolve(self, target):
         await self.connect()
@@ -118,8 +118,6 @@ class TelegramAccount:
                 raise TelyxError("bot_identity_required")
             if (entity.username or "").casefold() != config.username.lstrip("@").casefold():
                 raise TelyxError("bot_username_mismatch")
-            if config.bot_id is not None and entity.id != config.bot_id:
-                raise TelyxError("bot_identity_mismatch")
             self.bind(("target", target), entity.id)
             self.targets[target] = entity
             # Catch-up is best effort; history remains authoritative for reconciliation.
@@ -133,7 +131,8 @@ class TelegramAccount:
     async def history(self, target, limit, before_id):
         client, bot = await self.resolve(target)
         messages = await client.get_messages(bot, limit=limit, offset_id=before_id or 0)
-        return [serialize_message(m) for m in messages if isinstance(m, types.Message)]
+        return [serialize_message(m, self.account.network, self.user_id, bot.id)
+                for m in messages if isinstance(m, types.Message)]
 
     async def prepare(self, action, req):
         client, bot = await self.resolve(req.target)
@@ -143,7 +142,7 @@ class TelegramAccount:
                 if (not isinstance(message, types.Message) or message.chat_id != bot.id
                         or not message.out or message.id <= 0 or message.raw_text != req.text):
                     raise TelyxError("unconfirmed_send_result")
-                return serialize_message(message)
+                return serialize_message(message, self.account.network, self.user_id, bot.id)
             return invoke
         message = await client.get_messages(bot, ids=req.message_id)
         if (not isinstance(message, types.Message) or message.id != req.message_id
@@ -155,7 +154,9 @@ class TelegramAccount:
         button = rows[req.row][req.column]
         if not isinstance(button.type, types.InlineButtonTypeCallback):
             raise TelyxError("callback_button_required")
-        if callback_key(message.id, req.row, req.column, button) != req.callback_key:
+        expected_key = callback_key(self.account.network, self.user_id, bot.id,
+                                    message.id, req.row, req.column, button)
+        if expected_key != req.callback_key:
             raise TelyxError("button_identity_changed")
         peer = await client.get_input_entity(bot)
         async def invoke():
