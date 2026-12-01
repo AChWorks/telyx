@@ -155,7 +155,11 @@ process restarts; existing durable operation/event records are retained.
 
 Errors identify a known application stage where available, and validation
 issues provide the safe schema field, index and validation type rather
-than rejected values or arbitrary input keys. Journal errors and uncertain
+than rejected values or arbitrary input keys. The native MCP adapters publish
+JSON schemas from the same request models and forward JSON arguments unchanged
+to Core; MCP does not coerce values, discard unknown fields or format application
+validation exceptions. Application failures remain structured results (check
+`ok`), distinct from MCP protocol errors. Journal errors and uncertain
 effects remain distinct; inspect operation by its original ID to reconcile
 an effect. The system does not expose raw provider/validation exception
 text or credentials through the added diagnostics. It cannot diagnose a
