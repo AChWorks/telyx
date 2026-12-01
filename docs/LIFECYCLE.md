@@ -139,3 +139,14 @@ The verified deletion result does not erase historical operations, events
 or scenario evidence; the now-deleted target's cached entity is discarded.
 The old alias remains bound to its historical identity. Do not reuse it for
 a different bot. No schema rewrite or new dependency is required.
+
+## Read-only installed qualification
+
+With the private core and HTTP MCP services running and an existing
+authorized target with its token reference configured, run
+`qualification/probe_runtime.py lifecycle-inspect` using the same arguments
+as in the runtime qualification guide. This mode verifies account/bot
+identity, all four supported settings and matching results through CLI,
+local API, stdio and Streamable HTTP MCP. It does not create, configure,
+rotate or delete anything, and it does not print identity values or secrets.
+It is not a substitute for live qualification of the new mutation paths.

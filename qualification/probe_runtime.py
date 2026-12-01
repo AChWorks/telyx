@@ -317,6 +317,29 @@ async def scenario_recover(args, stdio_client, http_client):
     print("DURABLE SCENARIO RESTART AND EXACT REPLAY PASS", flush=True)
 
 
+async def lifecycle_inspect(args, stdio_client, http_client):
+    """Actual read-only verification using the retained dedicated identity."""
+    sc = scope(args)
+    account = {"network": args.network, "account": args.account}
+    user = await cli_call(args, "account_identity", account)
+    bot = await cli_call(args, "bot_inspect", sc)
+    require(user.get("ok") and bot.get("ok"), "lifecycle_readonly_identity")
+    require(set(bot["result"]["settings"]) == {"name", "description", "short_description", "commands"},
+            "lifecycle_native_settings")
+    identity = await request(args.state, "identity", sc)
+    require(identity.get("ok") and identity["result"]["user_id"] == user["result"]["user_id"]
+            and identity["result"]["bot_id"] == bot["result"]["bot_id"], "lifecycle_cross_protocol")
+    for name, payload, expected in (("account_identity", account, user), ("bot_inspect", sc, bot)):
+        require(await request(args.state, name, payload) == expected, "lifecycle_api_parity")
+        require(await tool(stdio_client, name, payload) == expected, "lifecycle_stdio_parity")
+        require(await tool(http_client, name, payload) == expected, "lifecycle_http_parity")
+    expected_tools = {"telyx_account_identity", "telyx_bot_inspect", "telyx_bot_create",
+                      "telyx_bot_configure", "telyx_bot_rotate", "telyx_bot_delete"}
+    require(expected_tools <= {item.name for item in (await stdio_client.list_tools()).tools},
+            "lifecycle_discovery")
+    print("ACTUAL ACCOUNT/BOT IDENTITY, FOUR NATIVE SETTINGS, BOTH MCP AND CLI/API PARITY PASS", flush=True)
+
+
 async def main(args):
     args.state = state_directory(args.state)
     status = await cli_call(args, "status")
@@ -337,14 +360,15 @@ async def main(args):
                     if args.mode in ("journey", "scenario"):
                         require(args.bot_meta is not None and args.token_file is not None, "bot_metadata_required")
                     handlers = {"journey": actual_journey, "recover": recover,
-                                "scenario": scenario_journey, "scenario-recover": scenario_recover}
+                                "scenario": scenario_journey, "scenario-recover": scenario_recover,
+                                "lifecycle-inspect": lifecycle_inspect}
                     await handlers[args.mode](args, stdio_client, http_client)
 
 
 if __name__ == "__main__":
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("journey", "recover", "scenario", "scenario-recover"))
+    parser.add_argument("mode", choices=("journey", "recover", "scenario", "scenario-recover", "lifecycle-inspect"))
     parser.add_argument("--state", required=True, type=Path)
     parser.add_argument("--network", required=True, choices=("main", "test"))
     parser.add_argument("--account", required=True)
