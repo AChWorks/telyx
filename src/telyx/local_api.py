@@ -4,6 +4,8 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import signal
+import threading
 import socket
 import stat
 from pathlib import Path
@@ -91,15 +93,27 @@ def api_app(core):
 
 
 async def run_private_http(app, path, *, lifespan="auto"):
-    listener = PrivateSocket(path)
+    server = uvicorn.Server(uvicorn.Config(app, lifespan=lifespan,
+                                           log_level="warning", access_log=False))
+    # Uvicorn restores and re-raises a captured termination signal after its
+    # own shutdown. A default SIGTERM would kill the process before our
+    # outer socket/core/session cleanup. Give that signal a graceful owner.
+    previous = None
+    listener = None
+    if threading.current_thread() is threading.main_thread():
+        def terminate(_signal, _frame):
+            server.should_exit = True
+        previous = signal.signal(signal.SIGTERM, terminate)
     try:
-        server = uvicorn.Server(uvicorn.Config(app, lifespan=lifespan,
-                                               log_level="warning", access_log=False))
+        listener = PrivateSocket(path)
         await server.serve(sockets=[listener.sock])
         if not server.started:
             raise TelyxError("http_service_not_started")
     finally:
-        listener.close()
+        if listener is not None:
+            listener.close()
+        if previous is not None:
+            signal.signal(signal.SIGTERM, previous)
 
 
 async def serve(state):

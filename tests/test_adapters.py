@@ -1,3 +1,5 @@
+import asyncio
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -78,6 +80,39 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                 result = await client.call_tool("telyx_scenario_status", {"run_id": "example"})
                 self.assertFalse(result.is_error)
                 invoke.assert_awaited_with(state, "scenario_status", {"run_id": "example"})
+
+    async def test_sigterm_releases_private_service_sockets(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            config = state / "config.json"
+            config.write_text('{"accounts":{}}')
+            config.chmod(0o600)
+            for command, socket_name in ((["serve"], "api.sock"),
+                                         (["mcp", "--transport", "streamable-http"], "mcp.sock")):
+                process = await asyncio.create_subprocess_exec(
+                    sys.executable, "-m", "telyx.cli", "--state", directory, *command,
+                    stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+                socket_path = state / socket_name
+                try:
+                    async with asyncio.timeout(10):
+                        while True:
+                            self.assertIsNone(process.returncode)
+                            try:
+                                async with httpx.AsyncClient(
+                                        transport=httpx.AsyncHTTPTransport(uds=str(socket_path)),
+                                        timeout=1, trust_env=False) as client:
+                                    await client.get("http://localhost/")
+                                break
+                            except (httpx.HTTPError, OSError):
+                                await asyncio.sleep(.05)
+                    process.terminate()
+                    await asyncio.wait_for(process.wait(), 10)
+                    self.assertEqual(process.returncode, 0)
+                    self.assertFalse(socket_path.exists())
+                finally:
+                    if process.returncode is None:
+                        process.kill()
+                        await process.wait()
 
     async def test_socket_lifecycle_and_live_conflict(self):
         with tempfile.TemporaryDirectory() as directory:
