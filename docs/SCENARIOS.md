@@ -22,6 +22,7 @@ Supported actions:
 | identity | Same identity verification as the direct core method. |
 | history | Optional `limit`, `before_id`, same as the direct core method. |
 | send | `text`; core returns the recorded send operation. |
+| send_media | `filename`, `content_base64`, optional `caption`, `force_document`; same as the [runtime media method](RUNTIME.md#media-and-deletion-observations). |
 | click | `message_id`, `row`, `column`, `callback_key`; core returns the recorded callback operation. |
 | wait_event | `after` (exclusive event sequence), nonempty `match` object of exact top-level event fields, finite nonnegative `timeout_seconds`. Returns the first matching recorded event. |
 | assert | `actual`, `equals`; strict JSON equality, including type, arrays and objects. |
@@ -62,6 +63,11 @@ actual behavior and use a new run ID for each new intended test):
 The actual fixture also waits for and correlates the edited message.
 Use a fresh challenge or other meaningful application-specific correlation
 where more than one concurrent message could satisfy a generic filter.
+Use a wait match such as `{"kind":"delete","message_id":{"$ref":"upload","path":["result","message_id"]}}`
+after a media/text send to correlate a real observed deletion. The runner
+does not delete the message itself, nor synthesize an event when the
+message is absent from history. Media metadata can be referenced and
+asserted like other result values.
 
 ## Invoke and reconcile
 
@@ -106,10 +112,13 @@ existing run ID. Preserve the definition separately; the journal stores
 the fingerprint, started steps, outcome evidence and timestamps, not a
 second copy of the complete plan. Step snapshots preserve what was
 observed for scenario assertions/recovery. The core operation journal is
-the authoritative record of Telegram mutations. Each send/click uses a
+the authoritative record of Telegram mutations. Each send/send_media/click uses a
 stable operation ID derived from run ID and step ID. If a remote result
 was recorded but scenario-step persistence failed, resume reconciles the
-same operation instead of sending again. A pending mutation cannot advance
+same operation instead of sending again. File bytes are not duplicated into
+the operation or scenario journal; retain the original private definition
+and its exact payload for recovery. Use only appropriate test data.
+A pending mutation cannot advance
 the scenario until its result is known; unknown outcomes stop execution.
 
 Historical scenario responses, including nested assertion values, use the

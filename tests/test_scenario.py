@@ -51,8 +51,8 @@ def journey(run_id="journey", scope=SCOPE):
 
 
 class JourneySession(FakeSession):
-    def __init__(self, account, bind, observe):
-        super().__init__(account, bind, observe)
+    def __init__(self, account, bind, observe, deleted):
+        super().__init__(account, bind, observe, deleted)
         self.user_id = 101 if account.network == "main" else 102
         self.bot_id = 202 if account.network == "main" else 203
 

@@ -38,9 +38,9 @@ def config(state):
 
 
 class FakeSession:
-    def __init__(self, account, bind, observe):
+    def __init__(self, account, bind, observe, deleted):
         self.account = account
-        self.bind, self.observe = bind, observe
+        self.bind, self.observe, self.deleted = bind, observe, deleted
         self.sent = []
         self.release = asyncio.Event()
         self.release.set()
@@ -58,6 +58,7 @@ class FakeSession:
         return {"user_id": self.user_id, "bot_id": self.bot_id}
 
     async def history(self, target, limit, before_id):
+        await self.identity(target)
         return [{"text": target, "limit": limit, "before_id": before_id}]
 
     async def prepare(self, action, req):
@@ -467,7 +468,7 @@ class KeyboardTests(unittest.IsolatedAsyncioTestCase):
         from telyx.config import Account, APIConfig, TargetConfig
         account = Account("main", APIConfig(api_id=1, api_hash="synthetic"),
                           Path("unused.session"), None, {"probe": TargetConfig(username="probe_bot")})
-        session = TelegramAccount(account, MagicMock(), MagicMock())
+        session = TelegramAccount(account, MagicMock(), MagicMock(), MagicMock())
         session.user_id = 101
         bot = MagicMock(spec=types.User)
         bot.id = 202

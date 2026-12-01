@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+from io import BytesIO
 from functools import partial
 
 from telethon import TelegramClient, events, errors, functions, types
+from telethon.tl.custom.file import File
 
 from .config import TelyxError
-from .bot_api import redact
+from .bot_api import redact, redact_json
 from .store import encode
 
 
@@ -23,6 +25,43 @@ def button_rows(message):
     return [list(row.buttons) for row in getattr(markup, "rows", [])]
 
 
+def media_summary(media):
+    """Project native metadata, never file references/access hashes or bytes."""
+    if media is None or isinstance(media, types.MessageMediaEmpty):
+        return None
+    if isinstance(media, types.MessageMediaPhoto):
+        kind, item = "photo", media.photo
+    elif isinstance(media, types.MessageMediaDocument):
+        kind, item = "document", media.document
+        if isinstance(item, types.Document):
+            attrs = item.attributes
+            audio = next((a for a in attrs if isinstance(a, types.DocumentAttributeAudio)), None)
+            video = next((a for a in attrs if isinstance(a, types.DocumentAttributeVideo)), None)
+            if any(isinstance(a, types.DocumentAttributeSticker) for a in attrs):
+                kind = "sticker"
+            elif any(isinstance(a, types.DocumentAttributeAnimated) for a in attrs):
+                kind = "animation"
+            elif audio is not None:
+                kind = "voice" if audio.voice else "audio"
+            elif video is not None:
+                kind = "video_note" if video.round_message else "video"
+    else:
+        # Other native media can be recognized without exposing raw
+        # contacts, geo coordinates, access tokens or external URLs.
+        return {"kind": type(media).__name__}
+    result = {"kind": kind}
+    if isinstance(item, (types.Document, types.Photo)):
+        f = File(item)
+        fields = ("name", "mime_type", "size", "duration", "title", "performer", "emoji")
+        if not isinstance(item, types.Photo) or item.sizes:
+            fields += ("width", "height")
+        for key in fields:
+            value = getattr(f, key)
+            if value is not None:
+                result[key] = value
+    return redact_json(result)
+
+
 def serialize_message(message, network, user_id, chat_id):
     buttons = []
     for r, row in enumerate(button_rows(message)):
@@ -34,13 +73,17 @@ def serialize_message(message, network, user_id, chat_id):
                 item["callback_key"] = callback_key(network, user_id, chat_id, message.id, r, c, btn)
             items.append(item)
         buttons.append(items)
-    return {
+    result = {
         "message_id": message.id, "outgoing": bool(message.out),
         "text": redact(message.raw_text or ""), "reply_to": message.reply_to_msg_id,
         "date": message.date.isoformat() if message.date else None,
         "edit_date": message.edit_date.isoformat() if message.edit_date else None,
         "buttons": buttons, "has_media": bool(message.media),
     }
+    summary = media_summary(message.media)
+    if summary is not None:
+        result["media"] = summary
+    return result
 
 
 def provider_error(exc):
@@ -62,10 +105,11 @@ def provider_error(exc):
 
 
 class TelegramAccount:
-    def __init__(self, account, bind, observe):
+    def __init__(self, account, bind, observe, deleted):
         self.account = account
         self.bind = bind
         self.observe = observe
+        self.deleted = deleted
         self.client = None
         self.user_id = None
         self.targets = {}
@@ -94,6 +138,7 @@ class TelegramAccount:
                 if self.client is None:
                     client.add_event_handler(partial(self._observe, "message"), events.NewMessage())
                     client.add_event_handler(partial(self._observe, "edit"), events.MessageEdited())
+                    client.add_event_handler(self._observe_deleted, events.MessageDeleted())
                 self.targets = {}
                 self.user_id = me.id
                 self.client = client
@@ -107,6 +152,15 @@ class TelegramAccount:
             if event.chat_id == bot.id:
                 payload = serialize_message(event.message, self.account.network, self.user_id, bot.id)
                 self.observe(alias, {"kind": kind, **payload})
+
+    async def _observe_deleted(self, event):
+        # Telethon only supplies a chat for channel deletion events.
+        # Channel-local IDs must never enter private bot correlation.
+        if (not isinstance(event.original_update, types.UpdateDeleteMessages)
+                or event.chat_id is not None or self.user_id is None):
+            return
+        self.deleted(self.user_id, {alias: bot.id for alias, bot in self.targets.items()},
+                     event.deleted_ids)
 
     async def resolve(self, target):
         await self.connect()
@@ -136,8 +190,11 @@ class TelegramAccount:
     async def history(self, target, limit, before_id):
         client, bot = await self.resolve(target)
         messages = await client.get_messages(bot, limit=limit, offset_id=before_id or 0)
+        actual = [m for m in messages if isinstance(m, types.Message)]
+        if any(m.chat_id != bot.id or m.id <= 0 for m in actual):
+            raise TelyxError("history_message_mismatch")
         return [serialize_message(m, self.account.network, self.user_id, bot.id)
-                for m in messages if isinstance(m, types.Message)]
+                for m in actual]
 
     async def prepare(self, action, req):
         client, bot = await self.resolve(req.target)
@@ -147,6 +204,26 @@ class TelegramAccount:
                 if (not isinstance(message, types.Message) or message.chat_id != bot.id
                         or not message.out or message.id <= 0 or message.raw_text != req.text):
                     raise TelyxError("unconfirmed_send_result")
+                return serialize_message(message, self.account.network, self.user_id, bot.id)
+            return invoke
+        if action == "send_media":
+            async def invoke():
+                # Content is supplied explicitly. The name is a provider
+                # filename, never a local filesystem path or URL to fetch.
+                with BytesIO(req.content) as stream:
+                    stream.name = req.filename
+                    message = await client.send_file(bot, stream, caption=req.caption,
+                        force_document=req.force_document, parse_mode=None)
+                if (not isinstance(message, types.Message) or message.chat_id != bot.id
+                        or not message.out or message.id <= 0
+                        or (message.raw_text or "") != req.caption):
+                    raise TelyxError("unconfirmed_media_send_result")
+                media = message.media
+                document = isinstance(media, types.MessageMediaDocument) and isinstance(media.document, types.Document)
+                photo = isinstance(media, types.MessageMediaPhoto) and isinstance(media.photo, types.Photo)
+                if (not (document or photo)
+                        or req.force_document and (not document or media.document.size != len(req.content))):
+                    raise TelyxError("unconfirmed_media_send_result")
                 return serialize_message(message, self.account.network, self.user_id, bot.id)
             return invoke
         message = await client.get_messages(bot, ids=req.message_id)

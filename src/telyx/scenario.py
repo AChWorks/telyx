@@ -12,11 +12,11 @@ from pydantic import ConfigDict, Field, JsonValue, TypeAdapter, model_validator
 
 from .config import StrictModel, TelyxError
 from .bot_api import contains_token, redact_json
-from .models import Scope, REQUESTS
+from .models import Scope, REQUESTS, MESSAGE_MUTATIONS, decode_media_content
 from .store import digest, encode, now
 
 
-Action = Literal["checkpoint", "identity", "history", "send", "click", "wait_event", "assert"]
+Action = Literal["checkpoint", "identity", "history", "send", "send_media", "click", "wait_event", "assert"]
 
 
 class Step(StrictModel):
@@ -54,6 +54,7 @@ ARGUMENTS = {
     "identity": (set(), set()),
     "history": (set(), {"limit", "before_id"}),
     "send": ({"text"}, set()),
+    "send_media": ({"filename", "content_base64"}, {"caption", "force_document"}),
     "click": ({"message_id", "row", "column", "callback_key"}, set()),
     "wait_event": ({"after", "match", "timeout_seconds"}, set()),
     "assert": ({"actual", "equals"}, set()),
@@ -138,11 +139,11 @@ def validate_literals(step, run_id):
         if is_reference_free(step.args):
             wait_args(step.args)
             return
-    elif step.action in ("identity", "history", "send", "click"):
+    elif step.action in ("identity", "history") or step.action in MESSAGE_MUTATIONS:
         model = REQUESTS[step.action]
         if is_reference_free(step.args):
             payload = {**step.scope.model_dump(), **step.args}
-            if step.action in ("send", "click"):
+            if step.action in MESSAGE_MUTATIONS:
                 payload["operation_id"] = operation_id(run_id, step.id)
             model.model_validate(payload)
             return
@@ -153,6 +154,11 @@ def validate_literals(step, run_id):
         if is_reference_free(value):
             field = model.model_fields[key]
             TypeAdapter(field.rebuild_annotation(), config=ConfigDict(strict=True)).validate_python(value)
+            if step.action == "send_media" and key == "content_base64":
+                try:
+                    decode_media_content(value)
+                except ValueError:
+                    raise TelyxError("invalid_request") from None
 
 
 class ScenarioStore:
@@ -257,7 +263,7 @@ class ScenarioRunner:
                 item = {"id": step_id, "action": action,
                         "scope": scope.model_dump() if scope else None,
                         "started_at": stamp, "response": None}
-                if action in ("send", "click"):
+                if action in MESSAGE_MUTATIONS:
                     item["operation_id"] = operation_id(run_id, step_id)
                 steps.append(item)
             else:
@@ -372,7 +378,7 @@ class ScenarioRunner:
         if step.action == "wait_event":
             return await self.wait(step.scope, wait_args(args), stamp)
         payload = {**scope, **args}
-        if step.action in ("send", "click"):
+        if step.action in MESSAGE_MUTATIONS:
             payload["operation_id"] = operation_id(run_id, step.id)
         return await self.core.dispatch(step.action, payload)
 

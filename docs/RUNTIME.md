@@ -1,8 +1,8 @@
 # Shared-core runtime (development candidate)
 
-This initial installable slice owns already-enrolled Telegram user sessions and
-offers machine-readable text and inline-callback interaction with explicitly
-configured bots. Python 3.11+ follows the official MCP SDK requirement. Telethon
+The installable development runtime owns already-enrolled Telegram user sessions
+and offers machine-readable text, media and inline-callback interaction with
+explicitly configured bots. Python 3.11+ follows the official MCP SDK requirement. Telethon
 1.45.0 and the MCP Python SDK 2.3.0 are the qualified integration versions.
 This is a development package, not a released product or finalized public UX.
 
@@ -84,21 +84,89 @@ JSON request/result. CLI and API operations:
 | history | optional positive limit, before_id |
 | events | optional after (sequence cursor), positive limit |
 | send | caller-generated operation_id, text |
+| send_media | operation_id, filename, content_base64, optional caption (default empty) and force_document (default false) |
 | click | operation_id, message_id, row, column, callback_key from a current keyboard |
 | operation | operation_id; inspect a previous result without sending |
 
 Only previously resolved bot targets are observed by the current live event
 handler. Call identity to establish observation; history and mutations also
-connect/resolve as needed. The journal records message/edit observations with
+connect/resolve as needed. The journal records message/edit and correlated deletion observations with
 sequence cursors and the actual network/user/bot identity at recording; it is
 not a guaranteed complete Telegram event stream. Callback correlation keys
 include the verified network, user, bot/chat, message ID, position, label and
 callback data. They are correlation values, not authorization tokens; obtain
 a fresh key from history when a previously observed keyboard is stale.
 After reconnect, use actual history to reconcile missing/uncertain events.
-This slice displays other keyboard types/media presence but only supports text
-send and ordinary inline callback actions. Delete events, other action types,
-media transfer and guided enrollment remain outside this candidate.
+Other keyboard types are displayed but only ordinary inline callback actions
+are currently implemented. Guided enrollment, additional action types,
+media download and album/voice-note-specific send controls remain open.
+
+### Media and deletion observations
+
+Use `send_media` for a single explicitly supplied file; the JSON argument
+`content_base64` is standard base64-encoded bytes, not a file path, Telegram
+file ID or URL. `filename` is a provider filename label. Telethon receives
+an in-memory stream and uses its native media selection; `force_document:
+true` requests a document rather than image conversion. The caption is
+plain text. Use a fresh operation ID for a new intended send.
+
+For example, create a request from a locally selected test file without
+putting file content into command-line arguments (illustrative scope):
+
+```sh
+python3 - <<'PY_MEDIA' | .venv/bin/telyx --state /private/telyx call send_media
+import base64, json
+from pathlib import Path
+file = Path("fixture.bin")
+print(json.dumps({
+    "network": "main", "account": "test-user", "target": "qualification",
+    "operation_id": "fixture-upload-001", "filename": file.name,
+    "content_base64": base64.b64encode(file.read_bytes()).decode("ascii"),
+    "caption": "test fixture", "force_document": True
+}))
+PY_MEDIA
+```
+
+The client supplies only the intended bytes; no server-side path or URL
+fetch is performed. The current JSON transport holds the payload in memory
+and base64 adds overhead. Telegram/SDK and the actual caller's transport
+limits still apply; there is no Telyx file-size quota. This is a single-file
+transfer interface, not a streaming large-file upload protocol. Do not
+include credential material in test content, filenames, captions or plans.
+
+Results/history/message and edit events keep the existing `has_media` flag.
+When present, `media` describes the actual observed native media (photo,
+document, audio, voice, video, video_note, animation, sticker or other native
+type). Available metadata includes name, MIME type, size in bytes, width,
+height, duration, title, performer and sticker emoji. Missing values are
+omitted; photo metadata reflects the available Telegram sizes, not the
+original input. Token-shaped metadata is redacted. No raw file reference,
+access hash or content bytes are returned. A confirmed send means the
+native outgoing message, target, caption and actual media were verified;
+forced documents also verify the observed size. It does not prove that the
+bot processed the file or independently verify a remote content hash.
+
+Private Telegram deletion updates may contain only message IDs, with no
+peer. The core records a `kind: "delete"` event only for an actual native
+private/small-group deletion update that can be uniquely associated with
+a previously observed message in a currently resolved configured bot chat
+under the verified network/account/user. Associations come from message/edit
+events, confirmed message operations and explicitly retrieved history.
+An additive private index of identity/message IDs preserves that association
+across restarts. Old events/confirmed operation evidence with recorded
+identities populate the index on first upgrade. No original evidence is
+rewritten. Unknown or conflicting IDs, unrelated targets and channel-local
+IDs are not guessed or attributed to a configured chat.
+
+Deletion events contain `message_id` and
+`correlation_basis: "prior_message_identity"` plus the normal journal
+sequence, timestamp and identity. They do not reconstruct old text, identify
+the deletion actor or infer deletion from an absent history message.
+Call identity/history to resolve the intended target before observation.
+Telegram does not reliably deliver all deletion updates, so absence of a
+delete event is not proof that a message still exists. Active observation
+and association timing also affect coverage. This is observation, not a new
+message-deletion mutation interface.
 Account configuration and dedicated bot lifecycle use the same core and
 operation journal; see [the lifecycle guide](LIFECYCLE.md). Reusable scenario
 definitions are described separately.
@@ -119,7 +187,7 @@ Or run the official SDK Streamable HTTP server on its separate owner-only
 ```
 
 Both adapters expose the same core tools (telyx_status, telyx_identity,
-telyx_history, telyx_events, telyx_send, telyx_click, telyx_operation), plus the
+telyx_history, telyx_events, telyx_send, telyx_send_media, telyx_click, telyx_operation), plus the
 [scenario tools](SCENARIOS.md) and [account/lifecycle tools](LIFECYCLE.md),
 with structured application results. Neither owns another Telegram session.
 An approved authenticated remote connector/tunnel would expose only the MCP
@@ -141,8 +209,11 @@ original UTC submission time and correlation intent. Sends retain a SHA-256
 digest of the UTF-8 message text (not a second plaintext copy); use it and
 the submission time to compare candidate messages in history. A matching
 digest alone does not establish uniqueness or prove delivery. Clicks retain
-the message ID, row, column and scoped callback key. The original request
-fingerprint still prevents conflicting reuse.
+the message ID, row, column and scoped callback key. Media sends retain the
+SHA-256 of the supplied bytes, caption and filename, byte count and document
+mode in the operation intent, not the upload bytes/base64. The result records
+the actual message/media metadata. The original request fingerprint still
+prevents conflicting reuse.
 
 Operation lookup and events return the recorded remote identity with
 `identity_basis: historical`. This identifies the evidence's original
@@ -183,8 +254,12 @@ successful live identity check establishes the new association. Old
 unscoped callback keys are exposed as legacy_callback_key for historical
 inspection only; retrieve a fresh scoped callback_key from live history
 before any new click. Exact replay of an already recorded operation remains
-non-mutating, including an older click request. Use the retained backup
-if rollback to the earlier development candidate is required.
+non-mutating, including an older click request. The v1 journal's additive
+message-peer table is populated transactionally on first startup, without
+rewriting existing operation/event/identity/scenario rows. The existing
+journal version stays unchanged. Retain the private backup for migration
+recovery; never restore an older snapshot over newer evidence without
+reconciling intervening operations.
 
 ## Validation
 

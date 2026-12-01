@@ -85,7 +85,7 @@ def make_mcp(state):
     @mcp.tool(structured_output=True)
     async def telyx_events(network: Network, account: str, target: str,
                            after: int = 0, limit: int = 100) -> dict[str, Any]:
-        """Read locally retained message/edit observations after the event sequence cursor."""
+        """Read locally retained message/edit/correlated deletion observations after the event sequence cursor."""
         return await request(state, "events", {"network": network, "account": account, "target": target,
                                                 "after": after, "limit": limit})
 
@@ -102,6 +102,15 @@ def make_mcp(state):
         """Send plain text to the selected bot. Reuse the operation ID when querying/reconciling."""
         return await request(state, "send", {"network": network, "account": account, "target": target,
                                               "operation_id": operation_id, "text": text})
+
+    @mcp.tool(structured_output=True)
+    async def telyx_send_media(network: Network, account: str, target: str,
+                               operation_id: str, filename: str, content_base64: str,
+                               caption: str = "", force_document: bool = False) -> dict[str, Any]:
+        """Send explicitly supplied base64 media bytes; no path/URL access. Reuse the operation ID."""
+        return await request(state, "send_media", {"network": network, "account": account, "target": target,
+            "operation_id": operation_id, "filename": filename, "content_base64": content_base64,
+            "caption": caption, "force_document": force_document})
 
     @mcp.tool(structured_output=True)
     async def telyx_click(network: Network, account: str, target: str, operation_id: str,

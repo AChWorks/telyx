@@ -9,7 +9,7 @@ from pathlib import Path
 from pydantic import ValidationError
 
 from .config import FileLease, TelyxError, load_accounts, state_directory, private_stat
-from .models import REQUESTS, LIFECYCLE_MUTATIONS, MUTATIONS
+from .models import REQUESTS, LIFECYCLE_MUTATIONS, MUTATIONS, Scope
 from .store import Journal, binding_scope, digest, encode
 from .telegram import TelegramAccount, provider_error
 from .scenario import ScenarioRunner, ScenarioRun, ScenarioStatus
@@ -30,6 +30,11 @@ def operation_intent(method, req):
     if method == "send":
         # Match a candidate in actual history without duplicating the message text.
         return {"action": method, "text_sha256": hashlib.sha256(req.text.encode()).hexdigest()}
+    if method == "send_media":
+        return {"action": method, "content_sha256": hashlib.sha256(req.content).hexdigest(),
+                "content_size": len(req.content), "caption_sha256": hashlib.sha256(req.caption.encode()).hexdigest(),
+                "filename_sha256": hashlib.sha256(req.filename.encode()).hexdigest(),
+                "force_document": req.force_document}
     return {"action": method, "message_id": req.message_id, "row": req.row,
             "column": req.column, "callback_key": req.callback_key}
 
@@ -66,8 +71,22 @@ class Core:
                         raise TelyxError("user_identity_mismatch" if kind == "user" else "bot_identity_mismatch")
                     self.journal.bind_identity(key, remote_id, binding_config(account, kind, self.session_files[alias]))
                 def observe(target, payload, alias=alias, account=account):
+                    self.guard_evidence(Scope(network=account.network, account=alias, target=target))
                     self.journal.observe(encode([account.network, alias, target]), payload)
-                self.sessions[alias] = adapter(account, bind, observe)
+                def deleted(user_id, targets, message_ids, alias=alias, account=account):
+                    verified = {}
+                    for target, bot_id in targets.items():
+                        req = Scope(network=account.network, account=alias, target=target)
+                        scope = encode([account.network, alias, target])
+                        try:
+                            self.guard_evidence(req)
+                            identity = self.journal.recorded_identity(scope, verified=True)
+                        except TelyxError:
+                            continue
+                        if identity["user_id"] == user_id and identity["bot_id"] == bot_id:
+                            verified[target] = bot_id
+                    self.journal.observe_deletions(account.network, alias, user_id, verified, message_ids)
+                self.sessions[alias] = adapter(account, bind, observe, deleted)
             self.scenarios = ScenarioRunner(self)
             self.lifecycle = Lifecycle(self)
         except BaseException:
@@ -153,7 +172,10 @@ class Core:
             if method == "identity":
                 return {"ok": True, "result": await session.identity(req.target)}
             if method == "history":
-                return {"ok": True, "result": await session.history(req.target, req.limit, req.before_id)}
+                messages = await session.history(req.target, req.limit, req.before_id)
+                self.guard_evidence(req)
+                self.journal.remember_history(scope, messages)
+                return {"ok": True, "result": messages}
             if method == "events":
                 self.guard_evidence(req)
                 return {"ok": True, "result": self.journal.events(scope, req.after, req.limit)}
