@@ -1,6 +1,8 @@
 """Official MCP SDK adapter to the same private core API."""
 from typing import Any, Literal
 
+from pydantic import JsonValue
+
 from mcp.server.mcpserver import MCPServer
 
 from .config import FileLease
@@ -88,6 +90,24 @@ def make_mcp(state):
         """Read locally retained message/edit/correlated deletion observations after the event sequence cursor."""
         return await request(state, "events", {"network": network, "account": account, "target": target,
                                                 "after": after, "limit": limit})
+
+    @mcp.tool(structured_output=True)
+    async def telyx_checkpoint(network: Network, account: str, target: str) -> dict[str, Any]:
+        """Resolve the bot and capture an event cursor before interactive test actions."""
+        return await request(state, "checkpoint", {"network": network, "account": account, "target": target})
+
+    @mcp.tool(structured_output=True)
+    async def telyx_wait_event(network: Network, account: str, target: str,
+                               after: int, match: dict[str, JsonValue],
+                               timeout_seconds: float) -> dict[str, Any]:
+        """Wait for a scoped exact event match; on timeout inspect observation diagnostics."""
+        return await request(state, "wait_event", {"network": network, "account": account, "target": target,
+            "after": after, "match": match, "timeout_seconds": timeout_seconds})
+
+    @mcp.tool(structured_output=True)
+    async def telyx_diagnostics(network: Network, account: str, target: str) -> dict[str, Any]:
+        """Inspect local connection/cache, historical association, cursor and observation failures."""
+        return await request(state, "diagnostics", {"network": network, "account": account, "target": target})
 
     @mcp.tool(structured_output=True)
     async def telyx_operation(network: Network, account: str, target: str,

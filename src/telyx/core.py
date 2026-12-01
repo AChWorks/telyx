@@ -4,15 +4,17 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import os
+import sqlite3
 from pathlib import Path
 
 from pydantic import ValidationError
 
 from .config import FileLease, TelyxError, load_accounts, state_directory, private_stat
-from .models import REQUESTS, LIFECYCLE_MUTATIONS, MUTATIONS, Scope
+from .models import REQUESTS, LIFECYCLE_MUTATIONS, MUTATIONS, Scope, validation_issues
 from .store import Journal, binding_scope, digest, encode
 from .telegram import TelegramAccount, provider_error
 from .scenario import ScenarioRunner, ScenarioRun, ScenarioStatus
+from .observations import Observations
 from .lifecycle import ConfigurationRejected, Lifecycle, lifecycle_intent, username_key
 
 
@@ -87,6 +89,7 @@ class Core:
                             verified[target] = bot_id
                     self.journal.observe_deletions(account.network, alias, user_id, verified, message_ids)
                 self.sessions[alias] = adapter(account, bind, observe, deleted)
+            self.observations = Observations(self)
             self.scenarios = ScenarioRunner(self)
             self.lifecycle = Lifecycle(self)
         except BaseException:
@@ -152,23 +155,41 @@ class Core:
 
     async def dispatch(self, method, payload):
         req = None
+        model = None
+        stage = "validation"
         try:
             if not self.accepting:
-                raise TelyxError("core_stopping")
+                raise TelyxError("core_stopping", stage="shutdown")
             if method == "status":
                 return self.status()
             if method == "scenario_run":
-                return await self.scenarios.run(ScenarioRun.model_validate(payload))
+                model = ScenarioRun
+                plan = model.model_validate(payload)
+                stage = "scenario_run"
+                return await self.scenarios.run(plan)
             if method == "scenario_status":
-                return self.scenarios.status(ScenarioStatus.model_validate(payload).run_id)
+                model = ScenarioStatus
+                plan = model.model_validate(payload)
+                stage = "scenario_status"
+                return self.scenarios.status(plan.run_id)
             model = REQUESTS.get(method)
             if model is None:
                 raise TelyxError("unknown_method")
             req = model.model_validate(payload)
+            stage = "scope_selection"
             if method == "account_identity":
                 session = self.select_account(req)
+                stage = "account_identity"
                 return {"ok": True, "result": await session.account_identity()}
             session, scope = self.select(req)
+            stage = method
+            if method == "checkpoint":
+                return await self.observations.checkpoint(req)
+            if method == "wait_event":
+                return await self.observations.wait(Scope(network=req.network, account=req.account,
+                                                           target=req.target), req)
+            if method == "diagnostics":
+                return {"ok": True, "result": self.observations.diagnostics(req)}
             if method == "identity":
                 return {"ok": True, "result": await session.identity(req.target)}
             if method == "history":
@@ -187,16 +208,21 @@ class Core:
             if method == "bot_inspect":
                 return {"ok": True, "result": await self.lifecycle.inspect(req, session)}
             if method in MUTATIONS:
+                stage = "operation_prepare_or_replay"
                 return await self.mutate(method, req, session, scope)
             raise TelyxError("unknown_method")
-        except ValidationError:
-            return {"ok": False, "error": {"kind": "invalid_request"}}
+        except ValidationError as exc:
+            return {"ok": False, "error": {"kind": "invalid_request", "stage": stage,
+                    "issues": validation_issues(exc, model) if model is not None else []}}
         except TelyxError as exc:
             self.invalidate_detected(req, exc)
-            return {"ok": False, "error": exc.details}
+            return {"ok": False, "error": {"stage": stage, **exc.details}}
+        except sqlite3.Error as exc:
+            return {"ok": False, "error": {"kind": "journal_unavailable",
+                    "stage": stage, "error_type": type(exc).__name__}}
         except Exception as exc:
             error = provider_error(exc)
-            error["kind"] = "request_unavailable"
+            error.update(kind="request_unavailable", stage=stage)
             return {"ok": False, "error": error}
 
     @staticmethod
@@ -207,10 +233,11 @@ class Core:
         try:
             response = self.journal.finish(op_id, response)
             return self._terminal(record, response)
-        except Exception:
+        except Exception as exc:
             # Never repeat a remote effect to repair a local write failure.
             unknown = {"ok": False, "operation_id": op_id, "outcome": "outcome_unknown",
-                       "error": {"kind": "journal_write_failed"}}
+                       "error": {"kind": "journal_write_failed", "stage": "journal_finalize",
+                                 "error_type": type(exc).__name__}}
             self.unfinalized[op_id] = unknown
             return self._terminal(record, unknown)
 
@@ -294,20 +321,25 @@ class Core:
             self._finalize(op_id, record, response)
             raise
         except ConfigurationRejected as exc:
-            response.update(outcome="provider_rejected", error=exc.details)
+            response.update(outcome="provider_rejected", error={"stage": "operation_effect", **exc.details})
         except TelyxError as exc:
-            response["error"] = exc.details
+            response["error"] = {"stage": "operation_effect", **exc.details}
         except Exception as exc:
-            error = provider_error(exc)
+            error = {"stage": "operation_effect", **provider_error(exc)}
             # A rejected later BotFather step says nothing conclusive about
             # earlier accepted steps in the same lifecycle operation.
             response.update(outcome="outcome_unknown" if method in LIFECYCLE_MUTATIONS
                             else error["kind"], error=error)
         return self._finalize(op_id, record, response)
 
-    async def close(self):
+    def begin_shutdown(self):
         self.accepting = False
+        self.observations.stop()
+
+    async def close(self):
+        self.begin_shutdown()
         await self.scenarios.close()
+        await self.observations.close()
         if self.mutations:
             await asyncio.gather(*list(self.mutations.values()), return_exceptions=True)
         results = await asyncio.gather(*(session.close() for session in self.sessions.values()),

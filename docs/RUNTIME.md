@@ -82,6 +82,9 @@ JSON request/result. CLI and API operations:
 | --- | --- |
 | identity | none; connects/reuses the session and resolves the selected bot |
 | history | optional positive limit, before_id |
+| checkpoint | none; resolve the target and return the current scoped event cursor |
+| wait_event | after (exclusive cursor), nonempty match object, finite nonnegative timeout_seconds |
+| diagnostics | none; read local session/cache, historical association, cursor and observation-failure evidence without connecting |
 | events | optional after (sequence cursor), positive limit |
 | send | caller-generated operation_id, text |
 | send_media | operation_id, filename, content_base64, optional caption (default empty) and force_document (default false) |
@@ -100,6 +103,69 @@ After reconnect, use actual history to reconcile missing/uncertain events.
 Other keyboard types are displayed but only ordinary inline callback actions
 are currently implemented. Guided enrollment, additional action types,
 media download and album/voice-note-specific send controls remain open.
+
+### Interactive test and diagnostics
+
+Use the same core for a manual/AI-driven test or an ordered scenario.
+For a step-by-step test, establish observation with `checkpoint`, send
+or click using a fresh intended operation ID, then call `wait_event`
+with the returned cursor and a meaningful correlation. For example
+(illustrative aliases and payload):
+
+```sh
+printf '%s\n' '{"network":"main","account":"test-user","target":"qualification"}' |
+  telyx --state /private/telyx call checkpoint
+# Keep result.cursor, send the intended test command, and keep its
+# confirmed result.message_id. Substitute the actual returned values:
+printf '%s\n' '{"network":"main","account":"test-user","target":"qualification","after":12,"match":{"kind":"message","outgoing":false,"reply_to":34},"timeout_seconds":30}' |
+  telyx --state /private/telyx call wait_event
+```
+
+The match uses exact top-level fields and strict JSON equality; the caller
+chooses correlation fields appropriate for the bot. A response already
+observed after the checkpoint may match without a new provider request.
+A zero timeout searches eligible recorded observations without establishing
+a new live connection. The same observation engine serves scenarios and
+interactive clients. Active elapsed waiting uses a monotonic clock; a
+resumed scenario retains its original recorded UTC start and timeout.
+Recorded observations use UTC for the durable cutoff, so wall-clock
+corrections can affect timestamp-based historical matching. The budget
+includes establishing observation; scanning a large eligible backlog or
+cleanup of a cancelled provider read can take additional time. Caller
+transport deadlines are independent.
+
+On `event_timeout`, the result includes the original cursor, last scanned
+cursor, configured timeout, identity-probe phase (not_attempted,
+established, identity_timeout), and counts for scanned, identity-mismatched,
+after-deadline and nonmatching observations. These are observed evidence,
+not proof that Telegram or the bot delivered every event. Compare with
+history and the actual backend when necessary.
+
+Use `diagnostics` for a local snapshot (no provider request): transport
+connection flag, cached account/target flags, historical identity
+association and scoped cursor when available. A historical association
+or connected transport is not a current provider identity assertion;
+use identity for that verification. An incompatible binding is reported
+without returning its old cursor/observation-failure evidence. The
+connection snapshot may contain a bounded process-local count and last
+observation failure (event kind, UTC timestamp, safe error kind/class).
+Peerless deletion-batch errors indicate shared observation failure, not a
+confirmed deletion in each chat. This information resets when the owner
+process restarts; existing durable operation/event records are retained.
+
+Errors identify a known application stage where available, and validation
+issues provide the safe schema field, index and validation type rather
+than rejected values or arbitrary input keys. Journal errors and uncertain
+effects remain distinct; inspect operation by its original ID to reconcile
+an effect. The system does not expose raw provider/validation exception
+text or credentials through the added diagnostics. It cannot diagnose a
+bot application's internal database, logs, handlers or external services
+unless separately connected to their authorized evidence.
+
+On graceful core shutdown, long observation waits are released rather than
+holding HTTP drain until their caller's deadline. An interrupted scenario
+retains its unfinished step for explicit recovery; already dispatched
+durable mutations keep their existing finalization/recovery semantics.
 
 ### Media and deletion observations
 
@@ -187,7 +253,8 @@ Or run the official SDK Streamable HTTP server on its separate owner-only
 ```
 
 Both adapters expose the same core tools (telyx_status, telyx_identity,
-telyx_history, telyx_events, telyx_send, telyx_send_media, telyx_click, telyx_operation), plus the
+telyx_history, telyx_events, telyx_checkpoint, telyx_wait_event, telyx_diagnostics,
+telyx_send, telyx_send_media, telyx_click, telyx_operation), plus the
 [scenario tools](SCENARIOS.md) and [account/lifecycle tools](LIFECYCLE.md),
 with structured application results. Neither owns another Telegram session.
 An approved authenticated remote connector/tunnel would expose only the MCP

@@ -57,6 +57,10 @@ class FakeSession:
         self.bind(("target", target), self.bot_id)
         return {"user_id": self.user_id, "bot_id": self.bot_id}
 
+    def local_status(self, target):
+        return {"transport_connected": False, "account_cached": False,
+                "target_cached": False, "last_observation_failure": None}
+
     async def history(self, target, limit, before_id):
         await self.identity(target)
         return [{"text": target, "limit": limit, "before_id": before_id}]

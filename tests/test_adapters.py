@@ -58,8 +58,21 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                                  {"telyx_status", "telyx_identity", "telyx_history",
                                   "telyx_events", "telyx_operation", "telyx_send", "telyx_send_media", "telyx_click",
                                   "telyx_scenario_run", "telyx_scenario_status",
+                                  "telyx_checkpoint", "telyx_wait_event", "telyx_diagnostics",
                                   "telyx_account_identity", "telyx_bot_inspect", "telyx_bot_create",
                                   "telyx_bot_configure", "telyx_bot_rotate", "telyx_bot_delete"})
+                scope = {"network": "main", "account": "a", "target": "b"}
+                for method in ("checkpoint", "diagnostics"):
+                    result = await client.call_tool("telyx_" + method, scope)
+                    self.assertFalse(result.is_error)
+                    invoke.assert_awaited_with(state, method, scope)
+                wait = {**scope, "after": 5, "match": {"kind": "message",
+                        "buttons": [[{"text": "Confirm"}]], "reply_to": None},
+                        "timeout_seconds": 2}
+                result = await client.call_tool("telyx_wait_event", wait)
+                self.assertFalse(result.is_error)
+                self.assertEqual(result.structured_content, {"ok": True, "result": "synthetic"})
+                invoke.assert_awaited_with(state, "wait_event", wait)
                 args = {"network": "main", "account": "a", "target": "b",
                         "operation_id": "abc", "text": "synthetic"}
                 result = await client.call_tool("telyx_send", args)
