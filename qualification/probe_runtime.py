@@ -201,7 +201,7 @@ async def main(args):
         require("telyx_history" in {item.name for item in stdio_tools.tools}, "stdio_discovery")
         transport = httpx2.AsyncHTTPTransport(uds=str(args.state / "mcp.sock"), retries=0)
         async with httpx2.AsyncClient(transport=transport, timeout=None, trust_env=False) as http:
-            async with streamable_http_client("http://localhost/mcp", http_client=http) as streams:
+            async with streamable_http_client("http://localhost:8765/mcp", http_client=http) as streams:
                 async with ClientSession(*streams) as http_client:
                     await http_client.initialize()
                     http_tools = await http_client.list_tools()
