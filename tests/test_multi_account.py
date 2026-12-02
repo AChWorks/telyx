@@ -170,6 +170,79 @@ class MultiAccountTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue((await self.core.dispatch("identity", TEST))["ok"])
         self.assertEqual((await self.core.dispatch("events", TEST))["result"][0]["identity"]["network"], "test")
 
+    async def test_reconnect_verification_failure_preserves_identity_and_cleanup(self):
+        test = self.providers["test"]
+        self.assertTrue((await self.core.dispatch("identity", TEST))["ok"])
+        await test.observe()
+        test.connected = False
+        test.test_mode = False
+        # Native disconnect may fail after a rejected reconnect. The original
+        # identity rejection must survive and the unverified client must not
+        # be replaced until its cleanup succeeds.
+        test.client.disconnect.side_effect = OSError("synthetic cleanup failure")
+        try:
+            bad = await self.core.dispatch("identity", TEST)
+            self.assertEqual(bad["error"]["kind"], "network_mismatch")
+            self.assertEqual(bad["error"]["cleanup_error"],
+                             {"kind": "session_close_failed", "error_type": "OSError"})
+            self.assertEqual((await self.core.dispatch("events", TEST))["error"]["kind"],
+                             "identity_verification_required")
+            status = self.core.sessions[TEST["account"]].local_status("probe")
+            self.assertFalse(status["transport_connected"])
+            self.assertFalse(status["account_cached"])
+            self.assertFalse(status["target_cached"])
+            self.assertEqual(self.native.call_count, 1)
+            second = await self.core.dispatch("identity", TEST)
+            self.assertEqual(second["error"]["kind"], "session_close_failed")
+            self.assertEqual(self.native.call_count, 1)
+        finally:
+            test.client.disconnect.side_effect = test.disconnect
+        test.test_mode = True
+        self.assertTrue((await self.core.dispatch("identity", TEST))["ok"])
+        self.assertEqual(self.native.call_count, 2)
+        self.assertEqual(len((await self.core.dispatch("events", TEST))["result"]), 1)
+
+    async def test_cancelled_reconnect_retains_inflight_disconnect(self):
+        provider = self.providers["test"]
+        self.assertTrue((await self.core.dispatch("identity", TEST))["ok"])
+        await provider.observe()
+        provider.connected = False
+        provider.test_mode = False
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def disconnect():
+            entered.set()
+            await release.wait()
+            await provider.disconnect()
+
+        with patch.object(provider.client.disconnect, "side_effect", disconnect):
+            first = asyncio.create_task(self.core.dispatch("identity", TEST))
+            second = None
+            try:
+                await asyncio.wait_for(entered.wait(), 2)
+                first.cancel()
+                failed = await asyncio.wait_for(first, 2)
+                self.assertEqual(failed["error"]["kind"], "network_mismatch")
+                self.assertEqual(failed["error"]["cleanup_error"]["kind"], "session_cleanup_interrupted")
+                self.assertEqual((await self.core.dispatch("events", TEST))["error"]["kind"],
+                                 "identity_verification_required")
+                provider.test_mode = True
+                second = asyncio.create_task(self.core.dispatch("identity", TEST))
+                await asyncio.sleep(0)
+                self.assertFalse(second.done())
+                self.assertEqual(self.native.call_count, 1)
+                self.assertEqual(provider.client.disconnect.await_count, 1)
+                release.set()
+                self.assertTrue((await asyncio.wait_for(second, 2))["ok"])
+                self.assertEqual(self.native.call_count, 2)
+                self.assertEqual(provider.client.disconnect.await_count, 1)
+            finally:
+                release.set()
+                for task in (first, second):
+                    if task is not None and not task.done():
+                        task.cancel()
+                        await asyncio.gather(task, return_exceptions=True)
+
     async def test_independent_mcp_sessions_share_core_without_cross_account_effects(self):
         # Native MCP SDK clients use the actual Unix-socket HTTP adapter process.
         # No TCP listener, external connector, OAuth provider or ChatGPT is involved.
