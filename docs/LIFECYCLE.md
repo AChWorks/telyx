@@ -3,7 +3,8 @@
 Development interface; see [the specification](PROJECT-SPEC.md) and
 [Issue #1](https://github.com/AChWorks/telyx/issues/1) for scope and live
 qualification status. Use only operator-authorized dedicated accounts/bots.
-No interactive enrollment UX or automated code submission is introduced.
+The shared API/MCP never handles login codes or passwords. The optional
+[operator terminal](TERMINAL.md) supports direct local login and adoption.
 
 ## Adopt and manage enrolled sessions
 
@@ -28,8 +29,8 @@ re-authenticate it. Authenticate a new account directly in a trusted operator
 terminal using a supported native Telethon workflow, never by sending a login
 code or session credential to an AI. The [Telethon test-server guide](https://docs.telethon.dev/en/stable/developing/test-servers.html)
 describes separate Test DC sessions; the live Test Network provisioning gate
-is independent of Main Network. A reusable guided enrollment interface is
-still a separate deliverable.
+is independent of Main Network. The local terminal can adopt such a session;
+native guided login is initially for an existing Main Network user.
 
 ```sh
 printf '%s\n' '{"network":"main","account":"test-user"}' |

@@ -3,7 +3,7 @@
 # Original project: https://github.com/AChWorks/telyx
 # Additional attribution terms: see NOTICE.
 
-include README.md LICENSE NOTICE achworks.yaml
+include README.md LICENSE NOTICE achworks.yaml install.sh
 recursive-include docs *.md
 recursive-include qualification *.py *.md
 recursive-include tests *.py
