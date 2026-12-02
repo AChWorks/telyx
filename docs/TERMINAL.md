@@ -75,9 +75,14 @@ active target.
   in place, not copied. New login uses a unique private session directory,
   direct hidden operator entry of the phone/code/2FA password, actual
   network/user verification and no automatic code resend or network fallback.
-  Provider rejection permits the operator to correct the code/password;
-  expired or uncertain login is not silently retried. A possibly authorized
-  but unregistered session is retained for explicit inspection/adoption.
+  Explicit provider-directed DC migration continues the same rejected
+  request after native Telethon switches DC; ambiguous server or transport
+  failures are not retried by the enrollment layer. Provider rejection
+  permits the operator to correct the code/password; expired or uncertain
+  login is not silently retried. The private session locator is saved
+  before the first login-code request and remains available after
+  interruption, including before registry registration. Adopt only after
+  verifying the intended session; registration clears its recovery reference.
   New Test Network enrollment requires a separately supported operator
   flow; adopt an already enrolled Test session. Live login remains unqualified.
 - Add bot targets, inspect dedicated bot settings, create/configure a
@@ -96,6 +101,35 @@ active target.
   effects, inspect the original operation/run and history; the menu
   never automatically repeats a mutation.
 
+### Recovery after interruption or disconnect
+
+The terminal saves a minimal locator before dispatching an operation or
+scenario. These references survive terminal exit, SIGTERM/SIGHUP, a lost
+connection, or a result that was not acknowledged. On reopening the same
+state directory:
+
+- **Diagnostics > Inspect operation** (also available in Interactive chat)
+  offers saved operation IDs and their exact network/account/target scope.
+- **Run scenario > Inspect saved run** offers saved run IDs. Status lookup
+  uses the original run and does not execute the plan again.
+- **Accounts & sessions > Enroll / adopt account > Adopt existing
+  Main/Test Network session** shows retained session paths for the selected
+  network. Verify the intended authorization before adoption; do not request
+  another login merely because the first result was lost.
+
+References are owner-only JSON files in `operator-recovery/` under the
+selected private state directory. They contain only the original operation
+scope and ID, run ID, or network and session path; no request bodies,
+credentials, results, or message history. The existing Core journal and
+registry remain authoritative. Acknowledged confirmed operation results,
+provider-rejected operations and passed runs remove their references.
+After inspecting any other result, keep the reference or explicitly
+remove only that reference; the journal is unchanged. Independent
+operations are not blocked by unresolved references. If a retained
+enrollment is deliberately abandoned, its matching recovery JSON can be
+removed after checking the session; this does not delete the session.
+Invalid or unreadable recovery files are reported, not silently removed.
+
 The menu reuses an existing local core. A feature needing the core can
 start a private menu-owned process; Core service also permits explicit
 start/reuse, status refresh or stop of that owned process. Registry edits
@@ -106,7 +140,10 @@ stops it. On exit, the menu releases its own core gracefully and does not
 force-kill a core still finalizing work. No public listener is created.
 
 Offline tests cover input recovery, rendering and terminal controls,
-session adoption and synthetic provider login, identity/scope and operation
-correlation, existing owner preservation, and a real local CLI/Core scenario.
+session adoption and synthetic provider login (including native DC
+migration and asynchronous cancellation), identity/scope and operation
+correlation, existing owner preservation, and real local CLI/Core scenarios.
+PTY termination tests with delayed local responses verify operation/run
+lookup after reopening without repeating the original effect.
 No synthetic account or local client test proves live Telegram enrollment,
 second-account behavior or actual ChatGPT connection.

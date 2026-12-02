@@ -19,6 +19,7 @@ from telethon import errors
 from telyx.config import TelyxError, configure
 from telyx.enrollment import enroll_main
 from telyx.operator import Operator
+from telyx.recovery import Recovery
 from telyx.terminal import Back, Terminal, safe_text, wrap, cell_width
 from test_core import private_write
 
@@ -169,6 +170,12 @@ class OperatorTests(unittest.TestCase):
         self.assertIn("Enter a number of at least 1", rendered)
         self.assertIn("Invalid choice", rendered)
         self.assertNotIn("\x1b", rendered)
+        # The uncertain send does not prevent an independent confirmed
+        # click, whose acknowledged result clears only its own reference.
+        entries, invalid = Recovery(self.state).records("operation")
+        self.assertEqual(invalid, 0)
+        self.assertEqual([record for _, record in entries],
+                         [{"kind": "operation", **scope, "operation_id": sends[0]["operation_id"]}])
 
     def test_real_menu_owned_core_scenario_and_cleanup(self):
         plan = self.state / "plan.json"
@@ -182,6 +189,7 @@ class OperatorTests(unittest.TestCase):
         self.assertIn("Completed successfully", out.getvalue())
         self.assertFalse((self.state / "api.sock").exists())
         self.assertIsNone(op.owned)
+        self.assertEqual(Recovery(self.state).records("scenario"), ([], 0))
         with closing(sqlite3.connect(self.state / "journal.sqlite3")) as db:
             self.assertEqual(db.execute("SELECT status FROM scenario_runs WHERE id='offline'").fetchone(), ("passed",))
 

@@ -225,6 +225,7 @@ class Terminal:
             index += capacity
             if index < len(content):
                 if self.read(f"More ({index}/{len(content)} lines). Enter to continue; 0 to return") == "0":
-                    return
+                    return False
             else:
                 self.pause()
+        return True

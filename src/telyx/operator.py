@@ -24,6 +24,7 @@ from uuid import uuid4
 from .bot_api import redact_json
 from .config import TelyxError, configure, private_stat, state_directory
 from .local_api import request
+from .recovery import Recovery
 from .terminal import Back, EndInput, Terminal
 
 
@@ -59,6 +60,7 @@ ERRORS = {
     "private_token_unavailable": "The configured bot token file is unavailable. Check the private path.",
     "provider_rejected": "Telegram rejected this request. Review the provider error and any retry-after value.",
     "core_stopping": "The core is shutting down. Reconnect after it is ready.",
+    "invalid_recovery_locator": "The private recovery reference is invalid. Check the operation or run ID and local recovery files.",
     "enrollment_cancelled": "Login was interrupted after submission. A private session was retained for inspection before another attempt.",
     "session_close_failed": "The native session did not close cleanly. Inspect the retained session and do not start a competing owner.",
     "enrollment_failed": "Telegram login could not start. Check the API credentials, network access and provider error.",
@@ -162,8 +164,8 @@ class Operator:
         self.service_log = None
         self.scope = None
         self.notice = None
+        self.recovery = Recovery(state)
         self.last_operation = None
-        self.retained_sessions = set()
         self.registry = {"accounts": {}}
         self.running = False
         self.connection = "Not verified"
@@ -252,9 +254,6 @@ class Operator:
             self.notice = None
 
     def report(self, result, title="Result"):
-        retained = result.get("error", {}).get("retained_session")
-        if retained:
-            self.retained_sessions.add(retained)
         role = ("success" if result.get("ok") else
                 "warning" if result.get("outcome") in ("pending", "outcome_unknown") else "error")
         if result.get("ok"):
@@ -267,11 +266,11 @@ class Operator:
         # Preserve safe result fields and correlation evidence without letting
         # a screen redraw erase the human-readable status.
         try:
-            self.terminal.show(title, [(line, role) for line in summary] +
-                               ["", ("Details", "muted")] +
-                               json.dumps(redact_json(result), indent=2, ensure_ascii=False).splitlines())
+            return self.terminal.show(title, [(line, role) for line in summary] +
+                                      ["", ("Details", "muted")] +
+                                      json.dumps(redact_json(result), indent=2, ensure_ascii=False).splitlines())
         except Back:
-            pass
+            return False
 
     def ready(self):
         self.snapshot()
@@ -307,10 +306,55 @@ class Operator:
         self.ready()
         return self.scope or self.select_target()
 
+    def recovery_records(self, kind=None):
+        entries, invalid = self.recovery.records(kind)
+        if invalid:
+            self.terminal.line(f"{invalid} invalid or unreadable recovery file(s). They were left untouched.", "warning")
+        return entries
+
+    @staticmethod
+    def recovery_label(record):
+        if record["kind"] == "operation":
+            return (f"Operation {record['operation_id']} | "
+                    f"{record['network']} / {record['account']} / {record['target']}")
+        if record["kind"] == "scenario":
+            return f"Scenario run {record['run_id']}"
+        return f"Session for verification/adoption ({record['network']}): {record['session']}"
+
+    def choose_recovery(self, kind):
+        entries = self.recovery_records(kind)
+        if not entries:
+            return None
+        index = self.terminal.choice([self.recovery_label(record) for _, record in entries]
+                                     + ["Enter ID manually"], prompt="Select a saved reference")
+        return entries[index] if index < len(entries) else None
+
+    @staticmethod
+    def resolved(record, result):
+        if record["kind"] == "operation":
+            return (result.get("operation_id") == record["operation_id"]
+                    and result.get("outcome") in ("confirmed", "provider_rejected"))
+        return (result.get("run_id") == record["run_id"]
+                and result.get("status") == "passed" and result.get("ok") is True)
+
+    def inspect_recovery(self, entry):
+        path, record = entry
+        method = "operation" if record["kind"] == "operation" else "scenario_status"
+        result = self.call(method, {key: value for key, value in record.items() if key != "kind"})
+        if self.report(result):
+            if self.resolved(record, result):
+                self.recovery.forget(path)
+            else:
+                self.terminal.line("The reference is not confirmed. Keep it for later reconciliation or explicitly remove only the reference.", "warning")
+                if self.terminal.choice(["Keep reference", "Remove reference (journal and evidence unchanged)"]) == 1:
+                    self.recovery.forget(path)
+
     def perform(self, method, payload):
         op = str(uuid4())
         self.last_operation = {**self.scope, "operation_id": op}
-        # Display correlation before dispatch so an interrupt cannot hide it.
+        # Persist the exact locator before dispatch, without duplicating
+        # arguments, results or credentials from the core journal.
+        path = self.recovery.remember("operation", **self.last_operation)
         self.terminal.line(f"Operation ID: {op}", "muted")
         self.terminal.line("Request in progress. Ctrl+C stops waiting, not necessarily the operation.", "warning")
         try:
@@ -318,7 +362,8 @@ class Operator:
         except KeyboardInterrupt:
             self.notice = (f"Wait interrupted. Inspect operation {op}; do not repeat blindly.", "warning")
             raise Back() from None
-        self.report(result)
+        if self.report(result) and self.resolved({"kind": "operation", **self.last_operation}, result):
+            self.recovery.forget(path)
 
     def stop_owned(self):
         if self.owned is None:
@@ -451,6 +496,8 @@ class Operator:
                 entry["user_id"] = user_id
             data["accounts"][alias] = entry
         self.edit_registry(mutate, baseline=baseline)
+        # Clear only this session's locator after successful registration.
+        self.recovery.forget_session(network, Path(session).resolve())
 
     def adopt(self):
         self.header("Adopt enrolled account")
@@ -462,6 +509,9 @@ class Operator:
         alias = self.alias_input("Account alias", baseline[0]["accounts"])
         network = ("main", "test")[t.choice(["Main Network", "Test Network"])]
         api = t.ask("Path to private API JSON (api_id, api_hash)", self.api_path)
+        for _, record in self.recovery_records("enrollment"):
+            if record["network"] == network:
+                t.line(self.recovery_label(record), "warning")
         session = t.ask("Path to existing .session file", self.session_path)
         self.add_account(alias, network, api, session, baseline=baseline)
 
@@ -492,6 +542,8 @@ class Operator:
             return
         try:
             self.add_account(alias, "main", api, session, user_id, baseline=baseline)
+        except (Back, KeyboardInterrupt):
+            raise TelyxError("enrollment_cancelled", retained_session=session) from None
         except (TelyxError, OSError) as exc:
             # A verified session is useful even if another owner changed the
             # registry during the human login. Never overwrite or remove it.
@@ -704,7 +756,12 @@ class Operator:
                 self.report({"ok": False, "error": exc.details})
 
     def inspect_operation(self):
-        scope = self.scoped()
+        self.ready()
+        entry = self.choose_recovery("operation")
+        if entry is not None:
+            self.inspect_recovery(entry)
+            return
+        scope = self.scope or self.select_target()
         t = self.terminal
         if self.last_operation and all(self.last_operation[key] == value for key,value in scope.items()):
             t.line(f"Last operation: {self.last_operation['operation_id']}", "muted")
@@ -725,15 +782,27 @@ class Operator:
                 self.terminal.line("Could not read a valid scenario JSON object. Check the file.", "error")
                 self.terminal.pause()
                 return
-            self.terminal.line(f"Run ID: {payload.get('run_id', '(missing)')}", "muted")
+            run_id = payload.get("run_id")
+            if not isinstance(run_id, str) or not run_id:
+                self.terminal.line("The plan needs a nonempty string run_id. Correct the JSON file.", "error")
+                self.terminal.pause()
+                return
+            path = self.recovery.remember("scenario", run_id=run_id)
+            self.terminal.line(f"Run ID: {run_id}", "muted")
             try:
                 self.terminal.line("Running scenario. Ctrl+C stops waiting; inspect the same run ID before retrying.", "warning")
-                self.report(self.call("scenario_run", payload))
+                result = self.call("scenario_run", payload)
+                if self.report(result) and self.resolved({"kind": "scenario", "run_id": run_id}, result):
+                    self.recovery.forget(path)
             except KeyboardInterrupt:
                 self.notice = ("Wait interrupted. Inspect the original run ID; do not repeat with a new ID.", "warning")
                 raise Back() from None
         else:
-            self.report(self.call("scenario_status", {"run_id": self.terminal.ask("Run ID")}))
+            entry = self.choose_recovery("scenario")
+            if entry is not None:
+                self.inspect_recovery(entry)
+            else:
+                self.report(self.call("scenario_status", {"run_id": self.terminal.ask("Run ID")}))
 
     def service(self):
         self.snapshot()
@@ -781,12 +850,21 @@ class Operator:
                 exit_notice = "Core is still finishing work; it was not force-killed. Check its status before restarting."
             if exit_notice:
                 t.line(exit_notice, "warning")
-            for path in sorted(self.retained_sessions):
-                t.line(f"Private session retained for verification/adoption: {path}", "warning")
+            try:
+                for _, record in self.recovery_records():
+                    t.line("Saved recovery reference: " + self.recovery_label(record), "warning")
+            except (OSError, TelyxError):
+                t.line("Could not read private recovery references. Inspect the operator-recovery directory.", "warning")
 
     def menu(self, *, enroll=False):
         t = self.terminal
         try:
+            try:
+                entries = self.recovery_records()
+                if entries:
+                    self.notice = (f"{len(entries)} saved recovery reference(s). Inspect operations in Diagnostics, runs in Run scenario, or adopt sessions in Accounts & sessions.", "warning")
+            except (OSError, TelyxError):
+                self.notice = ("Could not read private recovery references. Check operator-recovery permissions.", "warning")
             if enroll:
                 self.snapshot()
                 try:

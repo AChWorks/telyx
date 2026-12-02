@@ -4,6 +4,7 @@
 # Additional attribution terms: see NOTICE.
 
 """Operator-entered Main Network user login, never invoked by API/MCP."""
+import asyncio
 from pathlib import Path
 import shutil
 import tempfile
@@ -12,9 +13,31 @@ from telethon import TelegramClient, errors, functions, utils
 
 from .config import APIConfig, TelyxError, read_private_json
 from .terminal import Back, EndInput
+from .recovery import Recovery
 
 
-async def enroll_main(state, api_file, terminal, *, factory=TelegramClient):
+class EnrollmentClient(TelegramClient):
+    """Continue only an explicit DC redirect handled by native Telethon.
+
+    With request_retries=0 Telethon switches DC and raises the original
+    migration error at the end of its request loop. Reissue that exact
+    rejected request only after a completed native switch. Other failures
+    (including an ambiguous server/transport outcome) are not retried.
+    """
+    async def __call__(self, request, ordered=False, flood_sleep_threshold=None):
+        visited = {self.session.dc_id}
+        while True:
+            try:
+                return await super().__call__(request, ordered=ordered,
+                                              flood_sleep_threshold=flood_sleep_threshold)
+            except (errors.PhoneMigrateError, errors.NetworkMigrateError, errors.UserMigrateError) as exc:
+                dc = self.session.dc_id
+                if exc.request is not request or dc != exc.new_dc or dc in visited:
+                    raise
+                visited.add(dc)
+
+
+async def enroll_main(state, api_file, terminal, *, factory=EnrollmentClient):
     """Create a unique session, verify identity, and return its local path.
 
     No automatic registration, code submission by an agent, resend or
@@ -30,7 +53,7 @@ async def enroll_main(state, api_file, terminal, *, factory=TelegramClient):
     directory = Path(tempfile.mkdtemp(prefix="enrolled-", dir=state))
     session = directory / "account.session"
     client = None
-    sign_in_attempted = False
+    submission_started = False
     verified = False
     try:
         # SQLite file is created only inside a new owner-only directory.
@@ -42,10 +65,13 @@ async def enroll_main(state, api_file, terminal, *, factory=TelegramClient):
         if config.test_mode:
             raise TelyxError("network_mismatch")
         terminal.line("Requesting a login code for this Main Network account.", "muted")
+        # Save the private locator before the first possibly effective
+        # authentication request, including a lost response to SendCode.
+        Recovery(state).remember("enrollment", network="main", session=str(session))
+        submission_started = True
         sent = await client.send_code_request(phone)
         while True:
             code = terminal.secret("Telegram login code")
-            sign_in_attempted = True
             try:
                 await client.sign_in(phone=phone, code=code, phone_code_hash=sent.phone_code_hash)
                 break
@@ -68,12 +94,15 @@ async def enroll_main(state, api_file, terminal, *, factory=TelegramClient):
             raise TelyxError("network_mismatch")
         verified = True
         return str(session), me.id
-    except (Back, EndInput, KeyboardInterrupt):
-        if sign_in_attempted:
+    except EndInput:
+        # Preserve menu termination; the durable locator survives a lost TTY.
+        raise
+    except (Back, KeyboardInterrupt, asyncio.CancelledError):
+        if submission_started:
             raise TelyxError("enrollment_cancelled", retained_session=str(session)) from None
         raise
     except TelyxError as exc:
-        if sign_in_attempted:
+        if submission_started:
             raise TelyxError(exc.details["kind"], **{k: v for k, v in exc.details.items() if k != "kind"},
                              retained_session=str(session)) from None
         raise
@@ -82,20 +111,25 @@ async def enroll_main(state, api_file, terminal, *, factory=TelegramClient):
         details = {"provider_error": type(exc).__name__}
         if isinstance(getattr(exc, "seconds", None), int):
             details["retry_after"] = exc.seconds
-        if sign_in_attempted:
+        if submission_started:
             details["retained_session"] = str(session)
-        raise TelyxError("enrollment_unconfirmed" if sign_in_attempted else "enrollment_failed",
+        raise TelyxError("enrollment_unconfirmed" if submission_started else "enrollment_failed",
                          **details) from None
     finally:
         try:
             if client is not None:
                 try:
                     await client.disconnect()
-                except Exception as exc:
-                    # If disconnect fails, keep the session for the operator.
-                    sign_in_attempted = True
+                except (Exception, asyncio.CancelledError, KeyboardInterrupt, EndInput) as exc:
+                    # If disconnect fails, keep the session and its locator,
+                    # even if cancellation arrived before authentication.
+                    if not submission_started:
+                        Recovery(state).remember("enrollment", network="main", session=str(session))
+                        submission_started = True
+                    if isinstance(exc, EndInput):
+                        raise
                     raise TelyxError("session_close_failed", provider_error=type(exc).__name__,
                                      retained_session=str(session)) from None
         finally:
-            if not verified and not sign_in_attempted:
+            if not verified and not submission_started:
                 shutil.rmtree(directory)
