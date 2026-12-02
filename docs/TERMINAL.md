@@ -142,7 +142,12 @@ only installations.
 restart, diagnostics and auto-start settings. Status distinguishes systemd
 process state, native readiness, successful control-plane polling, and
 observed MCP discovery; a running process or successful local doctor is not
-proof of a working ChatGPT connection. Confirm a real tool call after setup
+proof of a working ChatGPT connection. Status inspection can succeed even
+when the tunnel is stopped. Start/restart reports a nonzero CLI exit with
+service/health evidence for a failed or unconfirmed local startup or an
+explicit control-plane rejection. An active service with unconfirmed remote
+polling remains usable locally; the result reports connection confirmation
+separately. Confirm a real tool call after setup
 and refresh the ChatGPT tool catalog after changes. The native client owns
 transport retry/backoff, and Telyx preserves original operation IDs when
 results cannot be confirmed.
@@ -156,12 +161,17 @@ previous settings**. Neither the registry nor its Telegram session and
 operation evidence are erased. Removing local tunnel configuration stops the
 managed services, removes their own unit files and selected runtime key, and
 does not delete the remote OpenAI tunnel, revoke the key remotely, or disable
-user-wide linger. The downloaded client remains available for reuse.
+user-wide linger. The downloaded client remains available for reuse. If
+local removal is interrupted, the same **Configure / edit tunnel** screen
+offers to finish it, or retry the CLI `tunnel remove` / `tunnel recover`
+action. Completed cleanup steps are not repeated against unrelated files.
 
 The installer stops and disables the selected managed units before changing
 their package, saves the prior running/boot state and restores it after
 successful installation. A failed/interrupted update keeps that recovery
-record; rerun the installer to complete it. Unrelated environments and
+record until the intended local running and boot state is verified; rerun
+the installer to complete it. A transient lack of remote polling does not
+by itself prevent recovery of active local services. Unrelated environments and
 external service supervisors remain the operator's responsibility. For
 headless installation the existing `--no-menu` option never asks for tunnel
 credentials or provisions the optional service. For local automation the

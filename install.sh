@@ -137,8 +137,9 @@ print(Path(sys.argv[1] or (Path(os.environ.get("XDG_STATE_HOME", Path.home() / "
 PY_STATE
 )
 managed=false
+ready_message=false
 if [[ -e "$selected_state/tunnel/setup-pending.json" || -L "$selected_state/tunnel/setup-pending.json" ]]; then
-    fail "An interrupted tunnel setup is retained. Use the installed menu: MCP Tunnel Management > Configure / edit tunnel to restore it before updating."
+    fail "An interrupted tunnel setup or removal is retained. Use the installed menu: MCP Tunnel Management > Configure / edit tunnel to recover it before updating."
 fi
 if [[ -e "$selected_state/tunnel/settings.json" || -L "$selected_state/tunnel/settings.json" ]]; then managed=true; fi
 if [[ -f "$stamp" && "$(cat "$stamp")" == "$fingerprint" ]] &&
@@ -159,12 +160,14 @@ else
     package_ready || fail "Installed package does not match this checkout. Check the virtual environment."
     "$python" -m telyx.cli --help >/dev/null || fail "Installed Telyx could not start."
     printf '%s\n' "$fingerprint" > "$stamp"
-    info "Telyx is ready."
+    ready_message=true
 fi
 if $managed && [[ -e "$selected_state/tunnel/update.json" || -L "$selected_state/tunnel/update.json" ]]; then
     "$python" -I -m telyx.cli "${args[@]}" tunnel update-resume ||
         fail "Package installed, but persistent service recovery is incomplete. Review the result and rerun the installer."
+    ready_message=true
 fi
+if $ready_message; then info "Telyx is ready."; fi
 if $menu && [[ -t 0 && -t 1 ]]; then
     exec "$python" -m telyx.cli "${args[@]}" interactive --offer-tunnel
 fi

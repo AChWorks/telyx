@@ -3,6 +3,7 @@
 # Original project: https://github.com/AChWorks/telyx
 # Additional attribution terms: see NOTICE.
 """Offline lifecycle and fault injection with no real account or control plane."""
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 import hashlib
 from http.server import BaseHTTPRequestHandler
 import io
@@ -19,6 +20,7 @@ import unittest
 from unittest.mock import Mock, patch
 from zipfile import ZipFile
 
+from telyx.cli import main
 from telyx.config import TelyxError
 from telyx.operator import Operator
 from telyx.tunnel import (TunnelManager, atomic_write, install_native, native_env,
@@ -254,6 +256,345 @@ class TunnelTests(unittest.TestCase):
         self.assertEqual(m.enabled, {m.tunnel_unit})
         self.assertEqual(m.load(), original)
         self.assertFalse(m.update_marker.exists())
+
+    def cli(self, action, manager=None):
+        manager = manager or self.manager
+        out, err = io.StringIO(), io.StringIO()
+        previous_umask = os.umask(0o077)
+        try:
+            with patch("telyx.tunnel.TunnelManager", return_value=manager), \
+                 patch.object(sys, "argv", ["telyx", "--state", str(manager.state), "tunnel", action]), \
+                 redirect_stdout(out), redirect_stderr(err):
+                code = main()
+        finally:
+            os.umask(previous_umask)
+        self.assertEqual(err.getvalue(), "")
+        return code, json.loads(out.getvalue())
+
+    @contextmanager
+    def expire_start_wait(self):
+        clock = [0.0]
+        def advance(_seconds):
+            clock[0] += 41
+        with patch("telyx.tunnel.time.monotonic", side_effect=lambda: clock[0]), \
+             patch("telyx.tunnel.time.sleep", side_effect=advance):
+            yield
+
+    @contextmanager
+    def observe_tunnel_state(self, state):
+        m = self.manager
+        original = m.service_state
+        def observe(name):
+            result = original(name)
+            if name == m.tunnel_unit and name in m.running:
+                result["ActiveState"] = state
+            return result
+        with patch.object(m, "service_state", side_effect=observe):
+            yield
+
+    def test_cli_start_restart_distinguish_action_from_inspection(self):
+        m = self.manager
+        m.configure_fixture()
+        for action in ("start", "restart"):
+            with self.subTest(action=action):
+                code, result = self.cli(action)
+                self.assertEqual(code, 0)
+                self.assertTrue(result["connection_confirmed"])
+                for state in ("inactive", "failed"):
+                    with self.observe_tunnel_state(state):
+                        code, result = self.cli(action)
+                        self.assertEqual(code, 1)
+                        self.assertFalse(result["ok"])
+                        self.assertEqual(result["error"]["kind"], "tunnel_start_failed")
+                        self.assertEqual(result["tunnel_service"]["ActiveState"], state)
+                        code, status = self.cli("status")
+                        self.assertEqual(code, 0)
+                        self.assertTrue(status["ok"])
+                        self.assertEqual(status["tunnel_service"]["ActiveState"], state)
+                for status_code in (401, 403, 404):
+                    m.poll_code = status_code
+                    # Even inconsistent positive readiness must not hide a
+                    # native explicit rejection in the same observation.
+                    code, result = self.cli(action)
+                    self.assertEqual(code, 1)
+                    self.assertEqual(result["error"]["kind"], "tunnel_control_plane_rejected")
+                    self.assertEqual(result["error"]["http_status"], status_code)
+                    self.assertFalse(result["connection_confirmed"])
+                m.poll_code = None
+
+    def test_restart_does_not_start_after_unconfirmed_stop(self):
+        m = self.manager
+        m.configure_fixture()
+        original = m.ctl
+        def incomplete_stop(*args, **kwargs):
+            result = original(*args, **kwargs)
+            if args == ("stop", m.tunnel_unit):
+                m.running.add(m.tunnel_unit)
+            return result
+        before = len(m.actions)
+        with patch.object(m, "ctl", side_effect=incomplete_stop):
+            code, result = self.cli("restart")
+        self.assertEqual(code, 1)
+        self.assertEqual(result["error"]["kind"], "tunnel_stop_unconfirmed")
+        self.assertNotIn(("start", m.tunnel_unit), m.actions[before:])
+
+    def test_start_wait_distinguishes_transition_and_unconfirmed_remote_polling(self):
+        m = self.manager
+        m.configure_fixture()
+        for state in ("activating", "deactivating", "reloading"):
+            with self.subTest(state=state), self.observe_tunnel_state(state), self.expire_start_wait():
+                code, result = self.cli("start")
+                self.assertEqual(code, 1)
+                self.assertEqual(result["error"]["kind"], "tunnel_start_unconfirmed")
+                self.assertEqual(result["outcome"], "outcome_unknown")
+                self.assertEqual(result["tunnel_service"]["ActiveState"], state)
+        m.poll_ok = False
+        m.poll_code = 503
+        with self.expire_start_wait():
+            code, result = self.cli("restart")
+        self.assertEqual(code, 0)
+        self.assertFalse(result["connection_confirmed"])
+        self.assertEqual(result["tunnel_service"]["ActiveState"], "active")
+        self.assertIn(m.core_unit, m.running)
+
+    def test_start_wait_observes_transition_to_active_without_second_dispatch(self):
+        m = self.manager
+        m.configure_fixture()
+        m.action("stop")
+        original = m.service_state
+        states = iter(("activating", "active"))
+        def observe(name):
+            state = original(name)
+            if name == m.tunnel_unit and name in m.running:
+                state["ActiveState"] = next(states)
+            return state
+        before = len(m.actions)
+        with patch.object(m, "service_state", side_effect=observe), \
+             patch("telyx.tunnel.time.sleep"):
+            code, result = self.cli("start")
+        self.assertEqual(code, 0)
+        self.assertTrue(result["connection_confirmed"])
+        self.assertEqual(m.actions[before:].count(("start", m.tunnel_unit)), 1)
+
+    def test_update_recovery_preserves_exact_marker_on_failure_and_retries(self):
+        m = self.manager
+        m.configure_fixture()
+        original = m.load()
+        for state in ("inactive", "failed", "activating", "deactivating", "rejected"):
+            with self.subTest(state=state):
+                self.assertTrue(m.action("update-pause")["ok"])
+                marker = m.update_marker.read_bytes()
+                if state == "rejected":
+                    m.poll_ok, m.poll_code = False, 403
+                    code, result = self.cli("update-resume")
+                    m.poll_ok, m.poll_code = True, None
+                    self.assertEqual(result["error"]["kind"], "tunnel_control_plane_rejected")
+                else:
+                    with self.observe_tunnel_state(state), self.expire_start_wait():
+                        code, result = self.cli("update-resume")
+                    expected = "tunnel_start_failed" if state in ("inactive", "failed") else "tunnel_start_unconfirmed"
+                    self.assertEqual(result["error"]["kind"], expected)
+                self.assertEqual(code, 1)
+                self.assertTrue(result["update_pending"])
+                self.assertEqual(m.update_marker.read_bytes(), marker)
+                self.assertTrue(m.action("status")["update_pending"])
+                code, result = self.cli("update-resume")
+                self.assertEqual(code, 0)
+                self.assertFalse(result["update_pending"])
+                self.assertFalse(m.update_marker.exists())
+                self.assertEqual(m.running, {m.core_unit, m.tunnel_unit})
+                self.assertEqual(m.enabled, {m.tunnel_unit})
+                self.assertEqual(m.load(), original)
+
+    def test_update_checks_pause_and_boot_restoration_without_requiring_remote_poll(self):
+        m = self.manager
+        m.configure_fixture()
+        original = m.ctl
+        def incomplete_stop(*args, **kwargs):
+            result = original(*args, **kwargs)
+            if args == ("stop", m.tunnel_unit):
+                m.running.add(m.tunnel_unit)
+            return result
+        with patch.object(m, "ctl", side_effect=incomplete_stop):
+            code, result = self.cli("update-pause")
+        self.assertEqual(code, 1)
+        self.assertEqual(result["error"]["kind"], "tunnel_update_pause_incomplete")
+        marker = m.update_marker.read_bytes()
+        self.assertTrue(m.action("update-pause")["ok"])
+        self.assertEqual(m.update_marker.read_bytes(), marker)
+        def incomplete_enable(*args, **kwargs):
+            result = original(*args, **kwargs)
+            if args == ("enable", m.tunnel_unit):
+                m.enabled.discard(m.tunnel_unit)
+            return result
+        m.poll_ok = False
+        m.poll_code = 503
+        with patch.object(m, "ctl", side_effect=incomplete_enable), self.expire_start_wait():
+            code, result = self.cli("update-resume")
+        self.assertEqual(code, 1)
+        self.assertEqual(result["error"]["kind"], "tunnel_update_restore_incomplete")
+        self.assertEqual(m.update_marker.read_bytes(), marker)
+        with self.expire_start_wait():
+            code, result = self.cli("update-resume")
+        self.assertEqual(code, 0)
+        self.assertFalse(result["connection_confirmed"])
+        self.assertFalse(m.update_marker.exists())
+        self.assertEqual(m.running, {m.core_unit, m.tunnel_unit})
+        self.assertEqual(m.enabled, {m.tunnel_unit})
+
+    def test_update_restores_core_only_and_stopped_service_states(self):
+        m = self.manager
+        m.configure_fixture()
+        m.action("stop")
+        m.action("update-pause")
+        self.assertEqual(self.cli("update-resume")[0], 0)
+        self.assertEqual(m.running, {m.core_unit})
+        self.assertEqual(m.enabled, {m.tunnel_unit})
+        m.pause_core()
+        m.action("disable")
+        m.action("update-pause")
+        self.assertEqual(self.cli("update-resume")[0], 0)
+        self.assertFalse(m.running)
+        self.assertFalse(m.enabled)
+
+    def test_first_setup_can_retain_unconfirmed_activation_without_claiming_success(self):
+        m = self.manager
+        with self.observe_tunnel_state("activating"), self.expire_start_wait():
+            result = m.configure_fixture()
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["outcome"], "outcome_unknown")
+        self.assertTrue(m.configured())
+        self.assertFalse(m.recovery_required())
+        self.assertTrue(m.action("start")["connection_confirmed"])
+
+    def test_registry_saved_with_warning_if_managed_tunnel_restore_fails(self):
+        m = self.manager
+        m.configure_fixture()
+        t, _ = scripted("")
+        op = Operator(self.state, t, invoke=Mock(side_effect=AssertionError("no Core calls")),
+                      tunnel_manager=m)
+        def snapshot():
+            op.running = m.core_unit in m.running
+        m.poll_ok, m.poll_code = False, 403
+        with patch.object(op, "snapshot", side_effect=snapshot):
+            op.edit_registry(lambda registry: None)
+        self.assertEqual(op.notice[1], "warning")
+        self.assertIn("Registry saved, but tunnel restoration is incomplete", op.notice[0])
+        self.assertTrue(m.core_unit in m.running)
+
+    def test_removal_recovers_each_interrupted_cleanup_step(self):
+        for stage in ("first-unit", "second-unit", "daemon-reload", "key", "settings"):
+            with self.subTest(stage=stage), tempfile.TemporaryDirectory(prefix="telyx-removal-") as tmp:
+                m = SimulatedManager(Path(tmp))
+                private_write(m.state / "config.json", {"accounts": {}})
+                m.configure_fixture()
+                key = m.root / m.load()["key_file"]
+                preserved = [m.state / "config.json", m.state / "other.session",
+                             m.state / "journal.sqlite3", m.root / ("key-" + "f" * 32),
+                             m.unit_dir / "unrelated.service", m.binary]
+                for path in preserved[1:-1]:
+                    atomic_write(path, b"unrelated fixture bytes")
+                snapshots = {path: path.read_bytes() for path in preserved}
+                m.running.add("unrelated.service")
+                m.enabled.add("unrelated.service")
+                target = {"first-unit": m.unit_dir / m.tunnel_unit,
+                          "second-unit": m.unit_dir / m.core_unit,
+                          "key": key, "settings": m.settings}.get(stage)
+                unlink, ctl, observe = Path.unlink, m.ctl, m.service_state
+                def interrupt(path, *args, **kwargs):
+                    unlink(path, *args, **kwargs)
+                    if path == target:
+                        raise KeyboardInterrupt()
+                def fail_reload(*args, **kwargs):
+                    result = ctl(*args, **kwargs)
+                    if stage == "daemon-reload" and args == ("daemon-reload",):
+                        raise TelyxError("tunnel_supervisor_failed", stage="systemd")
+                    return result
+                with patch.object(Path, "unlink", interrupt), patch.object(m, "ctl", side_effect=fail_reload):
+                    with self.assertRaises(TelyxError if stage == "daemon-reload" else KeyboardInterrupt):
+                        m.action("remove")
+                self.assertTrue(m.recovery_required())
+                record = json.loads(m.pending.read_text())
+                self.assertEqual(record["operation"], "remove")
+                self.assertEqual(record["configuration"]["key_file"], key.name)
+                self.assertNotIn("synthetic-test-key", m.pending.read_text())
+                self.assertEqual(m.action("status")["error"]["kind"], "tunnel_removal_recovery_required")
+                # Reopen the real manager with only its supervisor boundary
+                # simulated; no in-memory transaction from the failed call.
+                reopened = TunnelManager(m.state, unit_dir=m.unit_dir, runtime_dir=m.runtime_dir)
+                with patch.object(reopened, "ctl", side_effect=ctl), \
+                     patch.object(reopened, "service_state", side_effect=observe):
+                    if stage == "settings":
+                        t, out = scripted("8\n2\n1\n\n0\n0\n")
+                        op = Operator(m.state, t, invoke=Mock(side_effect=AssertionError("no Core calls")),
+                                      tunnel_manager=reopened)
+                        self.assertEqual(op.run(), 0)
+                        self.assertIn("Finish removing local tunnel configuration", out.getvalue())
+                    else:
+                        action = "remove" if stage in ("first-unit", "key") else "recover"
+                        self.assertEqual(self.cli(action, reopened),
+                                         (0, {"ok": True, "configured": False}))
+                    before = len(m.actions)
+                    self.assertEqual(self.cli("remove", reopened),
+                                     (0, {"ok": True, "configured": False}))
+                    self.assertEqual(len(m.actions), before)
+                self.assertFalse(m.recovery_required())
+                self.assertFalse(m.configured())
+                self.assertFalse(key.exists())
+                self.assertEqual(set(m.unit_dir.iterdir()), {m.unit_dir / "unrelated.service"})
+                self.assertEqual(m.running, {"unrelated.service"})
+                self.assertEqual(m.enabled, {"unrelated.service"})
+                self.assertEqual({path: path.read_bytes() for path in preserved}, snapshots)
+                self.assertTrue(m.linger())
+
+    def test_removal_filesystem_error_reports_recovery_and_retains_intent(self):
+        m = self.manager
+        m.configure_fixture()
+        key = m.root / m.load()["key_file"]
+        original = Path.unlink
+        def denied(path, *args, **kwargs):
+            if path == key:
+                raise PermissionError(13, "synthetic filesystem rejection")
+            return original(path, *args, **kwargs)
+        with patch.object(Path, "unlink", denied):
+            code, result = self.cli("remove")
+        self.assertEqual(code, 1)
+        self.assertEqual(result["error"]["kind"], "tunnel_removal_incomplete")
+        self.assertEqual(result["error"]["errno"], 13)
+        self.assertTrue(m.pending.exists())
+        self.assertTrue(key.exists())
+        self.assertEqual(self.cli("recover"), (0, {"ok": True, "configured": False}))
+
+    def test_removal_recovery_refuses_conflicts_without_touching_remaining_files(self):
+        m = self.manager
+        m.configure_fixture()
+        old = m.load()
+        key = m.root / old["key_file"]
+        unit = m.unit_dir / m.tunnel_unit
+        unlink = Path.unlink
+        def interrupt(path, *args, **kwargs):
+            unlink(path, *args, **kwargs)
+            if path == unit:
+                raise KeyboardInterrupt()
+        with patch.object(Path, "unlink", interrupt), self.assertRaises(KeyboardInterrupt):
+            m.action("remove")
+        marker = m.pending.read_bytes()
+        actions = len(m.actions)
+        atomic_write(unit, b"unrelated replacement unit")
+        with self.assertRaisesRegex(TelyxError, "tunnel_unit_conflict"):
+            m.action("recover")
+        self.assertEqual(unit.read_bytes(), b"unrelated replacement unit")
+        self.assertEqual(len(m.actions), actions)
+        unit.unlink()
+        atomic_write(m.settings, json.dumps({**old, "tunnel_id": "another configuration"}).encode())
+        with self.assertRaisesRegex(TelyxError, "tunnel_removal_recovery_conflict"):
+            m.action("remove")
+        self.assertEqual(len(m.actions), actions)
+        self.assertEqual(m.pending.read_bytes(), marker)
+        self.assertTrue(key.exists())
+        self.assertTrue((m.unit_dir / m.core_unit).exists())
+        atomic_write(m.settings, json.dumps(old).encode())
+        self.assertEqual(m.action("recover"), {"ok": True, "configured": False})
 
     def test_external_core_and_conflicting_unit_are_not_stopped_or_overwritten(self):
         m = self.manager

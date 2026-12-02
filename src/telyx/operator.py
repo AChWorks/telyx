@@ -109,6 +109,15 @@ ERRORS = {
     "tunnel_control_plane_rejected": "The OpenAI control plane rejected the connection. Verify the tunnel ID, runtime key and tunnel permissions.",
     "tunnel_not_configured": "Configure the optional tunnel before using its service actions.",
     "tunnel_setup_recovery_required": "A previous setup did not finish. Restore its previous configuration from Configure / edit tunnel.",
+    "tunnel_start_failed": "The managed tunnel stopped or failed during startup. Check service status and Diagnostics.",
+    "tunnel_start_unconfirmed": "Tunnel startup is not confirmed. Check service status and Diagnostics before retrying.",
+    "tunnel_stop_unconfirmed": "Tunnel stop is not confirmed. Check service status and Diagnostics before retrying.",
+    "tunnel_update_pause_incomplete": "The managed services did not fully stop or disable. The update record was kept; inspect status and rerun the installer.",
+    "tunnel_update_restore_incomplete": "The previous running or boot state was not restored. The update record was kept; inspect status and rerun the installer.",
+    "tunnel_removal_recovery_required": "A previous local tunnel removal did not finish. Resume it from Configure / edit tunnel.",
+    "tunnel_removal_recovery_conflict": "The retained removal no longer matches the local configuration or service state. Nothing unrelated was removed; inspect the conflict before retrying.",
+    "tunnel_removal_recovery_invalid": "The private removal recovery record is invalid. Inspect the retained record before retrying.",
+    "tunnel_removal_incomplete": "Local tunnel removal is incomplete. The recovery record was kept; check the service status and resume removal.",
     "tunnel_new_connection_unconfirmed": "The changed connection was not confirmed within the setup wait. The previous configuration is restored unless rollback_error is reported.",
     "tunnel_update_pending": "An installer update is incomplete. Rerun the installer before starting the managed services.",
 }
@@ -455,6 +464,7 @@ class Operator:
     def edit_registry(self, mutate, *, start_after=True, baseline=None):
         self.snapshot()
         restart = self.owned is not None and self.owned.poll() is None
+        self.tunnel.require_no_pending()
         managed = self.tunnel.configured()
         managed_restart = managed and self.tunnel.core_owned()
         if self.running and not (restart or managed_restart):
@@ -462,7 +472,7 @@ class Operator:
         data, expected = self.read_registry() if baseline is None else baseline
         mutate(data)
         previous = None
-        self.tunnel.require_no_pending()
+        resumed = None
         if managed:
             self.tunnel.require_no_update()
             if managed_restart or self.tunnel.active(self.tunnel.core_unit):
@@ -481,13 +491,15 @@ class Operator:
                 Path(name).unlink(missing_ok=True)
         finally:
             if previous is not None and start_after:
-                self.tunnel.resume_core(previous)
+                resumed = self.tunnel.resume_core(previous)
                 self.snapshot()
             elif restart and start_after:
                 self.start_core()
                 self.snapshot()
         if (restart or managed_restart) and start_after and not self.running:
             self.notice = ("Registry saved, but the core did not restart. Check Core service.", "warning")
+        elif resumed is not None and not resumed["ok"]:
+            self.notice = ("Registry saved, but tunnel restoration is incomplete. " + describe(resumed)[0], "warning")
         else:
             self.notice = ("Registry saved. Existing session and evidence files were preserved.", "success")
 
@@ -978,9 +990,15 @@ class Operator:
         t.line("Create or select a tunnel and a runtime key with Tunnels Read + Use in OpenAI Platform.")
         t.line("https://platform.openai.com/settings/organization/tunnels", "muted")
         t.line("Only configure a tunnel for the selected private registry and authorized workspace. Its configured accounts/targets will be available to authorized callers.", "warning")
-        if self.tunnel.recovery_required():
-            t.line("An interrupted setup has retained the prior private settings and service state.", "warning")
-            if t.choice(["Restore previous settings", "Keep for later recovery"]) == 0:
+        pending = self.tunnel.pending_operation()
+        if pending:
+            if pending == "remove":
+                t.line("An interrupted local tunnel removal has retained its cleanup record.", "warning")
+                action = "Finish removing local tunnel configuration"
+            else:
+                t.line("An interrupted setup has retained the prior private settings and service state.", "warning")
+                action = "Restore previous settings"
+            if t.choice([action, "Keep for later recovery"]) == 0:
                 self.tunnel_result(self.tunnel.action("recover"))
             return
         old = self.tunnel.load() if self.tunnel.configured() else None
