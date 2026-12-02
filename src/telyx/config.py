@@ -184,21 +184,31 @@ class FileLease:
             self.fd = None
 
 
-def configure(state: Path, source: Path):
+def configure(state: Path, source: Path, *, expected_config=...):
     """Validate and atomically install an operator-provided configuration offline.
 
     Never authenticate, copy, rewrite or remove a session/token. The same
     owner locks used by the core prevent conflicting local configuration work.
+    An optional expected_config snapshot (bytes, or None for absent) detects
+    concurrent registry changes before applying an interactive edit.
     """
     leases = []
     try:
         leases.append(FileLease(state / "core.lock", create=True))
+        destination = state / "config.json"
+        if expected_config is not ...:
+            if destination.exists() or destination.is_symlink():
+                private_stat(destination)
+                current = destination.read_bytes()
+            else:
+                current = None
+            if current != expected_config:
+                raise TelyxError("registry_changed")
         config = load_config(source)
         accounts = load_accounts(state, config)
         load_backend_hooks(state, config)
         for account in accounts.values():
             leases.append(FileLease(account.session))
-        destination = state / "config.json"
         if destination.exists() or destination.is_symlink():
             private_stat(destination)
         fd, name = tempfile.mkstemp(prefix=".config-", dir=state)

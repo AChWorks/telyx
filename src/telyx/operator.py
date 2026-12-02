@@ -1,0 +1,910 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (c) 2026 AChWorks contributors.
+# Original project: https://github.com/AChWorks/telyx
+# Additional attribution terms: see NOTICE.
+
+"""Human-oriented terminal client over the existing private API and registry."""
+from __future__ import annotations
+
+import asyncio
+import base64
+from importlib.metadata import version
+import json
+import math
+import os
+from pathlib import Path
+import subprocess
+import signal
+import threading
+import sys
+import tempfile
+import time
+from uuid import uuid4
+
+from .bot_api import redact_json
+from .config import TelyxError, configure, private_stat, state_directory
+from .local_api import request
+from .recovery import Recovery
+from .terminal import Back, EndInput, Terminal
+
+
+ERRORS = {
+    "core_transport_unavailable": "The local Telyx core is not responding. Start it from Core service or check the existing service.",
+    "session_owner_active": "A core or session owner is active. Stop that owner before editing the registry. No existing service was stopped.",
+    "registry_changed": "Another process changed the registry. Reopen this screen and review the latest settings.",
+    "private_state_missing": "The required private file or directory is missing. Check its path.",
+    "private_state_permissions": "A private path is not owned by this user, is a symlink, has the wrong type, or grants other users access. Check ownership and permissions (0700 directories, 0600 files).",
+    "invalid_private_json": "The selected private JSON file is invalid. Correct the file and try again.",
+    "invalid_account_config": "The registry or API credential file does not match the configuration format. Check the account, network, session and API file.",
+    "session_file_extension": "Select an existing Telethon SQLite file ending in .session.",
+    "duplicate_session": "This physical session file is already registered. Select the existing account or a different session.",
+    "account_network_mismatch": "The account does not belong to the selected network. Select the correct configured account.",
+    "network_mismatch": "Telegram reported a different network from the selected one. Verify this session's network; no fallback was attempted.",
+    "authorized_user_required": "The session is not authorized as a Telegram user. Enroll the intended account in a trusted terminal.",
+    "user_identity_mismatch": "The connected user does not match the configured identity. Verify the account; do not reuse its alias for another user.",
+    "identity_verification_required": "The stored identity needs verification. Check the selected account and target, then verify identity.",
+    "identity_configuration_changed": "The stored identity association differs from the current configuration. Verify the intended account and target.",
+    "unknown_target": "This target is not configured for the selected account. Select or configure a bot target.",
+    "button_identity_changed": "The button no longer matches the observed message or identity. Refresh chat history and choose the current button.",
+    "button_not_found": "The button is no longer present. Refresh history before selecting another button.",
+    "callback_button_required": "This button is not an ordinary inline callback. The current runtime cannot invoke it.",
+    "event_timeout": "No matching event was observed within the selected time. Inspect history and diagnostics; this does not prove an earlier mutation failed.",
+    "operation_identity_conflict": "The operation ID is already associated with a different request or scope. Inspect the original operation.",
+    "unknown_operation": "No matching operation was found for this scope and ID.",
+    "scenario_identity_conflict": "This run ID belongs to a different plan. Use the exact original plan to recover it.",
+    "unknown_scenario": "No scenario has been recorded with this run ID.",
+    "invalid_request": "The supplied fields are invalid. Review the field details and correct the input.",
+    "assertion_failed": "The observed value did not match the expected value.",
+    "journal_write_failed": "The operation may have completed, but its journal could not be finalized. Reconcile the original ID; do not repeat the action.",
+    "private_token_file_required": "Configure a private token file for this dedicated bot before using lifecycle actions.",
+    "private_token_unavailable": "The configured bot token file is unavailable. Check the private path.",
+    "provider_rejected": "Telegram rejected this request. Review the provider error and any retry-after value.",
+    "core_stopping": "The core is shutting down. Reconnect after it is ready.",
+    "invalid_recovery_locator": "The private recovery reference is invalid. Check the operation or run ID and local recovery files.",
+    "enrollment_cancelled": "Login was interrupted after submission. A private session was retained for inspection before another attempt.",
+    "session_close_failed": "The native session did not close cleanly. Inspect the retained session and do not start a competing owner.",
+    "enrollment_failed": "Telegram login could not start. Check the API credentials, network access and provider error.",
+    "enrollment_unconfirmed": "Login may have changed the new session. Inspect the retained private session; do not request another login blindly.",
+    "account_alias_exists": "That account alias is already registered. Choose another alias or reuse the existing account.",
+    "target_alias_exists": "That target alias is already registered. Choose another alias or edit the existing private registry.",
+    "core_stop_pending": "The core is still finishing work. Check its status; it was not force-killed.",
+    "core_start_pending": "The previous startup is still in progress. Refresh status instead of creating another owner.",
+    "core_start_failed": "The core process stopped before becoming ready. Check the registry, session locks and local service diagnostics.",
+    "bot_token_identity_mismatch": "The token identifies a different bot from the configured target. Check the private token file.",
+    "botfather_dialogue_changed": "BotFather returned a different conversation state. Inspect the actual chat and original operation before attempting another change.",
+    "backend_evidence_unavailable": "The configured product evidence has not been published or is missing. Check the selected backend hook.",
+    "backend_evidence_permissions": "The configured backend evidence does not meet private file permissions. Check the publisher.",
+    "backend_evidence_invalid": "The product evidence is not a valid snapshot. Check the publisher and expected JSON format.",
+    "backend_correlation_missing": "The requested correlation was not found in the product evidence.",
+    "backend_evidence_path_missing": "The requested field or list index was not found in the correlated evidence.",
+    "journal_unavailable": "The local operation/event journal could not be accessed. Check disk space, ownership and database health.",
+    "bot_identity_required": "The configured username did not resolve to a bot. Check the target username and selected network.",
+    "bot_username_mismatch": "Telegram resolved a different username from the configured bot. Check the target registration.",
+    "bot_identity_mismatch": "The resolved bot ID does not match the recorded or configured bot identity.",
+    "bot_identity_already_bound": "This target already has a bot identity. Use its existing registration or a new alias for a different bot.",
+    "private_token_already_exists": "The requested token file already exists. Inspect the existing dedicated bot or select an unused private destination.",
+    "private_token_changed": "The token file changed during the operation. Reconcile the original operation before attempting a new change.",
+    "staged_token_requires_reconciliation": "A prior token operation has retained credential state. Reconcile the recorded operation before changing the token again.",
+    "media_message_unavailable": "This attachment message was not found in the selected bot chat. Refresh history and use its actual message ID.",
+    "downloadable_media_required": "The selected message does not contain a supported downloadable attachment.",
+    "callback_message_mismatch": "The message is not the expected incoming message from this bot. Refresh history and choose its current callback.",
+    "backend_hook_unknown": "No operator-configured backend hook has that alias. Check the private registry and scenario.",
+    "backend_hook_scope_mismatch": "This backend hook belongs to a different network/account/target. Correct the scenario scope.",
+    "scenario_reference_missing": "A prior step did not return the referenced field. Inspect the earlier step result and plan.",
+    "socket_path_conflict": "The API socket path is occupied by another file or owner. Inspect it; the script did not delete it.",
+    "unsupported_journal_version": "The local journal schema is not supported by this installed version. Preserve the journal and use the matching runtime.",
+    "request_unavailable": "The requested operation could not be prepared or read. Review the provider error and local diagnostics.",
+    "outcome_unknown": "The result cannot be confirmed. Inspect the original operation and actual history before doing anything again.",
+}
+
+
+def nonempty(value):
+    if not value.strip():
+        raise ValueError("Enter a nonempty value.")
+    return value.strip()
+
+
+def integer(value, minimum=0):
+    try:
+        number = int(value)
+    except ValueError:
+        raise ValueError("Enter a whole number.") from None
+    if number < minimum:
+        raise ValueError(f"Enter a number of at least {minimum}.")
+    return number
+
+
+def seconds(value):
+    try:
+        number = float(value)
+    except ValueError:
+        raise ValueError("Enter a number of seconds.") from None
+    if not math.isfinite(number) or number < 0:
+        raise ValueError("Enter a finite, non-negative duration in seconds.")
+    return number
+
+
+def json_object(value):
+    try:
+        result = json.loads(value)
+    except ValueError:
+        raise ValueError("Enter a valid JSON object.") from None
+    if not isinstance(result, dict):
+        raise ValueError("Enter a JSON object, not a list or scalar.")
+    return result
+
+
+def describe(result):
+    error = result.get("error", {})
+    kind = error.get("kind", "unknown_error")
+    text = ERRORS.get(kind, kind.replace("_", " ").capitalize() + ". Review the details below.")
+    lines = [text, f"Code: {kind}"]
+    for key in ("stage", "provider_error", "provider_code", "retry_after", "type", "step_index", "retained_session"):
+        if key in error:
+            lines.append(f"{key.replace('_', ' ').capitalize()}: {error[key]}")
+    if error.get("issues"):
+        lines.append("Invalid fields: " + json.dumps(error["issues"], ensure_ascii=False))
+    if result.get("outcome") in ("pending", "outcome_unknown"):
+        lines.append("Result is not confirmed. Inspect this operation before any new attempt.")
+    if result.get("status") in ("running", "interrupted", "outcome_unknown"):
+        lines.append("Inspect the run and recover with its exact original plan and run ID.")
+    for key in ("operation_id", "run_id", "outcome", "status"):
+        if key in result:
+            lines.append(f"{key.replace('_', ' ').capitalize()}: {result[key]}")
+    return lines
+
+
+class Operator:
+    def __init__(self, state, terminal=None, *, invoke=None, process_factory=None):
+        self.state = state
+        self.terminal = terminal or Terminal()
+        self.invoke = invoke or self.local_invoke
+        self.process_factory = process_factory or subprocess.Popen
+        self.owned = None
+        self.service_log = None
+        self.scope = None
+        self.notice = None
+        self.recovery = Recovery(state)
+        self.last_operation = None
+        self.registry = {"accounts": {}}
+        self.running = False
+        self.connection = "Not verified"
+        self.version = version("telyx")
+
+    def local_invoke(self, method, payload):
+        async def invoke():
+            if method in ("status", "diagnostics"):
+                try:
+                    return await asyncio.wait_for(request(self.state, method, payload), timeout=5)
+                except TimeoutError:
+                    return {"ok": False, "error": {"kind": "core_transport_unavailable", "stage": "local_health"}}
+            return await request(self.state, method, payload)
+        return asyncio.run(invoke())
+
+    def call(self, method, payload=None):
+        return self.invoke(method, {} if payload is None else payload)
+
+    def registry_bytes(self):
+        path = self.state / "config.json"
+        if path.exists() or path.is_symlink():
+            private_stat(path)
+            return path.read_bytes()
+        return None
+
+    def read_registry(self):
+        raw = self.registry_bytes()
+        if raw is None:
+            return {"accounts": {}}, None
+        from .config import Config
+        try:
+            model = Config.model_validate_json(raw)
+        except ValueError:
+            raise TelyxError("invalid_account_config") from None
+        return model.model_dump(exclude_none=True), raw
+
+    def snapshot(self):
+        try:
+            self.registry, _ = self.read_registry()
+        except (TelyxError, OSError) as exc:
+            self.registry = {"accounts": {}}
+            details = exc.details if isinstance(exc, TelyxError) else {"kind": "private_state_missing", "type": type(exc).__name__}
+            self.notice = (describe({"error": details})[0], "error")
+        # Status is local, not a login or a Telegram probe.
+        status = self.call("status") if (self.state / "api.sock").exists() or self.owned else None
+        self.running = bool(status and status.get("ok"))
+        if self.running:
+            self.registry = {"accounts": status["accounts"]}
+        accounts = self.registry["accounts"]
+        if self.scope:
+            account = accounts.get(self.scope["account"])
+            if (account is None or account["network"] != self.scope["network"] or
+                    self.scope["target"] not in account["targets"]):
+                self.scope = None
+        self.connection = "Not verified" if self.running else "Core stopped / unavailable"
+        if self.scope and self.running:
+            value = self.call("diagnostics", self.scope)
+            if value.get("ok"):
+                connection = value["result"]["connection"]
+                self.connection = ("Transport connected" if connection["transport_connected"]
+                                   else "Not connected")
+                if value["result"].get("association") == "verification_required":
+                    self.connection += " / identity verification required"
+
+    def header(self, section):
+        self.terminal.clear()
+        t = self.terminal
+        t.line(f"Telyx  {self.version}  |  {section}", "title")
+        if t.size().lines >= 18:
+            t.line("Telegram development and testing toolkit", "muted")
+        t.line("github.com/AChWorks/telyx", "muted")
+        core_label = ("Running (menu-owned)" if self.owned is not None and self.owned.poll() is None
+                      else "Running (existing service)") if self.running else "Stopped / unavailable"
+        t.line(f"Core: {core_label}", "success" if self.running else "warning")
+        if self.scope:
+            t.line(f"Network: {self.scope['network']}  |  Account: {self.scope['account']}")
+            t.line(f"Target: {self.scope['target']}  |  {self.connection}",
+                   "success" if self.connection == "Transport connected" else "warning")
+        else:
+            t.line(f"Accounts: {len(self.registry['accounts'])}  |  No target selected", "muted")
+            if not self.registry["accounts"] and t.size().lines >= 18:
+                t.line("First setup: Accounts & sessions > Enroll / adopt account", "warning")
+        t.line("-" * min(t.width, 72), "muted")
+        if self.notice:
+            t.line(*self.notice)
+            self.notice = None
+
+    def report(self, result, title="Result"):
+        role = ("success" if result.get("ok") else
+                "warning" if result.get("outcome") in ("pending", "outcome_unknown") else "error")
+        if result.get("ok"):
+            summary = ["Completed successfully."]
+            for key in ("outcome", "status", "operation_id", "run_id"):
+                if key in result:
+                    summary.append(f"{key.replace('_', ' ').capitalize()}: {result[key]}")
+        else:
+            summary = describe(result)
+        # Preserve safe result fields and correlation evidence without letting
+        # a screen redraw erase the human-readable status.
+        try:
+            return self.terminal.show(title, [(line, role) for line in summary] +
+                                      ["", ("Details", "muted")] +
+                                      json.dumps(redact_json(result), indent=2, ensure_ascii=False).splitlines())
+        except Back:
+            return False
+
+    def ready(self):
+        self.snapshot()
+        if not self.running:
+            self.start_core()
+            self.snapshot()
+        if not self.running:
+            self.notice = (ERRORS["core_transport_unavailable"], "warning")
+            raise Back()
+
+    def select_account(self):
+        self.snapshot()
+        accounts = self.registry["accounts"]
+        if not accounts:
+            self.notice = ("No account configured. Use Accounts & sessions to adopt or enroll a session.", "warning")
+            raise Back()
+        aliases = list(accounts)
+        alias = aliases[self.terminal.choice([f"{name} ({accounts[name]['network']})" for name in aliases],
+                                             prompt="Select an account")]
+        return alias, accounts[alias]
+
+    def select_target(self):
+        alias, account = self.select_account()
+        targets = list(account["targets"])
+        if not targets:
+            self.notice = ("No bot targets for this account. Add a target in Bot targets & lifecycle.", "warning")
+            raise Back()
+        target = targets[self.terminal.choice(targets, prompt="Select a bot target")]
+        self.scope = {"network": account["network"], "account": alias, "target": target}
+        return self.scope
+
+    def scoped(self):
+        self.ready()
+        return self.scope or self.select_target()
+
+    def recovery_records(self, kind=None):
+        entries, invalid = self.recovery.records(kind)
+        if invalid:
+            self.terminal.line(f"{invalid} invalid or unreadable recovery file(s). They were left untouched.", "warning")
+        return entries
+
+    @staticmethod
+    def recovery_label(record):
+        if record["kind"] == "operation":
+            return (f"Operation {record['operation_id']} | "
+                    f"{record['network']} / {record['account']} / {record['target']}")
+        if record["kind"] == "scenario":
+            return f"Scenario run {record['run_id']}"
+        return f"Session for verification/adoption ({record['network']}): {record['session']}"
+
+    def choose_recovery(self, kind):
+        entries = self.recovery_records(kind)
+        if not entries:
+            return None
+        index = self.terminal.choice([self.recovery_label(record) for _, record in entries]
+                                     + ["Enter ID manually"], prompt="Select a saved reference")
+        return entries[index] if index < len(entries) else None
+
+    @staticmethod
+    def resolved(record, result):
+        if record["kind"] == "operation":
+            return (result.get("operation_id") == record["operation_id"]
+                    and result.get("outcome") in ("confirmed", "provider_rejected"))
+        return (result.get("run_id") == record["run_id"]
+                and result.get("status") == "passed" and result.get("ok") is True)
+
+    def inspect_recovery(self, entry):
+        path, record = entry
+        method = "operation" if record["kind"] == "operation" else "scenario_status"
+        result = self.call(method, {key: value for key, value in record.items() if key != "kind"})
+        if self.report(result):
+            if self.resolved(record, result):
+                self.recovery.forget(path)
+            else:
+                self.terminal.line("The reference is not confirmed. Keep it for later reconciliation or explicitly remove only the reference.", "warning")
+                if self.terminal.choice(["Keep reference", "Remove reference (journal and evidence unchanged)"]) == 1:
+                    self.recovery.forget(path)
+
+    def perform(self, method, payload):
+        op = str(uuid4())
+        self.last_operation = {**self.scope, "operation_id": op}
+        # Persist the exact locator before dispatch, without duplicating
+        # arguments, results or credentials from the core journal.
+        path = self.recovery.remember("operation", **self.last_operation)
+        self.terminal.line(f"Operation ID: {op}", "muted")
+        self.terminal.line("Request in progress. Ctrl+C stops waiting, not necessarily the operation.", "warning")
+        try:
+            result = self.call(method, {**self.scope, **payload, "operation_id": op})
+        except KeyboardInterrupt:
+            self.notice = (f"Wait interrupted. Inspect operation {op}; do not repeat blindly.", "warning")
+            raise Back() from None
+        if self.report(result) and self.resolved({"kind": "operation", **self.last_operation}, result):
+            self.recovery.forget(path)
+
+    def stop_owned(self):
+        if self.owned is None:
+            return
+        proc = self.owned
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                # Never force-kill an owner that may be finalizing a mutation.
+                raise TelyxError("core_stop_pending") from None
+        if self.service_log is not None:
+            self.service_log.close()
+            self.service_log = None
+        self.owned = None
+
+    def start_core(self):
+        self.snapshot()
+        if self.running:
+            self.notice = ("Reusing the already running core.", "success")
+            return
+        if self.owned is not None:
+            if self.owned.poll() is None:
+                raise TelyxError("core_start_pending")
+            self.stop_owned()
+        if not (self.state / "config.json").exists():
+            self.edit_registry(lambda data: None, start_after=False)
+        self.terminal.line("Starting private local core...", "muted")
+        # Keep child diagnostics private and independent of the alternate screen.
+        self.service_log = tempfile.TemporaryFile(mode="w+", encoding="utf-8", dir=self.state)
+        try:
+            self.owned = self.process_factory(
+                [sys.executable, "-m", "telyx.cli", "--state", str(self.state), "serve"],
+                stdin=subprocess.DEVNULL, stdout=self.service_log, stderr=self.service_log,
+                start_new_session=True)
+        except BaseException:
+            self.service_log.close()
+            self.service_log = None
+            raise
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if self.owned.poll() is not None:
+                self.service_log.seek(0)
+                value = self.service_log.read()
+                self.stop_owned()
+                try:
+                    details = json.loads(value.splitlines()[-1])
+                except (ValueError, IndexError):
+                    details = {"error": {"kind": "core_start_failed"}}
+                self.report(details, "Core could not start")
+                return
+            if (self.state / "api.sock").exists() and self.call("status").get("ok"):
+                self.notice = ("Private core started.", "success")
+                return
+            time.sleep(.05)
+        self.notice = ("Core startup is still unconfirmed. Check Core service; no second owner was started.", "warning")
+
+    def edit_registry(self, mutate, *, start_after=True, baseline=None):
+        self.snapshot()
+        restart = self.owned is not None and self.owned.poll() is None
+        if self.running and not restart:
+            raise TelyxError("session_owner_active")
+        data, expected = self.read_registry() if baseline is None else baseline
+        mutate(data)
+        if restart:
+            self.terminal.line("Applying registry: gracefully restarting the core started by this menu.", "muted")
+            self.stop_owned()
+        try:
+            fd, name = tempfile.mkstemp(prefix=".operator-config-", dir=self.state)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                    json.dump(data, stream, ensure_ascii=False)
+                configure(self.state, Path(name), expected_config=expected)
+            finally:
+                Path(name).unlink(missing_ok=True)
+        finally:
+            if restart and start_after:
+                self.start_core()
+                self.snapshot()
+        if restart and start_after and not self.running:
+            self.notice = ("Registry saved, but the core did not restart. Check Core service.", "warning")
+        else:
+            self.notice = ("Registry saved. Existing session and evidence files were preserved.", "success")
+
+    def private_path(self, value, *, existing=True):
+        path = (self.state / Path(value).expanduser()).absolute()
+        if existing:
+            try:
+                private_stat(path)
+            except TelyxError as exc:
+                raise ValueError(describe({"error": exc.details})[0]) from None
+        else:
+            try:
+                private_stat(path.parent, directory=True)
+            except TelyxError as exc:
+                raise ValueError(describe({"error": exc.details})[0]) from None
+        return str(path)
+
+    def alias_input(self, prompt, names):
+        def validate(value):
+            if not value.strip():
+                raise ValueError("Enter a nonempty alias.")
+            if value in names:
+                raise ValueError("That alias already exists. Enter a different alias.")
+            return value
+        return self.terminal.ask(prompt, validate)
+
+    def api_path(self, value):
+        from .config import APIConfig, read_private_json
+        path = self.private_path(value)
+        try:
+            APIConfig.model_validate(read_private_json(Path(path)))
+        except (TelyxError, ValueError):
+            raise ValueError("The private API file must contain a positive api_id and nonempty api_hash.") from None
+        return path
+
+    def session_path(self, value):
+        path = self.private_path(value)
+        if Path(path).suffix != ".session":
+            raise ValueError("Select a Telethon SQLite file ending in .session.")
+        return path
+
+    def add_account(self, alias, network, api, session, user_id=None, *, baseline=None):
+        def mutate(data):
+            if alias in data["accounts"]:
+                raise TelyxError("account_alias_exists")
+            entry = {"network": network, "api_file": api, "session_file": session, "targets": {}}
+            if user_id is not None:
+                entry["user_id"] = user_id
+            data["accounts"][alias] = entry
+        self.edit_registry(mutate, baseline=baseline)
+        # Clear only this session's locator after successful registration.
+        self.recovery.forget_session(network, Path(session).resolve())
+
+    def adopt(self):
+        self.header("Adopt enrolled account")
+        t = self.terminal
+        t.line("Use an already authorized Telethon user session and private API JSON file.")
+        t.line("No login code, session export or credential copying is required.", "muted")
+        t.line("Use your own API credentials from my.telegram.org; keep the API JSON private (0600).", "muted")
+        baseline = self.read_registry()
+        alias = self.alias_input("Account alias", baseline[0]["accounts"])
+        network = ("main", "test")[t.choice(["Main Network", "Test Network"])]
+        api = t.ask("Path to private API JSON (api_id, api_hash)", self.api_path)
+        for _, record in self.recovery_records("enrollment"):
+            if record["network"] == network:
+                t.line(self.recovery_label(record), "warning")
+        session = t.ask("Path to existing .session file", self.session_path)
+        self.add_account(alias, network, api, session, baseline=baseline)
+
+    def enroll_account(self):
+        self.header("Enroll an account")
+        t = self.terminal
+        t.line("Use an existing authorized session or sign in directly in this trusted terminal.", "muted")
+        action = t.choice(["Adopt existing Main/Test Network session", "Sign in to an existing Main Network user"])
+        if action == 0:
+            self.adopt()
+            return
+        # Do not begin a login when an external core prevents registry changes.
+        self.snapshot()
+        if self.running and (self.owned is None or self.owned.poll() is not None):
+            raise TelyxError("session_owner_active")
+        baseline = self.read_registry()
+        alias = self.alias_input("New account alias", baseline[0]["accounts"])
+        api = t.ask("Path to private API JSON (api_id, api_hash)", self.api_path)
+        t.line("Login is for an existing Main Network user only. For Test Network, adopt a separately enrolled session.", "warning")
+        t.line("Secrets are entered locally without echo; never send them to an AI or paste them into logs.", "muted")
+        if t.choice(["Continue with operator login", "Cancel"]) != 0:
+            return
+        from .enrollment import enroll_main
+        try:
+            session, user_id = asyncio.run(enroll_main(self.state, api, t))
+        except ValueError as exc:
+            self.notice = (str(exc), "error")
+            return
+        try:
+            self.add_account(alias, "main", api, session, user_id, baseline=baseline)
+        except (Back, KeyboardInterrupt):
+            raise TelyxError("enrollment_cancelled", retained_session=session) from None
+        except (TelyxError, OSError) as exc:
+            # A verified session is useful even if another owner changed the
+            # registry during the human login. Never overwrite or remove it.
+            details = exc.details if isinstance(exc, TelyxError) else {"kind": "local_failure", "type": type(exc).__name__}
+            self.report({"ok": False, "error": {**details, "retained_session": session}},
+                        "Login complete; registration not saved")
+
+    def add_target(self):
+        baseline = self.read_registry()
+        accounts = baseline[0]["accounts"]
+        t = self.terminal
+        if not accounts:
+            self.notice = ("First enroll or adopt an account in Accounts & sessions.", "warning")
+            raise Back()
+        aliases = list(accounts)
+        alias = aliases[t.choice([f"{name} ({accounts[name]['network']})" for name in aliases],
+                                 prompt="Select the account for this bot")]
+        account = accounts[alias]
+        name = self.alias_input("Target alias", account["targets"])
+        username = t.ask("Telegram bot username", nonempty)
+        token = t.ask("Private token file path for lifecycle (blank for unmanaged target)",
+                      lambda s: self.private_path(s, existing=False) if s else "",
+                      allow_empty=True, cancel=False)
+        entry = {"username": username}
+        if token:
+            entry["token_file"] = token
+        def mutate(data):
+            targets = data["accounts"][alias]["targets"]
+            if name in targets:
+                raise TelyxError("target_alias_exists")
+            targets[name] = entry
+        self.edit_registry(mutate, baseline=baseline)
+
+    def accounts(self):
+        while True:
+            self.snapshot()
+            self.header("Accounts & sessions")
+            for name, account in self.registry["accounts"].items():
+                self.terminal.line(f"{name}  |  {account['network']}  |  {len(account['targets'])} targets")
+            try:
+                action = self.terminal.choice(["Enroll / adopt account", "Verify account identity",
+                                               "Select active account and bot", "Apply private registry JSON"],
+                                              redraw=lambda: self.header("Accounts & sessions"))
+            except Back:
+                return
+            try:
+                if action == 0:
+                    self.enroll_account()
+                elif action == 1:
+                    self.ready()
+                    alias, account = self.select_account()
+                    self.report(self.call("account_identity", {"network": account["network"], "account": alias}))
+                elif action == 2:
+                    self.select_target()
+                else:
+                    # Allow a complete, validated replacement to repair a
+                    # malformed private registry; still compare exact bytes.
+                    baseline = ({}, self.registry_bytes())
+                    path = Path(self.terminal.ask("Path to private registry JSON", self.private_path))
+                    from .config import load_config
+                    config = load_config(path).model_dump(exclude_none=True)
+                    self.terminal.line("Apply the selected registry? Existing session and journal files will not be deleted.", "warning")
+                    if self.terminal.choice(["Apply registry", "Keep current registry"]) == 0:
+                        self.edit_registry(lambda data: (data.clear(), data.update(config)), baseline=baseline)
+            except Back:
+                continue
+            except TelyxError as exc:
+                self.report({"ok": False, "error": exc.details})
+
+    def bots(self):
+        t = self.terminal
+        while True:
+            self.snapshot()
+            self.header("Bot targets & lifecycle")
+            try:
+                action = t.choice(["Add bot target", "Select bot target", "Inspect bot",
+                                   "Create dedicated bot", "Configure bot setting",
+                                   "Rotate dedicated bot token", "Delete dedicated bot"],
+                                  redraw=lambda: self.header("Bot targets & lifecycle"))
+            except Back:
+                return
+            try:
+                if action == 0:
+                    self.add_target()
+                    continue
+                if action == 1:
+                    self.select_target()
+                    continue
+                scope = self.scoped()
+                if action == 2:
+                    self.report(self.call("bot_inspect", scope))
+                elif action == 3:
+                    username = t.ask("Configured username for the new dedicated bot")
+                    name = t.ask("New bot display name")
+                    self.perform("bot_create", {"username": username, "name": name})
+                elif action == 4:
+                    setting = ("name", "description", "short_description", "commands")[t.choice(
+                        ["Name", "Description", "Short description", "Commands (JSON list)"])]
+                    if setting == "commands":
+                        def commands(raw):
+                            try:
+                                value = json.loads(raw)
+                                from .models import BotCommand
+                                if not isinstance(value, list):
+                                    raise ValueError()
+                                return [BotCommand.model_validate(item).model_dump() for item in value]
+                            except ValueError:
+                                raise ValueError("Enter a JSON array of command/description objects (or [] to clear).") from None
+                        value = t.ask("Commands JSON", commands)
+                    else:
+                        value = t.ask("New value (blank is allowed)", allow_empty=True, cancel=False)
+                    self.perform("bot_configure", {"setting": setting, "value": value})
+                else:
+                    # These are consequential dedicated-bot effects, not a
+                    # hidden implicit result of another menu action.
+                    t.line(f"{'Rotate token for' if action == 5 else 'Permanently delete'}: {scope['target']}", "warning")
+                    t.line(f"Account: {scope['account']} / Network: {scope['network']}", "warning")
+                    if t.ask("Type the exact target alias to confirm") != scope["target"]:
+                        self.notice = ("Target confirmation did not match. Nothing was changed.", "warning")
+                        continue
+                    self.perform("bot_rotate" if action == 5 else "bot_delete", {})
+            except Back:
+                continue
+            except TelyxError as exc:
+                self.report({"ok": False, "error": exc.details})
+
+    def chat(self):
+        t = self.terminal
+        self.scoped()
+        while True:
+            self.snapshot()
+            self.header("Interactive chat")
+            if not self.scope:
+                return
+            try:
+                action = t.choice(["Read chat history", "Send text / bot command", "Click inline callback",
+                                   "Read observed events", "Wait for matching event", "Inspect operation",
+                                   "Send media file", "Inspect attachment digest", "Change active target"],
+                                  redraw=lambda: self.header("Interactive chat"))
+            except Back:
+                return
+            try:
+                scope = self.scoped()
+                if action in (0, 2):
+                    count = t.ask("Number of recent messages", lambda s: integer(s, 1))
+                    result = self.call("history", {**scope, "limit": count})
+                    if not result.get("ok"):
+                        self.report(result)
+                        continue
+                    messages = result["result"]
+                    if action == 0:
+                        lines = []
+                        for message in messages:
+                            lines.append(f"#{message['message_id']}  {'You' if message.get('outgoing') else 'Bot'}")
+                            lines.append(message.get("text", ""))
+                            if message.get("media"):
+                                lines.append("Attachment: " + json.dumps(message["media"], ensure_ascii=False))
+                            for row in message.get("buttons", []):
+                                lines.append("  " + " | ".join(button["text"] for button in row))
+                            lines.append("")
+                        t.show("Chat history (newest first)", lines)
+                    else:
+                        callbacks = [(message, button) for message in messages for row in message.get("buttons", [])
+                                     for button in row if button.get("callback_key") and not message.get("outgoing")]
+                        if not callbacks:
+                            t.line("No usable inline callbacks in this history. Refresh or request more messages.", "warning")
+                            t.pause()
+                            continue
+                        message, button = callbacks[t.choice([f"#{m['message_id']}  {b['text']}" for m,b in callbacks])]
+                        self.perform("click", {"message_id": message["message_id"], "row": button["row"],
+                                              "column": button["column"], "callback_key": button["callback_key"]})
+                elif action == 1:
+                    self.perform("send", {"text": t.ask("Message (bot commands are sent verbatim)")})
+                elif action == 3:
+                    after = t.ask("Read events after sequence number (0 for first)", integer)
+                    self.report(self.call("events", {**scope, "after": after}))
+                elif action == 4:
+                    after = t.ask("Wait after event sequence number", integer)
+                    match = t.ask('Match JSON object, for example {"kind":"message"}', json_object)
+                    duration = t.ask("Maximum wait in seconds", seconds)
+                    self.report(self.call("wait_event", {**scope, "after": after, "match": match,
+                                                         "timeout_seconds": duration}))
+                elif action == 5:
+                    self.inspect_operation()
+                elif action == 6:
+                    path = Path(t.ask("Local file path")).expanduser()
+                    try:
+                        if not path.is_file():
+                            raise ValueError("Choose a regular local file.")
+                        content = base64.b64encode(path.read_bytes()).decode("ascii")
+                    except (OSError, ValueError) as exc:
+                        t.line(f"Could not read the selected regular file ({type(exc).__name__}).", "error")
+                        t.pause()
+                        continue
+                    caption = t.ask("Caption (optional)", allow_empty=True, cancel=False)
+                    document = t.choice(["Use provider media detection", "Send as document"]) == 1
+                    self.perform("send_media", {"filename": path.name, "content_base64": content,
+                                                "caption": caption, "force_document": document})
+                elif action == 7:
+                    msg = t.ask("Attachment message ID", lambda s: integer(s, 1))
+                    self.report(self.call("download_media", {**scope, "message_id": msg, "include_content": False}))
+                else:
+                    self.select_target()
+            except Back:
+                continue
+            except KeyboardInterrupt:
+                self.notice = ("Wait cancelled. Check the previous operation before retrying.", "warning")
+                continue
+            except TelyxError as exc:
+                self.report({"ok": False, "error": exc.details})
+
+    def inspect_operation(self):
+        self.ready()
+        entry = self.choose_recovery("operation")
+        if entry is not None:
+            self.inspect_recovery(entry)
+            return
+        scope = self.scope or self.select_target()
+        t = self.terminal
+        if self.last_operation and all(self.last_operation[key] == value for key,value in scope.items()):
+            t.line(f"Last operation: {self.last_operation['operation_id']}", "muted")
+        op = t.ask("Operation ID")
+        self.report(self.call("operation", {**scope, "operation_id": op}))
+
+    def scenarios(self):
+        self.ready()
+        self.header("Run scenario")
+        action = self.terminal.choice(["Execute or recover plan from JSON file", "Inspect saved run"])
+        if action == 0:
+            path = Path(self.terminal.ask("Scenario JSON path")).expanduser()
+            try:
+                if not path.is_file():
+                    raise ValueError()
+                payload = json_object(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError, UnicodeError):
+                self.terminal.line("Could not read a valid scenario JSON object. Check the file.", "error")
+                self.terminal.pause()
+                return
+            run_id = payload.get("run_id")
+            if not isinstance(run_id, str) or not run_id:
+                self.terminal.line("The plan needs a nonempty string run_id. Correct the JSON file.", "error")
+                self.terminal.pause()
+                return
+            path = self.recovery.remember("scenario", run_id=run_id)
+            self.terminal.line(f"Run ID: {run_id}", "muted")
+            try:
+                self.terminal.line("Running scenario. Ctrl+C stops waiting; inspect the same run ID before retrying.", "warning")
+                result = self.call("scenario_run", payload)
+                if self.report(result) and self.resolved({"kind": "scenario", "run_id": run_id}, result):
+                    self.recovery.forget(path)
+            except KeyboardInterrupt:
+                self.notice = ("Wait interrupted. Inspect the original run ID; do not repeat with a new ID.", "warning")
+                raise Back() from None
+        else:
+            entry = self.choose_recovery("scenario")
+            if entry is not None:
+                self.inspect_recovery(entry)
+            else:
+                self.report(self.call("scenario_status", {"run_id": self.terminal.ask("Run ID")}))
+
+    def service(self):
+        self.snapshot()
+        self.header("Core service")
+        action = self.terminal.choice(["Start / reuse local core", "Stop core started by this menu", "Refresh status"])
+        if action == 0:
+            self.start_core()
+        elif action == 1:
+            if self.owned is None:
+                self.notice = ("No menu-owned core. Existing external service was not stopped.", "warning")
+            else:
+                self.stop_owned()
+                self.notice = ("Menu-owned core stopped.", "success")
+
+    def diagnostics(self):
+        self.header("Diagnostics")
+        action = self.terminal.choice(["Core status", "Selected account and target", "Inspect operation"])
+        if action == 0:
+            self.report(self.call("status"))
+        elif action == 1:
+            self.report(self.call("diagnostics", self.scoped()))
+        else:
+            self.inspect_operation()
+
+    def run(self, *, enroll=False):
+        t = self.terminal
+        exit_notice = None
+        handlers = {}
+        def terminate(_signal, _frame):
+            raise EndInput()
+        # Restore the terminal and release only the child owned by this menu
+        # on normal process termination, including an SSH hangup.
+        if threading.current_thread() is threading.main_thread():
+            for sig in (signal.SIGTERM, signal.SIGHUP):
+                handlers[sig] = signal.signal(sig, terminate)
+        try:
+            with t.screen():
+                return self.menu(enroll=enroll)
+        finally:
+            for sig, handler in handlers.items():
+                signal.signal(sig, handler)
+            try:
+                self.stop_owned()
+            except TelyxError:
+                exit_notice = "Core is still finishing work; it was not force-killed. Check its status before restarting."
+            if exit_notice:
+                t.line(exit_notice, "warning")
+            try:
+                for _, record in self.recovery_records():
+                    t.line("Saved recovery reference: " + self.recovery_label(record), "warning")
+            except (OSError, TelyxError):
+                t.line("Could not read private recovery references. Inspect the operator-recovery directory.", "warning")
+
+    def menu(self, *, enroll=False):
+        t = self.terminal
+        try:
+            try:
+                entries = self.recovery_records()
+                if entries:
+                    self.notice = (f"{len(entries)} saved recovery reference(s). Inspect operations in Diagnostics, runs in Run scenario, or adopt sessions in Accounts & sessions.", "warning")
+            except (OSError, TelyxError):
+                self.notice = ("Could not read private recovery references. Check operator-recovery permissions.", "warning")
+            if enroll:
+                self.snapshot()
+                try:
+                    self.enroll_account()
+                except Back:
+                    pass
+                except TelyxError as exc:
+                    self.report({"ok": False, "error": exc.details})
+            while True:
+                self.snapshot()
+                self.header("Main menu")
+                try:
+                    action = t.choice(["Accounts & sessions", "Bot targets & lifecycle", "Interactive chat",
+                                       "Run scenario", "Diagnostics", "Core service", "Select active target"],
+                                      back="Exit", redraw=lambda: self.header("Main menu"))
+                except Back:
+                    return 0
+                try:
+                    (self.accounts, self.bots, self.chat, self.scenarios, self.diagnostics,
+                     self.service, self.select_target)[action]()
+                except Back:
+                    continue
+                except TelyxError as exc:
+                    self.report({"ok": False, "error": exc.details})
+                except KeyboardInterrupt:
+                    self.notice = ("Action cancelled. Inspect any pending operation before retrying.", "warning")
+                except (OSError, ValueError, UnicodeError) as exc:
+                    self.notice = (f"Action could not complete ({type(exc).__name__}). Check the input and local files.", "error")
+        except EndInput:
+            return 0
+        except Back:
+            return 0
+
+def interactive(state, *, enroll=False):
+    terminal = Terminal()
+    try:
+        path = state_directory(state, create=True)
+    except (TelyxError, OSError) as exc:
+        details = exc.details if isinstance(exc, TelyxError) else {"kind": "local_failure", "type": type(exc).__name__}
+        for line in describe({"error": details}):
+            terminal.line(line, "error")
+        return 1
+    return Operator(path, terminal).run(enroll=enroll)

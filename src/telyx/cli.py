@@ -3,7 +3,7 @@
 # Original project: https://github.com/AChWorks/telyx
 # Additional attribution terms: see NOTICE.
 
-"""Machine-oriented qualification CLI; interactive operator UX is separate."""
+"""Telyx machine CLI and optional interactive operator entry points."""
 import argparse
 import asyncio
 import json
@@ -24,6 +24,8 @@ def main():
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("serve", help="Run the shared session core and private HTTP API")
     sub.add_parser("status", help="Discover the running core and configured identities")
+    sub.add_parser("interactive", help="Open the interactive terminal menu")
+    sub.add_parser("enroll", help="Guided operator login or adoption of an enrolled account")
     edit = sub.add_parser("configure", help="Validate and install a private account configuration with the core stopped")
     edit.add_argument("file", type=Path)
     call = sub.add_parser("call", help="Invoke a method with a JSON object on stdin")
@@ -34,6 +36,9 @@ def main():
     try:
         # All task-created state and sidecars should be private by default.
         os.umask(0o077)
+        if args.command in ("interactive", "enroll"):
+            from .operator import interactive
+            return interactive(args.state, enroll=args.command == "enroll")
         state = state_directory(args.state, create=args.command == "configure")
         if args.command == "configure":
             print(json.dumps(configure(state, args.file.expanduser().absolute()), ensure_ascii=False))

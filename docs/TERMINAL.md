@@ -1,0 +1,149 @@
+# Terminal and installer
+
+Telyx is a Linux development toolkit for authorized dedicated Telegram test
+accounts and bots. The terminal is an optional human client; the existing
+JSON CLI, private API, MCP tools and durable evidence contracts are unchanged.
+
+## Install or update
+
+From a complete, trusted source checkout:
+
+```sh
+bash install.sh
+# automation / CI: install without opening the menu
+bash install.sh --no-menu
+# select a private state and optionally a different project environment
+bash install.sh --state /private/telyx --venv /private/telyx-env
+```
+
+The installer operates on the **current checkout**, not a remote branch or
+automatically downloaded release. Select the intended source revision before
+rerunning it for an update. Stop owners using the selected environment before
+updating and follow the [journal migration and backup guidance](RUNTIME.md#existing-development-journal).
+The installer does not stop external services or change private runtime data.
+
+It detects a usable Python 3.11+ and reuses a compatible existing virtual
+environment. If one does not exist, it creates a project-local environment
+(default .venv). On Debian/Ubuntu, when no suitable installed interpreter
+with venv/ensurepip exists, it offers the missing packages from the existing
+APT index and asks before any privileged install. It does not run an OS
+upgrade, routine package-index refresh, or automatic global Python update.
+APT may need additional dependencies; review its proposed changes.
+On unsupported package-manager setups or headless missing-system-prerequisite
+cases it reports what must be installed rather than guessing or elevating.
+
+For Python packages it uses the declared requirements and pip's normal
+only-if-needed strategy, not forced dependency reinstall/upgrade. Missing
+pip in an existing environment is bootstrapped locally if possible. A
+matching source fingerprint, installed source parity, dependency check
+and CLI smoke test skip package installation entirely. A changed checkout
+updates Telyx and only the dependencies needed to meet its requirements.
+An incompatible or damaged existing environment is not deleted; choose
+another path with --venv or repair it. A failed package update is reported;
+private account state is not reset and a failed environment is not claimed
+ready. Build isolation may fetch the declared build requirements when needed.
+
+On a capable TTY, successful installation/update (including an already-ready
+environment) opens the full-screen menu, clearing the visible screen and
+restoring the prior terminal buffer on exit. Headless install prints the
+exact command to open it later. The equivalent commands are:
+
+```sh
+.venv/bin/telyx --state /private/telyx interactive
+.venv/bin/telyx --state /private/telyx enroll
+```
+
+## Use the menu
+
+The header shows installed version, source project, core availability,
+selected network/account/target and local transport state. A connected
+transport is not proof that an account or target was just verified.
+The main menu provides Accounts & sessions, Bot targets & lifecycle,
+Interactive chat, Run scenario, Diagnostics, Core service and Select
+active target.
+
+- Choose numbered actions; 0 returns to the previous menu or exits at the
+  main menu. Long lists and short terminals support n/p paging. Invalid
+  input is explained and requested again. Enter cancels most required
+  fields; optional blank fields say so. Ctrl+C cancels the current action
+  or wait. NO_COLOR disables semantic colors; a non-TTY or TERM=dumb
+  uses plain text without screen-control sequences.
+- Adopt existing authorized Main/Test sessions or sign in to an existing
+  Main Network user in the trusted operator terminal. Supply your private
+  API JSON with your own positive api_id and api_hash from my.telegram.org,
+  mode 0600. The existing native session and credential files are reused
+  in place, not copied. New login uses a unique private session directory,
+  direct hidden operator entry of the phone/code/2FA password, actual
+  network/user verification and no automatic code resend or network fallback.
+  Explicit provider-directed DC migration continues the same rejected
+  request after native Telethon switches DC; ambiguous server or transport
+  failures are not retried by the enrollment layer. Provider rejection
+  permits the operator to correct the code/password; expired or uncertain
+  login is not silently retried. The private session locator is saved
+  before the first login-code request and remains available after
+  interruption, including before registry registration. Adopt only after
+  verifying the intended session; registration clears its recovery reference.
+  New Test Network enrollment requires a separately supported operator
+  flow; adopt an already enrolled Test session. Live login remains unqualified.
+- Add bot targets, inspect dedicated bot settings, create/configure a
+  dedicated bot, rotate its token or delete it using the existing lifecycle.
+  Token rotation/deletion shows the exact selected scope and requires
+  matching target confirmation. Private token values are not entered or
+  shown by the menu; supply the existing private token file reference.
+- Chat history displays message IDs, text, media summaries and keyboard
+  labels. Select a callback from the current returned message, send
+  text/slash commands verbatim, send an explicit local attachment,
+  inspect an attachment digest, read events or wait for an exact match.
+  The API remains the source of truth for observations and scope.
+- Scenario execution reads an explicitly selected JSON plan and keeps
+  its run ID. Results and diagnostic details remain available; failures
+  explain the stage and operation/run ID. For unknown or interrupted
+  effects, inspect the original operation/run and history; the menu
+  never automatically repeats a mutation.
+
+### Recovery after interruption or disconnect
+
+The terminal saves a minimal locator before dispatching an operation or
+scenario. These references survive terminal exit, SIGTERM/SIGHUP, a lost
+connection, or a result that was not acknowledged. On reopening the same
+state directory:
+
+- **Diagnostics > Inspect operation** (also available in Interactive chat)
+  offers saved operation IDs and their exact network/account/target scope.
+- **Run scenario > Inspect saved run** offers saved run IDs. Status lookup
+  uses the original run and does not execute the plan again.
+- **Accounts & sessions > Enroll / adopt account > Adopt existing
+  Main/Test Network session** shows retained session paths for the selected
+  network. Verify the intended authorization before adoption; do not request
+  another login merely because the first result was lost.
+
+References are owner-only JSON files in `operator-recovery/` under the
+selected private state directory. They contain only the original operation
+scope and ID, run ID, or network and session path; no request bodies,
+credentials, results, or message history. The existing Core journal and
+registry remain authoritative. Acknowledged confirmed operation results,
+provider-rejected operations and passed runs remove their references.
+After inspecting any other result, keep the reference or explicitly
+remove only that reference; the journal is unchanged. Independent
+operations are not blocked by unresolved references. If a retained
+enrollment is deliberately abandoned, its matching recovery JSON can be
+removed after checking the session; this does not delete the session.
+Invalid or unreadable recovery files are reported, not silently removed.
+
+The menu reuses an existing local core. A feature needing the core can
+start a private menu-owned process; Core service also permits explicit
+start/reuse, status refresh or stop of that owned process. Registry edits
+use the existing atomic configure transaction with a snapshot comparison;
+a menu-owned core is gracefully restarted if needed. An external owner
+must be stopped by its operator before a registry edit. The menu never
+stops it. On exit, the menu releases its own core gracefully and does not
+force-kill a core still finalizing work. No public listener is created.
+
+Offline tests cover input recovery, rendering and terminal controls,
+session adoption and synthetic provider login (including native DC
+migration and asynchronous cancellation), identity/scope and operation
+correlation, existing owner preservation, and real local CLI/Core scenarios.
+PTY termination tests with delayed local responses verify operation/run
+lookup after reopening without repeating the original effect.
+No synthetic account or local client test proves live Telegram enrollment,
+second-account behavior or actual ChatGPT connection.

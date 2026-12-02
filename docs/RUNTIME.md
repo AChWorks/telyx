@@ -4,11 +4,19 @@ The installable development runtime owns already-enrolled Telegram user sessions
 and offers machine-readable text, media and inline-callback interaction with
 explicitly configured bots. Python 3.11+ follows the official MCP SDK requirement. Telethon
 1.45.0 and the MCP Python SDK 2.3.0 are the qualified integration versions.
-This is a development package, not a released product or finalized public UX.
+This is a development package, not a published release.
 
 ## Install and configure
 
-On an isolated Linux host, from the repository checkout:
+On a Linux host, from the repository checkout, the optional
+[operator installer and terminal menu](TERMINAL.md) manages the local
+environment without routine upgrades:
+
+```sh
+bash install.sh
+```
+
+For existing automation, the machine-oriented installation remains:
 
 ```sh
 python3 -m venv .venv
@@ -17,8 +25,10 @@ python3 -m venv .venv
 
 Use an operator-enrolled Telethon SQLite session for each account. Enrollment
 and bot lifecycle qualification are described in [the fixture guide](../qualification/README.md)
-and [Issue #1](https://github.com/AChWorks/telyx/issues/1). The runtime does not enroll accounts, copy sessions or log in using
-chat-supplied secrets. Existing authorized sessions can be used in place.
+and [Issue #1](https://github.com/AChWorks/telyx/issues/1). The shared core and API/MCP do not enroll accounts, copy sessions or log in
+using chat-supplied secrets. The optional operator terminal provides
+guided local Main Network user login or adoption of an already enrolled
+Main/Test session. Existing authorized sessions can be used in place.
 Use the [account configuration and bot lifecycle guide](LIFECYCLE.md)
 for atomic registry updates, targetless identity checks and managed bots. Keep configuration,
 API credentials and sessions owner-only (directories 0700, files 0600).
@@ -105,8 +115,9 @@ callback data. They are correlation values, not authorization tokens; obtain
 a fresh key from history when a previously observed keyboard is stale.
 After reconnect, use actual history to reconcile missing/uncertain events.
 Other keyboard types are displayed but only ordinary inline callback actions
-are currently implemented. Guided enrollment, additional action types and album/voice-note-specific
-send controls remain open.
+are currently implemented. Additional action types and album/voice-note-specific
+send controls remain open. Live enrollment and multi-account network
+qualification remain separate from the offline terminal tests.
 
 ### Interactive test and diagnostics
 
