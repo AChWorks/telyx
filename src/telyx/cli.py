@@ -9,7 +9,7 @@ import sys
 from .config import TelyxError, configure, state_directory
 from .models import REQUESTS
 from .local_api import request, serve
-from .mcp_adapter import make_mcp, serve_mcp
+from .mcp_adapter import serve_stdio, serve_mcp
 
 
 def main():
@@ -38,7 +38,7 @@ def main():
             return 0
         if args.command == "mcp":
             if args.transport == "stdio":
-                make_mcp(state).run(transport="stdio")
+                asyncio.run(serve_stdio(state))
             else:
                 asyncio.run(serve_mcp(state))
             return 0

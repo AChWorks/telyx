@@ -86,7 +86,10 @@ POST `/v1/scenario_status` with the run ID. MCP tools:
 or network exposure is required.
 
 Results contain the run ID, status, creation timestamp, ordered started
-steps, step timestamps, recorded identity and response. The recorded
+steps, step timestamps, recorded identity and response. Newly completed steps
+also record `completed_at` (UTC) and `attempt_duration_ms` (monotonic
+duration of the completing attempt, not the total elapsed time across
+interruption and recovery). Earlier records are not rewritten. The recorded
 identity is historical evidence, not current live identity verification.
 The same scope guards as the underlying core apply to stored results.
 CLI exit 0 means the run passed, not merely that a status lookup succeeded.
@@ -135,14 +138,13 @@ inspectable; this error is not evidence that no previous effect occurred.
 Do not generate another run ID just to repeat an uncertain effect.
 
 A checkpoint and the original wait start time survive interruptions.
-Waits search the scoped local journal after the supplied cursor, including
-events already recorded between steps. A resumed wait keeps its original
-observation budget and accepts only observations at or before its
-deadline. Wait timeout includes establishing observation when necessary.
-Event recording is best-effort; an observation timeout is not proof the bot
-did not act. History is the separate provider reconciliation path. The
-runner does not infer missing events or claim universal exactly-once
-delivery.
+Scenario waits reuse the [interactive observation engine](RUNTIME.md#interactive-test-and-diagnostics),
+including its timeout diagnostics and monotonic active-wait budget.
+A resumed wait retains its original recorded UTC start and deadline.
+Observation timeout is not proof that the bot did not act. History is the
+separate provider reconciliation path. The runner does not infer missing
+events or claim universal exactly-once delivery. On graceful core
+shutdown, a waiting scenario is interrupted, not marked as a failed test.
 
 Scenario tables are additive to the existing v1 SQLite journal. Existing
 operation/event/identity rows are not rewritten. Keep the private journal

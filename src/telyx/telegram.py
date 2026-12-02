@@ -11,7 +11,7 @@ from telethon.tl.custom.file import File
 
 from .config import TelyxError
 from .bot_api import redact, redact_json
-from .store import encode
+from .store import encode, now
 
 
 def callback_key(network, user_id, chat_id, message_id, row, column, button):
@@ -113,6 +113,7 @@ class TelegramAccount:
         self.client = None
         self.user_id = None
         self.targets = {}
+        self.observation_failures = {}
         self._lock = asyncio.Lock()
 
     async def connect(self):
@@ -147,11 +148,31 @@ class TelegramAccount:
                 await client.disconnect()
                 raise
 
+    def local_status(self, target):
+        connected = self.client is not None and self.client.is_connected()
+        return {"transport_connected": connected,
+                "account_cached": self.client is not None and self.user_id is not None,
+                "target_cached": target in self.targets,
+                "last_observation_failure": self.observation_failures.get(target)}
+
+    def _observation_failed(self, alias, kind, exc):
+        previous = self.observation_failures.get(alias)
+        self.observation_failures[alias] = {
+            "count": (previous["count"] if previous else 0) + 1,
+            "event_kind": kind, "at": now(), "error_type": type(exc).__name__,
+            "error_kind": exc.details["kind"] if isinstance(exc, TelyxError) else "observation_failed",
+        }
+
     async def _observe(self, kind, event):
         for alias, bot in self.targets.items():
             if event.chat_id == bot.id:
-                payload = serialize_message(event.message, self.account.network, self.user_id, bot.id)
-                self.observe(alias, {"kind": kind, **payload})
+                try:
+                    payload = serialize_message(event.message, self.account.network, self.user_id, bot.id)
+                    self.observe(alias, {"kind": kind, **payload})
+                except Exception as exc:
+                    # A failed local observation is not proof of a missing
+                    # remote event. Keep safe, process-local failure evidence.
+                    self._observation_failed(alias, kind, exc)
 
     async def _observe_deleted(self, event):
         # Telethon only supplies a chat for channel deletion events.
@@ -159,8 +180,15 @@ class TelegramAccount:
         if (not isinstance(event.original_update, types.UpdateDeleteMessages)
                 or event.chat_id is not None or self.user_id is None):
             return
-        self.deleted(self.user_id, {alias: bot.id for alias, bot in self.targets.items()},
-                     event.deleted_ids)
+        targets = {alias: bot.id for alias, bot in self.targets.items()}
+        try:
+            self.deleted(self.user_id, targets, event.deleted_ids)
+        except Exception as exc:
+            # A peerless batch failure cannot identify the affected chat.
+            # The evidence records a failed shared observation, not a deletion
+            # for each target.
+            for alias in targets:
+                self._observation_failed(alias, "delete_batch", exc)
 
     async def resolve(self, target):
         await self.connect()

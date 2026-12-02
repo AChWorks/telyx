@@ -1,4 +1,5 @@
 import asyncio
+import json
 import sys
 import tempfile
 import unittest
@@ -6,11 +7,21 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import httpx2 as httpx
+import uvicorn
 from mcp.client import Client
+from mcp.client.session import ClientSession
+from mcp.client.stdio import StdioServerParameters, stdio_client
+from mcp.client.streamable_http import streamable_http_client
 
 from telyx.local_api import PrivateSocket, api_app, request
 from telyx.mcp_adapter import make_mcp
 from telyx.config import TelyxError
+from telyx.core import Core
+from telyx.models import REQUESTS
+from telyx.lifecycle import lifecycle_intent
+from telyx.store import binding_scope, digest, encode
+from telyx.scenario import ScenarioRun, ScenarioStatus
+from test_core import config, private_write, FakeSession, SCOPE
 
 
 class AdapterTests(unittest.IsolatedAsyncioTestCase):
@@ -58,8 +69,27 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                                  {"telyx_status", "telyx_identity", "telyx_history",
                                   "telyx_events", "telyx_operation", "telyx_send", "telyx_send_media", "telyx_click",
                                   "telyx_scenario_run", "telyx_scenario_status",
+                                  "telyx_checkpoint", "telyx_wait_event", "telyx_diagnostics",
                                   "telyx_account_identity", "telyx_bot_inspect", "telyx_bot_create",
                                   "telyx_bot_configure", "telyx_bot_rotate", "telyx_bot_delete"})
+                models = {**REQUESTS, "scenario_run": ScenarioRun, "scenario_status": ScenarioStatus}
+                for tool in tools.tools:
+                    method = tool.name.removeprefix("telyx_")
+                    self.assertEqual(tool.output_schema, {"type": "object", "additionalProperties": True})
+                    if method in models:
+                        self.assertEqual(tool.input_schema, models[method].model_json_schema())
+                scope = {"network": "main", "account": "a", "target": "b"}
+                for method in ("checkpoint", "diagnostics"):
+                    result = await client.call_tool("telyx_" + method, scope)
+                    self.assertFalse(result.is_error)
+                    invoke.assert_awaited_with(state, method, scope)
+                wait = {**scope, "after": 5, "match": {"kind": "message",
+                        "buttons": [[{"text": "Confirm"}]], "reply_to": None},
+                        "timeout_seconds": 2}
+                result = await client.call_tool("telyx_wait_event", wait)
+                self.assertFalse(result.is_error)
+                self.assertEqual(result.structured_content, {"ok": True, "result": "synthetic"})
+                invoke.assert_awaited_with(state, "wait_event", wait)
                 args = {"network": "main", "account": "a", "target": "b",
                         "operation_id": "abc", "text": "synthetic"}
                 result = await client.call_tool("telyx_send", args)
@@ -72,7 +102,7 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                 result = await client.call_tool("telyx_send_media", media)
                 self.assertFalse(result.is_error)
                 self.assertEqual(result.structured_content, {"ok": True, "result": "synthetic"})
-                invoke.assert_awaited_with(state, "send_media", {**media, "caption": ""})
+                invoke.assert_awaited_with(state, "send_media", media)
                 account = {"network": "main", "account": "a"}
                 result = await client.call_tool("telyx_account_identity", account)
                 self.assertFalse(result.is_error)
@@ -82,8 +112,7 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                              "value": [{"command": "start", "description": "Start"}]}
                 result = await client.call_tool("telyx_bot_configure", lifecycle)
                 self.assertFalse(result.is_error)
-                invoke.assert_awaited_with(state, "bot_configure",
-                                           {**lifecycle, "language_code": None, "timeout_seconds": 30})
+                invoke.assert_awaited_with(state, "bot_configure", lifecycle)
                 plan = {"run_id": "example", "steps": [{"id": "check", "action": "assert",
                             "scope": None, "args": {"actual": 1, "equals": 1}}]}
                 result = await client.call_tool("telyx_scenario_run", plan)
@@ -93,6 +122,252 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                 result = await client.call_tool("telyx_scenario_status", {"run_id": "example"})
                 self.assertFalse(result.is_error)
                 invoke.assert_awaited_with(state, "scenario_status", {"run_id": "example"})
+
+    async def seed_historical_lifecycle(self, core):
+        """Reproduce pre-fix validated payload shapes, not new provider effects."""
+        await core.sessions["alice"].identity("probe")
+        scope = encode(["main", "alice", "probe"])
+        cases = []
+        methods = {
+            "bot_create": {"username": "synthetic_bot", "name": "Synthetic"},
+            "bot_configure": {"setting": "commands", "value": [
+                {"command": "start", "description": "Start"}]},
+            "bot_rotate": {},
+            "bot_delete": {},
+        }
+        for method, args in methods.items():
+            for historical_default in (30, 30.0):
+                for outcome in ("confirmed", "outcome_unknown"):
+                    op = f"{method}-{type(historical_default).__name__}-{outcome}"
+                    payload = {**SCOPE, "operation_id": op, **args}
+                    req = REQUESTS[method].model_validate(payload)
+                    self.assertIs(type(req.timeout_seconds), float)
+                    # Old Core used an integer default when omitted; old MCP
+                    # supplied the default explicitly, yielding a float.
+                    historical = {**req.model_dump(), "timeout_seconds": historical_default}
+                    fingerprint = digest([method, historical])
+                    created, _ = core.journal.begin(
+                        op, scope, fingerprint,
+                        lifecycle_intent(method, req, core.accounts["alice"].targets["probe"]),
+                        account_only=method == "bot_create")
+                    self.assertTrue(created)
+                    core.journal.progress(op, "synthetic_historical_progress")
+                    value = {"ok": outcome == "confirmed", "operation_id": op, "outcome": outcome}
+                    if value["ok"]:
+                        value["result"] = {"synthetic": True}
+                    else:
+                        value["error"] = {"kind": "interrupted_operation"}
+                    core.journal.finish(op, value)
+                    cases.append((method, payload, core.journal.lookup(op, scope, fingerprint)))
+        return cases
+
+    async def test_strict_validation_and_safe_diagnostics_across_transports(self):
+        # Real CLI and SDK transports, isolated synthetic provider and journal.
+        marker = "SYNTHETIC_REJECTED"
+        wait = {**SCOPE, "after": 0, "match": {"kind": "message"}, "timeout_seconds": 1}
+        mutation = {**SCOPE, "operation_id": "invalid-operation"}
+        command = {**mutation, "setting": "commands"}
+        media = {**mutation, "filename": "fixture.bin", "content_base64": "eA=="}
+        cases = [
+            ("wait_event", {**wait, "after": marker}),
+            ("wait_event", {**wait, "after": "1"}),
+            ("wait_event", {**wait, "timeout_seconds": True}),
+            ("wait_event", {**wait, marker: marker}),
+            ("wait_event", {**wait, "match": {}}),
+            ("checkpoint", {**SCOPE, "target": 123}),
+            ("diagnostics", {**SCOPE, marker: marker}),
+            ("history", {**SCOPE, "limit": "2"}),
+            ("send_media", {**media, "force_document": "true"}),
+            ("send_media", {**media, "content_base64": marker}),
+            ("bot_configure", {**command, "value": [{"command": 42, "description": marker, marker: marker}]}),
+            ("bot_configure", {**command, "value": "wrong-setting-type"}),
+            ("scenario_run", {"run_id": "invalid", "steps": [
+                {"id": "step", "action": "assert", "args": {"actual": 1, "equals": 1}, marker: marker}]}),
+            ("scenario_run", {"run_id": "invalid-preflight", "steps": [
+                {"id": "first", "action": "send", "scope": SCOPE, "args": {"text": "not sent"}},
+                {"id": "second", "action": "wait_event", "scope": SCOPE,
+                 "args": {"after": "1", "match": {"kind": "message"}, "timeout_seconds": 1}}]}),
+        ]
+        with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryFile(mode="w+") as logs:
+            state = Path(directory)
+            config(state)
+            config_path = state / "config.json"
+            data = json.loads(config_path.read_text())
+            data["accounts"]["alice"]["targets"]["probe"]["token_file"] = "fixture.token"
+            private_write(config_path, data)
+            core = Core(state, adapter=FakeSession)
+            try:
+                replay_cases = await self.seed_historical_lifecycle(core)
+                historical_rows = core.journal.db.execute(
+                    "SELECT * FROM operations ORDER BY id").fetchall()
+            finally:
+                await core.close()
+            # Reopen the durable state as the corrected Core would on upgrade.
+            core = Core(state, adapter=FakeSession)
+            core.lifecycle.prepare = AsyncMock(side_effect=AssertionError("unexpected lifecycle preflight"))
+            listener = PrivateSocket(state / "api.sock")
+            server = uvicorn.Server(uvicorn.Config(api_app(core), lifespan="off",
+                                                   log_level="warning", access_log=False))
+            api_task = asyncio.create_task(server.serve(sockets=[listener.sock]))
+            http_mcp = None
+            try:
+                async with asyncio.timeout(10):
+                    while not server.started:
+                        self.assertFalse(api_task.done())
+                        await asyncio.sleep(.02)
+                async with httpx.AsyncClient(
+                    transport=httpx.AsyncHTTPTransport(uds=str(state / "api.sock")),
+                    base_url="http://localhost", trust_env=False,
+                ) as local:
+                    expected = []
+                    for method, payload in cases:
+                        direct = await core.dispatch(method, payload)
+                        self.assertEqual(direct["error"]["kind"], "invalid_request")
+                        self.assertNotIn(marker, json.dumps(direct))
+                        expected.append(direct)
+                        response = await local.post("/v1/" + method, json=payload)
+                        self.assertEqual(response.json(), direct)
+                        process = await asyncio.create_subprocess_exec(
+                            sys.executable, "-m", "telyx.cli", "--state", directory, "call", method,
+                            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=logs)
+                        output, _ = await asyncio.wait_for(process.communicate(json.dumps(payload).encode()), 10)
+                        self.assertEqual(process.returncode, 1)
+                        self.assertEqual(json.loads(output), direct)
+
+                    for method, payload, recorded in replay_cases:
+                        for args in (payload, {**payload, "timeout_seconds": 30},
+                                     {**payload, "timeout_seconds": 30.0}):
+                            self.assertEqual(await core.dispatch(method, args), recorded)
+                            response = await local.post("/v1/" + method, json=args)
+                            self.assertEqual(response.json(), recorded)
+                        changed = {**payload, "timeout_seconds": 31}
+                        direct = await core.dispatch(method, changed)
+                        self.assertEqual(direct["error"]["kind"], "operation_identity_conflict")
+                        response = await local.post("/v1/" + method, json=changed)
+                        self.assertEqual(response.json(), direct)
+                        other = {**payload, "target": "other"}
+                        self.assertEqual((await core.dispatch(method, other))["error"]["kind"],
+                                         "operation_identity_conflict")
+                        # One CLI replay per mutation, alternating old forms/outcomes.
+                        if payload["operation_id"] in (
+                            "bot_create-int-confirmed", "bot_configure-float-outcome_unknown",
+                            "bot_rotate-float-confirmed", "bot_delete-int-outcome_unknown",
+                        ):
+                            process = await asyncio.create_subprocess_exec(
+                                sys.executable, "-m", "telyx.cli", "--state", directory, "call", method,
+                                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=logs)
+                            output, _ = await asyncio.wait_for(
+                                process.communicate(json.dumps(payload).encode()), 10)
+                            self.assertEqual(process.returncode, 0 if recorded["ok"] else 1)
+                            self.assertEqual(json.loads(output), recorded)
+                    create = next(p for m, p, _ in replay_cases if m == "bot_create")
+                    configure = next(p for m, p, _ in replay_cases if m == "bot_configure")
+                    rotate = next(p for m, p, _ in replay_cases if m == "bot_rotate")
+                    conflicts = [
+                        ("bot_create", {**create, "name": "Different"}),
+                        ("bot_configure", {**configure, "value": [
+                            {"command": "start", "description": "Different"}]}),
+                        ("bot_delete", rotate),
+                    ]
+                    for method, payload in conflicts:
+                        result = await core.dispatch(method, payload)
+                        self.assertEqual(result["error"]["kind"], "operation_identity_conflict")
+
+                    async def check_mcp(session):
+                        tools = await session.list_tools()
+                        self.assertEqual(len(tools.tools), len(REQUESTS) + 3)
+                        for (method, payload), direct in zip(cases, expected):
+                            with self.subTest(transport="MCP", method=method):
+                                result = await session.call_tool("telyx_" + method, payload)
+                                self.assertFalse(result.is_error)
+                                self.assertEqual(result.structured_content, direct)
+                                self.assertEqual(json.loads(result.content[0].text), direct)
+                                self.assertNotIn(marker, result.model_dump_json())
+                        for method, payload, recorded in replay_cases:
+                            for args in (payload, {**payload, "timeout_seconds": 30},
+                                         {**payload, "timeout_seconds": 30.0}):
+                                result = await session.call_tool("telyx_" + method, args)
+                                self.assertFalse(result.is_error)
+                                self.assertEqual(result.structured_content, recorded)
+                            result = await session.call_tool(
+                                "telyx_" + method, {**payload, "timeout_seconds": 31})
+                            self.assertEqual(result.structured_content["error"]["kind"],
+                                             "operation_identity_conflict")
+                        for method, payload in conflicts:
+                            result = await session.call_tool("telyx_" + method, payload)
+                            self.assertEqual(result.structured_content["error"]["kind"],
+                                             "operation_identity_conflict")
+                        result = await session.call_tool("telyx_status", {})
+                        self.assertTrue(result.structured_content["ok"])
+
+                    params = StdioServerParameters(command=sys.executable, args=[
+                        "-m", "telyx.cli", "--state", directory, "mcp"])
+                    async with stdio_client(params, errlog=logs) as (reader, writer):
+                        async with ClientSession(reader, writer, read_timeout_seconds=10) as session:
+                            await session.initialize()
+                            await check_mcp(session)
+
+                    http_mcp = await asyncio.create_subprocess_exec(
+                        sys.executable, "-m", "telyx.cli", "--state", directory, "mcp",
+                        "--transport", "streamable-http", stdout=logs, stderr=logs)
+                    async with httpx.AsyncClient(
+                        transport=httpx.AsyncHTTPTransport(uds=str(state / "mcp.sock")),
+                        trust_env=False, timeout=10,
+                    ) as http:
+                        async with asyncio.timeout(10):
+                            while True:
+                                self.assertIsNone(http_mcp.returncode)
+                                try:
+                                    await http.get("http://localhost/")
+                                    break
+                                except (httpx.HTTPError, OSError):
+                                    await asyncio.sleep(.02)
+                        async with streamable_http_client("http://localhost:8765/mcp", http_client=http) as streams:
+                            async with ClientSession(streams[0], streams[1], read_timeout_seconds=10) as session:
+                                await session.initialize()
+                                await check_mcp(session)
+                                # Valid input, defaults and nested JSON survive the same route.
+                                result = await session.call_tool("telyx_history", SCOPE)
+                                self.assertEqual(result.structured_content["result"][0]["limit"], 20)
+                                result = await session.call_tool("telyx_checkpoint", SCOPE)
+                                self.assertTrue(result.structured_content["ok"])
+                                valid = {"run_id": "assertion", "steps": [
+                                    {"id": "check", "action": "assert",
+                                     "args": {"actual": {"items": [1, True, None]},
+                                              "equals": {"items": [1, True, None]}}}]}
+                                result = await session.call_tool("telyx_scenario_run", valid)
+                                self.assertTrue(result.structured_content["ok"])
+                                replay = await session.call_tool("telyx_scenario_run", valid)
+                                self.assertEqual(replay.structured_content, result.structured_content)
+
+                    for session in core.sessions.values():
+                        self.assertEqual(session.sent, [])
+                    self.assertEqual(core.sessions["alice"].identity_calls, 2)
+                    self.assertEqual(core.sessions["bob"].identity_calls, 0)
+                    core.lifecycle.prepare.assert_not_awaited()
+                    self.assertEqual(core.journal.db.execute(
+                        "SELECT * FROM operations ORDER BY id").fetchall(), historical_rows)
+                    # An equivalent fingerprint is never an identity bypass.
+                    core.journal.invalidate(binding_scope("main", "alice", "user"))
+                    for method, payload, _ in replay_cases:
+                        result = await core.dispatch(method, payload)
+                        self.assertEqual(result["error"]["kind"], "identity_verification_required")
+                    core.lifecycle.prepare.assert_not_awaited()
+                    self.assertEqual(core.journal.db.execute(
+                        "SELECT * FROM operations ORDER BY id").fetchall(), historical_rows)
+                    self.assertEqual(core.journal.db.execute("SELECT COUNT(*) FROM scenario_runs").fetchone()[0], 1)
+            finally:
+                if http_mcp is not None and http_mcp.returncode is None:
+                    http_mcp.terminate()
+                    await asyncio.wait_for(http_mcp.wait(), 10)
+                server.should_exit = True
+                try:
+                    await asyncio.wait_for(api_task, 10)
+                finally:
+                    listener.close()
+                    await core.close()
+            logs.seek(0)
+            self.assertNotIn(marker, logs.read())
 
     async def test_sigterm_releases_private_service_sockets(self):
         with tempfile.TemporaryDirectory() as directory:

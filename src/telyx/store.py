@@ -224,22 +224,23 @@ class Journal:
             "submitted_at": submitted_at,
         }
 
-    def lookup(self, op_id, scope, fingerprint=None):
+    def lookup(self, op_id, scope, fingerprint=None, *, equivalent_fingerprint=None):
         row = self.db.execute(
             "SELECT scope,fingerprint,response,identity,intent,submitted_at FROM operations WHERE id=?",
             (op_id,)).fetchone()
         if not row:
             return None
-        if row[0] != scope or (fingerprint is not None and row[1] != fingerprint):
+        if row[0] != scope or (fingerprint is not None and row[1] not in (fingerprint, equivalent_fingerprint)):
             raise TelyxError("operation_identity_conflict")
         value = json.loads(row[2])
         if isinstance(value.get("result"), dict):
             value["result"] = historical_message(value["result"])
         return {**value, **self._metadata(*row[3:])}
 
-    def begin(self, op_id, scope, fingerprint, intent, *, account_only=False):
+    def begin(self, op_id, scope, fingerprint, intent, *, account_only=False,
+              equivalent_fingerprint=None):
         """Return (created, record); reserve before the remote effect."""
-        existing = self.lookup(op_id, scope, fingerprint)
+        existing = self.lookup(op_id, scope, fingerprint, equivalent_fingerprint=equivalent_fingerprint)
         if existing is not None:
             return False, existing
         identity = encode(self.recorded_identity(scope, verified=True, account_only=account_only))

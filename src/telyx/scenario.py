@@ -4,15 +4,13 @@ from __future__ import annotations
 import asyncio
 import json
 import math
-import time
-from datetime import datetime
 from typing import Literal
 
-from pydantic import ConfigDict, Field, JsonValue, TypeAdapter, model_validator
+from pydantic import ConfigDict, Field, JsonValue, TypeAdapter, ValidationError, model_validator
 
 from .config import StrictModel, TelyxError
 from .bot_api import contains_token, redact_json
-from .models import Scope, REQUESTS, MESSAGE_MUTATIONS, decode_media_content
+from .models import Scope, REQUESTS, MESSAGE_MUTATIONS, WaitArgs, decode_media_content, validation_issues
 from .store import digest, encode, now
 
 
@@ -110,12 +108,6 @@ def resolve(value, results):
 
 def operation_id(run_id, step_id):
     return "scenario:" + digest([run_id, step_id])
-
-
-class WaitArgs(StrictModel):
-    after: int = Field(ge=0)
-    match: dict[str, JsonValue] = Field(min_length=1)
-    timeout_seconds: float = Field(ge=0, allow_inf_nan=False)
 
 
 def wait_args(args):
@@ -242,9 +234,7 @@ class ScenarioRunner:
         self.tasks = {}
 
     def checked_scope(self, scope):
-        _, key = self.core.select(scope)
-        self.core.guard_evidence(scope)
-        return key
+        return self.core.observations.checked_scope(scope)
 
     def status(self, run_id):
         row = self.store.run(run_id)
@@ -276,10 +266,21 @@ class ScenarioRunner:
 
     async def run(self, plan):
         # Validate all scope selectors and literal-only steps before any effects.
-        for step in plan.steps:
-            if step.scope:
-                self.core.select(step.scope)
-            validate_literals(step, plan.run_id)
+        for index, step in enumerate(plan.steps):
+            try:
+                if step.scope:
+                    self.core.select(step.scope)
+                validate_literals(step, plan.run_id)
+            except ValidationError as exc:
+                model = WaitArgs if step.action == "wait_event" else REQUESTS[step.action]
+                raise TelyxError("invalid_request", stage="scenario_preflight",
+                                 step_index=index, action=step.action,
+                                 issues=validation_issues(exc, model)) from None
+            except TelyxError as exc:
+                details = {**exc.details, "stage": "scenario_preflight",
+                           "step_index": index, "action": step.action}
+                kind = details.pop("kind")
+                raise TelyxError(kind, **details) from None
         self.store.reserve(plan)
         current = self.status(plan.run_id)
         if current["status"] in ("passed", "failed", "running"):
@@ -304,6 +305,7 @@ class ScenarioRunner:
                 if not self.core.accepting:
                     raise asyncio.CancelledError()
                 stamp = self.store.start_step(plan.run_id, position, step)
+                attempt_start = asyncio.get_running_loop().time()
                 try:
                     args = resolve(step.args, results)
                     response = await self.execute_step(plan.run_id, step, args, stamp)
@@ -311,6 +313,10 @@ class ScenarioRunner:
                     response = {"ok": False, "error": exc.details}
                 except (ValueError, TypeError, OverflowError):
                     response = {"ok": False, "error": {"kind": "invalid_scenario_step"}}
+                if (response.get("error", {}).get("kind") == "core_stopping"
+                        and "outcome" not in response):
+                    self.store.interrupt(plan.run_id, "core_stopping")
+                    return self.status(plan.run_id)
                 if response.get("outcome") == "pending":
                     # A previously interrupted scenario may encounter an active
                     # mutation. Preserve its ID and allow explicit reconciliation.
@@ -322,7 +328,9 @@ class ScenarioRunner:
                     key = encode([step.scope.network, step.scope.account, step.scope.target])
                     identity = self.core.journal.recorded_identity(key)
                 record = {"id": step.id, "action": step.action, "scope": scope,
-                          "started_at": stamp, "identity": identity,
+                          "started_at": stamp, "completed_at": now(),
+                          "attempt_duration_ms": round(1000 * (asyncio.get_running_loop().time() - attempt_start)),
+                          "identity": identity,
                           "identity_basis": "historical" if identity else "unavailable",
                           "response": response}
                 status = ("failed" if not response.get("ok") else
@@ -369,64 +377,13 @@ class ScenarioRunner:
             return result
         scope = step.scope.model_dump()
         if step.action == "checkpoint":
-            identity = await self.core.dispatch("identity", scope)
-            if not identity["ok"]:
-                return identity
-            key = self.checked_scope(step.scope)
-            cursor = self.core.journal.event_cursor(key)
-            return {"ok": True, "result": {"cursor": cursor, **identity["result"]}}
+            return await self.core.observations.checkpoint(step.scope)
         if step.action == "wait_event":
-            return await self.wait(step.scope, wait_args(args), stamp)
+            return await self.core.observations.wait(step.scope, wait_args(args), stamp=stamp)
         payload = {**scope, **args}
         if step.action in MESSAGE_MUTATIONS:
             payload["operation_id"] = operation_id(run_id, step.id)
         return await self.core.dispatch(step.action, payload)
-
-    async def wait(self, scope, args, stamp):
-        start = datetime.fromisoformat(stamp).timestamp()
-        cursor = args.after
-        connected = False
-        while True:
-            key = self.checked_scope(scope)
-            identity = self.core.journal.recorded_identity(key)
-            upper = self.core.journal.event_cursor(key)
-            while cursor < upper:
-                self.checked_scope(scope)
-                page = self.core.journal.events(key, cursor, 100)
-                if not page:
-                    break
-                for event in page:
-                    if event["seq"] > upper:
-                        break
-                    cursor = event["seq"]
-                    elapsed = datetime.fromisoformat(event["observed_at"]).timestamp() - start
-                    if (identity is not None and event["identity"] == identity
-                            and elapsed <= args.timeout_seconds and all(
-                            field in event and encode(event[field]) == encode(value)
-                            for field, value in args.match.items())):
-                        return {"ok": True, "result": event}
-                if len(page) < 100:
-                    break
-                # Internal pagination, not a cap on observation count.
-                await asyncio.sleep(0)
-            remaining = args.timeout_seconds - (time.time() - start)
-            if remaining <= 0:
-                return {"ok": False, "error": {"kind": "event_timeout"},
-                        "result": {"after": args.after, "last_cursor": cursor}}
-            if not connected:
-                try:
-                    async with asyncio.timeout(remaining):
-                        verified = await self.core.dispatch("identity", scope.model_dump())
-                except TimeoutError:
-                    # Scan once more for observations recorded within the
-                    # original budget, rather than resetting the timeout.
-                    connected = True
-                    continue
-                if not verified["ok"]:
-                    return verified
-                connected = True
-            else:
-                await asyncio.sleep(min(0.2, remaining))
 
     async def close(self):
         tasks = list(self.tasks.values())

@@ -92,9 +92,17 @@ def api_app(core):
     ])
 
 
-async def run_private_http(app, path, *, lifespan="auto"):
-    server = uvicorn.Server(uvicorn.Config(app, lifespan=lifespan,
-                                           log_level="warning", access_log=False))
+async def run_private_http(app, path, *, lifespan="auto", on_shutdown=None):
+    class Server(uvicorn.Server):
+        async def shutdown(self, sockets=None):
+            # Release read-only observation waits before Uvicorn drains
+            # requests; never cancel already dispatched durable mutations.
+            if on_shutdown is not None:
+                on_shutdown()
+            await super().shutdown(sockets)
+
+    server = Server(uvicorn.Config(app, lifespan=lifespan,
+                                   log_level="warning", access_log=False))
     # Uvicorn restores and re-raises a captured termination signal after its
     # own shutdown. A default SIGTERM would kill the process before our
     # outer socket/core/session cleanup. Give that signal a graceful owner.
@@ -119,7 +127,8 @@ async def run_private_http(app, path, *, lifespan="auto"):
 async def serve(state):
     core = Core(state)
     try:
-        await run_private_http(api_app(core), core.state / API_SOCKET, lifespan="off")
+        await run_private_http(api_app(core), core.state / API_SOCKET, lifespan="off",
+                               on_shutdown=core.begin_shutdown)
     finally:
         await core.close()
 

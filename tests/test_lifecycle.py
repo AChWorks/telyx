@@ -13,6 +13,7 @@ from telyx.bot_api import BotAPI, read_token, redact
 from telyx.config import TelyxError, configure
 from telyx.core import Core
 from telyx.lifecycle import token_stage_path, CONFIRM_DELETE, lifecycle_intent
+from telyx.models import REQUESTS
 from telyx.store import binding_scope, digest, encode
 from test_core import private_write, config, SCOPE
 
@@ -304,7 +305,8 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
             "staged": str(token_stage_path(self.state / "probe.token", "create"))})
         old = read_token(self.state / "probe.token")
         self.assertEqual((self.state / "probe.token").stat().st_mode & 0o777, 0o600)
-        self.assertEqual(await self.call("bot_create", "create", username="synthetic_bot", name="Synthetic"), create)
+        self.assertEqual(await self.call("bot_create", "create", username="synthetic_bot", name="Synthetic",
+                                         timeout_seconds=30), create)
         inspect = await self.call("bot_inspect")
         self.assertTrue(inspect["ok"], inspect)
         self.assertEqual(inspect["result"]["bot_id"], create["result"]["bot_id"])
@@ -312,8 +314,11 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
         result = await self.call("bot_configure", "settings", setting="commands", value=commands)
         self.assertTrue(result["ok"], result)
         self.assertEqual(result["result"]["value"], commands)
+        self.assertEqual(await self.call("bot_configure", "settings", setting="commands",
+                                         value=commands, timeout_seconds=30.0), result)
         rotate = await self.call("bot_rotate", "rotate")
         self.assertTrue(rotate["ok"], rotate)
+        self.assertEqual(await self.call("bot_rotate", "rotate", timeout_seconds=30), rotate)
         new = read_token(self.state / "probe.token")
         self.assertNotEqual(old, new)
         self.assertNotIn(old, self.provider.tokens)
@@ -321,8 +326,21 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(delete["ok"], delete)
         self.assertFalse((self.state / "probe.token").exists())
         self.assertFalse(self.core.sessions["alice"].targets)
-        self.assertEqual(await self.call("bot_delete", "delete"), delete)
+        self.assertEqual(await self.call("bot_delete", "delete", timeout_seconds=30.0), delete)
         self.assertEqual(await self.call("operation", "create"), create)
+        for method, op, extra in (
+            ("bot_create", "create", {"username": "synthetic_bot", "name": "Synthetic"}),
+            ("bot_configure", "settings", {"setting": "commands", "value": commands}),
+            ("bot_rotate", "rotate", {}),
+            ("bot_delete", "delete", {}),
+        ):
+            explicit = REQUESTS[method].model_validate(
+                {**SCOPE, "operation_id": op, **extra, "timeout_seconds": 30}).model_dump()
+            self.assertIs(type(explicit["timeout_seconds"]), float)
+            fingerprint = self.core.journal.db.execute(
+                "SELECT fingerprint FROM operations WHERE id=?", (op,)).fetchone()[0]
+            self.assertEqual(fingerprint, digest([method, explicit]))
+            self.assertNotEqual(fingerprint, digest([method, {**explicit, "timeout_seconds": 30}]))
         self.assertEqual(len([a for a in self.provider.actions if a == ("BotFather", "/newbot")]), 1)
         self.assertEqual(len([a for a in self.provider.actions if a == ("BotFather", "/revoke")]), 1)
         self.assertEqual(len([a for a in self.provider.actions if a == ("BotFather", "/deletebot")]), 1)
