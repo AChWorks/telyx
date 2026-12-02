@@ -100,3 +100,77 @@ output.
 ```
 
 Unit tests supply synthetic update/result data and intercept the HTTPS client; they make no network calls and cannot demonstrate live network acceptance. A Main Network pass is not a Test Network pass. A successful run of this fixture with a real user account still needs a separate user-client library qualification, session ownership/concurrency, and actual ChatGPT and Agent integration proof under [Issue #1](https://github.com/AChWorks/telyx/issues/1).
+
+## Self-contained workload and fault qualification
+
+The project-owned qualification paths need the installed Telyx package,
+Python and the selected authorized environment. No unofficial standalone
+Telegram test tool or simulated Telegram server is required.
+
+For independent concurrent journeys against a running Core, pass a JSON
+array of explicit `scenario_run` plans to the workload driver:
+
+    .venv/bin/python qualification/probe_workload.py --state /private/qualification-state --parallel 4 < plans.json
+
+Choose concurrency for the intended dedicated workload. The default is one.
+Supply unique, caller-owned run IDs (including the currently required replay
+prefix when applicable). The driver validates the plan envelopes before
+submission, uses the same private API and scenario contract, and reports
+per-run status and elapsed time plus aggregate counts, safe transport/error details
+and the failed step identity when available (inspect the original run for full
+assertion evidence). It neither invents
+new run IDs nor retries an uncertain effect. Each input plan is independently
+authorized and may run even when another fails; this is not an atomic batch.
+Only use dedicated authorized accounts, targets and synthetic test data.
+Respect actual Telegram provider limits. Inspect the journal with
+`scenario_status` after interruption or a transport-unknown result; never
+replace the run ID just to obtain a new effect. See [scenarios](../docs/SCENARIOS.md).
+
+The offline tests use local synthetic state and the native SDK boundary.
+They check independent concurrent scopes, actual scenario execution and
+durable replay, provider rejection before apply, and loss of acknowledgement
+after a recorded synthetic effect. They deliberately do not introduce a
+fault-injection control into a live Core. These tests need no network or
+credential; they are correctness and isolation evidence, not measured
+Telegram throughput or genuine provider behavior. Use the real bot/runtime
+fixtures for actual Main/Test Network acceptance.
+
+## Browser-driven Mini App acceptance
+
+Use a separately authenticated, operator-authorized Telegram client on the
+selected network (for example the official Telegram Web client and an
+existing browser runner). For a controlled app fixture, the project-owned
+`qualification/miniapp/index.html` uses Telegram's
+[official Web App SDK](https://core.telegram.org/bots/webapps#initializing-mini-apps).
+It requires no additional Telegram test tool. It reports bridge and
+launch-data presence, local confirm/reset interaction and optional Telegram
+back-button, theme and viewport events. It does not transmit, display or
+validate raw initData or claim that launch data is authentic.
+
+1. For an ordinary-browser smoke, serve the static fixture on loopback
+   using Python's standard-library HTTP server and open it in an isolated
+   browser. Verify confirm/reset. This proves only the fixture's UI.
+2. For genuine Telegram WebView acceptance, serve that fixture (or the
+   intended product app) at an explicitly approved HTTPS endpoint; configure
+   only the dedicated test bot's Web App button/menu, preserving the prior
+   setting for restoration. Hosting and any externally effective setting
+   change require appropriate authorization. Do not publish an endpoint
+   automatically.
+3. Open the actual authorized Telegram client, select the intended bot,
+   correlate its observed message/peer identity or verified menu setting
+   with Telyx, then deliberately open that app. Check visible client
+   navigation, fixture bridge and launch-data presence, confirm/reset,
+   supported back-button behavior and any required theme/viewport behavior;
+   close the app and verify the return to the intended chat.
+4. Record the actual browser/client version, network, action, viewport,
+   non-secret correlation and observed assertions. The existing
+   `backend_assert` JSON hook can consume independently published sanitized
+   application evidence. Do not export token-bearing URLs, raw launch data
+   or credentials. Restore the dedicated bot's previous settings.
+
+The client owns its own authentication and WebView. Telyx neither transfers
+its native session nor fabricates signed launch credentials. The fixture
+does not contain a Telegram server, client emulator, authentication backend
+or public service. An ordinary browser, synthetic test or native metadata
+read cannot substitute for genuine WebView evidence. If authenticated
+launch is unavailable, report that qualification gap.

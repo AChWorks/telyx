@@ -4,28 +4,32 @@ Telegram development, testing and automation toolkit for humans, software and AI
 
 Telyx aims to make genuine Telegram bot interaction and repeatable testing available through a Linux terminal, API and standalone MCP server, including use through an existing AI Server Agent connection without a second MCP connection.
 
-**Status:** first-version development candidate; no published release.
+Published versions are distributed through [GitHub Releases](https://github.com/AChWorks/telyx/releases).
+The `main` branch may include unreleased changes.
 
 ## Install or update on Linux
 
-With Bash, Git and curl installed, fetch the current **development** commit
-of the official repository and run its installer (not a published stable
-release). The same command installs or updates the private environment:
+With Bash, Git and curl installed, run the same command for installation or update:
 
 ```bash
-REV=$(git ls-remote --exit-code https://github.com/AChWorks/telyx.git refs/heads/main) && REV=${REV%%[[:space:]]*} && bootstrap=$(curl -fsSL "https://raw.githubusercontent.com/AChWorks/telyx/$REV/bootstrap.sh") && bash -c "$bootstrap" telyx-bootstrap --revision "$REV"
+BOOTSTRAP=$(curl -fsSL https://github.com/AChWorks/telyx/releases/latest/download/telyx-install.sh) && bash -c "$BOOTSTRAP" telyx
 ```
 
-For reproducible installation, set `REV` to the exact reviewed commit instead
-of resolving main. The command downloads the bootstrap script from that same revision; the
-bootstrap verifies the complete fetched Git commit before delegating to the
-existing installer. Review the selected source before executing it. Stop the selected
-environment's running Core/adapters before updating. Append `--no-menu` for
-headless use, or `--state PATH` / `--venv PATH` for an existing private setup.
+The release installer is pinned to its published source commit and verifies
+the fetched Git commit before installing. For a specific release, use its
+`telyx-install.sh` asset instead of the latest-release URL. Review the selected
+source before executing it. Stop externally managed Core/adapters using the
+selected environment before updating; the installer pauses and restores its
+own configured tunnel services. Append `--no-menu` for headless use, or
+`--state PATH` / `--venv PATH` for an existing private setup.
 
 The default installed launcher is
 `${XDG_DATA_HOME:-$HOME/.local/share}/telyx/venv/bin/telyx`.
-Run it with `interactive` to reopen the menu. Python 3.11+ with venv/ensurepip
+Run it with `interactive` to reopen the menu. Interactive installation can
+optionally configure a persistent OpenAI Secure MCP Tunnel; manage it from
+**MCP Tunnel Management** without keeping a terminal open. Local/Agent use
+does not require this integration. See the [tunnel setup guide](docs/TERMINAL.md#optional-persistent-mcp-tunnel).
+Python 3.11+ with venv/ensurepip
 is required; see [installer prerequisites and recovery](docs/TERMINAL.md#install-or-update)
 for details. A complete local source checkout can still run `bash install.sh`.
 
@@ -36,7 +40,7 @@ for details. A complete local source checkout can still run `bash install.sh`.
 - [Runtime guide](docs/RUNTIME.md) — CLI/API/MCP, private state and validation.
 - [Account and bot lifecycle](docs/LIFECYCLE.md) — private registry, dedicated bot management and recovery.
 - [Scenario execution](docs/SCENARIOS.md) — reusable definitions, results and recovery.
-- [Qualification fixture](qualification/README.md) — independent bot-side evidence.
+- [Qualification](qualification/README.md) — independent bot-side evidence, project-owned workload and Mini App fixtures.
 - [Issues](https://github.com/AChWorks/telyx/issues) — current work and evidence.
 
 ## License and origin

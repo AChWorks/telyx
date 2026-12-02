@@ -3,7 +3,7 @@
 # Original project: https://github.com/AChWorks/telyx
 # Additional attribution terms: see NOTICE.
 
-"""Narrow native Bot API transport; never return provider text or token-bearing URLs."""
+"""Narrow native Bot API transport with redacted provider diagnostics."""
 from __future__ import annotations
 
 import asyncio
@@ -11,11 +11,14 @@ import http.client
 import json
 import os
 import re
+import secrets
 import stat
 from pathlib import Path
 from urllib.parse import quote
 
 from .config import TelyxError, private_stat
+from .diagnostic import exception_details
+from .artifacts import BUFFER, disk_io
 
 # Known credential fields use the same structural check as private token
 # adoption. Telegram, not a guessed ID/secret length, verifies authorization.
@@ -115,7 +118,7 @@ def redact_json(value, *, known_tokens=()):
     return visit(value)
 
 
-def read_token(path: Path):
+def read_private_text(path: Path, *, unavailable_kind):
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, "r", encoding="utf-8") as stream:
@@ -123,8 +126,13 @@ def read_token(path: Path):
             if not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.getuid() or meta.st_mode & 0o077:
                 raise TelyxError("private_state_permissions")
             token = stream.read().strip()
-    except (OSError, UnicodeError):
-        raise TelyxError("private_token_unavailable") from None
+    except (OSError, UnicodeError) as exc:
+        raise TelyxError(unavailable_kind, **exception_details(exc)) from None
+    return token
+
+
+def read_token(path: Path):
+    token = read_private_text(path, unavailable_kind="private_token_unavailable")
     # Do not send accidentally referenced API JSON/session/other secrets
     # to Telegram as a URL. Validate the intrinsic token shape, not a length.
     if not TOKEN_PATTERN.fullmatch(token):
@@ -152,6 +160,36 @@ def stage_token(path: Path, token: str):
     sync_directory(path.parent)
 
 
+class MultipartFile:
+    """One explicit native InputFile, with known size and streamed content."""
+    def __init__(self, params, field, filename, stream, size):
+        boundary = secrets.token_hex(24)
+        self.content_type = "multipart/form-data; boundary=" + boundary
+        start = b""
+        for name, value in params.items():
+            if value is None:
+                continue
+            data = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+            start += (f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n'
+                      + data + "\r\n").encode("utf-8")
+        start += (f'--{boundary}\r\nContent-Disposition: form-data; name="{field}"; filename="{filename}"\r\n'
+                  "Content-Type: application/octet-stream\r\n\r\n").encode("ascii")
+        self.start, self.end = start, f"\r\n--{boundary}--\r\n".encode("ascii")
+        self.stream, self.size = stream, size
+        self.length = len(self.start) + size + len(self.end)
+
+    def __iter__(self):
+        yield self.start
+        remaining = self.size
+        while remaining:
+            chunk = self.stream.read(min(BUFFER, remaining))
+            if not chunk:
+                raise TelyxError("artifact_read_incomplete")
+            remaining -= len(chunk)
+            yield chunk
+        yield self.end
+
+
 class BotAPI:
     def __init__(self, token, network, timeout_seconds):
         if network not in ("main", "test"):
@@ -165,18 +203,33 @@ class BotAPI:
         # retries or redirects; http.client does not log token-bearing paths.
         return await asyncio.to_thread(self._request, method, params)
 
-    def _request(self, method, params):
+    async def call_file(self, method, field, filename, stream, size, **params):
+        # No caller-supplied HTTP method, URL, filename or arbitrary file
+        # path. The lifecycle contracts choose these multipart fields.
+        return await disk_io(self._request, method, params,
+                             MultipartFile(params, field, filename, stream, size))
+
+    def _request(self, method, params, upload=None):
         conn = http.client.HTTPSConnection("api.telegram.org", timeout=self.timeout)
+        phase = "request"
+        status = None
         try:
             route = "/test/" if self.network == "test" else "/"
+            body = json.dumps(params).encode() if upload is None else upload
+            headers = ({"Content-Type": "application/json"} if upload is None else
+                       {"Content-Type": upload.content_type, "Content-Length": str(upload.length)})
             conn.request("POST", "/bot" + quote(self._token, safe=":") + route + method,
-                         body=json.dumps(params).encode(),
-                         headers={"Content-Type": "application/json"})
+                         body=body, headers=headers)
+            phase = "response_headers"
             response = conn.getresponse()
             status = response.status
+            phase = "response_body"
             data = json.loads(response.read())
-        except (OSError, http.client.HTTPException, ValueError):
-            raise TelyxError("outcome_unknown", method=method) from None
+        except (OSError, http.client.HTTPException, ValueError) as exc:
+            details = {"method": method, "transport_phase": phase, **exception_details(exc)}
+            if status is not None:
+                details["http_status"] = status
+            raise TelyxError("outcome_unknown", **details) from None
         finally:
             conn.close()
         if isinstance(data, dict):
@@ -186,6 +239,24 @@ class BotAPI:
                 details = {"method": method, "http_status": status}
                 if type(data.get("error_code")) is int:
                     details["provider_code"] = data["error_code"]
+                description = data.get("description")
+                if isinstance(description, str):
+                    # Protect the exact credential and configured webhook
+                    # secret, including short values; error URLs may carry
+                    # credentials/secret paths. Never emit these in logs.
+                    # Capture contextual credentials before removing URLs.
+                    # Redact URLs before inserting space-containing credential
+                    # markers, otherwise a URL's remaining path could survive.
+                    known = (self._token, *_context_credentials(description))
+                    description = re.sub(r"https?(?:://|%3a%2f%2f)[^\s<>]+",
+                                         "[redacted URL]", description, flags=re.IGNORECASE)
+                    description = redact(description, known_tokens=known)
+                    secret = params.get("secret_token")
+                    if isinstance(secret, str) and secret:
+                        for form in {secret, quote(secret, safe="")}:
+                            description = description.replace(form, "[redacted webhook secret]")
+                    # Invalid Unicode from a provider must not break the local journal.
+                    details["provider_description"] = description.encode("utf-8", "replace").decode("utf-8")
                 retry = data.get("parameters")
                 if isinstance(retry, dict) and type(retry.get("retry_after")) is int:
                     details["retry_after"] = retry["retry_after"]

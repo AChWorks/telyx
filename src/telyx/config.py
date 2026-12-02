@@ -15,7 +15,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator, model_serializer
+
+from .diagnostic import exception_details, validation_issues
 
 
 class TelyxError(Exception):
@@ -27,8 +29,8 @@ class TelyxError(Exception):
 def private_stat(path: Path, *, directory=False):
     try:
         info = path.lstat()
-    except OSError:
-        raise TelyxError("private_state_missing") from None
+    except OSError as exc:
+        raise TelyxError("private_state_missing", **exception_details(exc)) from None
     expected_type = stat.S_ISDIR if directory else stat.S_ISREG
     if not expected_type(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
         raise TelyxError("private_state_permissions")
@@ -47,8 +49,8 @@ def read_private_json(path: Path):
     private_stat(path)
     try:
         return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, ValueError):
-        raise TelyxError("invalid_private_json") from None
+    except (OSError, UnicodeError, ValueError) as exc:
+        raise TelyxError("invalid_private_json", **exception_details(exc)) from None
 
 
 class StrictModel(BaseModel):
@@ -59,9 +61,30 @@ Network = Literal["main", "test"]
 
 
 class TargetConfig(StrictModel):
-    username: str = Field(min_length=1)
+    kind: Literal["bot","group","channel"] = "bot"
+    username: str | None = Field(default=None, min_length=1)
+    peer_id: int | None = Field(default=None, lt=0)
     bot_id: int | None = Field(default=None, gt=0)
     token_file: str | None = Field(default=None, min_length=1)
+    webhook_secret_file: str | None = Field(default=None, min_length=1)
+
+    @model_validator(mode="after")
+    def target_identity(self):
+        if self.kind == "bot":
+            if self.username is None or self.peer_id is not None:
+                raise ValueError("bot target requires username, not a group/channel peer ID")
+        elif self.peer_id is None or any(value is not None for value in
+                                         (self.bot_id,self.token_file,self.webhook_secret_file)):
+            raise ValueError("group/channel context requires a marked peer ID, not bot credentials")
+        return self
+
+    @model_serializer(mode="wrap")
+    def compatible_shape(self, handler):
+        result = handler(self)
+        if self.kind == "bot":
+            result.pop("kind",None)
+            result.pop("peer_id",None)
+        return result
 
 
 class AccountConfig(StrictModel):
@@ -80,16 +103,59 @@ class BackendHookConfig(StrictModel):
     path: str = Field(min_length=1)
 
 
+class RetentionConfig(StrictModel):
+    # null disables expiry for that class; cleanup is explicitly operator-run.
+    events_days: int | None = Field(default=30, gt=0)
+    operations_days: int | None = Field(default=90, gt=0)
+    scenarios_days: int | None = Field(default=90, gt=0)
+    artifacts_days: int | None = Field(default=30, gt=0)
+    message_peers_days: int | None = Field(default=90, gt=0)
+
+
 class Config(StrictModel):
     accounts: dict[str, AccountConfig]
     backend_hooks: dict[str, BackendHookConfig] = Field(default_factory=dict)
+    retention: RetentionConfig | None = None
+
+    def registry_data(self):
+        data = self.model_dump(exclude_none=True)
+        if not self.backend_hooks:
+            data.pop("backend_hooks", None)
+        if self.retention is not None:
+            # Null lifetime values mean deliberately disabled, not omitted.
+            data["retention"] = self.retention.model_dump()
+        return data
+
+
+def config_validation_error(exc, model):
+    issues = validation_issues(exc, model)
+    if model is Config:
+        for item, error in zip(issues, exc.errors(include_input=False, include_context=False, include_url=False)):
+            loc = error["loc"]
+            # Project only declared field names, never dictionary aliases,
+            # rejected values or arbitrary extra fields.
+            if len(loc) >= 3 and loc[0] == "accounts" and loc[2] in AccountConfig.model_fields:
+                item["account_field"] = loc[2]
+                if loc[2] == "targets" and len(loc) >= 5 and loc[4] in TargetConfig.model_fields:
+                    item["target_field"] = loc[4]
+            elif len(loc) >= 3 and loc[0] == "backend_hooks" and loc[2] in BackendHookConfig.model_fields:
+                item["hook_field"] = loc[2]
+            elif len(loc) >= 2 and loc[0] == "retention" and loc[1] in RetentionConfig.model_fields:
+                item["retention_field"] = loc[1]
+    return TelyxError("invalid_account_config",
+                      stage="registry_validation" if model is Config else "api_config_validation",
+                      issues=issues)
+
+
+def validate_registry(value) -> Config:
+    try:
+        return Config.model_validate(value)
+    except ValidationError as exc:
+        raise config_validation_error(exc, Config) from None
 
 
 def load_config(path: Path) -> Config:
-    try:
-        return Config.model_validate(read_private_json(path))
-    except ValidationError:
-        raise TelyxError("invalid_account_config") from None
+    return validate_registry(read_private_json(path))
 
 
 def load_backend_hooks(state: Path, config: Config):
@@ -111,6 +177,13 @@ def load_backend_hooks(state: Path, config: Config):
 class APIConfig(StrictModel):
     api_id: int = Field(gt=0)
     api_hash: str = Field(min_length=1)
+
+
+def load_api_config(path: Path) -> APIConfig:
+    try:
+        return APIConfig.model_validate(read_private_json(path))
+    except ValidationError as exc:
+        raise config_validation_error(exc, APIConfig) from None
 
 
 @dataclass
@@ -141,7 +214,7 @@ def load_accounts(state: Path, config: Config | None = None) -> dict[str, Accoun
             if identity in inodes:
                 raise TelyxError("duplicate_session")
             inodes.add(identity)
-            api = APIConfig.model_validate(read_private_json(locate(account.api_file)))
+            api = load_api_config(locate(account.api_file))
             targets = {}
             for alias, target in account.targets.items():
                 if target.token_file is not None:
@@ -150,12 +223,18 @@ def load_accounts(state: Path, config: Config | None = None) -> dict[str, Accoun
                     if token.exists() or token.is_symlink():
                         private_stat(token)
                     target = target.model_copy(update={"token_file": str(token.parent.resolve() / token.name)})
+                if target.webhook_secret_file is not None:
+                    secret = locate(target.webhook_secret_file)
+                    private_stat(secret.parent, directory=True)
+                    if secret.exists() or secret.is_symlink():
+                        private_stat(secret)
+                    target = target.model_copy(update={"webhook_secret_file": str(secret.parent.resolve() / secret.name)})
                 targets[alias] = target
             accounts[name] = Account(account.network, api, session.resolve(),
                                      account.user_id, targets)
         return accounts
-    except ValidationError:
-        raise TelyxError("invalid_account_config") from None
+    except ValidationError as exc:
+        raise config_validation_error(exc, Config) from None
 
 
 class FileLease:
@@ -215,8 +294,7 @@ def configure(state: Path, source: Path, *, expected_config=...):
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as stream:
                 # Keep a registry without hooks readable by earlier runtimes.
-                excluded = {"backend_hooks"} if not config.backend_hooks else None
-                stream.write(config.model_dump_json(indent=2, exclude_none=True, exclude=excluded) + "\n")
+                stream.write(json.dumps(config.registry_data(), indent=2, ensure_ascii=False) + "\n")
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(name, destination)

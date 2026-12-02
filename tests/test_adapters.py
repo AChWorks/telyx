@@ -25,7 +25,7 @@ from telyx.core import Core
 from telyx.models import REQUESTS
 from telyx.lifecycle import lifecycle_intent
 from telyx.store import binding_scope, digest, encode
-from telyx.scenario import ScenarioRun, ScenarioStatus
+from telyx.scenario import ScenarioRun, ScenarioStatus, ScenarioList
 from test_core import config, private_write, FakeSession, SCOPE
 from test_backend import configure_hook, assertion, plan as backend_plan
 from qualification.probe_bot import publish_evidence
@@ -66,6 +66,63 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(scenario["status"], "outcome_unknown")
             self.assertEqual(scenario["run_id"], "run")
 
+    async def test_inconsistent_private_http_reply_is_not_success_through_cli_or_mcp(self):
+        from starlette.applications import Starlette
+        from starlette.responses import JSONResponse
+        from starlette.routing import Route
+
+        requests = []
+        async def broken_reply(req):
+            payload = await req.json()
+            requests.append(payload["operation_id"])
+            if payload["operation_id"] == "bad-status":
+                return JSONResponse({"ok": True, "operation_id": "bad-status",
+                                     "outcome": "confirmed"}, status_code=503)
+            return JSONResponse({"ok": True, "operation_id": "another-fixture",
+                                 "outcome": "confirmed"})
+
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            listener = PrivateSocket(state / "api.sock")
+            app = Starlette(routes=[Route("/v1/send", broken_reply, methods=["POST"])])
+            server = uvicorn.Server(uvicorn.Config(app, lifespan="off",
+                                                   log_level="warning", access_log=False))
+            task = asyncio.create_task(server.serve(sockets=[listener.sock]))
+            try:
+                async with asyncio.timeout(10):
+                    while not server.started:
+                        self.assertFalse(task.done())
+                        await asyncio.sleep(.02)
+                first = {**SCOPE, "operation_id": "bad-status", "text": "synthetic"}
+                cli = await asyncio.create_subprocess_exec(
+                    sys.executable, "-m", "telyx.cli", "--state", directory, "call", "send",
+                    stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE)
+                out, err = await asyncio.wait_for(cli.communicate(json.dumps(first).encode()), 10)
+                self.assertEqual(cli.returncode, 1, err)
+                result = json.loads(out)
+                self.assertEqual(result["outcome"], "outcome_unknown")
+                self.assertEqual(result["operation_id"], first["operation_id"])
+                self.assertEqual(result["error"]["http_status"], 503)
+                self.assertEqual(result["error"]["response_problem"], "unexpected_http_status")
+                second = {**first, "operation_id": "bad-correlation"}
+                async with Client(make_mcp(state)) as client:
+                    response = await client.call_tool("telyx_send", second)
+                    result = response.structured_content
+                    self.assertFalse(response.is_error)
+                    self.assertFalse(result["ok"])
+                    self.assertEqual(result["outcome"], "outcome_unknown")
+                    self.assertEqual(result["operation_id"], second["operation_id"])
+                    self.assertEqual(result["error"]["response_problem"], "operation_id_mismatch")
+                    self.assertNotIn("another-fixture", json.dumps(result))
+                self.assertEqual(requests, ["bad-status", "bad-correlation"])
+            finally:
+                server.should_exit = True
+                try:
+                    await asyncio.wait_for(task, 10)
+                finally:
+                    listener.close()
+
     async def test_mcp_native_sdk_tools_and_arguments(self):
         with patch("telyx.mcp_adapter.request", new_callable=AsyncMock) as invoke:
             invoke.return_value = {"ok": True, "result": "synthetic"}
@@ -73,13 +130,16 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
             async with Client(make_mcp(state)) as client:
                 tools = await client.list_tools()
                 self.assertEqual({tool.name for tool in tools.tools},
-                                 {"telyx_status", "telyx_identity", "telyx_history",
+                                 {"telyx_status", "telyx_capabilities", "telyx_identity", "telyx_history",
                                   "telyx_events", "telyx_operation", "telyx_send", "telyx_send_media", "telyx_download_media", "telyx_click",
-                                  "telyx_scenario_run", "telyx_scenario_status",
+                                  "telyx_edit_message", "telyx_delete_message", "telyx_send_album", "telyx_send_payload", "telyx_artifact_put", "telyx_artifact_info",
+                                  "telyx_artifact_read", "telyx_artifact_list", "telyx_artifact_delete",
+                                  "telyx_download_artifact", "telyx_operation_list", "telyx_event_search",
+                                  "telyx_scenario_run", "telyx_scenario_status", "telyx_scenario_list",
                                   "telyx_checkpoint", "telyx_wait_event", "telyx_diagnostics",
                                   "telyx_account_identity", "telyx_bot_inspect", "telyx_bot_create",
                                   "telyx_bot_configure", "telyx_bot_rotate", "telyx_bot_delete"})
-                models = {**REQUESTS, "scenario_run": ScenarioRun, "scenario_status": ScenarioStatus}
+                models = {**REQUESTS, "scenario_run": ScenarioRun, "scenario_status": ScenarioStatus, "scenario_list": ScenarioList}
                 for tool in tools.tools:
                     method = tool.name.removeprefix("telyx_")
                     self.assertEqual(tool.output_schema, {"type": "object", "additionalProperties": True})
@@ -260,6 +320,50 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(process.returncode, 1)
                         self.assertEqual(json.loads(output), direct)
 
+                    cap_args = {"scope": SCOPE, "method": "wait_event", "include_schema": True, "provider_types": "entities"}
+                    capabilities = await core.dispatch("capabilities", cap_args)
+                    self.assertTrue(capabilities["ok"], capabilities)
+                    discovered = capabilities["result"]
+                    self.assertEqual(discovered["basis"], "local_contract_not_provider_verification")
+                    self.assertTrue(discovered["configured_token_reference"])
+                    self.assertRegex(discovered["runtime"]["source_sha256"], r"^[a-f0-9]{64}$")
+                    self.assertIn("predicate", discovered["actions"][0]["input_schema"]["properties"])
+                    self.assertIn("delete_message", discovered["scenario_actions"])
+                    self.assertIn("send_album", discovered["scenario_actions"])
+                    self.assertIn("fixture", discovered["scenario_actions"])
+                    self.assertTrue(discovered["provider_schema"]["types"])
+                    self.assertEqual((await local.post("/v1/capabilities", json=cap_args)).json(), capabilities)
+                    typed_plan = {"run_id": "typed-assertion", "steps": [
+                        {"id": "check", "action": "assert",
+                         "args": {"actual": {"items": [1, True, None]},
+                                  "predicate": {"op": "all", "conditions": [
+                                      {"op": "type", "path": ["items", 1], "value": "boolean"},
+                                      {"op": "equals", "path": ["items", 2], "value": None},
+                                      {"op": "not", "condition": {"op": "exists", "path": ["missing"]}}
+                                  ]}}}]}
+                    typed_result = (await local.post("/v1/scenario_run", json=typed_plan)).json()
+                    self.assertTrue(typed_result["ok"], typed_result)
+                    setting_args = {"method": "bot_configure", "include_schema": True}
+                    setting_result = await core.dispatch("capabilities", setting_args)
+                    self.assertIn("webhook", setting_result["result"]["bot_settings"])
+                    self.assertEqual((await local.post("/v1/capabilities", json=setting_args)).json(), setting_result)
+                    list_args = {"status": "passed", "limit": 20}
+                    list_result = await core.dispatch("scenario_list", list_args)
+                    self.assertIn("typed-assertion", [row["run_id"] for row in list_result["result"]["runs"]])
+                    self.assertEqual((await local.post("/v1/scenario_list", json=list_args)).json(), list_result)
+                    for method, payload, expected_result in (
+                        ("capabilities", setting_args, setting_result),
+                        ("scenario_list", list_args, list_result),
+                        ("capabilities", cap_args, capabilities),
+                        ("scenario_run", typed_plan, typed_result),
+                    ):
+                        process = await asyncio.create_subprocess_exec(
+                            sys.executable, "-m", "telyx.cli", "--state", directory, "call", method,
+                            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=logs)
+                        output, _ = await asyncio.wait_for(process.communicate(json.dumps(payload).encode()), 10)
+                        self.assertEqual(process.returncode, 0)
+                        self.assertEqual(json.loads(output), expected_result)
+
                     backend = backend_plan("backend-api", assertion())
                     backend_response = (await local.post("/v1/scenario_run", json=backend)).json()
                     self.assertTrue(backend_response["ok"], backend_response)
@@ -327,6 +431,15 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(result["error"]["kind"], "operation_identity_conflict")
 
                     async def check_mcp(session, transport):
+                        for method, payload, expected_result in (
+                            ("capabilities", setting_args, setting_result),
+                            ("scenario_list", list_args, await core.dispatch("scenario_list", list_args)),
+                            ("capabilities", cap_args, capabilities),
+                            ("scenario_run", typed_plan, typed_result),
+                        ):
+                            result = await session.call_tool("telyx_" + method, payload)
+                            self.assertFalse(result.is_error)
+                            self.assertEqual(result.structured_content, expected_result)
                         recorded = await session.call_tool("telyx_scenario_run", backend)
                         self.assertEqual(recorded.structured_content, backend_response)
                         fresh = await session.call_tool("telyx_scenario_run",
@@ -340,7 +453,7 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(failed.structured_content["steps"][0]["response"]["error"]["kind"],
                                          "assertion_failed")
                         tools = await session.list_tools()
-                        self.assertEqual(len(tools.tools), len(REQUESTS) + 3)
+                        self.assertEqual(len(tools.tools), len(REQUESTS) + 4)
                         for (method, payload), direct in zip(cases, expected):
                             with self.subTest(transport="MCP", method=method):
                                 result = await session.call_tool("telyx_" + method, payload)
@@ -427,7 +540,7 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                                      "identity_verification_required")
                     self.assertEqual(core.journal.db.execute(
                         "SELECT * FROM operations ORDER BY id").fetchall(), historical_rows)
-                    self.assertEqual(core.journal.db.execute("SELECT COUNT(*) FROM scenario_runs").fetchone()[0], 7)
+                    self.assertEqual(core.journal.db.execute("SELECT COUNT(*) FROM scenario_runs").fetchone()[0], 8)
             finally:
                 if http_mcp is not None and http_mcp.returncode is None:
                     http_mcp.terminate()

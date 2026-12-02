@@ -51,6 +51,7 @@ class BootstrapTests(unittest.TestCase):
             "{'args': sys.argv[1:], 'cwd': os.getcwd()}))\n"
             "PY_RESULT\n"
         )
+        (self.repo / "bootstrap.sh").write_bytes((ROOT / "bootstrap.sh").read_bytes())
         self.first = self.commit("first")
         (self.repo / "install.sh").write_text("exit 17\n")
         self.second = self.commit("failed installer")
@@ -61,7 +62,7 @@ class BootstrapTests(unittest.TestCase):
         ).strip()
 
     def commit(self, message):
-        self.git("add", "install.sh")
+        self.git("add", "install.sh", "bootstrap.sh")
         self.git("commit", "--quiet", "-m", message)
         return self.git("rev-parse", "HEAD")
 
@@ -81,6 +82,40 @@ class BootstrapTests(unittest.TestCase):
             "args": ["--venv", str(self.root / "data with spaces/telyx/venv"), "--no-menu"],
             "cwd": str(self.root),
         })
+
+    def test_release_asset_installs_its_exact_commit_without_revision_argument(self):
+        builder = ROOT / "scripts/build-release-installer.sh"
+        self.git("tag", "-a", "v0.1.0", self.first, "-m", "fixture release")
+        result = subprocess.run(["bash", str(builder), "v0.1.0"], cwd=self.repo,
+                                env=self.env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        expected = self.git("show", f"{self.first}:bootstrap.sh").replace(
+            'revision=""', f'revision="{self.first}"', 1) + "\n"
+        self.assertEqual(result.stdout, expected)
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.second)
+        # The release asset is executed using the same invocation shape as
+        # README's command substitution, preserving stdin and arguments.
+        installed = subprocess.run(["bash", "-c", result.stdout, "telyx", "--no-menu"],
+                                   cwd=self.root, env=self.env, capture_output=True, text=True)
+        self.assertEqual(installed.returncode, 0, installed.stderr)
+        self.assertEqual(json.loads(self.result.read_text())["args"],
+                         ["--venv", str(self.root / "data with spaces/telyx/venv"), "--no-menu"])
+        self.assertEqual(list(self.scratch.iterdir()), [])
+        self.assertIn(f"Fetching Telyx source {self.first}", installed.stdout)
+        help_result = subprocess.run(["bash", "-c", result.stdout, "telyx", "--help"],
+                                     cwd=self.root, env=self.env, capture_output=True, text=True)
+        self.assertIn(f"Release source commit: {self.first}", help_result.stdout)
+
+    def test_release_builder_rejects_missing_commit_or_ambiguous_marker(self):
+        builder = ROOT / "scripts/build-release-installer.sh"
+        path = self.repo / "bootstrap.sh"
+        path.write_text(path.read_text() + '\nrevision=""\n')
+        ambiguous = self.commit("ambiguous bootstrap")
+        for rev in ("0" * 40, ambiguous):
+            result = subprocess.run(["bash", str(builder), rev], cwd=self.repo,
+                                    env=self.env, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, "")
 
     def test_relative_paths_and_repeat(self):
         args = ("--revision", self.first, "--state", "state with spaces",

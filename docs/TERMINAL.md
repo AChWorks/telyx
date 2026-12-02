@@ -6,9 +6,11 @@ JSON CLI, private API, MCP tools and durable evidence contracts are unchanged.
 
 ## Install or update
 
-Use the [one-line development installer](../README.md#install-or-update-on-linux)
-for a new Linux installation or update, or use an explicitly selected full
-upstream commit ID with the same bootstrap. Git and curl are needed for the
+Use the [one-line release installer](../README.md#install-or-update-on-linux)
+for a new Linux installation or update. A release asset is pinned to its
+corresponding source commit. For reproducible source-based development,
+fetch bootstrap.sh from an explicitly selected complete upstream commit
+and pass that same commit as --revision. Git and curl are needed for the
 remote entry point; no global Python package install is performed. The remote
 bootstrap downloads an exact Git commit into a temporary source directory,
 checks the fetched commit identity, calls the existing checkout installer,
@@ -16,8 +18,8 @@ and removes only that temporary source on normal exit or handled interruption.
 The persistent environment defaults to `${XDG_DATA_HOME:-$HOME/.local/share}/telyx/venv`;
 `--venv` can reuse another compatible environment. The default private state
 remains `${XDG_STATE_HOME:-$HOME/.local/state}/telyx`; an explicit `--state`
-is forwarded unchanged. The same command with an updated reviewed commit
-updates the selected environment. An interrupted fetch does not touch the
+is forwarded unchanged. The same release command updates the selected environment to the latest
+published stable release; a version-specific release asset remains pinned. An interrupted fetch does not touch the
 environment; an installation failure preserves private state and reports the
 failed stage. Rerun the verified revision after addressing that failure or
 choose a separate environment with `--venv`. A power loss may leave a temporary
@@ -42,7 +44,9 @@ The checkout installer operates on the **current checkout**, not a remote branch
 automatically downloaded release. Select the intended source revision before
 rerunning it for an update. Stop owners using the selected environment before
 updating and follow the [journal migration and backup guidance](RUNTIME.md#existing-development-journal).
-The installer does not stop external services or change private runtime data.
+The installer does not stop external services or change private Telegram
+runtime data; selected Telyx-managed tunnel services are paused and restored
+as described below.
 
 It detects a usable Python 3.11+ and reuses a compatible existing virtual
 environment. If one does not exist, it creates a project-local environment
@@ -77,14 +81,121 @@ persistent launcher path in place of
 .venv/bin/telyx --state /private/telyx enroll
 ```
 
+## Release installer asset
+
+For a reviewed and authorized release, build the public `telyx-install.sh`
+asset from the exact corresponding source commit using:
+
+```sh
+bash scripts/build-release-installer.sh "$REV" > telyx-install.sh
+```
+
+Set `REV` to the complete released commit. The builder reads that commit's
+tracked bootstrap, not the working copy, and inserts the exact default
+revision. Attach the generated script to the matching GitHub Release (not
+a moving branch or a second hand-maintained installer). Verify that the
+asset's default commit, release tag, package metadata and source correspond,
+and test the asset before publishing. The downloaded script preserves the
+caller's stdin and terminal; an explicit `--revision` remains available
+for a verified source-based install. Follow the existing journal guidance
+before downgrading an installation with retained state.
+
+## Optional persistent MCP tunnel
+
+During interactive installation or update, if a local tunnel is not already
+configured, the installer offers **MCP Tunnel Setup**. Skip it for ordinary
+local use or use through AI Server Agent; no tunnel client or service is
+required for either path. Reopen **MCP Tunnel Management** from the installed
+main menu to configure or change it later.
+
+Create or select the tunnel in
+[OpenAI Platform tunnel settings](https://platform.openai.com/settings/organization/tunnels)
+and obtain a scoped runtime API key with Tunnels Read + Use. Associate the
+intended Platform organization and ChatGPT workspace, then select that tunnel
+when adding your private MCP plugin. See the [official setup guide](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels).
+Enter the tunnel ID and runtime key only in the trusted operator terminal.
+The selected private Telyx registry determines the accounts and targets
+available to authorized callers; do not attach unrelated registries.
+
+Telyx reuses a compatible installed official tunnel-client or downloads the
+official latest Linux asset for the detected supported architecture and
+verifies its published SHA-256. It runs the native doctor checks, stores the
+key separately in a mode-0600 file under the private state directory, and
+creates per-state systemd user units. No new public MCP or health listener is
+opened: MCP uses native stdio and the health listener uses a private Unix
+socket. The Core remains independent of the tunnel; stopping the tunnel
+does not stop the Core. The menu never stops an unrelated external Core.
+An existing foreground/externally supervised owner must be stopped by its
+operator before adopting this managed setup.
+
+Linux systemd/logind and a usable user service manager are required for this
+optional integration. If linger is not already enabled, setup explains the
+user-wide effect and asks before enabling it through loginctl (with normal
+local administrator authorization if needed). Linger keeps services running
+after logout; enabling tunnel auto-start additionally starts the configured
+tunnel and its Core dependency after boot. Disabling auto-start does not
+stop a running tunnel. If service setup is unavailable, local Telyx still
+works without this integration. No systemd requirement is imposed on local
+only installations.
+
+**MCP Tunnel Management** provides status, configure/edit, start, stop,
+restart, diagnostics and auto-start settings. Status distinguishes systemd
+process state, native readiness, successful control-plane polling, and
+observed MCP discovery; a running process or successful local doctor is not
+proof of a working ChatGPT connection. Status inspection can succeed even
+when the tunnel is stopped. Start/restart reports a nonzero CLI exit with
+service/health evidence for a failed or unconfirmed local startup or an
+explicit control-plane rejection. An active service with unconfirmed remote
+polling remains usable locally; the result reports connection confirmation
+separately. Confirm a real tool call after setup
+and refresh the ChatGPT tool catalog after changes. The native client owns
+transport retry/backoff, and Telyx preserves original operation IDs when
+results cannot be confirmed.
+
+Editing reuses the existing key if selected, or stores a new private key
+reference. Invalid settings or a rejected replacement preserve the previous
+configuration; if a replacement of an active connection cannot be confirmed
+during setup, the previous configuration is restored. An interrupted setup
+retains a private recovery record: choose **Configure / edit tunnel > Restore
+previous settings**. Neither the registry nor its Telegram session and
+operation evidence are erased. Removing local tunnel configuration stops the
+managed services, removes their own unit files and selected runtime key, and
+does not delete the remote OpenAI tunnel, revoke the key remotely, or disable
+user-wide linger. The downloaded client remains available for reuse. If
+local removal is interrupted, the same **Configure / edit tunnel** screen
+offers to finish it, or retry the CLI `tunnel remove` / `tunnel recover`
+action. Completed cleanup steps are not repeated against unrelated files.
+
+The installer stops and disables the selected managed units before changing
+their package, saves the prior running/boot state and restores it after
+successful installation. A failed/interrupted update keeps that recovery
+record until the intended local running and boot state is verified; rerun
+the installer to complete it. Package recovery and remote authentication
+are separate: when the local services and boot policy are restored, an
+explicit remote rejection is reported as a connection error, not a failed
+package update or a successful tunnel start. Correct it in the existing
+**Configure / edit tunnel** screen; standalone Core use does not depend on
+remote authentication. If local service restoration itself fails after
+package verification, the saved intent remains available for retry. The
+same screen can correct the connection or explicitly remove the optional
+integration; an unsuccessful correction keeps the original recovery
+intent. During package replacement the existing service-start and
+configuration guards remain in effect. Unrelated environments and external
+service supervisors remain the operator's responsibility. For
+headless installation the existing `--no-menu` option never asks for tunnel
+credentials or provisions the optional service. For local automation the
+CLI has `tunnel status`, `start`, `stop`, `restart`, `doctor`, `enable`,
+`disable`, `recover` and `remove` actions; normal interactive setup needs
+none of those commands.
+
 ## Use the menu
 
 The header shows installed version, source project, core availability,
 selected network/account/target and local transport state. A connected
 transport is not proof that an account or target was just verified.
 The main menu provides Accounts & sessions, Bot targets & lifecycle,
-Interactive chat, Run scenario, Diagnostics, Core service and Select
-active target.
+Interactive chat, Run scenario, Diagnostics, Core service, Select
+active target and MCP Tunnel Management.
 
 - Choose numbered actions; 0 returns to the previous menu or exits at the
   main menu. Long lists and short terminals support n/p paging. Invalid
@@ -96,9 +207,13 @@ active target.
   Main Network user in the trusted operator terminal. Supply your private
   API JSON with your own positive api_id and api_hash from my.telegram.org,
   mode 0600. The existing native session and credential files are reused
-  in place, not copied. New login uses a unique private session directory,
-  direct hidden operator entry of the phone/code/2FA password, actual
+  in place, not copied. When an application is already configured, select
+  its existing API file by account or choose another private API JSON file.
+  New login uses a unique private session directory, visible local entry of
+  the phone and login code, hidden two-step verification password, actual
   network/user verification and no automatic code resend or network fallback.
+  Use a trusted, unrecorded terminal: entered values are not written to
+  application logs, recovery references, API or MCP responses.
   Explicit provider-directed DC migration continues the same rejected
   request after native Telethon switches DC; ambiguous server or transport
   failures are not retried by the enrollment layer. Provider rejection
@@ -108,17 +223,48 @@ active target.
   interruption, including before registry registration. Adopt only after
   verifying the intended session; registration clears its recovery reference.
   New Test Network enrollment requires a separately supported operator
-  flow; adopt an already enrolled Test session. Live login remains unqualified.
-- Add bot targets, inspect dedicated bot settings, create/configure a
-  dedicated bot, rotate its token or delete it using the existing lifecycle.
-  Token rotation/deletion shows the exact selected scope and requires
-  matching target confirmation. Private token values are not entered or
-  shown by the menu; supply the existing private token file reference.
+  flow; adopt an already enrolled Test session. Actual guided Main enrollment
+  is recorded in [Issue #1](https://github.com/AChWorks/telyx/issues/1).
+- In **Accounts & sessions**, use **Add account** to sign in or adopt, and
+  **Remove account** to remove only the selected local registry entry. Review
+  its target/backend-hook reference counts and confirm. The Telegram account,
+  session file, credentials, backend evidence and journal remain intact.
+  Adopt the retained session again if needed; use the original alias only
+  for the same identity. Existing ownership and atomic registry checks apply.
+- **Bot targets & lifecycle > Inspect bot / Configure bot setting**
+  provides guided forms for the supported typed settings: names and
+  descriptions (language selection), commands (audience and language),
+  Menu Button & Mini App (default or selected account), native features,
+  suggested default administrator rights, and static/animated profile
+  photos or removal. The menu reads the selected setting first. Feature
+  patches include native observed compatible boolean fields; omitted
+  fields are not intentionally changed. Command lists are replacements,
+  with guided entry, JSON entry or explicit clear.
+- **Webhook Management** is available on both configured networks, with
+  inspection, configuration, removal, delivery diagnostics and a local
+  private secret-file reference. The selected account determines the
+  provider network; the terminal does not choose another route. The
+  guided form exposes the existing typed delivery options, including
+  optional public certificate, connection count, IP and update types.
+  Pending updates are kept unless the operator explicitly requests
+  discarding them. The display reports observed delivery errors and
+  pending counts, not an inferred delivery success. See [native setting
+  semantics](LIFECYCLE.md) for provider readback and receipt limitations.
+  **Private bot token reference** edits the existing target's local token
+  reference, without changing the bot or deleting the file. Secret values
+  are not printed or entered in these forms. Registry changes follow
+  existing owner/restart and atomic configuration checks.
 - Chat history displays message IDs, text, media summaries and keyboard
   labels. Select a callback from the current returned message, send
-  text/slash commands verbatim, send an explicit local attachment,
-  inspect an attachment digest, read events or wait for an exact match.
-  The API remains the source of truth for observations and scope.
+  text/slash commands verbatim, reply to an exact message, edit/delete
+  an exact outgoing message with the native revoke choice, send an
+  explicit local attachment, inspect an attachment digest, read events
+  or wait for an exact match. The menu reuses the same scoped Core and
+  journal. Local media, photos and public certificates use the existing
+  chunked artifact store; no new file-size quota or Telegram owner.
+- Token rotation/deletion retains the existing exact-target confirmation
+  and lifecycle checks. All new settings and chat forms use the same
+  mutation/recovery path, not a second network client.
 - Scenario execution reads an explicitly selected JSON plan and keeps
   its run ID. Results and diagnostic details remain available; failures
   explain the stage and operation/run ID. For unknown or interrupted
@@ -136,7 +282,7 @@ state directory:
   offers saved operation IDs and their exact network/account/target scope.
 - **Run scenario > Inspect saved run** offers saved run IDs. Status lookup
   uses the original run and does not execute the plan again.
-- **Accounts & sessions > Enroll / adopt account > Adopt existing
+- **Accounts & sessions > Add account > Adopt existing
   Main/Test Network session** shows retained session paths for the selected
   network. Verify the intended authorization before adoption; do not request
   another login merely because the first result was lost.
@@ -158,10 +304,12 @@ The menu reuses an existing local core. A feature needing the core can
 start a private menu-owned process; Core service also permits explicit
 start/reuse, status refresh or stop of that owned process. Registry edits
 use the existing atomic configure transaction with a snapshot comparison;
-a menu-owned core is gracefully restarted if needed. An external owner
-must be stopped by its operator before a registry edit. The menu never
-stops it. On exit, the menu releases its own core gracefully and does not
-force-kill a core still finalizing work. No public listener is created.
+a menu-owned Core or the exact Telyx-managed service is gracefully
+restarted if needed, restoring the prior tunnel state. An unrelated external
+owner must be stopped by its operator before a registry edit. On exit the
+menu releases only its temporary child; the managed persistent services
+remain running. It does not force-kill a Core still finalizing work.
+No public listener is created.
 
 Offline tests cover input recovery, rendering and terminal controls,
 session adoption and synthetic provider login (including native DC

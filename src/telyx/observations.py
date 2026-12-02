@@ -11,7 +11,7 @@ import time
 from datetime import datetime
 
 from .config import TelyxError
-from .store import encode, now
+from .store import now
 
 
 class Observations:
@@ -43,6 +43,32 @@ class Observations:
         if identity is not None:
             result["event_cursor"] = self.core.journal.event_cursor(key)
         return result
+
+    async def search(self, req):
+        key = self.checked_scope(req)
+        cursor = req.after
+        upper = self.core.journal.event_cursor(key)
+        matches, scanned = [], 0
+        while cursor < upper:
+            self.checked_scope(req)
+            page = self.core.journal.events(key, cursor, 100)
+            if not page:
+                break
+            for event in page:
+                if event["seq"] > upper:
+                    break
+                cursor = event["seq"]
+                scanned += 1
+                if req.matches(event):
+                    matches.append(event)
+                    if len(matches) == req.limit:
+                        return {"ok": True, "result": {"events": matches, "scanned": scanned,
+                            "next_after": cursor if cursor < upper else None, "upper_cursor": upper}}
+            if len(page) < 100:
+                break
+            await asyncio.sleep(0)
+        return {"ok": True, "result": {"events": matches, "scanned": scanned,
+                "next_after": None, "upper_cursor": upper}}
 
     async def checkpoint(self, scope):
         identity = await self.core.dispatch("identity", scope.model_dump())
@@ -108,8 +134,7 @@ class Observations:
                         counts["identity_mismatch"] += 1
                     elif datetime.fromisoformat(event["observed_at"]).timestamp() - start > args.timeout_seconds:
                         counts["after_deadline"] += 1
-                    elif all(field in event and encode(event[field]) == encode(value)
-                             for field, value in args.match.items()):
+                    elif args.matches(event):
                         return {"ok": True, "result": event}
                     else:
                         counts["nonmatching"] += 1

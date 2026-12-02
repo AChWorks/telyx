@@ -554,6 +554,8 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
         result = await self.call("bot_configure", "unknown", setting="description", value="y")
         self.assertEqual(result["outcome"], "outcome_unknown")
         self.assertEqual(result["progress"], "configuration_acknowledged")
+        self.assertEqual(result["error"]["readback_error"]["provider_code"], 429)
+        self.assertEqual(result["error"]["readback_error"]["kind"], "provider_rejected")
         self.assertEqual(await self.call("bot_configure", "unknown", setting="description", value="y"), result)
         self.assertEqual(self.provider.actions, [("setMyDescription", "synthetic_bot")])
 

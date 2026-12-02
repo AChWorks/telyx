@@ -10,7 +10,7 @@ evidence is asserted only through explicitly configured read-only hooks.
 Submit a JSON object with a stable, caller-chosen `run_id` and an ordered
 `steps` array. Each step has a unique `id`, an `action`, and `args`.
 Each Telegram-related step has an explicit `scope` (network, account, target).
-The local equality assertion has no scope. Backend assertions also require
+The local assertion has no scope. Backend assertions also require
 an explicit scope matching the configured hook. Different steps may select
 different configured accounts or targets, including different explicit
 networks; one network's result is not evidence for another.
@@ -22,20 +22,33 @@ Supported actions:
 | checkpoint | No arguments. Verify the selected identity, establish observation and return the latest local event sequence as `result.cursor`. |
 | identity | Same identity verification as the direct core method. |
 | history | Optional `limit`, `before_id`, same as the direct core method. |
-| send | `text`; core returns the recorded send operation. |
-| send_media | `filename`, `content_base64`, optional `caption`, `force_document`; same as the [runtime media method](RUNTIME.md#media-and-deletion-observations). |
+| send | `text`, optional `reply_to`, `entities`; core returns the recorded send operation. |
+| edit_message | `message_id`, `text`, optional `entities`; exact outgoing message. |
+| delete_message | `message_id`, explicit `revoke`; exact outgoing message. |
+| send_media | `filename`, exactly one of `content_base64` or `artifact`, and optional caption/entities, document, voice/video, reply and streaming options; same as the [runtime media method](RUNTIME.md#media-and-deletion-observations). |
+| send_album | Ordered `files` and optional album options; same as the runtime media method. |
+| fixture | Local, unscoped literal JSON `value`; returns it as result for reuse by later references. |
 | download_media | `message_id`; read the actual attachment and retain metadata, size and SHA-256 (not the attachment bytes). Compare the returned digest/size with an expected value using `assert`. |
-| click | `message_id`, `row`, `column`, `callback_key`; core returns the recorded callback operation. |
-| wait_event | `after` (exclusive event sequence), nonempty `match` object of exact top-level event fields, finite nonnegative `timeout_seconds`. Returns the first matching recorded event. |
-| assert | `actual`, `equals`; strict JSON equality, including type, arrays and objects. |
-| backend_assert | Literal `hook` alias; `correlation`, `path`, `equals`; exact JSON comparison of explicitly exported backend evidence. See [Backend assertion hooks](#backend-assertion-hooks). |
+| download_artifact | `message_id`; verified stored reference usable by a later scoped send; keep bytes until recovery is complete. |
+| send_payload | Explicit typed contact/location, optional exact request-button reference and reply_to. |
+| click | `message_id`, `row`, `column`, exactly one `callback_key` or `button_key`; recorded action on the exact keyboard. |
+| wait_event | `after` (exclusive event sequence), nonempty exact-field `match` and/or typed `predicate`, finite nonnegative `timeout_seconds`. Returns the first matching recorded event. |
+| assert | `actual`, exactly one of `equals` or `predicate`. |
+| backend_assert | Literal `hook` alias; `correlation`, `path`, exactly one of `equals` or `predicate`; comparison of explicitly exported backend evidence. See [Backend assertion hooks](#backend-assertion-hooks). |
 
 Arguments may contain references to earlier successful step responses:
 `{"$ref":"step-id","path":["result","message_id"]}`.
 String path components select object keys; nonnegative integer components
 select array positions. A reference resolves to a JSON value, never to
 executable code or a second interpreted reference. Scopes and actions are
-literal and explicit. The definition is checked before execution, including
+explicit; a top-level `scopes` object can name reusable literal scope objects
+and a step can refer to one by its string alias. A fixture step has no scope
+and returns its JSON value without evaluating any embedded references.
+Use it for test inputs and expected values, not credential material or
+binary artifact storage. Known fixture references are checked before
+external steps when their arguments are resolvable. Aliases resolve into the
+same scoped action contract and plan fingerprint. The definition is checked
+before execution, including
 literal field validation; values dependent on previous results are validated
 when resolved. There is no arbitrary step-count or timeout cap imposed by
 the runner; actual storage, SDK and provider limits still apply.
@@ -67,10 +80,45 @@ The actual fixture also waits for and correlates the edited message.
 Use a fresh challenge or other meaningful application-specific correlation
 where more than one concurrent message could satisfy a generic filter.
 Use a wait match such as `{"kind":"delete","message_id":{"$ref":"upload","path":["result","message_id"]}}`
-after a media/text send to correlate a real observed deletion. The runner
-does not delete the message itself, nor synthesize an event when the
-message is absent from history. Media metadata can be referenced and
+after a media/text send to correlate a real observed deletion. An explicit
+delete_message step can request deletion of an exact outgoing message; a
+wait step never performs deletion or synthesizes an event when a message is
+absent from history. Media metadata can be referenced and
 asserted like other result values.
+
+## Typed predicates
+
+The same declarative evaluator serves assertions, backend evidence and
+event matching. A field predicate uses an optional `path` (default empty
+for the whole document). String components select object keys; nonnegative
+integers select array positions. The following operators are supported:
+
+- `equals` with `value`: strict JSON equality (including types).
+- `exists`: true for an existing field including JSON null, false for missing.
+- `type` with `value`: null, boolean, integer, number, string, array, object.
+- `contains` with `value`: substring, exact array member or object key.
+- `gt`, `gte`, `lt`, `lte` with numeric `value`: numbers only, not booleans.
+- `glob` with `pattern`: case-sensitive string glob (not a regex).
+- `all` / `any` with nonempty `conditions`; `not` with one `condition`.
+
+Missing values do not equal null or pass field comparisons. Negation follows
+ordinary boolean logic. There is no expression execution or provider call.
+For example, wait for an incoming message with matching text and a button:
+
+```json
+{"match":{"kind":"message","outgoing":false},
+ "predicate":{"op":"all","conditions":[
+   {"op":"glob","path":["text"],"pattern":"Ready*"},
+   {"op":"exists","path":["buttons",0,0]}
+ ]}}
+```
+
+When both filters are supplied, both must pass. Add the required cursor,
+timeout and scope to an actual wait. In an assert step, the predicate is
+relative to `actual`; in a backend assertion it is relative to the selected
+evidence value. Known predicate parts are validated before effects;
+references are resolved and validated when their values become available.
+Legacy equals/match requests and completed journal results remain valid.
 
 ## Backend assertion hooks
 
@@ -162,10 +210,11 @@ For example, after observing a correlated reply or edit, append:
 `hook` is a literal alias. Other arguments can reference earlier step
 responses, as for other scenario actions. `path` selects object keys
 and nonnegative array indices within the chosen record; an empty list
-selects the whole exported record. Equality is strict JSON equality.
+selects the whole exported record. Equality is strict JSON equality; a typed
+predicate evaluates the selected value using the shared rules above.
 A completed response contains the hook alias, correlation, selected path,
 source kind and configuration fingerprint, actual value and expected
-value. The fingerprint identifies the configured source, not a content
+value (or the applied predicate). The fingerprint identifies the configured source, not a content
 hash or a signature. A backend assertion uses local association guards,
 not live Telegram identity verification. Only the selected evidence is
 retained, not the source document or the filesystem location.
@@ -215,10 +264,23 @@ printf '%s\n' '{"run_id":"example-001"}' |
   telyx --state /private/telyx call scenario_status
 ```
 
-REST: POST `/v1/scenario_run` with the definition and
-POST `/v1/scenario_status` with the run ID. MCP tools:
-`telyx_scenario_run`, `telyx_scenario_status`. No new socket, credential
-or network exposure is required.
+Discover retained runs without a new Telegram connection:
+
+```sh
+printf '%s\n' '{"status":"passed","limit":20}' |
+  telyx --state /private/telyx call scenario_list
+```
+
+The list returns summaries and next_offset (or null); an optional scope
+filters started steps by their explicit association. Unavailable or
+incompatible historical identities are skipped. Pagination describes the
+current local journal, not a frozen snapshot. Use scenario_status for the
+full retained result and save the JSON locally when an export is needed.
+
+REST: POST `/v1/scenario_run` with the definition,
+POST `/v1/scenario_status` with the run ID, or POST `/v1/scenario_list`
+with the filter object. MCP tools use the same names with the `telyx_`
+prefix. No new socket, credential or network exposure is required.
 
 Results contain the run ID, status, creation timestamp, ordered started
 steps, step timestamps, recorded identity and response. Newly completed steps
@@ -250,7 +312,7 @@ existing run ID. Preserve the definition separately; the journal stores
 the fingerprint, started steps, outcome evidence and timestamps, not a
 second copy of the complete plan. Step snapshots preserve what was
 observed for scenario assertions/recovery. The core operation journal is
-the authoritative record of Telegram mutations. Each send/send_media/click uses a
+the authoritative record of Telegram mutations. Each registered message mutation uses a
 stable operation ID derived from run ID and step ID. If a remote result
 was recorded but scenario-step persistence failed, resume reconciles the
 same operation instead of sending again. File bytes are not duplicated into
@@ -309,7 +371,24 @@ does not enroll accounts or provision/rotate/delete bots.
 Offline tests exercise the independently published backend fixture,
 strict assertion results, configuration and recovery, and the same
 CLI/REST/native MCP paths. They do not establish live Telegram qualification
-of a backend assertion journey. Live multi-account concurrency, richer
-media/delete behavior, final interactive UX and actual remote ChatGPT
-client acceptance are separate work; synthetic scope coverage is not
-live multi-account/Test Network qualification.
+of a backend assertion journey. Live multi-account concurrency, richer media/delete behavior, interactive UX
+and actual remote ChatGPT acceptance are recorded separately in [Issue #1](https://github.com/AChWorks/telyx/issues/1).
+Synthetic scope coverage is not proof of live multi-account/Test Network
+behavior or every provider variant.
+
+
+## Retention and scenario recovery
+
+Use the [local retention policy](RUNTIME.md#configurable-local-retention).
+A retained terminal run returns its exact recorded result; a retained
+interrupted run can resume its original plan and ID, including deterministic
+operation identities from earlier replay generations. Unfinished or
+uncertain runs and linked operation evidence are not aged out. Settled
+runs and their linked results become eligible according to their independent
+configured lifetimes and the maintenance-time cutoff. Do not expect
+indefinite artifact bytes, event observations or terminal results.
+An expired/unrecorded old run ID returns `history_unavailable` without
+executing steps. Obtain result.replay.new_id_prefix through capabilities
+before allocating a new run ID and append a unique caller suffix; do not
+replace the ID of an unresolved journey to rerun it. A wait with an expired
+event cursor reports that fact rather than asserting absence of an event.

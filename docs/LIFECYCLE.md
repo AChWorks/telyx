@@ -8,7 +8,11 @@ The shared API/MCP never handles login codes or passwords. The optional
 
 ## Adopt and manage enrolled sessions
 
-The existing private configuration is the single registry. Prepare a
+The existing private configuration is the single registry. The operator
+menu provides Add account (login/adoption with optional reuse of an
+existing API application) and Remove account (local registration and
+dependent registry references only, without deleting sessions or evidence).
+For machine-oriented changes, prepare a
 mode-0600 JSON candidate using the [runtime configuration format](RUNTIME.md).
 An account may have an empty targets object. Add/remove aliases or update
 references by editing this candidate; the command does not delete sessions,
@@ -23,7 +27,9 @@ telyx --state /private/telyx serve
 ```
 
 The configuration and session leases are shared with the normal core. A
-session must be operator-enrolled on the intended network beforehand. Reuse
+session must be operator-enrolled on the intended network beforehand.
+Telethon uses an application API ID/hash on both networks; separate accounts
+can share the operator-owned application credentials but not a session. Reuse
 the existing session in place; the runtime does not export, copy, revoke or
 re-authenticate it. Authenticate a new account directly in a trusted operator
 terminal using a supported native Telethon workflow, never by sending a login
@@ -71,19 +77,76 @@ intended action.
 | Method | Additional arguments and result |
 | --- | --- |
 | account_identity | account/network only; verified user ID |
-| bot_inspect | optional language_code; token getMe matched with the native user-client bot identity; name, description, short_description and default-scope commands |
+| bot_inspect | optional setting and its selectors; token getMe matched with the native user-client bot identity; without setting, returns the original name, description, short_description and default-scope commands |
 | bot_create | username matching the configured target, name; verified bot ID and username, token retained locally |
-| bot_configure | setting (name, description, short_description, commands), value (string or list of command/description objects), optional language_code; exact provider readback |
+| bot_configure | setting, typed value and applicable selectors; provider acknowledgement and actual readback |
 | bot_rotate | replacement token must resolve the same bot and old token must be rejected; new token replaces the old file atomically |
 | bot_delete | irreversible deletion of the exact confirmed dedicated bot; after provider acknowledgement and old-token rejection, remove the now-invalid token file |
 
 The optional positive timeout_seconds (default 30, from the qualified
 conversation window) is a per-provider-call/conversation-step timeout, not a
 total operation duration or a usage cap. Provider limits and language support
-are native. Commands currently use the Bot API default scope; profile photos,
-other configuration methods and Managed Bots are not implemented by this
-slice. See the [native configuration methods](https://core.telegram.org/bots/api#setmycommands).
-No generic arbitrary Bot API proxy is added.
+are native. Discover the installed per-setting contracts rather than guessing
+arguments:
+
+```sh
+printf '%s\n' '{"method":"bot_configure","include_schema":true}' |
+  telyx --state /private/telyx call capabilities
+```
+
+| Setting | Value and selectors |
+| --- | --- |
+| name, description, short_description | String; optional language_code. |
+| commands | List of command/description objects; optional language_code and audience: default, all_private_chats, all_group_chats, all_chat_administrators, account_chat. |
+| menu_button | Native default, commands or web_app object; audience default or account_chat. |
+| admin_rights | Boolean-field patch of the bot's suggested default administrator rights; optional for_channels. Existing unrequested rights are retained. |
+| features | Typed patch of native bot settings; inspect first for observed fields and adaptive_boolean_candidates. |
+| webhook | Native endpoint/delivery options; empty url removes the endpoint; optional explicit drop_pending_updates, use_configured_secret and certificate artifact. |
+| profile_photo | Native static/animated/remove operation; uploaded media uses a scoped artifact reference. |
+
+For account_chat the provider receives the verified acting user's chat ID,
+not an arbitrary ID supplied in the request. Default administrator rights are
+suggested settings, not a grant of privileges in an actual group/channel.
+For features the [native setMySettings](https://core.telegram.org/bots/api#setmysettings)
+contract is used. A future Boolean capability field can use this same
+setter when actually observed in the verified bot's getMe response; a
+discovered field is not proof that the provider accepts changing it. Missing
+or mismatched readback is unconfirmed. No arbitrary Bot API method proxy.
+
+For example, use the existing scope and a new operation ID with
+`{"setting":"commands","audience":"account_chat","language_code":"en","value":[{"command":"start","description":"Start test"}]}`.
+Inspect that setting with identical selectors to verify its value.
+
+Webhook configuration is an explicit remote effect; changing/removing the
+endpoint can interrupt delivery, and dropping pending updates is destructive.
+Inspect and obtain authority for the intended endpoint and queue action.
+Supply only an authorized non-secret endpoint in the request; existing
+provider endpoints may contain secret path/query data. Readback returns
+endpoint origin and digest rather than the full endpoint, with available
+delivery metadata. For native secret_token, configure the target's optional
+`webhook_secret_file` as an owner-only regular local file in a private
+directory; set `use_configured_secret:true` in the typed webhook value.
+The secret never crosses the CLI/API/MCP request. Telegram does not return
+that secret; the result distinguishes setter acknowledgement from endpoint
+readback. A confirmed configuration is not confirmation of delivery: inspect
+`pending_update_count`, `last_error_date`, `last_error_message` and
+`last_synchronization_error_date` when available, and independently correlate
+actual receipt at the configured endpoint. Zero pending updates or absence of
+an error alone does not prove that a particular update was received. A requested queue drop is not independently counted, and an empty
+allowed_updates list requests the provider's effective default. See
+[setWebhook](https://core.telegram.org/bots/api#setwebhook).
+A public PEM certificate can be provided as a verified artifact reference
+in the webhook value. Private keys are not accepted as certificates. The
+readback confirms the provider's custom-certificate flag, not the exact
+certificate bytes. Profile photo operations use the same scoped artifacts:
+inspect profile_photo and discover its schema before selecting a static
+or animated upload or removal. Telegram may transform image/video bytes;
+a changed current photo identity or confirmed removal is read back, not
+a hash match to the uploaded source bytes. An unchanged identity does
+not establish a successful change. Chat-specific selectors beyond the
+selected account and Managed Bots are not implemented here. Provider
+mutations in new setting families require actual qualification on dedicated
+targets.
 
 Creation, rotation and deletion use the verified BotFather identity on the
 selected network and the English command flow established by the earlier
@@ -182,7 +245,7 @@ With the private core and HTTP MCP services running and an existing
 authorized target with its token reference configured, run
 `qualification/probe_runtime.py lifecycle-inspect` using the same arguments
 as in the runtime qualification guide. This mode verifies account/bot
-identity, all four supported settings and matching results through CLI,
+identity, the four original/default settings and matching results through CLI,
 local API, stdio and Streamable HTTP MCP. It does not create, configure,
 rotate or delete anything, and it does not print identity values or secrets.
 It is not a substitute for live qualification of the new mutation paths.

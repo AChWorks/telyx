@@ -128,12 +128,30 @@ raise SystemExit(not (files == sorted(p.relative_to(installed) for p in installe
 PYTHON
 }
 stamp="$env_dir/.telyx-install-fingerprint"
+args=()
+if [[ -n "$state" ]]; then args+=(--state "$state"); fi
+selected_state=$("$python" - "${state:-}" <<'PY_STATE'
+import os, sys
+from pathlib import Path
+print(Path(sys.argv[1] or (Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "telyx")).expanduser().resolve())
+PY_STATE
+)
+managed=false
+ready_message=false
+if [[ -e "$selected_state/tunnel/setup-pending.json" || -L "$selected_state/tunnel/setup-pending.json" ]]; then
+    fail "An interrupted tunnel setup or removal is retained. Use the installed menu: MCP Tunnel Management > Configure / edit tunnel to recover it before updating."
+fi
+if [[ -e "$selected_state/tunnel/settings.json" || -L "$selected_state/tunnel/settings.json" ]]; then managed=true; fi
 if [[ -f "$stamp" && "$(cat "$stamp")" == "$fingerprint" ]] &&
    package_ready &&
    "$python" -m telyx.cli --help >/dev/null 2>&1; then
     info "Telyx and its dependencies are already ready. Nothing to install."
 else
     printf 'Installing/updating Telyx from this checkout (reuse satisfied dependencies)...\n'
+    if $managed; then
+        "$python" -I -m telyx.cli "${args[@]}" tunnel update-pause ||
+            fail "Could not safely stop the selected Telyx-managed services. Existing package was not changed."
+    fi
     # No --upgrade or force-reinstall for dependencies. pip's resolver installs
     # only packages needed to satisfy this source's declared requirements.
     "$python" -m pip install --disable-pip-version-check --upgrade-strategy only-if-needed . ||
@@ -142,12 +160,22 @@ else
     package_ready || fail "Installed package does not match this checkout. Check the virtual environment."
     "$python" -m telyx.cli --help >/dev/null || fail "Installed Telyx could not start."
     printf '%s\n' "$fingerprint" > "$stamp"
-    info "Telyx is ready."
+    ready_message=true
 fi
-args=()
-if [[ -n "$state" ]]; then args+=(--state "$state"); fi
+if $managed && [[ -e "$selected_state/tunnel/update.json" || -L "$selected_state/tunnel/update.json" ]]; then
+    if ! recovery=$("$python" -I -m telyx.cli "${args[@]}" tunnel update-resume); then
+        printf '%s\n' "$recovery"
+        fail "Package installed, but local service recovery is incomplete. Rerun the installer or use the installed menu to edit or remove the local tunnel."
+    fi
+    printf '%s\n' "$recovery"
+    if "$python" -I -c 'import json,sys; raise SystemExit(not bool(json.load(sys.stdin).get("connection_error")))' <<< "$recovery"; then
+        warn "Package and local services restored, but OpenAI rejected the tunnel connection. Use MCP Tunnel Management > Configure / edit tunnel to correct it."
+    fi
+    ready_message=true
+fi
+if $ready_message; then info "Telyx is ready."; fi
 if $menu && [[ -t 0 && -t 1 ]]; then
-    exec "$python" -m telyx.cli "${args[@]}" interactive
+    exec "$python" -m telyx.cli "${args[@]}" interactive --offer-tunnel
 fi
 printf 'Start the menu: %q -m telyx.cli' "$python"
 printf ' %q' "${args[@]}" interactive

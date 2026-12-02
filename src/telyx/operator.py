@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import stat
 from importlib.metadata import version
 import json
 import math
@@ -21,11 +22,13 @@ import tempfile
 import time
 from uuid import uuid4
 
+from .artifacts import BUFFER, hash_stream
 from .bot_api import redact_json
 from .config import TelyxError, configure, private_stat, state_directory
 from .local_api import request
 from .recovery import Recovery
 from .terminal import Back, EndInput, Terminal
+from .tunnel import connection_rejection
 
 
 ERRORS = {
@@ -95,6 +98,29 @@ ERRORS = {
     "unsupported_journal_version": "The local journal schema is not supported by this installed version. Preserve the journal and use the matching runtime.",
     "request_unavailable": "The requested operation could not be prepared or read. Review the provider error and local diagnostics.",
     "outcome_unknown": "The result cannot be confirmed. Inspect the original operation and actual history before doing anything again.",
+    "tunnel_linger_required": "Persistent operation needs the systemd user manager to remain active after logout.",
+    "tunnel_linger_failed": "Could not enable persistent user services. Check local loginctl authorization; no existing tunnel was changed.",
+    "tunnel_supervisor_unavailable": "The systemd user manager is unavailable. Check logind and the user service bus.",
+    "tunnel_supervisor_failed": "The service manager rejected the action. Check the action, exit code and service status.",
+    "tunnel_unit_conflict": "A service with this identity differs from Telyx's managed unit. It was not overwritten or stopped.",
+    "tunnel_unit_missing": "A managed service file is missing. Reopen tunnel configuration to inspect or repair it.",
+    "tunnel_core_not_ready": "The managed Core did not become ready. Check its private state, ownership and service diagnostics.",
+    "tunnel_client_incompatible": "The selected official tunnel-client lacks a required capability. Install a supported version or use the official download.",
+    "tunnel_doctor_failed": "Native client configuration checks failed. Review the failing check IDs.",
+    "tunnel_control_plane_rejected": "The OpenAI control plane rejected the connection. Verify the tunnel ID, runtime key and tunnel permissions.",
+    "tunnel_not_configured": "Configure the optional tunnel before using its service actions.",
+    "tunnel_setup_recovery_required": "A previous setup did not finish. Restore its previous configuration from Configure / edit tunnel.",
+    "tunnel_start_failed": "The managed tunnel stopped or failed during startup. Check service status and Diagnostics.",
+    "tunnel_start_unconfirmed": "Tunnel startup is not confirmed. Check service status and Diagnostics before retrying.",
+    "tunnel_stop_unconfirmed": "Tunnel stop is not confirmed. Check service status and Diagnostics before retrying.",
+    "tunnel_update_pause_incomplete": "The managed services did not fully stop or disable. The update record was kept; inspect status and rerun the installer.",
+    "tunnel_update_restore_incomplete": "The previous running or boot state was not restored. The update record was kept; inspect status and rerun the installer.",
+    "tunnel_removal_recovery_required": "A previous local tunnel removal did not finish. Resume it from Configure / edit tunnel.",
+    "tunnel_removal_recovery_conflict": "The retained removal no longer matches the local configuration or service state. Nothing unrelated was removed; inspect the conflict before retrying.",
+    "tunnel_removal_recovery_invalid": "The private removal recovery record is invalid. Inspect the retained record before retrying.",
+    "tunnel_removal_incomplete": "Local tunnel removal is incomplete. The recovery record was kept; check the service status and resume removal.",
+    "tunnel_new_connection_unconfirmed": "The changed connection was not confirmed within the setup wait. The previous configuration is restored unless rollback_error is reported.",
+    "tunnel_update_pending": "An installer update is incomplete. Rerun the installer; after package verification you can also edit or remove the local tunnel.",
 }
 
 
@@ -155,7 +181,7 @@ def describe(result):
 
 
 class Operator:
-    def __init__(self, state, terminal=None, *, invoke=None, process_factory=None):
+    def __init__(self, state, terminal=None, *, invoke=None, process_factory=None, tunnel_manager=None):
         self.state = state
         self.terminal = terminal or Terminal()
         self.invoke = invoke or self.local_invoke
@@ -170,6 +196,10 @@ class Operator:
         self.running = False
         self.connection = "Not verified"
         self.version = version("telyx")
+        if tunnel_manager is None:
+            from .tunnel import TunnelManager
+            tunnel_manager = TunnelManager(state)
+        self.tunnel = tunnel_manager
 
     def local_invoke(self, method, payload):
         async def invoke():
@@ -195,12 +225,13 @@ class Operator:
         raw = self.registry_bytes()
         if raw is None:
             return {"accounts": {}}, None
-        from .config import Config
+        from .config import validate_registry
+        from .diagnostic import exception_details
         try:
-            model = Config.model_validate_json(raw)
-        except ValueError:
-            raise TelyxError("invalid_account_config") from None
-        return model.model_dump(exclude_none=True), raw
+            value = json.loads(raw)
+        except (UnicodeError, ValueError) as exc:
+            raise TelyxError("invalid_private_json", **exception_details(exc)) from None
+        return validate_registry(value).registry_data(), raw
 
     def snapshot(self):
         try:
@@ -247,7 +278,7 @@ class Operator:
         else:
             t.line(f"Accounts: {len(self.registry['accounts'])}  |  No target selected", "muted")
             if not self.registry["accounts"] and t.size().lines >= 18:
-                t.line("First setup: Accounts & sessions > Enroll / adopt account", "warning")
+                t.line("First setup: Accounts & sessions > Add account", "warning")
         t.line("-" * min(t.width, 72), "muted")
         if self.notice:
             t.line(*self.notice)
@@ -350,7 +381,11 @@ class Operator:
                     self.recovery.forget(path)
 
     def perform(self, method, payload):
-        op = str(uuid4())
+        discovery = self.call("capabilities", {"method": method})
+        if not discovery.get("ok"):
+            self.report(discovery)
+            return
+        op = discovery["result"].get("replay", {}).get("new_id_prefix", "") + str(uuid4())
         self.last_operation = {**self.scope, "operation_id": op}
         # Persist the exact locator before dispatch, without duplicating
         # arguments, results or credentials from the core journal.
@@ -385,6 +420,11 @@ class Operator:
         self.snapshot()
         if self.running:
             self.notice = ("Reusing the already running core.", "success")
+            return
+        self.tunnel.require_no_pending()
+        if self.tunnel.configured():
+            self.tunnel.start_core()
+            self.notice = ("Persistent private core started.", "success")
             return
         if self.owned is not None:
             if self.owned.poll() is None:
@@ -425,10 +465,21 @@ class Operator:
     def edit_registry(self, mutate, *, start_after=True, baseline=None):
         self.snapshot()
         restart = self.owned is not None and self.owned.poll() is None
-        if self.running and not restart:
+        self.tunnel.require_no_pending()
+        managed = self.tunnel.configured()
+        managed_restart = managed and self.tunnel.core_owned()
+        if self.running and not (restart or managed_restart):
             raise TelyxError("session_owner_active")
         data, expected = self.read_registry() if baseline is None else baseline
         mutate(data)
+        previous = None
+        resumed = None
+        update = None
+        if managed:
+            update = self.tunnel.verified_update()
+            if managed_restart or self.tunnel.active(self.tunnel.core_unit):
+                self.terminal.line("Applying registry: gracefully restarting the Telyx-managed services.", "muted")
+                previous = self.tunnel.pause_core()
         if restart:
             self.terminal.line("Applying registry: gracefully restarting the core started by this menu.", "muted")
             self.stop_owned()
@@ -441,11 +492,16 @@ class Operator:
             finally:
                 Path(name).unlink(missing_ok=True)
         finally:
-            if restart and start_after:
+            if previous is not None and start_after:
+                resumed = self.tunnel.resume_core(previous, updating=update is not None)
+                self.snapshot()
+            elif restart and start_after:
                 self.start_core()
                 self.snapshot()
-        if restart and start_after and not self.running:
+        if (restart or managed_restart) and start_after and not self.running:
             self.notice = ("Registry saved, but the core did not restart. Check Core service.", "warning")
+        elif resumed is not None and not resumed["ok"]:
+            self.notice = ("Registry saved, but tunnel restoration is incomplete. " + describe(resumed)[0], "warning")
         else:
             self.notice = ("Registry saved. Existing session and evidence files were preserved.", "success")
 
@@ -481,6 +537,26 @@ class Operator:
             raise ValueError("The private API file must contain a positive api_id and nonempty api_hash.") from None
         return path
 
+    def choose_api_file(self, accounts):
+        # Reuse valid operator-owned application references, never copy or
+        # display the API credentials. Always allow a different application.
+        existing = {}
+        for alias, account in accounts.items():
+            try:
+                path = self.api_path(account["api_file"])
+            except ValueError:
+                continue
+            existing.setdefault(path, []).append(alias)
+        if existing:
+            paths = list(existing)
+            choice = self.terminal.choice(
+                ["Reuse API application for " + ", ".join(existing[path])
+                 for path in paths] + ["Use another private API JSON file"],
+                prompt="Choose Telegram API application")
+            if choice < len(paths):
+                return paths[choice]
+        return self.terminal.ask("Path to private API JSON (api_id, api_hash)", self.api_path)
+
     def session_path(self, value):
         path = self.private_path(value)
         if Path(path).suffix != ".session":
@@ -508,7 +584,7 @@ class Operator:
         baseline = self.read_registry()
         alias = self.alias_input("Account alias", baseline[0]["accounts"])
         network = ("main", "test")[t.choice(["Main Network", "Test Network"])]
-        api = t.ask("Path to private API JSON (api_id, api_hash)", self.api_path)
+        api = self.choose_api_file(baseline[0]["accounts"])
         for _, record in self.recovery_records("enrollment"):
             if record["network"] == network:
                 t.line(self.recovery_label(record), "warning")
@@ -516,7 +592,7 @@ class Operator:
         self.add_account(alias, network, api, session, baseline=baseline)
 
     def enroll_account(self):
-        self.header("Enroll an account")
+        self.header("Add account")
         t = self.terminal
         t.line("Use an existing authorized session or sign in directly in this trusted terminal.", "muted")
         action = t.choice(["Adopt existing Main/Test Network session", "Sign in to an existing Main Network user"])
@@ -525,13 +601,15 @@ class Operator:
             return
         # Do not begin a login when an external core prevents registry changes.
         self.snapshot()
-        if self.running and (self.owned is None or self.owned.poll() is not None):
+        if (self.running and (self.owned is None or self.owned.poll() is not None)
+                and not self.tunnel.core_owned()):
             raise TelyxError("session_owner_active")
         baseline = self.read_registry()
         alias = self.alias_input("New account alias", baseline[0]["accounts"])
-        api = t.ask("Path to private API JSON (api_id, api_hash)", self.api_path)
+        api = self.choose_api_file(baseline[0]["accounts"])
         t.line("Login is for an existing Main Network user only. For Test Network, adopt a separately enrolled session.", "warning")
-        t.line("Secrets are entered locally without echo; never send them to an AI or paste them into logs.", "muted")
+        t.line("Phone and login code are visible while you type in this trusted terminal; the two-step password remains hidden.", "muted")
+        t.line("Never share authentication inputs or record the login terminal.", "warning")
         if t.choice(["Continue with operator login", "Cancel"]) != 0:
             return
         from .enrollment import enroll_main
@@ -550,6 +628,34 @@ class Operator:
             details = exc.details if isinstance(exc, TelyxError) else {"kind": "local_failure", "type": type(exc).__name__}
             self.report({"ok": False, "error": {**details, "retained_session": session}},
                         "Login complete; registration not saved")
+
+    def remove_account(self):
+        baseline = self.read_registry()
+        data = baseline[0]
+        accounts = data["accounts"]
+        if not accounts:
+            self.notice = ("No account configured.", "warning")
+            return
+        aliases = list(accounts)
+        t = self.terminal
+        alias = aliases[t.choice([f"{name} ({accounts[name]['network']})" for name in aliases],
+                                  prompt="Select account to remove")]
+        account = accounts[alias]
+        hooks = [name for name, hook in data.get("backend_hooks", {}).items()
+                 if hook["account"] == alias]
+        t.line(f"Remove local account {alias} ({account['network']})?", "warning")
+        t.line(f"Removes {len(account['targets'])} target reference(s) and {len(hooks)} backend hook reference(s).")
+        t.line("Your Telegram account, session, API/token files and saved evidence are kept.")
+        if t.choice(["Remove local account", "Keep account"]) != 0:
+            return
+        def mutate(registry):
+            del registry["accounts"][alias]
+            for name in hooks:
+                del registry["backend_hooks"][name]
+            if not registry.get("backend_hooks"):
+                registry.pop("backend_hooks", None)
+        self.edit_registry(mutate, baseline=baseline)
+        self.snapshot()
 
     def add_target(self):
         baseline = self.read_registry()
@@ -584,8 +690,9 @@ class Operator:
             for name, account in self.registry["accounts"].items():
                 self.terminal.line(f"{name}  |  {account['network']}  |  {len(account['targets'])} targets")
             try:
-                action = self.terminal.choice(["Enroll / adopt account", "Verify account identity",
-                                               "Select active account and bot", "Apply private registry JSON"],
+                action = self.terminal.choice(["Add account", "Verify account identity",
+                                               "Select active account and bot", "Apply private registry JSON",
+                                               "Remove account"],
                                               redraw=lambda: self.header("Accounts & sessions"))
             except Back:
                 return
@@ -598,13 +705,15 @@ class Operator:
                     self.report(self.call("account_identity", {"network": account["network"], "account": alias}))
                 elif action == 2:
                     self.select_target()
+                elif action == 4:
+                    self.remove_account()
                 else:
                     # Allow a complete, validated replacement to repair a
                     # malformed private registry; still compare exact bytes.
                     baseline = ({}, self.registry_bytes())
                     path = Path(self.terminal.ask("Path to private registry JSON", self.private_path))
                     from .config import load_config
-                    config = load_config(path).model_dump(exclude_none=True)
+                    config = load_config(path).registry_data()
                     self.terminal.line("Apply the selected registry? Existing session and journal files will not be deleted.", "warning")
                     if self.terminal.choice(["Apply registry", "Keep current registry"]) == 0:
                         self.edit_registry(lambda data: (data.clear(), data.update(config)), baseline=baseline)
@@ -614,14 +723,17 @@ class Operator:
                 self.report({"ok": False, "error": exc.details})
 
     def bots(self):
+        from .operator_settings import BotSettingsMenu
         t = self.terminal
+        settings = BotSettingsMenu(self)
         while True:
             self.snapshot()
             self.header("Bot targets & lifecycle")
             try:
                 action = t.choice(["Add bot target", "Select bot target", "Inspect bot",
                                    "Create dedicated bot", "Configure bot setting",
-                                   "Rotate dedicated bot token", "Delete dedicated bot"],
+                                   "Rotate dedicated bot token", "Delete dedicated bot",
+                                   "Webhook Management", "Private bot token reference"],
                                   redraw=lambda: self.header("Bot targets & lifecycle"))
             except Back:
                 return
@@ -632,30 +744,22 @@ class Operator:
                 if action == 1:
                     self.select_target()
                     continue
+                if action in (7, 8):
+                    self.scope = self.scope or self.select_target()
+                    if action == 7:
+                        settings.webhook()
+                    else:
+                        settings.reference("token_file")
+                    continue
                 scope = self.scoped()
                 if action == 2:
-                    self.report(self.call("bot_inspect", scope))
+                    settings.inspect()
                 elif action == 3:
                     username = t.ask("Configured username for the new dedicated bot")
                     name = t.ask("New bot display name")
                     self.perform("bot_create", {"username": username, "name": name})
                 elif action == 4:
-                    setting = ("name", "description", "short_description", "commands")[t.choice(
-                        ["Name", "Description", "Short description", "Commands (JSON list)"])]
-                    if setting == "commands":
-                        def commands(raw):
-                            try:
-                                value = json.loads(raw)
-                                from .models import BotCommand
-                                if not isinstance(value, list):
-                                    raise ValueError()
-                                return [BotCommand.model_validate(item).model_dump() for item in value]
-                            except ValueError:
-                                raise ValueError("Enter a JSON array of command/description objects (or [] to clear).") from None
-                        value = t.ask("Commands JSON", commands)
-                    else:
-                        value = t.ask("New value (blank is allowed)", allow_empty=True, cancel=False)
-                    self.perform("bot_configure", {"setting": setting, "value": value})
+                    settings.configure()
                 else:
                     # These are consequential dedicated-bot effects, not a
                     # hidden implicit result of another menu action.
@@ -670,6 +774,40 @@ class Operator:
             except TelyxError as exc:
                 self.report({"ok": False, "error": exc.details})
 
+    def stage_local_file(self, path, *, validator=None):
+        """Stage an explicitly selected regular file using the scoped artifact API."""
+        try:
+            fd = os.open(Path(path).expanduser(), os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+            with os.fdopen(fd, "rb") as stream:
+                if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                    raise ValueError("regular file required")
+                if validator is not None:
+                    validator(stream)
+                ref = hash_stream(stream).model_dump()
+                offset = 0
+                while True:
+                    chunk = stream.read(BUFFER)
+                    if not chunk and offset:
+                        break
+                    result = self.call("artifact_put", {
+                        **self.scope, "artifact": ref, "offset": offset,
+                        "content_base64": base64.b64encode(chunk).decode("ascii"),
+                    })
+                    if not result.get("ok"):
+                        self.report(result, "Artifact upload")
+                        raise Back()
+                    offset += len(chunk)
+                    if not chunk:
+                        break
+                if (offset != ref["size"] or result["result"].get("status") != "complete"
+                        or result["result"].get("artifact") != ref):
+                    raise TelyxError("artifact_incomplete")
+                return ref
+        except (OSError, ValueError) as exc:
+            self.terminal.line(f"Could not stage the selected regular file ({type(exc).__name__}).", "error")
+            self.terminal.pause()
+            raise Back() from None
+
     def chat(self):
         t = self.terminal
         self.scoped()
@@ -681,7 +819,8 @@ class Operator:
             try:
                 action = t.choice(["Read chat history", "Send text / bot command", "Click inline callback",
                                    "Read observed events", "Wait for matching event", "Inspect operation",
-                                   "Send media file", "Inspect attachment digest", "Change active target"],
+                                   "Send media file", "Inspect attachment digest", "Change active target",
+                                   "Reply to message", "Edit outgoing message", "Delete outgoing message"],
                                   redraw=lambda: self.header("Interactive chat"))
             except Back:
                 return
@@ -730,23 +869,29 @@ class Operator:
                     self.inspect_operation()
                 elif action == 6:
                     path = Path(t.ask("Local file path")).expanduser()
-                    try:
-                        if not path.is_file():
-                            raise ValueError("Choose a regular local file.")
-                        content = base64.b64encode(path.read_bytes()).decode("ascii")
-                    except (OSError, ValueError) as exc:
-                        t.line(f"Could not read the selected regular file ({type(exc).__name__}).", "error")
-                        t.pause()
-                        continue
                     caption = t.ask("Caption (optional)", allow_empty=True, cancel=False)
                     document = t.choice(["Use provider media detection", "Send as document"]) == 1
-                    self.perform("send_media", {"filename": path.name, "content_base64": content,
+                    artifact = self.stage_local_file(path)
+                    self.perform("send_media", {"filename": path.name, "artifact": artifact,
                                                 "caption": caption, "force_document": document})
                 elif action == 7:
                     msg = t.ask("Attachment message ID", lambda s: integer(s, 1))
                     self.report(self.call("download_media", {**scope, "message_id": msg, "include_content": False}))
-                else:
+                elif action == 8:
                     self.select_target()
+                elif action in (9, 10, 11):
+                    msg = t.ask("Message ID in the selected chat", lambda s: integer(s, 1))
+                    if action == 9:
+                        self.perform("send", {"reply_to": msg, "text": t.ask("Reply text")})
+                    elif action == 10:
+                        self.perform("edit_message", {"message_id": msg, "text": t.ask("Replacement text")})
+                    else:
+                        revoke = t.choice(["Delete for me", "Delete for everyone"], prompt=f"Delete outgoing message #{msg}") == 1
+                        selected = f"{scope['network']} / {scope['account']} / {scope['target']}"
+                        audience = "for everyone" if revoke else "for me"
+                        if t.choice(["Confirm deletion", "Cancel"],
+                                    prompt=f"Delete message #{msg} {audience}? {selected}") == 0:
+                            self.perform("delete_message", {"message_id": msg, "revoke": revoke})
             except Back:
                 continue
             except KeyboardInterrupt:
@@ -807,15 +952,145 @@ class Operator:
     def service(self):
         self.snapshot()
         self.header("Core service")
-        action = self.terminal.choice(["Start / reuse local core", "Stop core started by this menu", "Refresh status"])
+        stop_label = ("Stop Telyx-managed Core (and tunnel)" if self.tunnel.configured()
+                      else "Stop core started by this menu")
+        action = self.terminal.choice(["Start / reuse local core", stop_label, "Refresh status"])
         if action == 0:
             self.start_core()
         elif action == 1:
-            if self.owned is None:
+            if self.tunnel.configured():
+                self.tunnel.pause_core()
+                self.notice = ("Telyx-managed services stopped.", "success")
+            elif self.owned is None:
                 self.notice = ("No menu-owned core. Existing external service was not stopped.", "warning")
             else:
                 self.stop_owned()
                 self.notice = ("Menu-owned core stopped.", "success")
+
+    def tunnel_result(self, result, title="MCP Tunnel"):
+        # The operation may have configured/launched the service without
+        # proving a successful poll. Never render that as Connected.
+        if not result.get("ok"):
+            return self.report(result, title)
+        health = result.get("health", {})
+        control = health.get("control_plane", {})
+        if not result.get("configured", True):
+            label, role = "Tunnel is not configured.", "muted"
+        elif (rejection := connection_rejection(result)) is not None:
+            label, role = f"OpenAI rejected the connection (HTTP {rejection}). Check Configure / edit tunnel.", "warning"
+        elif health.get("ready") and control.get("poll_success_observed"):
+            label, role = "Ready; successful OpenAI polling observed. Verify actual ChatGPT calls.", "success"
+        elif result.get("tunnel_service", {}).get("ActiveState") == "active":
+            label, role = "Service running; connection not yet verified. Check Diagnostics.", "warning"
+        else:
+            label, role = "Tunnel is stopped or unavailable.", "warning"
+        return self.terminal.show(title, [(label, role), ""] +
+                                  json.dumps(redact_json(result), indent=2, ensure_ascii=False).splitlines())
+
+    def configure_tunnel(self):
+        t = self.terminal
+        self.header("MCP Tunnel Setup")
+        t.line("Use the official OpenAI Secure MCP Tunnel. No inbound/public MCP listener is opened.")
+        t.line("Create or select a tunnel and a runtime key with Tunnels Read + Use in OpenAI Platform.")
+        t.line("https://platform.openai.com/settings/organization/tunnels", "muted")
+        t.line("Only configure a tunnel for the selected private registry and authorized workspace. Its configured accounts/targets will be available to authorized callers.", "warning")
+        pending = self.tunnel.pending_operation()
+        if pending:
+            if pending == "remove":
+                t.line("An interrupted local tunnel removal has retained its cleanup record.", "warning")
+                action = "Finish removing local tunnel configuration"
+            else:
+                t.line("An interrupted setup has retained the prior private settings and service state.", "warning")
+                action = "Restore previous settings"
+            if t.choice([action, "Keep for later recovery"]) == 0:
+                self.tunnel_result(self.tunnel.action("recover"))
+            return
+        old = self.tunnel.load() if self.tunnel.configured() else None
+        if old:
+            action = t.choice(["Edit connection", "Remove local tunnel configuration (keep Telegram state and remote tunnel)"])
+            if action == 1:
+                if t.choice(["Keep configuration", "Stop managed Core and tunnel; remove local tunnel configuration"]) == 1:
+                    self.tunnel_result(self.tunnel.action("remove"))
+                return
+        tunnel_id = t.ask("Tunnel ID" + (" (blank keeps current)" if old else ""),
+                          lambda x: nonempty(x) if x else old["tunnel_id"],
+                          allow_empty=old is not None, cancel=old is None)
+        keep = old is not None and t.choice(["Keep existing private runtime key", "Replace runtime key"]) == 0
+        key = None if keep else t.secret("Runtime API Key (hidden)")
+        auto_start = t.choice(["Start automatically after reboot", "Start now; no automatic boot start"]) == 0
+        allow_linger = False
+        if not self.tunnel.linger():
+            t.line("Systemd linger keeps this user's services running after logout and permits boot startup. Other enabled user services may also start.", "warning")
+            allow_linger = t.choice(["Enable linger for this user", "Cancel setup"]) == 0
+            if not allow_linger:
+                return
+        self.snapshot()
+        if self.running and self.owned is None and not self.tunnel.core_owned():
+            raise TelyxError("session_owner_active")
+        if not (self.state / "config.json").exists():
+            self.edit_registry(lambda data: None, start_after=False)
+        owned = self.owned is not None and self.owned.poll() is None
+        if owned:
+            self.stop_owned()
+        try:
+            t.line("Validating the native client and configuring persistent services...", "muted")
+            result = self.tunnel.configure(tunnel_id, key, auto_start=auto_start, allow_linger=allow_linger)
+        except BaseException:
+            if owned and not self.tunnel.configured():
+                self.start_core()
+            raise
+        finally:
+            key = None
+        self.tunnel_result(result)
+
+    def tunnel_menu(self):
+        t = self.terminal
+        while True:
+            self.header("MCP Tunnel Management")
+            try:
+                state = self.tunnel.status()
+                if not state.get("ok"):
+                    t.line(describe(state)[0], "warning")
+                elif not state.get("configured"):
+                    t.line("Not configured", "muted")
+                else:
+                    health = state["health"]
+                    control = health.get("control_plane", {})
+                    rejection = connection_rejection(state)
+                    connected = health.get("ready") and control.get("poll_success_observed") and rejection is None
+                    label = ("Ready; polling observed" if connected else
+                             f"Connection rejected (HTTP {rejection})" if rejection is not None else
+                             state["tunnel_service"].get("ActiveState", "unknown"))
+                    t.line(label, "success" if connected else "warning")
+                    t.line("Auto-start: " + ("Enabled" if state["auto_start"] else "Disabled"), "muted")
+                    if state.get("update_pending"):
+                        t.line("Service recovery incomplete. Rerun the installer or use Configure / edit tunnel."
+                               if state.get("update_phase") == "restoring_services" else
+                               "Package update incomplete. Rerun the installer.", "warning")
+            except TelyxError as exc:
+                t.line(describe({"error": exc.details})[0], "warning")
+            try:
+                action = t.choice(["Connection status", "Configure / edit tunnel", "Start tunnel", "Stop tunnel",
+                                   "Restart tunnel", "Diagnostics", "Auto-start settings"])
+            except Back:
+                return
+            try:
+                if action == 1:
+                    self.configure_tunnel()
+                elif action == 5:
+                    self.tunnel_result(self.tunnel.status(), "Tunnel status")
+                    self.report(self.tunnel.action("doctor"), "Native configuration diagnostics")
+                elif action == 6:
+                    enabled = t.choice(["Enable automatic startup", "Disable automatic startup"]) == 0
+                    self.tunnel_result(self.tunnel.action("enable" if enabled else "disable"))
+                else:
+                    self.tunnel_result(self.tunnel.action({0: "status", 2: "start", 3: "stop", 4: "restart"}[action]))
+            except Back:
+                continue
+            except TelyxError as exc:
+                self.report({"ok": False, "error": exc.details})
+            except KeyboardInterrupt:
+                self.notice = ("Action interrupted. Refresh tunnel status before retrying.", "warning")
 
     def diagnostics(self):
         self.header("Diagnostics")
@@ -827,7 +1102,7 @@ class Operator:
         else:
             self.inspect_operation()
 
-    def run(self, *, enroll=False):
+    def run(self, *, enroll=False, offer_tunnel=False):
         t = self.terminal
         exit_notice = None
         handlers = {}
@@ -840,7 +1115,7 @@ class Operator:
                 handlers[sig] = signal.signal(sig, terminate)
         try:
             with t.screen():
-                return self.menu(enroll=enroll)
+                return self.menu(enroll=enroll, offer_tunnel=offer_tunnel)
         finally:
             for sig, handler in handlers.items():
                 signal.signal(sig, handler)
@@ -856,7 +1131,7 @@ class Operator:
             except (OSError, TelyxError):
                 t.line("Could not read private recovery references. Inspect the operator-recovery directory.", "warning")
 
-    def menu(self, *, enroll=False):
+    def menu(self, *, enroll=False, offer_tunnel=False):
         t = self.terminal
         try:
             try:
@@ -865,6 +1140,16 @@ class Operator:
                     self.notice = (f"{len(entries)} saved recovery reference(s). Inspect operations in Diagnostics, runs in Run scenario, or adopt sessions in Accounts & sessions.", "warning")
             except (OSError, TelyxError):
                 self.notice = ("Could not read private recovery references. Check operator-recovery permissions.", "warning")
+            if offer_tunnel and (not self.tunnel.configured() or self.tunnel.recovery_required()):
+                try:
+                    self.header("Optional MCP Tunnel Setup")
+                    if t.choice(["Configure OpenAI Secure MCP Tunnel", "Skip; use Telyx locally or through AI Server Agent"]) == 0:
+                        self.configure_tunnel()
+                except Back:
+                    pass
+                except (TelyxError, OSError) as exc:
+                    self.report({"ok": False, "error": exc.details if isinstance(exc, TelyxError) else
+                                 {"kind": "tunnel_configuration_failed", "type": type(exc).__name__}})
             if enroll:
                 self.snapshot()
                 try:
@@ -878,13 +1163,14 @@ class Operator:
                 self.header("Main menu")
                 try:
                     action = t.choice(["Accounts & sessions", "Bot targets & lifecycle", "Interactive chat",
-                                       "Run scenario", "Diagnostics", "Core service", "Select active target"],
+                                       "Run scenario", "Diagnostics", "Core service", "Select active target",
+                                       "MCP Tunnel Management"],
                                       back="Exit", redraw=lambda: self.header("Main menu"))
                 except Back:
                     return 0
                 try:
                     (self.accounts, self.bots, self.chat, self.scenarios, self.diagnostics,
-                     self.service, self.select_target)[action]()
+                     self.service, self.select_target, self.tunnel_menu)[action]()
                 except Back:
                     continue
                 except TelyxError as exc:
@@ -898,7 +1184,7 @@ class Operator:
         except Back:
             return 0
 
-def interactive(state, *, enroll=False):
+def interactive(state, *, enroll=False, offer_tunnel=False):
     terminal = Terminal()
     try:
         path = state_directory(state, create=True)
@@ -907,4 +1193,4 @@ def interactive(state, *, enroll=False):
         for line in describe({"error": details}):
             terminal.line(line, "error")
         return 1
-    return Operator(path, terminal).run(enroll=enroll)
+    return Operator(path, terminal).run(enroll=enroll, offer_tunnel=offer_tunnel)

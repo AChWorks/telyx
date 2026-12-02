@@ -5,6 +5,7 @@
 
 """Offline qualification at the native SDK boundary, using real local MCP HTTP."""
 import asyncio
+import errno
 from contextlib import AsyncExitStack
 import json
 import sys
@@ -18,7 +19,7 @@ import httpx2 as httpx
 import uvicorn
 from mcp.client.session import ClientSession
 from mcp.client.streamable_http import streamable_http_client
-from telethon import functions, types
+from telethon import errors, functions, types
 
 from telyx.core import Core
 from telyx.config import TelyxError
@@ -175,6 +176,43 @@ class MultiAccountTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue((await self.core.dispatch("identity", TEST))["ok"])
         self.assertEqual((await self.core.dispatch("events", TEST))["result"][0]["identity"]["network"], "test")
 
+    async def test_provider_boundary_rejection_and_lost_acknowledgement(self):
+        # A narrow native-boundary fixture, not a simulated Telegram service.
+        # Independent synthetic provider history records only applied effects.
+        provider = self.providers["alice"]
+        applied = []
+        attempts = []
+
+        async def send(bot, text, **kwargs):
+            attempts.append(text)
+            if text == "reject":
+                raise errors.FloodWaitError(request=None, capture=3)
+            applied.append(native_message(bot, outgoing=True, text=text, message_id=31))
+            raise TimeoutError("synthetic acknowledgement lost after apply")
+
+        provider.client.send_message.side_effect = send
+        provider.client.get_messages.side_effect = lambda bot, **kw: list(applied)
+        reject = {**ALICE, "operation_id": "reject-before-effect", "text": "reject"}
+        lost = {**ALICE, "operation_id": "lost-after-effect", "text": "applied"}
+        r1 = await self.core.dispatch("send", reject)
+        self.assertEqual(r1["outcome"], "provider_rejected", r1)
+        self.assertEqual(r1["error"]["retry_after"], 3)
+        self.assertEqual(applied, [])
+        r2 = await self.core.dispatch("send", lost)
+        self.assertEqual(r2["outcome"], "outcome_unknown", r2)
+        self.assertEqual(len(applied), 1)
+        history = await self.core.dispatch("history", ALICE)
+        self.assertTrue(history["ok"], history)
+        self.assertEqual([(m["message_id"], m["text"]) for m in history["result"]],
+                         [(31, "applied")])
+        self.assertEqual(await self.core.dispatch("send", reject), r1)
+        self.assertEqual(await self.core.dispatch("send", lost), r2)
+        await self.core.close()
+        self.core = Core(self.state)
+        self.assertEqual(await self.core.dispatch("send", lost), r2)
+        self.assertEqual(attempts, ["reject", "applied"])
+        self.assertEqual(len(applied), 1)
+
     async def test_native_verification_rejections_invalidate_only_affected_binding(self):
         provider = self.providers["test"]
         self.assertTrue((await self.core.dispatch("identity", TEST))["ok"])
@@ -235,12 +273,15 @@ class MultiAccountTests(unittest.IsolatedAsyncioTestCase):
         # Native disconnect may fail after a rejected reconnect. The original
         # identity rejection must survive and the unverified client must not
         # be replaced until its cleanup succeeds.
-        test.client.disconnect.side_effect = OSError("synthetic cleanup failure")
+        test.client.disconnect.side_effect = OSError(errno.EIO, "synthetic cleanup failure")
         try:
             bad = await self.core.dispatch("identity", TEST)
             self.assertEqual(bad["error"]["kind"], "network_mismatch")
-            self.assertEqual(bad["error"]["cleanup_error"],
-                             {"kind": "session_close_failed", "error_type": "OSError"})
+            cleanup = bad["error"]["cleanup_error"]
+            self.assertEqual(cleanup["kind"], "session_close_failed")
+            self.assertEqual(cleanup["error_type"], "OSError")
+            self.assertEqual(cleanup["errno_name"], "EIO")
+            self.assertNotIn("synthetic cleanup failure", json.dumps(cleanup))
             self.assertEqual((await self.core.dispatch("events", TEST))["error"]["kind"],
                              "identity_verification_required")
             status = self.core.sessions[TEST["account"]].local_status("probe")
@@ -397,10 +438,11 @@ class MultiAccountTests(unittest.IsolatedAsyncioTestCase):
         sent = {**TEST, "operation_id": "shutdown-prior", "text": "fixture"}
         original = await self.core.dispatch("send", sent)
         with patch.object(provider.client, "disconnect", AsyncMock(
-                side_effect=OSError("synthetic close failure"))):
+                side_effect=OSError(errno.ENOSPC, "synthetic close failure"))):
             with self.assertRaisesRegex(TelyxError, "session_close_failed") as failure:
                 await self.core.close()
             self.assertEqual(failure.exception.details["accounts"], [TEST["account"]])
+            self.assertEqual(failure.exception.details["failures"][TEST["account"]]["errno_name"], "ENOSPC")
             self.assert_owner_held()
             alice.client.disconnect.assert_awaited_once()
         await asyncio.gather(self.core.close(), self.core.close())
