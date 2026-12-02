@@ -95,6 +95,20 @@ ERRORS = {
     "unsupported_journal_version": "The local journal schema is not supported by this installed version. Preserve the journal and use the matching runtime.",
     "request_unavailable": "The requested operation could not be prepared or read. Review the provider error and local diagnostics.",
     "outcome_unknown": "The result cannot be confirmed. Inspect the original operation and actual history before doing anything again.",
+    "tunnel_linger_required": "Persistent operation needs the systemd user manager to remain active after logout.",
+    "tunnel_linger_failed": "Could not enable persistent user services. Check local loginctl authorization; no existing tunnel was changed.",
+    "tunnel_supervisor_unavailable": "The systemd user manager is unavailable. Check logind and the user service bus.",
+    "tunnel_supervisor_failed": "The service manager rejected the action. Check the action, exit code and service status.",
+    "tunnel_unit_conflict": "A service with this identity differs from Telyx's managed unit. It was not overwritten or stopped.",
+    "tunnel_unit_missing": "A managed service file is missing. Reopen tunnel configuration to inspect or repair it.",
+    "tunnel_core_not_ready": "The managed Core did not become ready. Check its private state, ownership and service diagnostics.",
+    "tunnel_client_incompatible": "The selected official tunnel-client lacks a required capability. Install a supported version or use the official download.",
+    "tunnel_doctor_failed": "Native client configuration checks failed. Review the failing check IDs.",
+    "tunnel_control_plane_rejected": "The OpenAI control plane rejected the connection. Verify the tunnel ID, runtime key and tunnel permissions.",
+    "tunnel_not_configured": "Configure the optional tunnel before using its service actions.",
+    "tunnel_setup_recovery_required": "A previous setup did not finish. Restore its previous configuration from Configure / edit tunnel.",
+    "tunnel_new_connection_unconfirmed": "The changed connection was not confirmed within the setup wait. The previous configuration is restored unless rollback_error is reported.",
+    "tunnel_update_pending": "An installer update is incomplete. Rerun the installer before starting the managed services.",
 }
 
 
@@ -155,7 +169,7 @@ def describe(result):
 
 
 class Operator:
-    def __init__(self, state, terminal=None, *, invoke=None, process_factory=None):
+    def __init__(self, state, terminal=None, *, invoke=None, process_factory=None, tunnel_manager=None):
         self.state = state
         self.terminal = terminal or Terminal()
         self.invoke = invoke or self.local_invoke
@@ -170,6 +184,10 @@ class Operator:
         self.running = False
         self.connection = "Not verified"
         self.version = version("telyx")
+        if tunnel_manager is None:
+            from .tunnel import TunnelManager
+            tunnel_manager = TunnelManager(state)
+        self.tunnel = tunnel_manager
 
     def local_invoke(self, method, payload):
         async def invoke():
@@ -391,6 +409,11 @@ class Operator:
         if self.running:
             self.notice = ("Reusing the already running core.", "success")
             return
+        self.tunnel.require_no_pending()
+        if self.tunnel.configured():
+            self.tunnel.start_core()
+            self.notice = ("Persistent private core started.", "success")
+            return
         if self.owned is not None:
             if self.owned.poll() is None:
                 raise TelyxError("core_start_pending")
@@ -430,10 +453,19 @@ class Operator:
     def edit_registry(self, mutate, *, start_after=True, baseline=None):
         self.snapshot()
         restart = self.owned is not None and self.owned.poll() is None
-        if self.running and not restart:
+        managed = self.tunnel.configured()
+        managed_restart = managed and self.tunnel.core_owned()
+        if self.running and not (restart or managed_restart):
             raise TelyxError("session_owner_active")
         data, expected = self.read_registry() if baseline is None else baseline
         mutate(data)
+        previous = None
+        self.tunnel.require_no_pending()
+        if managed:
+            self.tunnel.require_no_update()
+            if managed_restart or self.tunnel.active(self.tunnel.core_unit):
+                self.terminal.line("Applying registry: gracefully restarting the Telyx-managed services.", "muted")
+                previous = self.tunnel.pause_core()
         if restart:
             self.terminal.line("Applying registry: gracefully restarting the core started by this menu.", "muted")
             self.stop_owned()
@@ -446,10 +478,13 @@ class Operator:
             finally:
                 Path(name).unlink(missing_ok=True)
         finally:
-            if restart and start_after:
+            if previous is not None and start_after:
+                self.tunnel.resume_core(previous)
+                self.snapshot()
+            elif restart and start_after:
                 self.start_core()
                 self.snapshot()
-        if restart and start_after and not self.running:
+        if (restart or managed_restart) and start_after and not self.running:
             self.notice = ("Registry saved, but the core did not restart. Check Core service.", "warning")
         else:
             self.notice = ("Registry saved. Existing session and evidence files were preserved.", "success")
@@ -530,7 +565,8 @@ class Operator:
             return
         # Do not begin a login when an external core prevents registry changes.
         self.snapshot()
-        if self.running and (self.owned is None or self.owned.poll() is not None):
+        if (self.running and (self.owned is None or self.owned.poll() is not None)
+                and not self.tunnel.core_owned()):
             raise TelyxError("session_owner_active")
         baseline = self.read_registry()
         alias = self.alias_input("New account alias", baseline[0]["accounts"])
@@ -812,15 +848,129 @@ class Operator:
     def service(self):
         self.snapshot()
         self.header("Core service")
-        action = self.terminal.choice(["Start / reuse local core", "Stop core started by this menu", "Refresh status"])
+        stop_label = ("Stop Telyx-managed Core (and tunnel)" if self.tunnel.configured()
+                      else "Stop core started by this menu")
+        action = self.terminal.choice(["Start / reuse local core", stop_label, "Refresh status"])
         if action == 0:
             self.start_core()
         elif action == 1:
-            if self.owned is None:
+            if self.tunnel.configured():
+                self.tunnel.pause_core()
+                self.notice = ("Telyx-managed services stopped.", "success")
+            elif self.owned is None:
                 self.notice = ("No menu-owned core. Existing external service was not stopped.", "warning")
             else:
                 self.stop_owned()
                 self.notice = ("Menu-owned core stopped.", "success")
+
+    def tunnel_result(self, result, title="MCP Tunnel"):
+        # The operation may have configured/launched the service without
+        # proving a successful poll. Never render that as Connected.
+        if not result.get("ok"):
+            return self.report(result, title)
+        health = result.get("health", {})
+        control = health.get("control_plane", {})
+        if not result.get("configured", True):
+            label, role = "Tunnel is not configured.", "muted"
+        elif health.get("ready") and control.get("poll_success_observed"):
+            label, role = "Ready; successful OpenAI polling observed. Verify actual ChatGPT calls.", "success"
+        elif result.get("tunnel_service", {}).get("ActiveState") == "active":
+            label, role = "Service running; connection not yet verified. Check Diagnostics.", "warning"
+        else:
+            label, role = "Tunnel is stopped or unavailable.", "warning"
+        return self.terminal.show(title, [(label, role), ""] +
+                                  json.dumps(redact_json(result), indent=2, ensure_ascii=False).splitlines())
+
+    def configure_tunnel(self):
+        t = self.terminal
+        self.header("MCP Tunnel Setup")
+        t.line("Use the official OpenAI Secure MCP Tunnel. No inbound/public MCP listener is opened.")
+        t.line("Create or select a tunnel and a runtime key with Tunnels Read + Use in OpenAI Platform.")
+        t.line("https://platform.openai.com/settings/organization/tunnels", "muted")
+        t.line("Only configure a tunnel for the selected private registry and authorized workspace. Its configured accounts/targets will be available to authorized callers.", "warning")
+        if self.tunnel.recovery_required():
+            t.line("An interrupted setup has retained the prior private settings and service state.", "warning")
+            if t.choice(["Restore previous settings", "Keep for later recovery"]) == 0:
+                self.tunnel_result(self.tunnel.action("recover"))
+            return
+        old = self.tunnel.load() if self.tunnel.configured() else None
+        if old:
+            action = t.choice(["Edit connection", "Remove local tunnel configuration (keep Telegram state and remote tunnel)"])
+            if action == 1:
+                if t.choice(["Keep configuration", "Stop managed Core and tunnel; remove local tunnel configuration"]) == 1:
+                    self.tunnel_result(self.tunnel.action("remove"))
+                return
+        tunnel_id = t.ask("Tunnel ID" + (" (blank keeps current)" if old else ""),
+                          lambda x: nonempty(x) if x else old["tunnel_id"],
+                          allow_empty=old is not None, cancel=old is None)
+        keep = old is not None and t.choice(["Keep existing private runtime key", "Replace runtime key"]) == 0
+        key = None if keep else t.secret("Runtime API Key (hidden)")
+        auto_start = t.choice(["Start automatically after reboot", "Start now; no automatic boot start"]) == 0
+        allow_linger = False
+        if not self.tunnel.linger():
+            t.line("Systemd linger keeps this user's services running after logout and permits boot startup. Other enabled user services may also start.", "warning")
+            allow_linger = t.choice(["Enable linger for this user", "Cancel setup"]) == 0
+            if not allow_linger:
+                return
+        self.snapshot()
+        if self.running and self.owned is None and not self.tunnel.core_owned():
+            raise TelyxError("session_owner_active")
+        if not (self.state / "config.json").exists():
+            self.edit_registry(lambda data: None, start_after=False)
+        owned = self.owned is not None and self.owned.poll() is None
+        if owned:
+            self.stop_owned()
+        try:
+            t.line("Validating the native client and configuring persistent services...", "muted")
+            result = self.tunnel.configure(tunnel_id, key, auto_start=auto_start, allow_linger=allow_linger)
+        except BaseException:
+            if owned and not self.tunnel.configured():
+                self.start_core()
+            raise
+        finally:
+            key = None
+        self.tunnel_result(result)
+
+    def tunnel_menu(self):
+        t = self.terminal
+        while True:
+            self.header("MCP Tunnel Management")
+            try:
+                state = self.tunnel.status()
+                if not state.get("ok"):
+                    t.line(describe(state)[0], "warning")
+                elif not state.get("configured"):
+                    t.line("Not configured", "muted")
+                else:
+                    health = state["health"]
+                    connected = health.get("ready") and health.get("control_plane", {}).get("poll_success_observed")
+                    t.line("Ready; polling observed" if connected else state["tunnel_service"].get("ActiveState", "unknown"),
+                           "success" if connected else "warning")
+                    t.line("Auto-start: " + ("Enabled" if state["auto_start"] else "Disabled"), "muted")
+            except TelyxError as exc:
+                t.line(describe({"error": exc.details})[0], "warning")
+            try:
+                action = t.choice(["Connection status", "Configure / edit tunnel", "Start tunnel", "Stop tunnel",
+                                   "Restart tunnel", "Diagnostics", "Auto-start settings"])
+            except Back:
+                return
+            try:
+                if action == 1:
+                    self.configure_tunnel()
+                elif action == 5:
+                    self.tunnel_result(self.tunnel.status(), "Tunnel status")
+                    self.report(self.tunnel.action("doctor"), "Native configuration diagnostics")
+                elif action == 6:
+                    enabled = t.choice(["Enable automatic startup", "Disable automatic startup"]) == 0
+                    self.tunnel_result(self.tunnel.action("enable" if enabled else "disable"))
+                else:
+                    self.tunnel_result(self.tunnel.action({0: "status", 2: "start", 3: "stop", 4: "restart"}[action]))
+            except Back:
+                continue
+            except TelyxError as exc:
+                self.report({"ok": False, "error": exc.details})
+            except KeyboardInterrupt:
+                self.notice = ("Action interrupted. Refresh tunnel status before retrying.", "warning")
 
     def diagnostics(self):
         self.header("Diagnostics")
@@ -832,7 +982,7 @@ class Operator:
         else:
             self.inspect_operation()
 
-    def run(self, *, enroll=False):
+    def run(self, *, enroll=False, offer_tunnel=False):
         t = self.terminal
         exit_notice = None
         handlers = {}
@@ -845,7 +995,7 @@ class Operator:
                 handlers[sig] = signal.signal(sig, terminate)
         try:
             with t.screen():
-                return self.menu(enroll=enroll)
+                return self.menu(enroll=enroll, offer_tunnel=offer_tunnel)
         finally:
             for sig, handler in handlers.items():
                 signal.signal(sig, handler)
@@ -861,7 +1011,7 @@ class Operator:
             except (OSError, TelyxError):
                 t.line("Could not read private recovery references. Inspect the operator-recovery directory.", "warning")
 
-    def menu(self, *, enroll=False):
+    def menu(self, *, enroll=False, offer_tunnel=False):
         t = self.terminal
         try:
             try:
@@ -870,6 +1020,16 @@ class Operator:
                     self.notice = (f"{len(entries)} saved recovery reference(s). Inspect operations in Diagnostics, runs in Run scenario, or adopt sessions in Accounts & sessions.", "warning")
             except (OSError, TelyxError):
                 self.notice = ("Could not read private recovery references. Check operator-recovery permissions.", "warning")
+            if offer_tunnel and (not self.tunnel.configured() or self.tunnel.recovery_required()):
+                try:
+                    self.header("Optional MCP Tunnel Setup")
+                    if t.choice(["Configure OpenAI Secure MCP Tunnel", "Skip; use Telyx locally or through AI Server Agent"]) == 0:
+                        self.configure_tunnel()
+                except Back:
+                    pass
+                except (TelyxError, OSError) as exc:
+                    self.report({"ok": False, "error": exc.details if isinstance(exc, TelyxError) else
+                                 {"kind": "tunnel_configuration_failed", "type": type(exc).__name__}})
             if enroll:
                 self.snapshot()
                 try:
@@ -883,13 +1043,14 @@ class Operator:
                 self.header("Main menu")
                 try:
                     action = t.choice(["Accounts & sessions", "Bot targets & lifecycle", "Interactive chat",
-                                       "Run scenario", "Diagnostics", "Core service", "Select active target"],
+                                       "Run scenario", "Diagnostics", "Core service", "Select active target",
+                                       "MCP Tunnel Management"],
                                       back="Exit", redraw=lambda: self.header("Main menu"))
                 except Back:
                     return 0
                 try:
                     (self.accounts, self.bots, self.chat, self.scenarios, self.diagnostics,
-                     self.service, self.select_target)[action]()
+                     self.service, self.select_target, self.tunnel_menu)[action]()
                 except Back:
                     continue
                 except TelyxError as exc:
@@ -903,7 +1064,7 @@ class Operator:
         except Back:
             return 0
 
-def interactive(state, *, enroll=False):
+def interactive(state, *, enroll=False, offer_tunnel=False):
     terminal = Terminal()
     try:
         path = state_directory(state, create=True)
@@ -912,4 +1073,4 @@ def interactive(state, *, enroll=False):
         for line in describe({"error": details}):
             terminal.line(line, "error")
         return 1
-    return Operator(path, terminal).run(enroll=enroll)
+    return Operator(path, terminal).run(enroll=enroll, offer_tunnel=offer_tunnel)

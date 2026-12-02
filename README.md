@@ -20,12 +20,17 @@ For reproducible installation, set `REV` to the exact reviewed commit instead
 of resolving main. The command downloads the bootstrap script from that same revision; the
 bootstrap verifies the complete fetched Git commit before delegating to the
 existing installer. Review the selected source before executing it. Stop the selected
-environment's running Core/adapters before updating. Append `--no-menu` for
+environment's externally managed Core/adapters before updating. The installer
+pauses and restores its own configured tunnel services. Append `--no-menu` for
 headless use, or `--state PATH` / `--venv PATH` for an existing private setup.
 
 The default installed launcher is
 `${XDG_DATA_HOME:-$HOME/.local/share}/telyx/venv/bin/telyx`.
-Run it with `interactive` to reopen the menu. Python 3.11+ with venv/ensurepip
+Run it with `interactive` to reopen the menu. Interactive installation can
+optionally configure a persistent OpenAI Secure MCP Tunnel; manage it from
+**MCP Tunnel Management** without keeping a terminal open. Local/Agent use
+does not require this integration. See the [tunnel setup guide](docs/TERMINAL.md#optional-persistent-mcp-tunnel).
+Python 3.11+ with venv/ensurepip
 is required; see [installer prerequisites and recovery](docs/TERMINAL.md#install-or-update)
 for details. A complete local source checkout can still run `bash install.sh`.
 

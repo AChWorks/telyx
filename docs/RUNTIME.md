@@ -78,9 +78,12 @@ The core holds advisory Linux locks on its private state and the actual session
 file(s). This prevents competing Telyx owners, not unrelated Telegram clients
 that ignore these locks. Stop other software using those files before startup.
 The local HTTP API uses an owner-only Unix socket `api.sock`; there is no TCP
-listener. Run the process in the foreground or via an existing service supervisor
-(e.g. the Agent's service/job tools). No Gateway or second Agent connection is
-needed. The CLI is a thin local API client:
+listener. Run the process in the foreground, via an existing service supervisor
+(e.g. the Agent's service/job tools), or use the optional
+[persistent Secure MCP Tunnel setup](TERMINAL.md#optional-persistent-mcp-tunnel)
+for the operator's own systemd-managed Core and private native stdio adapter.
+Local and Agent use do not require the optional tunnel or a second Agent
+connection. The CLI is a thin local API client:
 
 ```sh
 .venv/bin/telyx --state /private/telyx status

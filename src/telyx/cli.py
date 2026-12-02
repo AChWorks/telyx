@@ -25,7 +25,8 @@ def main():
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("serve", help="Run the shared session core and private HTTP API")
     sub.add_parser("status", help="Discover the running core and configured identities")
-    sub.add_parser("interactive", help="Open the interactive terminal menu")
+    interactive_parser = sub.add_parser("interactive", help="Open the interactive terminal menu")
+    interactive_parser.add_argument("--offer-tunnel", action="store_true", help=argparse.SUPPRESS)
     sub.add_parser("enroll", help="Guided operator login or adoption of an enrolled account")
     edit = sub.add_parser("configure", help="Validate and install a private account configuration with the core stopped")
     edit.add_argument("file", type=Path)
@@ -35,17 +36,29 @@ def main():
     call.add_argument("method", choices=sorted(name for name in PUBLIC_METHODS if name != "status"))
     mcp = sub.add_parser("mcp", help="Run an independent MCP adapter to the local core")
     mcp.add_argument("--transport", choices=("stdio", "streamable-http"), default="stdio")
+    tunnel = sub.add_parser("tunnel", help="Manage the optional local Secure MCP Tunnel")
+    tunnel.add_argument("action", choices=("status", "start", "stop", "restart", "doctor", "enable",
+                                           "disable", "remove", "recover", "run", "update-pause", "update-resume"))
     args = parser.parse_args()
     try:
         # All task-created state and sidecars should be private by default.
         os.umask(0o077)
         if args.command in ("interactive", "enroll"):
             from .operator import interactive
-            return interactive(args.state, enroll=args.command == "enroll")
+            return interactive(args.state, enroll=args.command == "enroll",
+                               offer_tunnel=getattr(args, "offer_tunnel", False))
         state = state_directory(args.state, create=args.command == "configure")
         if args.command == "configure":
             print(json.dumps(configure(state, args.file.expanduser().absolute()), ensure_ascii=False))
             return 0
+        if args.command == "tunnel":
+            from .tunnel import TunnelManager
+            manager = TunnelManager(state)
+            if args.action == "run":
+                manager.run_native()
+            result = manager.action(args.action)
+            print(json.dumps(result, ensure_ascii=False), flush=True)
+            return 0 if result.get("ok") else 1
         if args.command == "retention":
             from .retention import cleanup
             result = cleanup(state, apply=args.apply)

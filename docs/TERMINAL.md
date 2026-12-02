@@ -42,7 +42,9 @@ The checkout installer operates on the **current checkout**, not a remote branch
 automatically downloaded release. Select the intended source revision before
 rerunning it for an update. Stop owners using the selected environment before
 updating and follow the [journal migration and backup guidance](RUNTIME.md#existing-development-journal).
-The installer does not stop external services or change private runtime data.
+The installer does not stop external services or change private Telegram
+runtime data; selected Telyx-managed tunnel services are paused and restored
+as described below.
 
 It detects a usable Python 3.11+ and reuses a compatible existing virtual
 environment. If one does not exist, it creates a project-local environment
@@ -77,14 +79,83 @@ persistent launcher path in place of
 .venv/bin/telyx --state /private/telyx enroll
 ```
 
+## Optional persistent MCP tunnel
+
+During interactive installation or update, if a local tunnel is not already
+configured, the installer offers **MCP Tunnel Setup**. Skip it for ordinary
+local use or use through AI Server Agent; no tunnel client or service is
+required for either path. Reopen **MCP Tunnel Management** from the installed
+main menu to configure or change it later.
+
+Create or select the tunnel in
+[OpenAI Platform tunnel settings](https://platform.openai.com/settings/organization/tunnels)
+and obtain a scoped runtime API key with Tunnels Read + Use. Associate the
+intended Platform organization and ChatGPT workspace, then select that tunnel
+when adding your private MCP plugin. See the [official setup guide](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels).
+Enter the tunnel ID and runtime key only in the trusted operator terminal.
+The selected private Telyx registry determines the accounts and targets
+available to authorized callers; do not attach unrelated registries.
+
+Telyx reuses a compatible installed official tunnel-client or downloads the
+official latest Linux asset for the detected supported architecture and
+verifies its published SHA-256. It runs the native doctor checks, stores the
+key separately in a mode-0600 file under the private state directory, and
+creates per-state systemd user units. No new public MCP or health listener is
+opened: MCP uses native stdio and the health listener uses a private Unix
+socket. The Core remains independent of the tunnel; stopping the tunnel
+does not stop the Core. The menu never stops an unrelated external Core.
+An existing foreground/externally supervised owner must be stopped by its
+operator before adopting this managed setup.
+
+Linux systemd/logind and a usable user service manager are required for this
+optional integration. If linger is not already enabled, setup explains the
+user-wide effect and asks before enabling it through loginctl (with normal
+local administrator authorization if needed). Linger keeps services running
+after logout; enabling tunnel auto-start additionally starts the configured
+tunnel and its Core dependency after boot. Disabling auto-start does not
+stop a running tunnel. If service setup is unavailable, local Telyx still
+works without this integration. No systemd requirement is imposed on local
+only installations.
+
+**MCP Tunnel Management** provides status, configure/edit, start, stop,
+restart, diagnostics and auto-start settings. Status distinguishes systemd
+process state, native readiness, successful control-plane polling, and
+observed MCP discovery; a running process or successful local doctor is not
+proof of a working ChatGPT connection. Confirm a real tool call after setup
+and refresh the ChatGPT tool catalog after changes. The native client owns
+transport retry/backoff, and Telyx preserves original operation IDs when
+results cannot be confirmed.
+
+Editing reuses the existing key if selected, or stores a new private key
+reference. Invalid settings or a rejected replacement preserve the previous
+configuration; if a replacement of an active connection cannot be confirmed
+during setup, the previous configuration is restored. An interrupted setup
+retains a private recovery record: choose **Configure / edit tunnel > Restore
+previous settings**. Neither the registry nor its Telegram session and
+operation evidence are erased. Removing local tunnel configuration stops the
+managed services, removes their own unit files and selected runtime key, and
+does not delete the remote OpenAI tunnel, revoke the key remotely, or disable
+user-wide linger. The downloaded client remains available for reuse.
+
+The installer stops and disables the selected managed units before changing
+their package, saves the prior running/boot state and restores it after
+successful installation. A failed/interrupted update keeps that recovery
+record; rerun the installer to complete it. Unrelated environments and
+external service supervisors remain the operator's responsibility. For
+headless installation the existing `--no-menu` option never asks for tunnel
+credentials or provisions the optional service. For local automation the
+CLI has `tunnel status`, `start`, `stop`, `restart`, `doctor`, `enable`,
+`disable`, `recover` and `remove` actions; normal interactive setup needs
+none of those commands.
+
 ## Use the menu
 
 The header shows installed version, source project, core availability,
 selected network/account/target and local transport state. A connected
 transport is not proof that an account or target was just verified.
 The main menu provides Accounts & sessions, Bot targets & lifecycle,
-Interactive chat, Run scenario, Diagnostics, Core service and Select
-active target.
+Interactive chat, Run scenario, Diagnostics, Core service, Select
+active target and MCP Tunnel Management.
 
 - Choose numbered actions; 0 returns to the previous menu or exits at the
   main menu. Long lists and short terminals support n/p paging. Invalid
@@ -158,10 +229,12 @@ The menu reuses an existing local core. A feature needing the core can
 start a private menu-owned process; Core service also permits explicit
 start/reuse, status refresh or stop of that owned process. Registry edits
 use the existing atomic configure transaction with a snapshot comparison;
-a menu-owned core is gracefully restarted if needed. An external owner
-must be stopped by its operator before a registry edit. The menu never
-stops it. On exit, the menu releases its own core gracefully and does not
-force-kill a core still finalizing work. No public listener is created.
+a menu-owned Core or the exact Telyx-managed service is gracefully
+restarted if needed, restoring the prior tunnel state. An unrelated external
+owner must be stopped by its operator before a registry edit. On exit the
+menu releases only its temporary child; the managed persistent services
+remain running. It does not force-kill a Core still finalizing work.
+No public listener is created.
 
 Offline tests cover input recovery, rendering and terminal controls,
 session adoption and synthetic provider login (including native DC

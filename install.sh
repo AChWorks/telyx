@@ -128,12 +128,29 @@ raise SystemExit(not (files == sorted(p.relative_to(installed) for p in installe
 PYTHON
 }
 stamp="$env_dir/.telyx-install-fingerprint"
+args=()
+if [[ -n "$state" ]]; then args+=(--state "$state"); fi
+selected_state=$("$python" - "${state:-}" <<'PY_STATE'
+import os, sys
+from pathlib import Path
+print(Path(sys.argv[1] or (Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "telyx")).expanduser().resolve())
+PY_STATE
+)
+managed=false
+if [[ -e "$selected_state/tunnel/setup-pending.json" || -L "$selected_state/tunnel/setup-pending.json" ]]; then
+    fail "An interrupted tunnel setup is retained. Use the installed menu: MCP Tunnel Management > Configure / edit tunnel to restore it before updating."
+fi
+if [[ -e "$selected_state/tunnel/settings.json" || -L "$selected_state/tunnel/settings.json" ]]; then managed=true; fi
 if [[ -f "$stamp" && "$(cat "$stamp")" == "$fingerprint" ]] &&
    package_ready &&
    "$python" -m telyx.cli --help >/dev/null 2>&1; then
     info "Telyx and its dependencies are already ready. Nothing to install."
 else
     printf 'Installing/updating Telyx from this checkout (reuse satisfied dependencies)...\n'
+    if $managed; then
+        "$python" -I -m telyx.cli "${args[@]}" tunnel update-pause ||
+            fail "Could not safely stop the selected Telyx-managed services. Existing package was not changed."
+    fi
     # No --upgrade or force-reinstall for dependencies. pip's resolver installs
     # only packages needed to satisfy this source's declared requirements.
     "$python" -m pip install --disable-pip-version-check --upgrade-strategy only-if-needed . ||
@@ -144,10 +161,12 @@ else
     printf '%s\n' "$fingerprint" > "$stamp"
     info "Telyx is ready."
 fi
-args=()
-if [[ -n "$state" ]]; then args+=(--state "$state"); fi
+if $managed && [[ -e "$selected_state/tunnel/update.json" || -L "$selected_state/tunnel/update.json" ]]; then
+    "$python" -I -m telyx.cli "${args[@]}" tunnel update-resume ||
+        fail "Package installed, but persistent service recovery is incomplete. Review the result and rerun the installer."
+fi
 if $menu && [[ -t 0 && -t 1 ]]; then
-    exec "$python" -m telyx.cli "${args[@]}" interactive
+    exec "$python" -m telyx.cli "${args[@]}" interactive --offer-tunnel
 fi
 printf 'Start the menu: %q -m telyx.cli' "$python"
 printf ' %q' "${args[@]}" interactive
