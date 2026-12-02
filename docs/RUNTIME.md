@@ -248,8 +248,8 @@ files in a different namespace; never assume a new identity owns old files.
 Use artifact_list with a caller-selected modified_before ISO-8601 timestamp
 and cursor to inspect cleanup candidates, then explicitly delete selected
 references with artifact_delete. Retain artifacts needed by unfinished runs
-or operations. No automatic expiry, deletion of journal rows or session
-cleanup is performed. Journal rows provide durable operation replay,
+or operations. The explicit retention command also supports configured local
+maintenance; it does not automatically expire data or clean up sessions. Journal rows provide durable operation replay,
 scenario recovery and peer/deletion association; removing those records is
 not equivalent to deleting attachment bytes. Export selected JSON evidence
 with event_search, operation_list, operation, scenario_list and
@@ -266,7 +266,18 @@ last_name and vcard) or location (explicit latitude, longitude, optional
 accuracy_radius). An optional button contains message_id, row, column and
 button_key from the observed request button. Native returned payloads are
 checked and the evidence records kind and a digest of the normalized fields
-instead of raw contact or location data. No device/contact-book data is
+instead of raw contact or location data. A verified, correctly scoped
+native location-message acknowledgement confirms the send effect even when
+the provider returns different coordinates/accuracy. In that case the
+result explicitly reports `payload_verified: false`,
+`payload_verification: "provider_fields_differ"`, differing field names,
+and the observed digest. An exact field match (excluding omitted optional
+provider-selected accuracy) reports `payload_verified: true`.
+An operation's `confirmed` outcome is evidence of the effect, not
+an assertion of exact location fidelity; assert `payload_verified`
+when exact fidelity is required. No arbitrary coordinate tolerance is
+assumed, no automatic retry is performed, and incorrect native media type
+or unverifiable scope remains unconfirmed. No device/contact-book data is
 collected. Use only operator-authorized test data.
 
 ## Native message content and capability discovery

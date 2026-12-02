@@ -613,7 +613,7 @@ class TelegramAccount:
                         or message.id <= 0 or not sent_by_actor(message,self.user_id,chat_id)
                         or (message.raw_text or "") != ""):
                     raise TelyxError("unconfirmed_native_payload")
-                verify_payload(message.media, req.payload)
+                verification = verify_payload(message.media, req.payload)
                 if req.reply_to is not None:
                     context = reply_context(message, chat_id)
                     if message.reply_to_msg_id != req.reply_to or context is None or not context["same_chat"]:
@@ -621,7 +621,7 @@ class TelegramAccount:
                 result = serialize_message(message, self.account.network, self.user_id, chat_id)
                 if req.button is not None:
                     result["button_message_id"] = req.button.message_id
-                return {**result, "payload_verified": True}
+                return {**result, **verification}
             return invoke_payload
         if action in ("send_media", "send_album"):
             items = [req] if action == "send_media" else req.files

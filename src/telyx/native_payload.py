@@ -87,4 +87,12 @@ def verify_payload(media, payload):
         # Omitted accuracy is a provider choice, not an exact requested field.
         expected["accuracy_radius"] = observed["accuracy_radius"]
     if observed != expected:
-        raise TelyxError("unconfirmed_native_payload")
+        if expected["kind"] != "location":
+            raise TelyxError("unconfirmed_native_payload")
+        # A scoped native message acknowledgement proves the location send,
+        # but Telegram may return different coordinates. Do not invent a
+        # tolerance, assert exact equality or classify the delivery as lost.
+        return {"payload_verified": False,
+                "payload_verification": "provider_fields_differ",
+                "differing_fields": sorted(key for key in expected if expected[key] != observed[key])}
+    return {"payload_verified": True}

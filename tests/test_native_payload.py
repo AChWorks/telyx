@@ -63,10 +63,22 @@ class PayloadTests(unittest.IsolatedAsyncioTestCase):
                 await self.session.prepare("send_payload",req)
             self.client.send_file.assert_not_awaited()
 
-    async def test_mismatched_payload_readback_unknown(self):
+    async def test_location_readback_distinguishes_confirmed_effect_from_exact_fields(self):
         req = SendPayload.model_validate({**SCOPE,"operation_id":"send","payload":LOCATION})
-        self.client.send_file.return_value = message(types.MessageMediaGeo(
-            geo=types.GeoPoint(lat=0.5,long=-0.25,access_hash=9)),mid=71,text="")
+        # Observed on the real Test Network: valid native message, coordinates
+        # shifted by the provider. Also exercise a substantial difference to
+        # prove no arbitrary tolerance silently declares exact fidelity.
+        for lat, lng in ((0.12500442289353025,-0.25000806390266994),(0.5,-0.25)):
+            self.client.send_file.return_value = message(types.MessageMediaGeo(
+                geo=types.GeoPoint(lat=lat,long=lng,access_hash=9)),mid=71,text="")
+            result = await (await self.session.prepare("send_payload",req))()
+            self.assertFalse(result["payload_verified"])
+            self.assertEqual(result["payload_verification"],"provider_fields_differ")
+            self.assertIn("latitude",result["differing_fields"])
+            self.assertNotEqual(result["media"]["fields_sha256"],operation_intent("send_payload",req)["fields_sha256"])
+            self.assertNotIn("access_hash",encode(result))
+        # Wrong native type is not proof of the intended payload effect.
+        self.client.send_file.return_value = message(BUTTONS[0][2],mid=71,text="")
         with self.assertRaisesRegex(TelyxError,"unconfirmed_native_payload"):
             await (await self.session.prepare("send_payload",req))()
 
