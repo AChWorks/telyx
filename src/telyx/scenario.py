@@ -1,3 +1,8 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (c) 2026 AChWorks contributors.
+# Original project: https://github.com/AChWorks/telyx
+# Additional attribution terms: see NOTICE.
+
 """Declarative scenarios over the existing core, with durable step recovery."""
 from __future__ import annotations
 
@@ -168,9 +173,12 @@ def validate_literals(step, run_id):
             return
     else:
         return
-    # Check literal fields even when another argument depends on a prior step.
+    # Only a direct reference represents an unknown value. Nested references
+    # cannot change their enclosing container into a scalar (or a list into
+    # a wait match object). The match object itself accepts arbitrary JSON
+    # values, including nested references; validate its known outer shape.
     for key, value in step.args.items():
-        if is_reference_free(value):
+        if not (isinstance(value, dict) and "$ref" in value):
             field = model.model_fields[key]
             TypeAdapter(field.rebuild_annotation(), config=ConfigDict(strict=True)).validate_python(value)
             if step.action == "send_media" and key == "content_base64":
@@ -311,12 +319,19 @@ class ScenarioRunner:
         return redact_json(result)
 
     async def run(self, plan):
-        # Validate all scope selectors and literal-only steps before any effects.
+        checked = self.store.check_plan(plan)
+        current = self.status(plan.run_id) if checked[0] is not None else None
+        replay = current is not None and current["status"] in ("passed", "failed", "running")
+        completed = ({step_id for _, step_id, _, _, _, record in self.store.rows(plan.run_id)
+                      if record is not None} if current is not None and not replay else set())
+        # Always validate scope selectors. Historical terminal evidence and
+        # completed steps are not revalidated against newer argument rules.
         for index, step in enumerate(plan.steps):
             try:
                 if step.scope:
                     self.core.select(step.scope)
-                validate_literals(step, plan.run_id)
+                if not replay and step.id not in completed:
+                    validate_literals(step, plan.run_id)
             except ValidationError as exc:
                 model = (BackendAssertion if step.action == "backend_assert" else
                          WaitArgs if step.action == "wait_event" else REQUESTS[step.action])
@@ -328,13 +343,8 @@ class ScenarioRunner:
                            "step_index": index, "action": step.action}
                 kind = details.pop("kind")
                 raise TelyxError(kind, **details) from None
-        checked = self.store.check_plan(plan)
-        if checked[0] is not None:
-            current = self.status(plan.run_id)
-            if current["status"] in ("passed", "failed", "running"):
-                return current
-        completed = ({step_id for _, step_id, _, _, _, record in self.store.rows(plan.run_id)
-                      if record is not None} if checked[0] is not None else set())
+        if replay:
+            return current
         bindings = {}
         for index, step in enumerate(plan.steps):
             if step.action == "backend_assert" and step.id not in completed:

@@ -1,3 +1,8 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (c) 2026 AChWorks contributors.
+# Original project: https://github.com/AChWorks/telyx
+# Additional attribution terms: see NOTICE.
+
 """Dedicated bot lifecycle through the existing user owner and native Bot API.
 
 BotFather is a conversational provider, not a transactional API. Every

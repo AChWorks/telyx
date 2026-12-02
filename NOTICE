@@ -1,0 +1,20 @@
+Telyx
+Copyright (c) 2026 AChWorks contributors.
+Original project: https://github.com/AChWorks/telyx
+
+Telyx-owned material is licensed under GNU Affero General Public License,
+version 3 only (AGPL-3.0-only), with the following additional terms for that
+material under Section 7(b) and 7(c):
+
+Preserve the above copyright and original-project attribution (including
+the repository URL) and the notice identifying these terms when conveying
+copies or modified versions of that material. Mark modified versions in a
+reasonable manner as distinct from the original; do not misrepresent the
+origin of the material. Keep the applicable notice with source distributions
+and, where applicable, corresponding legal notices in distributed packages.
+
+These terms do not require hosting on the original repository, submitting
+changes upstream, or using Telyx branding. They do not limit the rights
+granted by the AGPL, nor replace the obligation to offer the corresponding
+source of the actual version when required by the AGPL. Third-party
+dependencies and their notices retain their own licenses.

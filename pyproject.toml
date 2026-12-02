@@ -1,11 +1,19 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (c) 2026 AChWorks contributors.
+# Original project: https://github.com/AChWorks/telyx
+# Additional attribution terms: see NOTICE.
+
 [build-system]
-requires = ["setuptools>=77"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "telyx"
 version = "0.0.1.dev0"
 description = "Telegram development and qualification toolkit"
+readme = "README.md"
+license = "AGPL-3.0-only"
+license-files = ["LICENSE", "NOTICE"]
 requires-python = ">=3.11"
 dependencies = [
     "Telethon==1.45.0",
@@ -15,6 +23,10 @@ dependencies = [
     "uvicorn>=0.40,<1",
     "pydantic>=2,<3",
 ]
+
+[project.urls]
+Repository = "https://github.com/AChWorks/telyx"
+Issues = "https://github.com/AChWorks/telyx/issues"
 
 [project.scripts]
 telyx = "telyx.cli:main"

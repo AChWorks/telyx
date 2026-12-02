@@ -175,8 +175,14 @@ the exporter must exclude other secrets by design.
 Unknown aliases, incompatible scope and invalid literal arguments fail
 preflight before scenario reservation or earlier steps execute. This
 includes invalid literal components of a mixed literal/reference path
-and invalid container shapes; only actual reference-dependent values
-are deferred until execution. Missing files, unreadable/private
+and invalid container shapes. For every typed scenario action, an enclosing
+list or object cannot stand for a scalar merely because it contains a
+reference; only a direct reference can defer validation of the entire
+value. Nested references remain valid inside JSON-valued fields such as
+a wait match. Only actual reference-dependent constraints are deferred
+until execution. Exact terminal replays and completed step evidence are
+not revalidated against newer argument rules; existing scope and identity
+guards still apply. Missing files, unreadable/private
 state failures, malformed documents (including duplicate JSON keys and
 non-finite numbers), missing correlation/path and sensitive evidence are
 distinct structured failures. A value mismatch is `assertion_failed`.
