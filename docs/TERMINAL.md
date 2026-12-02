@@ -212,16 +212,40 @@ active target and MCP Tunnel Management.
   session file, credentials, backend evidence and journal remain intact.
   Adopt the retained session again if needed; use the original alias only
   for the same identity. Existing ownership and atomic registry checks apply.
-- Add bot targets, inspect dedicated bot settings, create/configure a
-  dedicated bot, rotate its token or delete it using the existing lifecycle.
-  Token rotation/deletion shows the exact selected scope and requires
-  matching target confirmation. Private token values are not entered or
-  shown by the menu; supply the existing private token file reference.
+- **Bot targets & lifecycle > Inspect bot / Configure bot setting**
+  provides guided forms for the supported typed settings: names and
+  descriptions (language selection), commands (audience and language),
+  Menu Button & Mini App (default or selected account), native features,
+  suggested default administrator rights, and static/animated profile
+  photos or removal. The menu reads the selected setting first. Feature
+  patches include native observed compatible boolean fields; omitted
+  fields are not intentionally changed. Command lists are replacements,
+  with guided entry, JSON entry or explicit clear.
+- **Webhook Management** is available on both configured networks, with
+  inspection, configuration, removal, delivery diagnostics and a local
+  private secret-file reference. The selected account determines the
+  provider network; the terminal does not choose another route. The
+  guided form exposes the existing typed delivery options, including
+  optional public certificate, connection count, IP and update types.
+  Pending updates are kept unless the operator explicitly requests
+  discarding them. The display reports observed delivery errors and
+  pending counts, not an inferred delivery success. See [native setting
+  semantics](LIFECYCLE.md) for provider readback and receipt limitations.
+  **Private bot token reference** edits the existing target's local token
+  reference, without changing the bot or deleting the file. Secret values
+  are not printed or entered in these forms. Registry changes follow
+  existing owner/restart and atomic configuration checks.
 - Chat history displays message IDs, text, media summaries and keyboard
   labels. Select a callback from the current returned message, send
-  text/slash commands verbatim, send an explicit local attachment,
-  inspect an attachment digest, read events or wait for an exact match.
-  The API remains the source of truth for observations and scope.
+  text/slash commands verbatim, reply to an exact message, edit/delete
+  an exact outgoing message with the native revoke choice, send an
+  explicit local attachment, inspect an attachment digest, read events
+  or wait for an exact match. The menu reuses the same scoped Core and
+  journal. Local media, photos and public certificates use the existing
+  chunked artifact store; no new file-size quota or Telegram owner.
+- Token rotation/deletion retains the existing exact-target confirmation
+  and lifecycle checks. All new settings and chat forms use the same
+  mutation/recovery path, not a second network client.
 - Scenario execution reads an explicitly selected JSON plan and keeps
   its run ID. Results and diagnostic details remain available; failures
   explain the stage and operation/run ID. For unknown or interrupted

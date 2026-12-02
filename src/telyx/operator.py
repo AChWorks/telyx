@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import stat
 from importlib.metadata import version
 import json
 import math
@@ -21,6 +22,7 @@ import tempfile
 import time
 from uuid import uuid4
 
+from .artifacts import BUFFER, hash_stream
 from .bot_api import redact_json
 from .config import TelyxError, configure, private_stat, state_directory
 from .local_api import request
@@ -707,14 +709,17 @@ class Operator:
                 self.report({"ok": False, "error": exc.details})
 
     def bots(self):
+        from .operator_settings import BotSettingsMenu
         t = self.terminal
+        settings = BotSettingsMenu(self)
         while True:
             self.snapshot()
             self.header("Bot targets & lifecycle")
             try:
                 action = t.choice(["Add bot target", "Select bot target", "Inspect bot",
                                    "Create dedicated bot", "Configure bot setting",
-                                   "Rotate dedicated bot token", "Delete dedicated bot"],
+                                   "Rotate dedicated bot token", "Delete dedicated bot",
+                                   "Webhook Management", "Private bot token reference"],
                                   redraw=lambda: self.header("Bot targets & lifecycle"))
             except Back:
                 return
@@ -725,30 +730,22 @@ class Operator:
                 if action == 1:
                     self.select_target()
                     continue
+                if action in (7, 8):
+                    self.scope = self.scope or self.select_target()
+                    if action == 7:
+                        settings.webhook()
+                    else:
+                        settings.reference("token_file")
+                    continue
                 scope = self.scoped()
                 if action == 2:
-                    self.report(self.call("bot_inspect", scope))
+                    settings.inspect()
                 elif action == 3:
                     username = t.ask("Configured username for the new dedicated bot")
                     name = t.ask("New bot display name")
                     self.perform("bot_create", {"username": username, "name": name})
                 elif action == 4:
-                    setting = ("name", "description", "short_description", "commands")[t.choice(
-                        ["Name", "Description", "Short description", "Commands (JSON list)"])]
-                    if setting == "commands":
-                        def commands(raw):
-                            try:
-                                value = json.loads(raw)
-                                from .models import BotCommand
-                                if not isinstance(value, list):
-                                    raise ValueError()
-                                return [BotCommand.model_validate(item).model_dump() for item in value]
-                            except ValueError:
-                                raise ValueError("Enter a JSON array of command/description objects (or [] to clear).") from None
-                        value = t.ask("Commands JSON", commands)
-                    else:
-                        value = t.ask("New value (blank is allowed)", allow_empty=True, cancel=False)
-                    self.perform("bot_configure", {"setting": setting, "value": value})
+                    settings.configure()
                 else:
                     # These are consequential dedicated-bot effects, not a
                     # hidden implicit result of another menu action.
@@ -763,6 +760,40 @@ class Operator:
             except TelyxError as exc:
                 self.report({"ok": False, "error": exc.details})
 
+    def stage_local_file(self, path, *, validator=None):
+        """Stage an explicitly selected regular file using the scoped artifact API."""
+        try:
+            fd = os.open(Path(path).expanduser(), os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+            with os.fdopen(fd, "rb") as stream:
+                if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                    raise ValueError("regular file required")
+                if validator is not None:
+                    validator(stream)
+                ref = hash_stream(stream).model_dump()
+                offset = 0
+                while True:
+                    chunk = stream.read(BUFFER)
+                    if not chunk and offset:
+                        break
+                    result = self.call("artifact_put", {
+                        **self.scope, "artifact": ref, "offset": offset,
+                        "content_base64": base64.b64encode(chunk).decode("ascii"),
+                    })
+                    if not result.get("ok"):
+                        self.report(result, "Artifact upload")
+                        raise Back()
+                    offset += len(chunk)
+                    if not chunk:
+                        break
+                if (offset != ref["size"] or result["result"].get("status") != "complete"
+                        or result["result"].get("artifact") != ref):
+                    raise TelyxError("artifact_incomplete")
+                return ref
+        except (OSError, ValueError) as exc:
+            self.terminal.line(f"Could not stage the selected regular file ({type(exc).__name__}).", "error")
+            self.terminal.pause()
+            raise Back() from None
+
     def chat(self):
         t = self.terminal
         self.scoped()
@@ -774,7 +805,8 @@ class Operator:
             try:
                 action = t.choice(["Read chat history", "Send text / bot command", "Click inline callback",
                                    "Read observed events", "Wait for matching event", "Inspect operation",
-                                   "Send media file", "Inspect attachment digest", "Change active target"],
+                                   "Send media file", "Inspect attachment digest", "Change active target",
+                                   "Reply to message", "Edit outgoing message", "Delete outgoing message"],
                                   redraw=lambda: self.header("Interactive chat"))
             except Back:
                 return
@@ -823,23 +855,29 @@ class Operator:
                     self.inspect_operation()
                 elif action == 6:
                     path = Path(t.ask("Local file path")).expanduser()
-                    try:
-                        if not path.is_file():
-                            raise ValueError("Choose a regular local file.")
-                        content = base64.b64encode(path.read_bytes()).decode("ascii")
-                    except (OSError, ValueError) as exc:
-                        t.line(f"Could not read the selected regular file ({type(exc).__name__}).", "error")
-                        t.pause()
-                        continue
                     caption = t.ask("Caption (optional)", allow_empty=True, cancel=False)
                     document = t.choice(["Use provider media detection", "Send as document"]) == 1
-                    self.perform("send_media", {"filename": path.name, "content_base64": content,
+                    artifact = self.stage_local_file(path)
+                    self.perform("send_media", {"filename": path.name, "artifact": artifact,
                                                 "caption": caption, "force_document": document})
                 elif action == 7:
                     msg = t.ask("Attachment message ID", lambda s: integer(s, 1))
                     self.report(self.call("download_media", {**scope, "message_id": msg, "include_content": False}))
-                else:
+                elif action == 8:
                     self.select_target()
+                elif action in (9, 10, 11):
+                    msg = t.ask("Message ID in the selected chat", lambda s: integer(s, 1))
+                    if action == 9:
+                        self.perform("send", {"reply_to": msg, "text": t.ask("Reply text")})
+                    elif action == 10:
+                        self.perform("edit_message", {"message_id": msg, "text": t.ask("Replacement text")})
+                    else:
+                        revoke = t.choice(["Delete for me", "Delete for everyone"], prompt=f"Delete outgoing message #{msg}") == 1
+                        selected = f"{scope['network']} / {scope['account']} / {scope['target']}"
+                        audience = "for everyone" if revoke else "for me"
+                        if t.choice(["Confirm deletion", "Cancel"],
+                                    prompt=f"Delete message #{msg} {audience}? {selected}") == 0:
+                            self.perform("delete_message", {"message_id": msg, "revoke": revoke})
             except Back:
                 continue
             except KeyboardInterrupt:
