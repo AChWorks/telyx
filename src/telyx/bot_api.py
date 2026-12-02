@@ -244,16 +244,19 @@ class BotAPI:
                     # Protect the exact credential and configured webhook
                     # secret, including short values; error URLs may carry
                     # credentials/secret paths. Never emit these in logs.
-                    description = redact(description, known_tokens=(self._token,))
-                    # Invalid Unicode from a provider must not break the local journal.
-                    description = description.encode("utf-8", "replace").decode("utf-8")
+                    # Capture contextual credentials before removing URLs.
+                    # Redact URLs before inserting space-containing credential
+                    # markers, otherwise a URL's remaining path could survive.
+                    known = (self._token, *_context_credentials(description))
+                    description = re.sub(r"https?(?:://|%3a%2f%2f)[^\s<>]+",
+                                         "[redacted URL]", description, flags=re.IGNORECASE)
+                    description = redact(description, known_tokens=known)
                     secret = params.get("secret_token")
                     if isinstance(secret, str) and secret:
                         for form in {secret, quote(secret, safe="")}:
                             description = description.replace(form, "[redacted webhook secret]")
-                    details["provider_description"] = re.sub(
-                        r"https?(?:://|%3a%2f%2f)[^\s<>]+", "[redacted URL]", description,
-                        flags=re.IGNORECASE)
+                    # Invalid Unicode from a provider must not break the local journal.
+                    details["provider_description"] = description.encode("utf-8", "replace").decode("utf-8")
                 retry = data.get("parameters")
                 if isinstance(retry, dict) and type(retry.get("retry_after")) is int:
                     details["retry_after"] = retry["retry_after"]

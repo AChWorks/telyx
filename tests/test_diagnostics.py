@@ -29,7 +29,9 @@ class DiagnosticTests(unittest.IsolatedAsyncioTestCase):
         conn.getresponse.return_value.status = 400
         conn.getresponse.return_value.read.return_value = json.dumps({
             "ok": False, "error_code": 400,
-            "description": f"Bad Request: webhook rejected {endpoint} {token} {secret}",
+            "description": (f"Bad Request: webhook rejected {endpoint} {token} {secret} "
+                            f"https://example.invalid/{token}/private_suffix "
+                            f"https%3A%2F%2Fexample.invalid%2F{secret}%2Fencoded_suffix"),
         }).encode()
         with patch("telyx.bot_api.http.client.HTTPSConnection", return_value=conn):
             with self.assertRaises(TelyxError) as caught:
@@ -37,7 +39,7 @@ class DiagnosticTests(unittest.IsolatedAsyncioTestCase):
         details = caught.exception.details
         self.assertEqual(details["provider_code"], 400)
         self.assertIn("Bad Request: webhook rejected", details["provider_description"])
-        for value in (token, secret, endpoint):
+        for value in (token, secret, endpoint, "private_suffix", "encoded_suffix"):
             self.assertNotIn(value, json.dumps(details))
 
     async def test_bot_api_invalid_response_preserves_http_phase_and_json_location(self):
