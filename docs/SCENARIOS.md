@@ -23,6 +23,7 @@ Supported actions:
 | history | Optional `limit`, `before_id`, same as the direct core method. |
 | send | `text`; core returns the recorded send operation. |
 | send_media | `filename`, `content_base64`, optional `caption`, `force_document`; same as the [runtime media method](RUNTIME.md#media-and-deletion-observations). |
+| download_media | `message_id`; read the actual attachment and retain metadata, size and SHA-256 (not the attachment bytes). Compare the returned digest/size with an expected value using `assert`. |
 | click | `message_id`, `row`, `column`, `callback_key`; core returns the recorded callback operation. |
 | wait_event | `after` (exclusive event sequence), nonempty `match` object of exact top-level event fields, finite nonnegative `timeout_seconds`. Returns the first matching recorded event. |
 | assert | `actual`, `equals`; strict JSON equality, including type, arrays and objects. |
@@ -120,7 +121,9 @@ stable operation ID derived from run ID and step ID. If a remote result
 was recorded but scenario-step persistence failed, resume reconciles the
 same operation instead of sending again. File bytes are not duplicated into
 the operation or scenario journal; retain the original private definition
-and its exact payload for recovery. Use only appropriate test data.
+and its exact payload for recovery. A completed download step retains only
+metadata, size and digest of the actual downloaded representation; terminal
+replay uses that evidence without downloading again. Use only appropriate test data.
 A pending mutation cannot advance
 the scenario until its result is known; unknown outcomes stop execution.
 

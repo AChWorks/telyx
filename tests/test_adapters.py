@@ -67,7 +67,7 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                 tools = await client.list_tools()
                 self.assertEqual({tool.name for tool in tools.tools},
                                  {"telyx_status", "telyx_identity", "telyx_history",
-                                  "telyx_events", "telyx_operation", "telyx_send", "telyx_send_media", "telyx_click",
+                                  "telyx_events", "telyx_operation", "telyx_send", "telyx_send_media", "telyx_download_media", "telyx_click",
                                   "telyx_scenario_run", "telyx_scenario_status",
                                   "telyx_checkpoint", "telyx_wait_event", "telyx_diagnostics",
                                   "telyx_account_identity", "telyx_bot_inspect", "telyx_bot_create",
@@ -103,6 +103,10 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(result.is_error)
                 self.assertEqual(result.structured_content, {"ok": True, "result": "synthetic"})
                 invoke.assert_awaited_with(state, "send_media", media)
+                download = {**scope, "message_id": 1, "include_content": False}
+                result = await client.call_tool("telyx_download_media", download)
+                self.assertFalse(result.is_error)
+                invoke.assert_awaited_with(state, "download_media", download)
                 account = {"network": "main", "account": "a"}
                 result = await client.call_tool("telyx_account_identity", account)
                 self.assertFalse(result.is_error)
@@ -179,6 +183,9 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
             ("history", {**SCOPE, "limit": "2"}),
             ("send_media", {**media, "force_document": "true"}),
             ("send_media", {**media, "content_base64": marker}),
+            ("download_media", {**SCOPE, "message_id": marker}),
+            ("download_media", {**SCOPE, "message_id": 71, "include_content": marker}),
+            ("download_media", {**SCOPE, "message_id": 71, "path": marker}),
             ("bot_configure", {**command, "value": [{"command": 42, "description": marker, marker: marker}]}),
             ("bot_configure", {**command, "value": "wrong-setting-type"}),
             ("scenario_run", {"run_id": "invalid", "steps": [
@@ -205,6 +212,16 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
             # Reopen the durable state as the corrected Core would on upgrade.
             core = Core(state, adapter=FakeSession)
             core.lifecycle.prepare = AsyncMock(side_effect=AssertionError("unexpected lifecycle preflight"))
+            download = {"message_id": 71, "media": {"kind": "document"}, "content_size": 1,
+                        "content_sha256": "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881",
+                        "content_base64": "eA=="}
+            download_args = {**SCOPE, "message_id": 71}
+            digest_only = {key: value for key, value in download.items() if key != "content_base64"}
+            digest_args = {**download_args, "include_content": False}
+            async def fake_download(target, message_id, include_content):
+                self.assertEqual((target, message_id), ("probe", 71))
+                return download if include_content else digest_only
+            core.sessions["alice"].download_media = AsyncMock(side_effect=fake_download)
             listener = PrivateSocket(state / "api.sock")
             server = uvicorn.Server(uvicorn.Config(api_app(core), lifespan="off",
                                                    log_level="warning", access_log=False))
@@ -233,6 +250,17 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                         output, _ = await asyncio.wait_for(process.communicate(json.dumps(payload).encode()), 10)
                         self.assertEqual(process.returncode, 1)
                         self.assertEqual(json.loads(output), direct)
+
+                    for args, expected_download in ((download_args, download), (digest_args, digest_only)):
+                        response = await local.post("/v1/download_media", json=args)
+                        self.assertEqual(response.json(), {"ok": True, "result": expected_download})
+                        process = await asyncio.create_subprocess_exec(
+                            sys.executable, "-m", "telyx.cli", "--state", directory, "call", "download_media",
+                            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=logs)
+                        output, _ = await asyncio.wait_for(
+                            process.communicate(json.dumps(args).encode()), 10)
+                        self.assertEqual(process.returncode, 0)
+                        self.assertEqual(json.loads(output), response.json())
 
                     for method, payload, recorded in replay_cases:
                         for args in (payload, {**payload, "timeout_seconds": 30},
@@ -297,6 +325,11 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                             result = await session.call_tool("telyx_" + method, payload)
                             self.assertEqual(result.structured_content["error"]["kind"],
                                              "operation_identity_conflict")
+                        for args, expected_download in ((download_args, download), (digest_args, digest_only)):
+                            result = await session.call_tool("telyx_download_media", args)
+                            self.assertFalse(result.is_error)
+                            self.assertEqual(result.structured_content, {"ok": True, "result": expected_download})
+                            self.assertEqual(json.loads(result.content[0].text), result.structured_content)
                         result = await session.call_tool("telyx_status", {})
                         self.assertTrue(result.structured_content["ok"])
 
@@ -353,6 +386,8 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                         result = await core.dispatch(method, payload)
                         self.assertEqual(result["error"]["kind"], "identity_verification_required")
                     core.lifecycle.prepare.assert_not_awaited()
+                    self.assertEqual((await core.dispatch("download_media", download_args))["error"]["kind"],
+                                     "identity_verification_required")
                     self.assertEqual(core.journal.db.execute(
                         "SELECT * FROM operations ORDER BY id").fetchall(), historical_rows)
                     self.assertEqual(core.journal.db.execute("SELECT COUNT(*) FROM scenario_runs").fetchone()[0], 1)

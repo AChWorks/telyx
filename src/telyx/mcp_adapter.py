@@ -31,6 +31,7 @@ DESCRIPTIONS = {
     'operation': 'Inspect a durable operation outcome without performing a remote mutation.',
     'send': 'Send plain text to the selected bot. Reuse the operation ID when querying/reconciling.',
     'send_media': 'Send explicitly supplied base64 media bytes; no path/URL access. Reuse the operation ID.',
+    'download_media': 'Download an actual attachment from the selected bot chat by message ID; return bytes and SHA-256, or request digest-only evidence with include_content=false.',
     'click': 'Click an actual inline callback button matching its observed message/row/column/key.',
     'scenario_run': 'Execute or recover an exact declarative scenario using a stable run ID.',
     'scenario_status': 'Inspect durable scenario progress and outcomes without executing a step.',
