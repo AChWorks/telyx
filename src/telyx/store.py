@@ -6,7 +6,6 @@
 """Durable observations, verified identities and operation recovery."""
 from __future__ import annotations
 
-import hashlib
 import json
 import sqlite3
 from datetime import datetime, timezone
@@ -15,18 +14,11 @@ from pathlib import Path
 from .config import TelyxError, private_stat
 from .models import MESSAGE_MUTATIONS
 from .bot_api import redact_json
+from .values import encode, digest
 
 
 def now():
     return datetime.now(timezone.utc).isoformat()
-
-
-def encode(value):
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-
-
-def digest(value):
-    return hashlib.sha256(encode(value).encode()).hexdigest()
 
 
 def binding_scope(network, account, kind):

@@ -131,16 +131,19 @@ JSON request/result. CLI and API operations:
 
 | Method | Additional arguments (all scoped calls require network/account/target) |
 | --- | --- |
+| capabilities | optional scope object, method name, include_schema (default false); local runtime and method discovery without a Telegram request |
 | identity | none; connects/reuses the session and resolves the selected bot |
 | history | optional positive limit, before_id |
 | checkpoint | none; resolve the target and return the current scoped event cursor |
-| wait_event | after (exclusive cursor), nonempty match object, finite nonnegative timeout_seconds |
+| wait_event | after (exclusive cursor), match and/or predicate, finite nonnegative timeout_seconds |
 | diagnostics | none; read local session/cache, historical association, cursor and observation-failure evidence without connecting |
 | events | optional after (sequence cursor), positive limit |
-| send | caller-generated operation_id, text |
+| send | caller-generated operation_id, text, optional reply_to and entities |
+| edit_message | operation_id, message_id, text, optional entities; exact outgoing message |
+| delete_message | operation_id, message_id, explicit revoke boolean; exact outgoing message |
 | send_media | operation_id, filename, content_base64, optional caption (default empty) and force_document (default false) |
 | download_media | message_id, optional include_content (default true); actual bytes or digest-only evidence |
-| click | operation_id, message_id, row, column, callback_key from a current keyboard |
+| click | operation_id, message_id, row, column, exactly one current callback_key or button_key |
 | operation | operation_id; inspect a previous result without sending |
 
 Only previously resolved bot targets are observed by the current live event
@@ -161,10 +164,54 @@ verification error is retained with a separate cleanup error. The unverified
 client is detached from live observation; another native client for the same
 session is not opened until the previous disconnect completes. A subsequent
 live request can finish or retry that cleanup (not a Telegram mutation).
-Other keyboard types are displayed but only ordinary inline callback actions
-are currently implemented. Additional action types and album/voice-note-specific
-send controls remain open. Live enrollment and multi-account network
-qualification remain separate from the offline terminal tests.
+Ordinary inline callbacks and plain-text reply keyboard buttons are actionable.
+Other keyboard kinds may expose metadata but are not automatically activated;
+the unsupported action returns a structured failure. Album/voice-note-specific
+send controls and additional action types remain open. Live enrollment,
+expanded message actions and multi-account network qualification require
+separate actual provider evidence.
+
+### Native message content and capability discovery
+
+Send and edit can carry explicitly typed Telegram formatting entities.
+Offsets and lengths refer to UTF-16 code units, not Python characters or
+UTF-8 bytes. For example, `{"text":"A😀B","entities":[{"kind":"MessageEntityBold","offset":1,"length":2}]}`
+formats the emoji. Include the usual scope and operation ID; an edit also
+requires the exact message ID. An optional `reply_to` on send identifies a
+message in the verified target chat. Invalid known ranges and cross-chat
+message references fail before mutation. The provider remains authoritative;
+the core checks the returned text and requested entities and reply context.
+Use discovery to inspect the full supported entity schema.
+
+History and events expose available native entity/keyboard metadata, including
+reply context and message grouping where provided by Telegram. Explicit
+credential-shaped URL parameters and recognized Telegram tokens are redacted;
+the entity offset basis indicates when original text has been redacted.
+Metadata does not grant permission to navigate URLs, launch Mini Apps or
+share contact/location data. Ordinary inline callbacks use the scoped
+`callback_key`; a plain-text reply keyboard button uses its scoped
+`button_key`. Both require the exact current message, row and column.
+
+Edit and delete preflight the exact outgoing message in the verified peer.
+Deletion requires an explicit `revoke` boolean and checks provider acknowledgement
+and absence in the acting account's subsequent read. It does not independently
+prove removal for every other participant. Uncertain outcomes use the same
+journal and reconciliation as sends.
+
+Discover the installed Core contract without connecting to Telegram:
+
+```sh
+printf '%s\n' '{"method":"send","include_schema":true}' |
+  telyx --state /private/telyx call capabilities
+```
+
+Without a method selector this lists the available method contracts and
+scenario action names. An optional nested `scope` validates configured aliases
+and network and reports whether a token reference is configured, not its
+value or validity. Runtime identity includes the package version, dependencies
+and SHA-256 of the actual Python package source captured at startup; this
+hash is not a Git commit ID. Local capability discovery is not proof of
+provider availability, authorization or successful execution.
 
 ### Interactive test and diagnostics
 
@@ -184,7 +231,8 @@ printf '%s\n' '{"network":"main","account":"test-user","target":"qualification",
 ```
 
 The match uses exact top-level fields and strict JSON equality; the caller
-chooses correlation fields appropriate for the bot. A response already
+chooses correlation fields appropriate for the bot. Alternatively use a typed
+predicate, or require both match and predicate to pass. See [typed predicates](SCENARIOS.md#typed-predicates). A response already
 observed after the checkpoint may match without a new provider request.
 A zero timeout searches eligible recorded observations without establishing
 a new live connection. The same observation engine serves scenarios and
@@ -366,7 +414,8 @@ Or run the official SDK Streamable HTTP server on its separate owner-only
 
 Both adapters expose the same core tools (telyx_status, telyx_identity,
 telyx_history, telyx_events, telyx_checkpoint, telyx_wait_event, telyx_diagnostics,
-telyx_send, telyx_send_media, telyx_download_media, telyx_click, telyx_operation), plus the
+telyx_capabilities, telyx_send, telyx_edit_message, telyx_delete_message,
+telyx_send_media, telyx_download_media, telyx_click, telyx_operation), plus the
 [scenario tools](SCENARIOS.md) and [account/lifecycle tools](LIFECYCLE.md),
 with structured application results. Neither owns another Telegram session.
 An approved authenticated remote connector/tunnel would expose only the MCP
@@ -401,13 +450,18 @@ return the durable result; conflicting reuse returns operation_identity_conflict
 For lifecycle mutations, an omitted timeout and an explicit default of 30
 seconds are equivalent. Existing integer- and float-default fingerprints
 remain replayable without changing stored records; a different validated
-timeout or other changed argument still conflicts.
+timeout or other changed argument still conflicts. Existing plain send and
+inline callback fingerprints remain replayable when new optional fields are
+absent; adding a reply, formatting or a different button identity is a
+different intent.
 Before any mutation, the core journals the action, verified remote scope,
 original UTC submission time and correlation intent. Sends retain a SHA-256
 digest of the UTF-8 message text (not a second plaintext copy); use it and
 the submission time to compare candidate messages in history. A matching
-digest alone does not establish uniqueness or prove delivery. Clicks retain
-the message ID, row, column and scoped callback key. Media sends retain the
+digest alone does not establish uniqueness or prove delivery. Rich send/edit
+intent also retains a formatting digest where provided, and the reply/edit
+message ID where applicable. Delete intent records the message ID and revoke
+choice. Clicks retain the message ID, row, column and applicable scoped key. Media sends retain the
 SHA-256 of the supplied bytes, caption and filename, byte count and document
 mode in the operation intent, not the upload bytes/base64. The result records
 the actual message/media metadata. The original request fingerprint still

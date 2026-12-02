@@ -18,12 +18,62 @@ from telethon.tl.custom.file import File
 from .config import TelyxError
 from .bot_api import redact, redact_json
 from .store import encode, now
+from .message_content import (native_entities, projected_entities, redact_projected_links,
+                              reply_context, verify_text)
 
 
 def callback_key(network, user_id, chat_id, message_id, row, column, button):
     payload = [network, user_id, chat_id, message_id, row, column,
                button.text, button.type.data.hex(), bool(button.type.requires_password)]
     return "v2:" + hashlib.sha256(encode(payload).encode()).hexdigest()
+
+
+def button_key(network, user_id, chat_id, message_id, row, column, button):
+    # A separate identity namespace leaves historic callback keys unchanged.
+    payload = [network, user_id, chat_id, message_id, row, column, bytes(button).hex()]
+    return "button:v1:" + hashlib.sha256(encode(payload).encode()).hexdigest()
+
+
+def button_metadata(button):
+    native = button.type
+    result = {}
+    if isinstance(native, (types.InlineButtonTypeUrl, types.InlineButtonTypeUrlAuth,
+                           types.InlineButtonTypeWebView, types.ButtonTypeSimpleWebView)):
+        # URLs are observed test data; never open or request authenticated
+        # WebView/login URLs merely by projecting a message.
+        result["url"] = native.url
+    if isinstance(native, types.InlineButtonTypeUrlAuth):
+        result["button_id"] = native.button_id
+        result["requires_confirmation"] = True
+    if isinstance(native, types.InlineButtonTypeSwitchInline):
+        result["query"] = native.query
+        result["same_peer"] = bool(native.same_peer)
+    if isinstance(native, types.InlineButtonTypeCopy):
+        result["copy_text"] = native.copy_text
+    if isinstance(native, types.InlineButtonTypeUserProfile):
+        result["user_id"] = native.user_id
+    if isinstance(native, types.ButtonTypeRequestPeer):
+        result["button_id"] = native.button_id
+        result["max_quantity"] = native.max_quantity
+        result["peer_kind"] = type(native.peer_type).__name__
+    if isinstance(native, types.ButtonTypeRequestPoll) and native.quiz is not None:
+        result["quiz"] = native.quiz
+    style = getattr(button, "style", None)
+    if isinstance(style, types.KeyboardButtonStyle):
+        result["style"] = {name: getattr(style, name) for name in
+                           ("bg_primary", "bg_danger", "bg_success", "icon")
+                           if getattr(style, name) is not None}
+    return result
+
+
+def keyboard_metadata(markup):
+    if not isinstance(markup, (types.ReplyInlineMarkup, types.ReplyKeyboardMarkup,
+                               types.ReplyKeyboardHide, types.ReplyKeyboardForceReply)):
+        return None
+    return {"kind": type(markup).__name__, **{
+        name: getattr(markup, name) for name in
+        ("resize", "single_use", "selective", "persistent", "force_reply", "placeholder")
+        if getattr(markup, name, None) is not None}}
 
 
 def button_rows(message):
@@ -81,6 +131,10 @@ def serialize_message(message, network, user_id, chat_id):
                     "kind": type(btn.type).__name__}
             if isinstance(btn.type, types.InlineButtonTypeCallback):
                 item["callback_key"] = callback_key(network, user_id, chat_id, message.id, r, c, btn)
+                item["requires_password"] = bool(btn.type.requires_password)
+            else:
+                item["button_key"] = button_key(network, user_id, chat_id, message.id, r, c, btn)
+            item.update(button_metadata(btn))
             items.append(item)
         buttons.append(items)
     result = {
@@ -93,9 +147,25 @@ def serialize_message(message, network, user_id, chat_id):
     summary = _media_metadata(message.media)
     if summary is not None:
         result["media"] = summary
-    # Project once over the complete message; credential values found in
-    # explicit fields must also be hidden from labels and media metadata.
-    return redact_json(result)
+    entities = projected_entities(getattr(message, "entities", None), result["text"])
+    if entities:
+        result["entities"] = entities
+        result["entity_offsets"] = "telegram_utf16"
+    reply = reply_context(message, chat_id)
+    if reply is not None:
+        result["reply_context"] = reply
+    keyboard = keyboard_metadata(message.reply_markup)
+    if keyboard is not None:
+        result["keyboard"] = keyboard
+    grouped_id = getattr(message, "grouped_id", None)
+    if type(grouped_id) is int:
+        result["grouped_id"] = grouped_id
+    # Project once over the complete message. Offsets are for original
+    # Telegram text, not for the replacement characters of a redaction.
+    projected = redact_json(redact_projected_links(result))
+    if entities and projected["text"] != result["text"]:
+        projected["entity_offsets"] = "original_telegram_utf16_text_redacted"
+    return projected
 
 
 def provider_error(exc):
@@ -323,12 +393,24 @@ class TelegramAccount:
         return [serialize_message(m, self.account.network, self.user_id, bot.id)
                 for m in actual]
 
-    async def download_media(self, target, message_id, include_content):
-        client, bot = await self.resolve(target)
+    async def scoped_message(self, client, bot, message_id, error_kind, *, outgoing=None):
         message = await client.get_messages(bot, ids=message_id)
         if (not isinstance(message, types.Message) or message.id != message_id
                 or message.chat_id != bot.id):
-            raise TelyxError("media_message_unavailable")
+            raise TelyxError(error_kind)
+        if outgoing is not None:
+            sender = self.user_id if outgoing else bot.id
+            # Native private outgoing messages may omit from_id. The
+            # verified session, peer and outgoing flag still establish owner;
+            # an explicitly different sender contradicts that evidence.
+            if (bool(message.out) != outgoing
+                    or message.sender_id != sender and (not outgoing or message.sender_id is not None)):
+                raise TelyxError(error_kind)
+        return message
+
+    async def download_media(self, target, message_id, include_content):
+        client, bot = await self.resolve(target)
+        message = await self.scoped_message(client, bot, message_id, "media_message_unavailable")
         media = message.media
         document = isinstance(media, types.MessageMediaDocument) and isinstance(media.document, types.Document)
         photo = isinstance(media, types.MessageMediaPhoto) and isinstance(media.photo, types.Photo)
@@ -363,13 +445,54 @@ class TelegramAccount:
 
     async def prepare(self, action, req):
         client, bot = await self.resolve(req.target)
-        if action == "send":
+        if action in ("send", "edit_message"):
+            options = {"parse_mode": None}
+            if req.entities is not None:
+                options["formatting_entities"] = native_entities(req.entities)
+            if action == "send":
+                if req.reply_to is not None:
+                    await self.scoped_message(client, bot, req.reply_to, "reply_message_mismatch")
+                    options["reply_to"] = req.reply_to
+            else:
+                await self.scoped_message(client, bot, req.message_id, "outgoing_message_mismatch", outgoing=True)
             async def invoke():
-                message = await client.send_message(bot, req.text, parse_mode=None)
+                if action == "send":
+                    message = await client.send_message(bot, req.text, **options)
+                    error_kind = "unconfirmed_send_result"
+                else:
+                    message = await client.edit_message(bot, req.message_id, req.text, **options)
+                    error_kind = "unconfirmed_edit_result"
                 if (not isinstance(message, types.Message) or message.chat_id != bot.id
-                        or not message.out or message.id <= 0 or message.raw_text != req.text):
-                    raise TelyxError("unconfirmed_send_result")
+                        or not message.out or message.id <= 0
+                        or message.sender_id not in (None, self.user_id)
+                        or (action == "edit_message" and message.id != req.message_id)):
+                    raise TelyxError(error_kind)
+                verify_text(message, req, error_kind=error_kind)
+                if action == "send" and req.reply_to is not None:
+                    context = reply_context(message, bot.id)
+                    if (message.reply_to_msg_id != req.reply_to or context is None or not context["same_chat"]):
+                        raise TelyxError("unconfirmed_reply_result")
                 return serialize_message(message, self.account.network, self.user_id, bot.id)
+            return invoke
+        if action == "delete_message":
+            # Native non-channel deletion is ID-based and not made scoped
+            # by the peer argument alone. Verify the exact outgoing message
+            # in the selected chat before allowing that provider request.
+            await self.scoped_message(client, bot, req.message_id, "outgoing_message_mismatch", outgoing=True)
+            async def invoke():
+                affected = await client.delete_messages(bot, [req.message_id], revoke=req.revoke)
+                if not (isinstance(affected, (list, tuple)) and len(affected) == 1
+                        and isinstance(affected[0], types.messages.AffectedMessages)):
+                    raise TelyxError("unconfirmed_delete_result")
+                try:
+                    remaining = await client.get_messages(bot, ids=req.message_id)
+                except Exception as exc:
+                    # A failed read after a possibly successful mutation
+                    # cannot mean the delete was rejected.
+                    raise TelyxError("delete_verification_unavailable", error_type=type(exc).__name__) from None
+                if remaining is not None:
+                    raise TelyxError("unconfirmed_delete_result")
+                return {"message_id": req.message_id, "revoke": req.revoke, "absence_confirmed": True}
             return invoke
         if action == "send_media":
             async def invoke():
@@ -391,14 +514,30 @@ class TelegramAccount:
                     raise TelyxError("unconfirmed_media_send_result")
                 return serialize_message(message, self.account.network, self.user_id, bot.id)
             return invoke
-        message = await client.get_messages(bot, ids=req.message_id)
-        if (not isinstance(message, types.Message) or message.id != req.message_id
-                or message.chat_id != bot.id or message.sender_id != bot.id or message.out):
-            raise TelyxError("callback_message_mismatch")
+        if action != "click":
+            raise TelyxError("unknown_message_action")
+        message = await self.scoped_message(client, bot, req.message_id, "callback_message_mismatch", outgoing=False)
         rows = button_rows(message)
         if req.row >= len(rows) or req.column >= len(rows[req.row]):
             raise TelyxError("button_not_found")
         button = rows[req.row][req.column]
+        if req.button_key is not None:
+            expected = button_key(self.account.network, self.user_id, bot.id,
+                                  message.id, req.row, req.column, button)
+            if expected != req.button_key:
+                raise TelyxError("button_identity_changed")
+            if not (isinstance(message.reply_markup, types.ReplyKeyboardMarkup)
+                    and isinstance(button.type, types.ButtonTypeDefault)):
+                raise TelyxError("button_action_not_supported", button_kind=type(button.type).__name__)
+            async def invoke_reply_button():
+                sent = await client.send_message(bot, button.text, parse_mode=None)
+                if (not isinstance(sent, types.Message) or sent.chat_id != bot.id
+                        or not sent.out or sent.id <= 0 or sent.sender_id not in (None, self.user_id)
+                        or sent.raw_text != button.text):
+                    raise TelyxError("unconfirmed_reply_button_result")
+                return {**serialize_message(sent, self.account.network, self.user_id, bot.id),
+                        "button_action": "reply_text", "button_message_id": message.id}
+            return invoke_reply_button
         if not isinstance(button.type, types.InlineButtonTypeCallback):
             raise TelyxError("callback_button_required")
         expected_key = callback_key(self.account.network, self.user_id, bot.id,

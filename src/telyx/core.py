@@ -21,6 +21,7 @@ from .store import Journal, binding_scope, digest, encode
 from .telegram import TelegramAccount, provider_error
 from .scenario import ScenarioRunner, ScenarioRun, ScenarioStatus
 from .observations import Observations
+from .surface import describe_methods, runtime_identity
 from .lifecycle import ConfigurationRejected, Lifecycle, username_key
 
 
@@ -35,16 +36,28 @@ def binding_pin(account, kind):
 
 
 def operation_intent(method, req):
-    if method == "send":
-        # Match a candidate in actual history without duplicating the message text.
-        return {"action": method, "text_sha256": hashlib.sha256(req.text.encode()).hexdigest()}
+    if method in ("send", "edit_message"):
+        # Match a candidate in actual history without duplicating text or links.
+        intent = {"action": method, "text_sha256": hashlib.sha256(req.text.encode()).hexdigest()}
+        if req.entities is not None:
+            intent["entities_sha256"] = digest([entity.model_dump() for entity in req.entities])
+        if method == "edit_message":
+            intent["message_id"] = req.message_id
+        elif req.reply_to is not None:
+            intent["reply_to"] = req.reply_to
+        return intent
+    if method == "delete_message":
+        return {"action": method, "message_id": req.message_id, "revoke": req.revoke}
     if method == "send_media":
         return {"action": method, "content_sha256": hashlib.sha256(req.content).hexdigest(),
                 "content_size": len(req.content), "caption_sha256": hashlib.sha256(req.caption.encode()).hexdigest(),
                 "filename_sha256": hashlib.sha256(req.filename.encode()).hexdigest(),
                 "force_document": req.force_document}
-    return {"action": method, "message_id": req.message_id, "row": req.row,
-            "column": req.column, "callback_key": req.callback_key}
+    if method == "click":
+        key = {"callback_key": req.callback_key} if req.callback_key is not None else {"button_key": req.button_key}
+        return {"action": method, "message_id": req.message_id, "row": req.row,
+                "column": req.column, **key}
+    raise TelyxError("unknown_message_action")
 
 
 def operation_fingerprints(method, req):
@@ -57,12 +70,17 @@ def operation_fingerprints(method, req):
     equivalent = None
     if method in LIFECYCLE_MUTATIONS and payload["timeout_seconds"] == 30.0:
         equivalent = digest([method, {**payload, "timeout_seconds": 30}])
+    elif method == "send" and req.reply_to is None and req.entities is None:
+        equivalent = digest([method, {k: v for k, v in payload.items() if k not in ("reply_to", "entities")}])
+    elif method == "click" and req.button_key is None:
+        equivalent = digest([method, {k: v for k, v in payload.items() if k != "button_key"}])
     return fingerprint, equivalent
 
 
 class Core:
     def __init__(self, state: Path, *, adapter=TelegramAccount):
         self.state = state_directory(state)
+        self.runtime_identity = runtime_identity()
         self.leases = []
         self.journal = None
         self.sessions = {}
@@ -188,6 +206,13 @@ class Core:
                 raise TelyxError("unknown_method")
             req = model.model_validate(payload)
             stage = "scope_selection"
+            if method == "capabilities":
+                token_reference = None
+                if req.scope is not None:
+                    self.select(req.scope)
+                    token_reference = self.accounts[req.scope.account].targets[req.scope.target].token_file is not None
+                return {"ok": True, "result": describe_methods(req, self.runtime_identity,
+                                                               token_reference=token_reference)}
             if method == "account_identity":
                 session = self.select_account(req)
                 stage = "account_identity"

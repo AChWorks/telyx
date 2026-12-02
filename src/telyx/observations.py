@@ -11,7 +11,7 @@ import time
 from datetime import datetime
 
 from .config import TelyxError
-from .store import encode, now
+from .store import now
 
 
 class Observations:
@@ -108,8 +108,7 @@ class Observations:
                         counts["identity_mismatch"] += 1
                     elif datetime.fromisoformat(event["observed_at"]).timestamp() - start > args.timeout_seconds:
                         counts["after_deadline"] += 1
-                    elif all(field in event and encode(event[field]) == encode(value)
-                             for field, value in args.match.items()):
+                    elif args.matches(event):
                         return {"ok": True, "result": event}
                     else:
                         counts["nonmatching"] += 1

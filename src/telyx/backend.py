@@ -12,20 +12,18 @@ import math
 import os
 import stat
 from pathlib import Path
-from typing import Annotated
-
-from pydantic import Field, JsonValue
+from pydantic import Field
 
 from .bot_api import contains_token
-from .config import StrictModel, TelyxError
-from .store import digest, encode
+from .config import TelyxError
+from .values import MISSING, digest, encode, select_path
+from .predicates import Comparison, JsonPath
 
 
-class BackendAssertion(StrictModel):
+class BackendAssertion(Comparison):
     hook: str = Field(min_length=1)
     correlation: str = Field(min_length=1)
-    path: list[str | Annotated[int, Field(ge=0)]]
-    equals: JsonValue
+    path: JsonPath
 
 
 def hook_for(core, scope, alias):
@@ -113,14 +111,9 @@ def read_evidence(path, correlation, fields):
         raise TelyxError("backend_evidence_invalid")
     if correlation not in snapshot["records"]:
         raise TelyxError("backend_correlation_missing")
-    value = snapshot["records"][correlation]
-    for key in fields:
-        if isinstance(value, dict) and type(key) is str and key in value:
-            value = value[key]
-        elif isinstance(value, list) and type(key) is int and 0 <= key < len(value):
-            value = value[key]
-        else:
-            raise TelyxError("backend_evidence_path_missing")
+    value = select_path(snapshot["records"][correlation], fields)
+    if value is MISSING:
+        raise TelyxError("backend_evidence_path_missing")
     # No raw source document, provider exception, path or credential enters the journal.
     # Exporters are responsible for excluding other application-specific secrets.
     try:
@@ -140,12 +133,9 @@ async def assert_backend(core, scope, args):
     core.guard_evidence(scope)
     actual = await asyncio.to_thread(read_evidence, hook.path, req.correlation, req.path)
     core.guard_evidence(scope)
-    passed = encode(actual) == encode(req.equals)
-    response = {"ok": passed, "result": {
+    response = req.compare(actual)
+    response["result"].update({
         "hook": req.hook, "correlation": req.correlation, "path": req.path,
         "source_kind": hook.kind, "source_fingerprint": digest(hook.model_dump()),
-        "actual": actual, "expected": req.equals,
-    }}
-    if not passed:
-        response["error"] = {"kind": "assertion_failed"}
+    })
     return response

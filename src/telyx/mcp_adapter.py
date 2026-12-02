@@ -13,47 +13,19 @@ from mcp.server.stdio import stdio_server
 from mcp.types import CallToolResult, ListToolsResult, TextContent, Tool
 
 from .config import FileLease
-from .models import REQUESTS
-from .scenario import ScenarioRun, ScenarioStatus
+from .surface import PUBLIC_METHODS, method_schema
 from .local_api import MCP_SOCKET, request, run_private_http
-
-
-# Tool descriptions are adapter-owned; argument contracts belong to the core.
-DESCRIPTIONS = {
-    'status': 'Discover configured account aliases, networks and bot targets.',
-    'account_identity': 'Connect/reuse and verify the selected enrolled account without a bot target.',
-    'bot_inspect': "Verify a dedicated bot's private token against its actual identity and read settings.",
-    'bot_create': 'Create the explicitly configured dedicated bot via BotFather; retain its token privately.',
-    'bot_configure': 'Change one dedicated bot setting and verify actual readback; never return tokens.',
-    'bot_rotate': 'Rotate an authorized dedicated bot token, verify the same bot and old-token rejection.',
-    'bot_delete': 'Irreversibly delete only the explicitly authorized dedicated bot after exact target confirmation.',
-    'identity': 'Connect/reuse the selected session and verify the actual user and bot identities.',
-    'history': 'Read actual Telegram message history, including observed keyboard identities.',
-    'events': 'Read locally retained message/edit/correlated deletion observations after the event sequence cursor.',
-    'checkpoint': 'Resolve the bot and capture an event cursor before interactive test actions.',
-    'wait_event': 'Wait for a scoped exact event match; on timeout inspect observation diagnostics.',
-    'diagnostics': 'Inspect local connection/cache, historical association, cursor and observation failures.',
-    'operation': 'Inspect a durable operation outcome without performing a remote mutation.',
-    'send': 'Send plain text to the selected bot. Reuse the operation ID when querying/reconciling.',
-    'send_media': 'Send explicitly supplied base64 media bytes; no path/URL access. Reuse the operation ID.',
-    'download_media': 'Download an actual attachment from the selected bot chat by message ID; return bytes and SHA-256, or request digest-only evidence with include_content=false.',
-    'click': 'Click an actual inline callback button matching its observed message/row/column/key.',
-    'scenario_run': 'Execute or recover an exact declarative scenario using a stable run ID.',
-    'scenario_status': 'Inspect durable scenario progress and outcomes without executing a step.',
-}
 
 
 def make_mcp(state):
     logging.getLogger("mcp").setLevel(logging.WARNING)
-    models = {**REQUESTS, "scenario_run": ScenarioRun, "scenario_status": ScenarioStatus}
     tools = {
         "telyx_" + method: Tool(
-            name="telyx_" + method, description=description,
-            input_schema=(models[method].model_json_schema() if method in models
-                          else {"type": "object", "properties": {}}),
+            name="telyx_" + method, description=spec.description,
+            input_schema=method_schema(spec),
             output_schema={"type": "object", "additionalProperties": True},
         )
-        for method, description in DESCRIPTIONS.items()
+        for method, spec in PUBLIC_METHODS.items()
     }
 
     async def list_tools(ctx, params):

@@ -9,25 +9,34 @@ from __future__ import annotations
 import asyncio
 import json
 import math
-from typing import Literal
 
-from pydantic import ConfigDict, Field, JsonValue, TypeAdapter, ValidationError, model_validator
+from pydantic import ConfigDict, Field, JsonValue, TypeAdapter, ValidationError, field_validator, model_validator
 
 from .config import StrictModel, TelyxError
 from .bot_api import contains_token, redact_json
-from .models import Scope, REQUESTS, MESSAGE_MUTATIONS, WaitArgs, decode_media_content, validation_issues
+from .models import Scope, REQUESTS, CORE_METHODS, MESSAGE_MUTATIONS, WaitArgs, decode_media_content, validation_issues
 from .store import digest, encode, now
 from .backend import BackendAssertion, assert_backend, hook_for
+from .predicates import Assertion
+from .message_content import TextContent
+from .values import MISSING, select_path
 
 
-Action = Literal["checkpoint", "identity", "history", "send", "send_media", "download_media", "click", "wait_event", "assert", "backend_assert"]
+SCENARIO_ACTIONS = frozenset(name for name, spec in CORE_METHODS.items() if spec.scenario) | {"assert", "backend_assert"}
 
 
 class Step(StrictModel):
     id: str = Field(min_length=1)
-    action: Action
+    action: str = Field(json_schema_extra={"enum": sorted(SCENARIO_ACTIONS)})
     scope: Scope | None = None
     args: dict[str, JsonValue] = Field(default_factory=dict)
+
+    @field_validator("action")
+    @classmethod
+    def known_action(cls, value):
+        if value not in SCENARIO_ACTIONS:
+            raise ValueError("unknown scenario action")
+        return value
 
 
 class ScenarioStatus(StrictModel):
@@ -48,22 +57,30 @@ class ScenarioRun(ScenarioStatus):
             required, optional = ARGUMENTS[step.action]
             if not required <= step.args.keys() or step.args.keys() - required - optional:
                 raise ValueError("incorrect step arguments")
+            if step.action in ("assert", "backend_assert"):
+                if len(step.args.keys() & {"equals", "predicate"}) != 1:
+                    raise ValueError("provide exactly one comparison")
+            if step.action == "wait_event" and not step.args.keys() & {"match", "predicate"}:
+                raise ValueError("provide a match or predicate")
             check_references(step.args, known)
             known.add(step.id)
         return self
 
 
+def action_arguments(model, *, omit=()):
+    # Core owns typed argument contracts. Scenario owns literal scope and
+    # derived operation ID, plus digest-only download evidence.
+    excluded = {"network", "account", "target", "operation_id", *omit}
+    fields = {name: field for name, field in model.model_fields.items() if name not in excluded}
+    return ({name for name, field in fields.items() if field.is_required()},
+            {name for name, field in fields.items() if not field.is_required()})
+
+
 ARGUMENTS = {
-    "checkpoint": (set(), set()),
-    "identity": (set(), set()),
-    "history": (set(), {"limit", "before_id"}),
-    "send": ({"text"}, set()),
-    "send_media": ({"filename", "content_base64"}, {"caption", "force_document"}),
-    "download_media": ({"message_id"}, set()),
-    "click": ({"message_id", "row", "column", "callback_key"}, set()),
-    "wait_event": ({"after", "match", "timeout_seconds"}, set()),
-    "assert": ({"actual", "equals"}, set()),
-    "backend_assert": ({"hook", "correlation", "path", "equals"}, set()),
+    **{name: action_arguments(spec.model, omit=spec.scenario_omit)
+       for name, spec in CORE_METHODS.items() if spec.scenario},
+    "assert": action_arguments(Assertion),
+    "backend_assert": action_arguments(BackendAssertion),
 }
 
 
@@ -88,19 +105,11 @@ def check_references(value, known):
 def resolve(value, results):
     if isinstance(value, dict):
         if "$ref" in value:
-            current = results[value["$ref"]]
-            for key in value["path"]:
-                if contains_token(key):
-                    raise TelyxError("scenario_sensitive_reference")
-                try:
-                    if isinstance(current, dict) and type(key) is str:
-                        current = current[key]
-                    elif isinstance(current, list) and type(key) is int:
-                        current = current[key]
-                    else:
-                        raise KeyError()
-                except (KeyError, IndexError):
-                    raise TelyxError("scenario_reference_missing", step_id=value["$ref"]) from None
+            if any(contains_token(key) for key in value["path"]):
+                raise TelyxError("scenario_sensitive_reference")
+            current = select_path(results[value["$ref"]], value["path"])
+            if current is MISSING:
+                raise TelyxError("scenario_reference_missing", step_id=value["$ref"])
             # Preserve the original private step for history, but never
             # propagate a retained credential or silently replace it with a
             # placeholder in a new assertion, send or other action.
@@ -133,6 +142,58 @@ def is_reference_free(value):
     return True
 
 
+def reference_placeholder(value, placeholder):
+    return placeholder if isinstance(value, dict) and "$ref" in value else value
+
+
+def predicate_literals(value):
+    """Validate every known structural/typed part, defer only actual references.
+
+    Predicate operators have literal shapes. Values, path components and
+    complete child predicates can refer to earlier steps. Placeholders are
+    preflight-only and never enter the plan identity or execution.
+    """
+    if isinstance(value, dict) and "$ref" in value:
+        return {"op": "exists"}
+    if not isinstance(value, dict):
+        return value
+    result = dict(value)
+    if "path" in result:
+        path = reference_placeholder(result["path"], [])
+        if isinstance(path, list):
+            path = [reference_placeholder(part, 0) for part in path]
+        result["path"] = path
+    op = result.get("op")
+    if op == "glob" and "pattern" in result:
+        result["pattern"] = reference_placeholder(result["pattern"], "")
+    if op in ("gt", "gte", "lt", "lte", "type") and "value" in result:
+        result["value"] = reference_placeholder(result["value"], "null" if op == "type" else 0)
+    if op in ("all", "any") and "conditions" in result:
+        conditions = reference_placeholder(result["conditions"], [{"op": "exists"}])
+        if isinstance(conditions, list):
+            conditions = [predicate_literals(child) for child in conditions]
+        result["conditions"] = conditions
+    if op == "not" and "condition" in result:
+        result["condition"] = predicate_literals(result["condition"])
+    return result
+
+
+def entity_literals(value):
+    if not isinstance(value, list):
+        return value
+    result = []
+    for item in value:
+        item = reference_placeholder(item, {"kind": "MessageEntityBold", "offset": 0, "length": 1})
+        if isinstance(item, dict):
+            item = dict(item)
+            for field, placeholder in (("offset", 0), ("length", 1), ("document_id", 1),
+                                       ("url", "reference"), ("language", ""), ("collapsed", False)):
+                if field in item:
+                    item[field] = reference_placeholder(item[field], placeholder)
+        result.append(item)
+    return result
+
+
 def validate_literals(step, run_id):
     if step.action == "backend_assert":
         model = BackendAssertion
@@ -145,26 +206,50 @@ def validate_literals(step, run_id):
         # reference can stand for an unknown value; a container with nested
         # references cannot stand for a string, integer or whole path.
         # check_references has already validated the reference syntax.
-        def substitute_reference(value, placeholder):
-            return placeholder if isinstance(value, dict) and "$ref" in value else value
-
         literals = dict(step.args)
-        literals["correlation"] = substitute_reference(literals["correlation"], "reference")
-        path = substitute_reference(literals["path"], [])
+        literals["correlation"] = reference_placeholder(literals["correlation"], "reference")
+        path = reference_placeholder(literals["path"], [])
         if isinstance(path, list):
-            path = [substitute_reference(item, 0) for item in path]
+            path = [reference_placeholder(item, 0) for item in path]
         literals["path"] = path
+        if "predicate" in literals:
+            literals["predicate"] = predicate_literals(literals["predicate"])
         # The placeholders are only for validation, never for execution
         # or fingerprinting. The same model validates the resolved values.
         model.model_validate(literals)
         return
+    elif step.action == "assert":
+        literals = dict(step.args)
+        if "predicate" in literals:
+            literals["predicate"] = predicate_literals(literals["predicate"])
+        Assertion.model_validate(literals)
+        return
     elif step.action == "wait_event":
-        model = WaitArgs
-        if is_reference_free(step.args):
-            wait_args(step.args)
-            return
-    elif step.action in ("identity", "history", "download_media") or step.action in MESSAGE_MUTATIONS:
+        literals = dict(step.args)
+        literals["after"] = reference_placeholder(literals["after"], 0)
+        literals["timeout_seconds"] = reference_placeholder(literals["timeout_seconds"], 0)
+        if "match" in literals:
+            literals["match"] = reference_placeholder(literals["match"], {"reference": True})
+        if "predicate" in literals:
+            literals["predicate"] = predicate_literals(literals["predicate"])
+        wait_args(literals)
+        return
+    elif step.action in CORE_METHODS and CORE_METHODS[step.action].scenario:
         model = REQUESTS[step.action]
+        if step.action in ("send", "edit_message"):
+            content = {key: value for key, value in step.args.items() if key in TextContent.model_fields}
+            if is_reference_free(content):
+                TextContent.model_validate(content)
+            elif is_reference_free(content["text"]) and isinstance(content.get("entities"), list):
+                # A dynamic span does not hide known invalid ranges in
+                # other spans. Validate the fully known subset now.
+                TextContent.model_validate({"text": content["text"], "entities": [
+                    entity for entity in content["entities"] if is_reference_free(entity)]})
+        if step.action == "click":
+            keys = {name: reference_placeholder(step.args.get(name), "reference")
+                    for name in ("callback_key", "button_key")}
+            if (keys["callback_key"] is None) == (keys["button_key"] is None):
+                raise TelyxError("invalid_request")
         if is_reference_free(step.args):
             payload = {**step.scope.model_dump(), **step.args}
             if step.action in MESSAGE_MUTATIONS:
@@ -175,12 +260,12 @@ def validate_literals(step, run_id):
         return
     # Only a direct reference represents an unknown value. Nested references
     # cannot change their enclosing container into a scalar (or a list into
-    # a wait match object). The match object itself accepts arbitrary JSON
-    # values, including nested references; validate its known outer shape.
+    # a scalar). Validate the known outer shape of core method arguments.
     for key, value in step.args.items():
         if not (isinstance(value, dict) and "$ref" in value):
             field = model.model_fields[key]
-            TypeAdapter(field.rebuild_annotation(), config=ConfigDict(strict=True)).validate_python(value)
+            literal = entity_literals(value) if key == "entities" else value
+            TypeAdapter(field.rebuild_annotation(), config=ConfigDict(strict=True)).validate_python(literal)
             if step.action == "send_media" and key == "content_base64":
                 try:
                     decode_media_content(value)
@@ -334,7 +419,8 @@ class ScenarioRunner:
                     validate_literals(step, plan.run_id)
             except ValidationError as exc:
                 model = (BackendAssertion if step.action == "backend_assert" else
-                         WaitArgs if step.action == "wait_event" else REQUESTS[step.action])
+                         WaitArgs if step.action == "wait_event" else
+                         Assertion if step.action == "assert" else REQUESTS[step.action])
                 raise TelyxError("invalid_request", stage="scenario_preflight",
                                  step_index=index, action=step.action,
                                  issues=validation_issues(exc, model)) from None
@@ -443,11 +529,8 @@ class ScenarioRunner:
 
     async def execute_step(self, run_id, step, args, stamp):
         if step.action == "assert":
-            passed = encode(args["actual"]) == encode(args["equals"])
-            result = {"ok": passed, "result": {"actual": args["actual"], "expected": args["equals"]}}
-            if not passed:
-                result["error"] = {"kind": "assertion_failed"}
-            return result
+            req = Assertion.model_validate(args)
+            return req.compare(req.actual)
         if step.action == "backend_assert":
             return await assert_backend(self.core, step.scope, args)
         scope = step.scope.model_dump()

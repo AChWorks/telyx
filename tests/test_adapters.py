@@ -73,8 +73,9 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
             async with Client(make_mcp(state)) as client:
                 tools = await client.list_tools()
                 self.assertEqual({tool.name for tool in tools.tools},
-                                 {"telyx_status", "telyx_identity", "telyx_history",
+                                 {"telyx_status", "telyx_capabilities", "telyx_identity", "telyx_history",
                                   "telyx_events", "telyx_operation", "telyx_send", "telyx_send_media", "telyx_download_media", "telyx_click",
+                                  "telyx_edit_message", "telyx_delete_message",
                                   "telyx_scenario_run", "telyx_scenario_status",
                                   "telyx_checkpoint", "telyx_wait_event", "telyx_diagnostics",
                                   "telyx_account_identity", "telyx_bot_inspect", "telyx_bot_create",
@@ -260,6 +261,37 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(process.returncode, 1)
                         self.assertEqual(json.loads(output), direct)
 
+                    cap_args = {"scope": SCOPE, "method": "wait_event", "include_schema": True}
+                    capabilities = await core.dispatch("capabilities", cap_args)
+                    self.assertTrue(capabilities["ok"], capabilities)
+                    discovered = capabilities["result"]
+                    self.assertEqual(discovered["basis"], "local_contract_not_provider_verification")
+                    self.assertTrue(discovered["configured_token_reference"])
+                    self.assertRegex(discovered["runtime"]["source_sha256"], r"^[a-f0-9]{64}$")
+                    self.assertIn("predicate", discovered["actions"][0]["input_schema"]["properties"])
+                    self.assertIn("delete_message", discovered["scenario_actions"])
+                    self.assertEqual((await local.post("/v1/capabilities", json=cap_args)).json(), capabilities)
+                    typed_plan = {"run_id": "typed-assertion", "steps": [
+                        {"id": "check", "action": "assert",
+                         "args": {"actual": {"items": [1, True, None]},
+                                  "predicate": {"op": "all", "conditions": [
+                                      {"op": "type", "path": ["items", 1], "value": "boolean"},
+                                      {"op": "equals", "path": ["items", 2], "value": None},
+                                      {"op": "not", "condition": {"op": "exists", "path": ["missing"]}}
+                                  ]}}}]}
+                    typed_result = (await local.post("/v1/scenario_run", json=typed_plan)).json()
+                    self.assertTrue(typed_result["ok"], typed_result)
+                    for method, payload, expected_result in (
+                        ("capabilities", cap_args, capabilities),
+                        ("scenario_run", typed_plan, typed_result),
+                    ):
+                        process = await asyncio.create_subprocess_exec(
+                            sys.executable, "-m", "telyx.cli", "--state", directory, "call", method,
+                            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=logs)
+                        output, _ = await asyncio.wait_for(process.communicate(json.dumps(payload).encode()), 10)
+                        self.assertEqual(process.returncode, 0)
+                        self.assertEqual(json.loads(output), expected_result)
+
                     backend = backend_plan("backend-api", assertion())
                     backend_response = (await local.post("/v1/scenario_run", json=backend)).json()
                     self.assertTrue(backend_response["ok"], backend_response)
@@ -327,6 +359,13 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(result["error"]["kind"], "operation_identity_conflict")
 
                     async def check_mcp(session, transport):
+                        for method, payload, expected_result in (
+                            ("capabilities", cap_args, capabilities),
+                            ("scenario_run", typed_plan, typed_result),
+                        ):
+                            result = await session.call_tool("telyx_" + method, payload)
+                            self.assertFalse(result.is_error)
+                            self.assertEqual(result.structured_content, expected_result)
                         recorded = await session.call_tool("telyx_scenario_run", backend)
                         self.assertEqual(recorded.structured_content, backend_response)
                         fresh = await session.call_tool("telyx_scenario_run",
@@ -427,7 +466,7 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                                      "identity_verification_required")
                     self.assertEqual(core.journal.db.execute(
                         "SELECT * FROM operations ORDER BY id").fetchall(), historical_rows)
-                    self.assertEqual(core.journal.db.execute("SELECT COUNT(*) FROM scenario_runs").fetchone()[0], 7)
+                    self.assertEqual(core.journal.db.execute("SELECT COUNT(*) FROM scenario_runs").fetchone()[0], 8)
             finally:
                 if http_mcp is not None and http_mcp.returncode is None:
                     http_mcp.terminate()

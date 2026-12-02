@@ -12,7 +12,7 @@ from pathlib import Path
 import sys
 
 from .config import TelyxError, configure, state_directory
-from .models import REQUESTS
+from .surface import PUBLIC_METHODS
 from .local_api import request, serve
 from .mcp_adapter import serve_stdio, serve_mcp
 
@@ -29,7 +29,7 @@ def main():
     edit = sub.add_parser("configure", help="Validate and install a private account configuration with the core stopped")
     edit.add_argument("file", type=Path)
     call = sub.add_parser("call", help="Invoke a method with a JSON object on stdin")
-    call.add_argument("method", choices=sorted([*REQUESTS, "scenario_run", "scenario_status"]))
+    call.add_argument("method", choices=sorted(name for name in PUBLIC_METHODS if name != "status"))
     mcp = sub.add_parser("mcp", help="Run an independent MCP adapter to the local core")
     mcp.add_argument("--transport", choices=("stdio", "streamable-http"), default="stdio")
     args = parser.parse_args()

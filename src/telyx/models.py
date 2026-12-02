@@ -7,10 +7,13 @@
 import base64
 import binascii
 import json
+from dataclasses import dataclass
 from typing import Literal
 
 from pydantic import Field, JsonValue, PrivateAttr, field_validator, model_validator
 from .config import StrictModel, Network
+from .predicates import Predicate, evaluate, matches_fields
+from .message_content import TextContent
 
 
 class AccountScope(StrictModel):
@@ -20,6 +23,12 @@ class AccountScope(StrictModel):
 
 class Scope(AccountScope):
     target: str = Field(min_length=1)
+
+
+class Capabilities(StrictModel):
+    scope: Scope | None = None
+    method: str | None = Field(default=None, min_length=1)
+    include_schema: bool = False
 
 
 class History(Scope):
@@ -34,7 +43,8 @@ class Events(Scope):
 
 class WaitArgs(StrictModel):
     after: int = Field(ge=0)
-    match: dict[str, JsonValue] = Field(min_length=1)
+    match: dict[str, JsonValue] | None = Field(default=None, min_length=1)
+    predicate: Predicate | None = None
     timeout_seconds: float = Field(ge=0, allow_inf_nan=False)
 
     @field_validator("match")
@@ -43,6 +53,16 @@ class WaitArgs(StrictModel):
         # Same finite JSON value domain as the declarative scenario.
         json.dumps(value, allow_nan=False)
         return value
+
+    @model_validator(mode="after")
+    def nonempty_filter(self):
+        if self.match is None and self.predicate is None:
+            raise ValueError("provide a match or predicate")
+        return self
+
+    def matches(self, event):
+        return ((self.match is None or matches_fields(event, self.match)) and
+                (self.predicate is None or evaluate(self.predicate, event)))
 
 
 class WaitEvent(Scope, WaitArgs):
@@ -68,8 +88,17 @@ class Operation(Scope):
     operation_id: str = Field(min_length=1)
 
 
-class Send(Operation):
-    text: str = Field(min_length=1)
+class Send(Operation, TextContent):
+    reply_to: int | None = Field(default=None, gt=0)
+
+
+class EditMessage(Operation, TextContent):
+    message_id: int = Field(gt=0)
+
+
+class DeleteMessage(Operation):
+    message_id: int = Field(gt=0)
+    revoke: bool
 
 
 def decode_media_content(value):
@@ -105,7 +134,14 @@ class Click(Operation):
     message_id: int = Field(gt=0)
     row: int = Field(ge=0)
     column: int = Field(ge=0)
-    callback_key: str = Field(min_length=1)
+    callback_key: str | None = Field(default=None, min_length=1)
+    button_key: str | None = Field(default=None, min_length=1)
+
+    @model_validator(mode="after")
+    def exact_button_key(self):
+        if (self.callback_key is None) == (self.button_key is None):
+            raise ValueError("provide one button identity")
+        return self
 
 
 class BotOperation(Operation):
@@ -142,16 +178,42 @@ class BotConfigure(BotOperation):
         return self
 
 
-MESSAGE_MUTATIONS = frozenset(("send", "send_media", "click"))
-LIFECYCLE_MUTATIONS = frozenset(("bot_create", "bot_configure", "bot_rotate", "bot_delete"))
-MUTATIONS = LIFECYCLE_MUTATIONS | MESSAGE_MUTATIONS
+@dataclass(frozen=True)
+class MethodContract:
+    model: type[StrictModel] | None
+    description: str
+    effect: Literal["read", "message_mutation", "bot_mutation", "scenario"] = "read"
+    scenario: bool = False
+    scenario_omit: tuple[str, ...] = ()
+    token_reference: bool = False
 
 
-REQUESTS = {
-    "account_identity": AccountScope, "bot_inspect": BotInspect,
-    "bot_create": BotCreate, "bot_configure": BotConfigure,
-    "bot_rotate": BotOperation, "bot_delete": BotOperation,
-    "identity": Scope, "history": History, "events": Events, "operation": Operation,
-    "checkpoint": Scope, "wait_event": WaitEvent, "diagnostics": Scope,
-    "send": Send, "send_media": SendMedia, "download_media": DownloadMedia, "click": Click,
+# An action is registered once here; Core, API/CLI/MCP discovery, operation
+# reconciliation and scenario eligibility consume the same explicit contract.
+CORE_METHODS = {
+    "capabilities": MethodContract(Capabilities, "Discover local runtime identity and supported method contracts; optional selected scope or schema, no Telegram call."),
+    "account_identity": MethodContract(AccountScope, "Connect/reuse and verify the selected enrolled account without a bot target."),
+    "bot_inspect": MethodContract(BotInspect, "Verify a dedicated bot's private token and read settings.", token_reference=True),
+    "bot_create": MethodContract(BotCreate, "Create the explicitly configured dedicated bot via BotFather; retain its token privately.", "bot_mutation", token_reference=True),
+    "bot_configure": MethodContract(BotConfigure, "Change one dedicated bot setting and verify actual readback; never return tokens.", "bot_mutation", token_reference=True),
+    "bot_rotate": MethodContract(BotOperation, "Rotate an authorized dedicated bot token, verify the same bot and old-token rejection.", "bot_mutation", token_reference=True),
+    "bot_delete": MethodContract(BotOperation, "Irreversibly delete only the explicitly authorized dedicated bot after exact target confirmation.", "bot_mutation", token_reference=True),
+    "identity": MethodContract(Scope, "Connect/reuse the selected session and verify the actual user and bot identities.", scenario=True),
+    "history": MethodContract(History, "Read actual Telegram message history, including observed keyboard identities.", scenario=True),
+    "events": MethodContract(Events, "Read locally retained message/edit/correlated deletion observations after the event cursor."),
+    "operation": MethodContract(Operation, "Inspect a durable operation outcome without performing a remote mutation."),
+    "checkpoint": MethodContract(Scope, "Resolve the bot and capture an event cursor before interactive test actions.", scenario=True),
+    "wait_event": MethodContract(WaitEvent, "Wait for a scoped exact field match and/or typed JSON predicate; inspect timeout diagnostics.", scenario=True),
+    "diagnostics": MethodContract(Scope, "Inspect local connection/cache, historical association, cursor and observation failures."),
+    "send": MethodContract(Send, "Send text with optional native UTF-16 entities or a reply to an exact message in the selected bot chat. Reuse the operation ID.", "message_mutation", scenario=True),
+    "edit_message": MethodContract(EditMessage, "Edit text/entities of an exact outgoing message in the selected bot chat; verify the returned message.", "message_mutation", scenario=True),
+    "delete_message": MethodContract(DeleteMessage, "Delete an exact outgoing message with explicit revoke choice; verify acknowledgement and local absence.", "message_mutation", scenario=True),
+    "send_media": MethodContract(SendMedia, "Send explicitly supplied base64 media bytes; no path/URL access. Reuse the operation ID.", "message_mutation", scenario=True),
+    "download_media": MethodContract(DownloadMedia, "Download actual scoped attachment bytes and SHA-256, or request digest-only evidence.", scenario=True, scenario_omit=("include_content",)),
+    "click": MethodContract(Click, "Activate a matching observed inline callback or reply-keyboard text button using its scoped key; other kinds are observed metadata.", "message_mutation", scenario=True),
 }
+
+REQUESTS = {name: spec.model for name, spec in CORE_METHODS.items()}
+MESSAGE_MUTATIONS = frozenset(name for name, spec in CORE_METHODS.items() if spec.effect == "message_mutation")
+LIFECYCLE_MUTATIONS = frozenset(name for name, spec in CORE_METHODS.items() if spec.effect == "bot_mutation")
+MUTATIONS = LIFECYCLE_MUTATIONS | MESSAGE_MUTATIONS
