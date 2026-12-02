@@ -28,6 +28,37 @@ It prompts locally without echo for the dedicated bot token. For headless execut
 
 `--seconds` configures the one-shot qualification window. Method-specific success results must confirm chat/message identity, content, reply and keyboard correlation, and callback acknowledgement. Unconfirmable mutation responses are reported as unknown outcomes with available correlation IDs. Provider rejections and unknown outcomes are distinct failures; the fixture does not retry mutations, log token-bearing URLs, dump unrelated messages, or silently switch networks. The fixture ends after one successful callback/edit. A new run does not continue an earlier incomplete journey.
 
+## Optional product-side evidence
+
+For a **new** dedicated callback qualification journey, the fixture can
+publish one independently owned application record into a new private
+file in an existing operator-owned private directory:
+
+```sh
+python3 qualification/probe_bot.py --network main --bot YOUR_DEDICATED_BOT_USERNAME \
+  --evidence-file /private/test-product/evidence.json
+```
+
+The optional flag does not alter existing fixture behavior when omitted.
+Configure the corresponding scoped [backend hook](../docs/SCENARIOS.md#backend-assertion-hooks)
+before starting the core. Use the fresh challenge from the fixture's
+`ready` event as the exact correlation key. After matching the authorized
+private command/reply/callback, the fixture atomically commits
+`state: "callback_accepted"`, `callback_count: 1` and its bot-side
+command/reply message IDs **before** sending callback acknowledgement and
+edit requests. This is an application-side commit, not proof that the
+subsequent Telegram feedback succeeded. Do not assume the two client ID
+namespaces are equal. Wait for correlated Telegram feedback separately,
+then assert the product-side fields in the same scenario.
+
+This one-shot publisher refuses to overwrite existing evidence; use a
+fresh file for each new fixture journey. Preserve any evidence after an
+uncertain or failed provider operation and inspect it before considering
+a new effect. Do not rerun previously accepted lifecycle, media or message
+qualification just to produce a backend evidence file. Synthetic tests
+exercise publication, failed provider feedback and actual assertion reads
+without contacting Telegram.
+
 ## Installed media and deletion qualification
 
 With the installed core and its separate private Streamable HTTP MCP adapter

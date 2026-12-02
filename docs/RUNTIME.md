@@ -54,6 +54,9 @@ proof of current remote identity, and routine historical reconciliation
 does not contact Telegram. Each account explicitly selects main or test and uses a separate
 session. A Test Network session must already have been enrolled on that network.
 The core checks the actual network and never switches to another implicitly.
+Optional operator-configured [backend assertion hooks](SCENARIOS.md#backend-assertion-hooks)
+use the same private registry and existing scenario transports. No new
+listener or execution capability is required.
 
 ```sh
 .venv/bin/telyx --state /private/telyx serve

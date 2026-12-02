@@ -22,6 +22,8 @@ from telyx.lifecycle import lifecycle_intent
 from telyx.store import binding_scope, digest, encode
 from telyx.scenario import ScenarioRun, ScenarioStatus
 from test_core import config, private_write, FakeSession, SCOPE
+from test_backend import configure_hook, assertion, plan as backend_plan
+from qualification.probe_bot import publish_evidence
 
 
 class AdapterTests(unittest.IsolatedAsyncioTestCase):
@@ -202,6 +204,8 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
             data = json.loads(config_path.read_text())
             data["accounts"]["alice"]["targets"]["probe"]["token_file"] = "fixture.token"
             private_write(config_path, data)
+            configure_hook(state)
+            publish_evidence(state / "evidence.json", "challenge", {"state": "callback_accepted"})
             core = Core(state, adapter=FakeSession)
             try:
                 replay_cases = await self.seed_historical_lifecycle(core)
@@ -250,6 +254,22 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                         output, _ = await asyncio.wait_for(process.communicate(json.dumps(payload).encode()), 10)
                         self.assertEqual(process.returncode, 1)
                         self.assertEqual(json.loads(output), direct)
+
+                    backend = backend_plan("backend-api", assertion())
+                    backend_response = (await local.post("/v1/scenario_run", json=backend)).json()
+                    self.assertTrue(backend_response["ok"], backend_response)
+                    self.assertEqual((await local.post("/v1/scenario_status", json={"run_id": "backend-api"})).json(),
+                                     backend_response)
+                    for payload in (backend, backend_plan("backend-cli", assertion())):
+                        process = await asyncio.create_subprocess_exec(
+                            sys.executable, "-m", "telyx.cli", "--state", directory, "call", "scenario_run",
+                            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=logs)
+                        output, _ = await asyncio.wait_for(process.communicate(json.dumps(payload).encode()), 10)
+                        self.assertEqual(process.returncode, 0)
+                        result = json.loads(output)
+                        self.assertTrue(result["ok"], result)
+                        if payload == backend:
+                            self.assertEqual(result, backend_response)
 
                     for args, expected_download in ((download_args, download), (digest_args, digest_only)):
                         response = await local.post("/v1/download_media", json=args)
@@ -301,7 +321,19 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                         result = await core.dispatch(method, payload)
                         self.assertEqual(result["error"]["kind"], "operation_identity_conflict")
 
-                    async def check_mcp(session):
+                    async def check_mcp(session, transport):
+                        recorded = await session.call_tool("telyx_scenario_run", backend)
+                        self.assertEqual(recorded.structured_content, backend_response)
+                        fresh = await session.call_tool("telyx_scenario_run",
+                            backend_plan("backend-" + transport, assertion()))
+                        self.assertTrue(fresh.structured_content["ok"], fresh.structured_content)
+                        self.assertEqual(fresh.structured_content["steps"][0]["response"],
+                                         backend_response["steps"][0]["response"])
+                        failed = await session.call_tool("telyx_scenario_run",
+                            backend_plan("backend-fail-" + transport, assertion(equals="wrong")))
+                        self.assertFalse(failed.structured_content["ok"])
+                        self.assertEqual(failed.structured_content["steps"][0]["response"]["error"]["kind"],
+                                         "assertion_failed")
                         tools = await session.list_tools()
                         self.assertEqual(len(tools.tools), len(REQUESTS) + 3)
                         for (method, payload), direct in zip(cases, expected):
@@ -338,7 +370,7 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                     async with stdio_client(params, errlog=logs) as (reader, writer):
                         async with ClientSession(reader, writer, read_timeout_seconds=10) as session:
                             await session.initialize()
-                            await check_mcp(session)
+                            await check_mcp(session, "stdio")
 
                     http_mcp = await asyncio.create_subprocess_exec(
                         sys.executable, "-m", "telyx.cli", "--state", directory, "mcp",
@@ -358,7 +390,7 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                         async with streamable_http_client("http://localhost:8765/mcp", http_client=http) as streams:
                             async with ClientSession(streams[0], streams[1], read_timeout_seconds=10) as session:
                                 await session.initialize()
-                                await check_mcp(session)
+                                await check_mcp(session, "http")
                                 # Valid input, defaults and nested JSON survive the same route.
                                 result = await session.call_tool("telyx_history", SCOPE)
                                 self.assertEqual(result.structured_content["result"][0]["limit"], 20)
@@ -390,7 +422,7 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                                      "identity_verification_required")
                     self.assertEqual(core.journal.db.execute(
                         "SELECT * FROM operations ORDER BY id").fetchall(), historical_rows)
-                    self.assertEqual(core.journal.db.execute("SELECT COUNT(*) FROM scenario_runs").fetchone()[0], 1)
+                    self.assertEqual(core.journal.db.execute("SELECT COUNT(*) FROM scenario_runs").fetchone()[0], 7)
             finally:
                 if http_mcp is not None and http_mcp.returncode is None:
                     http_mcp.terminate()

@@ -2,15 +2,16 @@
 
 Telyx runs ordered steps through the same session owner, operation journal
 and event journal as ordinary CLI/API/MCP calls. A scenario is not a second
-Telegram client, a simulator, a shell script or an assertion about another
-product's backend.
+Telegram client, a simulator or a shell script. Product-owned backend
+evidence is asserted only through explicitly configured read-only hooks.
 
 ## Definition
 
 Submit a JSON object with a stable, caller-chosen `run_id` and an ordered
 `steps` array. Each step has a unique `id`, an `action`, and `args`.
 Each Telegram-related step has an explicit `scope` (network, account, target).
-The local equality assertion has no scope. Different steps may select
+The local equality assertion has no scope. Backend assertions also require
+an explicit scope matching the configured hook. Different steps may select
 different configured accounts or targets, including different explicit
 networks; one network's result is not evidence for another.
 
@@ -27,6 +28,7 @@ Supported actions:
 | click | `message_id`, `row`, `column`, `callback_key`; core returns the recorded callback operation. |
 | wait_event | `after` (exclusive event sequence), nonempty `match` object of exact top-level event fields, finite nonnegative `timeout_seconds`. Returns the first matching recorded event. |
 | assert | `actual`, `equals`; strict JSON equality, including type, arrays and objects. |
+| backend_assert | Literal `hook` alias; `correlation`, `path`, `equals`; exact JSON comparison of explicitly exported backend evidence. See [Backend assertion hooks](#backend-assertion-hooks). |
 
 Arguments may contain references to earlier successful step responses:
 `{"$ref":"step-id","path":["result","message_id"]}`.
@@ -69,6 +71,132 @@ after a media/text send to correlate a real observed deletion. The runner
 does not delete the message itself, nor synthesize an event when the
 message is absent from history. Media metadata can be referenced and
 asserted like other result values.
+
+## Backend assertion hooks
+
+The product under test owns the evidence and its meaning. Telyx does not
+execute product commands, query arbitrary databases or assume that a
+Telegram reply proves a backend effect. The initial source kind is a
+read-only JSON file; additional source kinds can be evaluated against
+the same scoped, explicit contract when a real consumer needs them.
+
+In the private runtime registry (`config.json`), add an optional
+`backend_hooks` mapping alongside `accounts`:
+
+```json
+{
+  "backend_hooks": {
+    "order_probe": {
+      "kind": "json_file",
+      "network": "main",
+      "account": "tester",
+      "target": "demo",
+      "path": "/private/test-product/evidence.json"
+    }
+  }
+}
+```
+
+This is an illustrative registry fragment, not a complete configuration.
+Use the existing offline `configure` workflow described in
+[LIFECYCLE.md](LIFECYCLE.md) and restart the core to change mappings.
+The aliases must identify an existing configured account/target on the
+specified network. A relative path is resolved against the Telyx state
+directory. The containing directory must already exist; it and the
+regular evidence file must be operator-owned and private (e.g. 0700/0600).
+The file can be published later. At configuration load the containing
+directory is canonicalized. At read time every component of that canonical
+directory path is opened relative to its parent without following symlinks;
+a redirected ancestor, parent or evidence-file symlink cannot substitute
+another source. Only the containing directory and regular evidence file
+need private ownership/permissions; ordinary searchable ancestors work.
+The publisher may atomically replace the regular file without changing the
+configured source binding. Special files are not read as evidence.
+Only the operator chooses the source; a scenario cannot
+supply a filesystem path, URL, command, query or credentials.
+
+The product publishes a complete UTF-8 JSON snapshot by atomic replacement
+of its configured file (write a temporary private file, flush/fsync, rename
+and fsync the directory). The publisher owns concurrency and retention;
+Telyx does not edit, truncate or delete the file. Version 1 has exactly
+two top-level fields:
+
+```json
+{
+  "version": 1,
+  "records": {
+    "challenge-unique-to-this-journey": {
+      "state": "callback_accepted",
+      "callback_count": 1
+    }
+  }
+}
+```
+
+The record key is an exact application correlation string, not a path,
+pattern or query. Export only evidence authorized for this hook and its
+scope; never export tokens, session material, customer data or unrelated
+private records. Use a fresh unique correlation for each new intended
+journey and publish the relevant state before the product response or
+other synchronization point that the scenario waits for. Telyx verifies
+the selected record, not its age or the publisher's claims about
+application correctness. It does not automatically wait, poll, execute
+a hook, or infer a missing record from a Telegram response.
+
+For example, after observing a correlated reply or edit, append:
+
+```json
+{
+  "id": "backend-confirmation",
+  "action": "backend_assert",
+  "scope": {"network":"main","account":"tester","target":"demo"},
+  "args": {
+    "hook": "order_probe",
+    "correlation": "challenge-unique-to-this-journey",
+    "path": ["callback_count"],
+    "equals": 1
+  }
+}
+```
+
+`hook` is a literal alias. Other arguments can reference earlier step
+responses, as for other scenario actions. `path` selects object keys
+and nonnegative array indices within the chosen record; an empty list
+selects the whole exported record. Equality is strict JSON equality.
+A completed response contains the hook alias, correlation, selected path,
+source kind and configuration fingerprint, actual value and expected
+value. The fingerprint identifies the configured source, not a content
+hash or a signature. A backend assertion uses local association guards,
+not live Telegram identity verification. Only the selected evidence is
+retained, not the source document or the filesystem location.
+Known token-shaped input/evidence is rejected before retention or reuse;
+the exporter must exclude other secrets by design.
+
+Unknown aliases, incompatible scope and invalid literal arguments fail
+preflight before scenario reservation or earlier steps execute. This
+includes invalid literal components of a mixed literal/reference path
+and invalid container shapes; only actual reference-dependent values
+are deferred until execution. Missing files, unreadable/private
+state failures, malformed documents (including duplicate JSON keys and
+non-finite numbers), missing correlation/path and sensitive evidence are
+distinct structured failures. A value mismatch is `assertion_failed`.
+All stop later steps; a successful read alone is not a passed assertion.
+
+The journal binds each hook step to its configured source before execution.
+An unfinished run cannot silently switch its hook source on resubmission
+(`backend_hook_configuration_changed`); restore the original mapping and
+reconcile the same run. A completed assertion is historical evidence and
+is never re-read during terminal replay or recovery. An unfinished read
+can be repeated on explicit resume, because it has no external mutation;
+it observes the then-current snapshot for the same correlation and
+configured source. Missing/unavailable evidence is a recorded terminal
+failure, not a retry instruction. Reconcile any earlier Telegram effects
+before starting a new intended scenario.
+
+The dedicated fixture can publish independent application evidence with
+[`--evidence-file`](../qualification/README.md#optional-product-side-evidence).
+That fixture demonstrates the contract without a consumer-specific DB
+or changes to the underlying Telegram session primitives.
 
 ## Invoke and reconcile
 
@@ -149,8 +277,13 @@ separate provider reconciliation path. The runner does not infer missing
 events or claim universal exactly-once delivery. On graceful core
 shutdown, a waiting scenario is interrupted, not marked as a failed test.
 
-Scenario tables are additive to the existing v1 SQLite journal. Existing
-operation/event/identity rows are not rewritten. Keep the private journal
+Scenario tables (including source bindings for backend assertions) are
+additive to the existing v1 SQLite journal. Existing operation/event/identity
+rows are not rewritten. A registry without hooks remains compatible with the
+earlier config schema; a prior runtime does not understand the new registry
+field or action. If deliberately downgrading, prepare an old-compatible
+private registry without hooks, preserve the journal, and do not submit
+backend assertion plans to the old runtime. Keep the private journal
 across upgrades and do not restore an older snapshot over newer evidence.
 Scenario step evidence can contain message content; protect it like the
 core journal, never put secrets or private results into GitHub or general
@@ -167,7 +300,10 @@ run after core restart without new effects. The latest scenario evidence is
 kept separately from the earlier single-operation journey. The script
 does not enroll accounts or provision/rotate/delete bots.
 
-Live multi-account concurrency, richer media/delete behavior, backend
-assertion hooks, final interactive UX and actual remote ChatGPT client
-acceptance are separate work; synthetic scope coverage is not live
-multi-account/Test Network qualification.
+Offline tests exercise the independently published backend fixture,
+strict assertion results, configuration and recovery, and the same
+CLI/REST/native MCP paths. They do not establish live Telegram qualification
+of a backend assertion journey. Live multi-account concurrency, richer
+media/delete behavior, final interactive UX and actual remote ChatGPT
+client acceptance are separate work; synthetic scope coverage is not
+live multi-account/Test Network qualification.

@@ -11,8 +11,10 @@ import os
 import secrets
 import stat
 import sys
+import tempfile
 import time
 import warnings
+from pathlib import Path
 from urllib.parse import quote
 
 
@@ -191,8 +193,47 @@ def echo_document(api, bot_id, received, caption):
                     reply_parameters={"message_id": original_id})
 
 
-def run_probe(api, expected_bot, challenge, seconds, report=emit):
+def evidence_destination(path):
+    """A one-shot fixture publishes only to a new private evidence file."""
+    path = Path(path).expanduser().absolute()
+    try:
+        info = path.parent.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+                or info.st_mode & 0o077 or path.exists() or path.is_symlink()):
+            raise ProbeError("fixture_evidence_destination_invalid")
+    except OSError:
+        raise ProbeError("fixture_evidence_destination_invalid") from None
+    return path
+
+
+def publish_evidence(path, challenge, record):
+    """Commit a safe, correlated product-side record before provider feedback."""
+    path = evidence_destination(path)
+    name = None
+    try:
+        fd, name = tempfile.mkstemp(prefix=".evidence-", dir=path.parent)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump({"version": 1, "records": {challenge: record}}, stream, allow_nan=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+        # Atomic, no clobber: this fixture is one-shot, not a shared ledger.
+        os.link(name, path)
+        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    except (OSError, ValueError):
+        raise ProbeError("fixture_evidence_publish_failed") from None
+    finally:
+        if name is not None:
+            os.unlink(name)
+
+
+def run_probe(api, expected_bot, challenge, seconds, report=emit, *, evidence_file=None):
     """Perform exactly one correlated command/button/edit journey."""
+    if evidence_file is not None:
+        evidence_file = evidence_destination(evidence_file)
     bot = api.call("getMe")
     if not bot.get("is_bot") or bot.get("username", "").casefold() != expected_bot.lstrip("@").casefold():
         raise ProbeError("bot_identity_mismatch")
@@ -251,6 +292,14 @@ def run_probe(api, expected_bot, challenge, seconds, report=emit):
                 and source.get("message_id") == journey["reply_message_id"]):
             report("callback_observed", update_id=update_id, **journey)
             correlation = {**journey, "update_id": update_id, "callback_query_id": callback["id"]}
+            if evidence_file is not None:
+                # This is independent application evidence, not a claim about
+                # the subsequent Telegram callback acknowledgement or edit.
+                publish_evidence(evidence_file, challenge, {
+                    "state": "callback_accepted", "callback_count": 1,
+                    "command_message_id": journey["command_message_id"],
+                    "reply_message_id": journey["reply_message_id"],
+                })
             mutation(api, "answerCallbackQuery", correlation,
                      lambda result: result is True, callback_query_id=callback["id"])
             confirmed_text = "telyx:" + challenge + ":confirmed"
@@ -276,12 +325,14 @@ def main():
     parser.add_argument("--bot", required=True, help="Expected dedicated test bot username")
     parser.add_argument("--seconds", type=float, default=300, help="Qualification polling window")
     parser.add_argument("--token-file", help="Operator-provisioned owner-only file (omit for local prompt)")
+    parser.add_argument("--evidence-file", help="Optional new private backend evidence file")
     args = parser.parse_args()
     if not 0 < args.seconds < float("inf"):
         parser.error("--seconds must be finite and positive")
     try:
         api = BotAPI(read_token(args.token_file), args.network)
-        run_probe(api, args.bot, secrets.token_hex(8), args.seconds)
+        run_probe(api, args.bot, secrets.token_hex(8), args.seconds,
+                  evidence_file=args.evidence_file)
         return 0
     except ProbeError as error:
         emit("failed", **error.details)

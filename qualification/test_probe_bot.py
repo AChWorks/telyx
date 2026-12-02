@@ -140,6 +140,40 @@ class ProbeTests(unittest.TestCase):
         self.assertNotIn("offset", polls[0])
         self.assertEqual(polls[1]["offset"], 3)
 
+    def test_product_evidence_is_published_before_provider_feedback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "evidence.json"
+            api = FixtureAPI([[command()], [callback(3, chat=21), callback(4)]])
+            call = api.call
+            def verify(method, **params):
+                if method in ("answerCallbackQuery", "editMessageText"):
+                    self.assertEqual(json.loads(path.read_text()), {
+                        "version": 1, "records": {"abc": {
+                            "state": "callback_accepted", "callback_count": 1,
+                            "command_message_id": 12, "reply_message_id": 50,
+                        }},
+                    })
+                    self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                return call(method, **params)
+            api.call = verify
+            run_probe(api, "probe_bot", "abc", 10, lambda *a, **kw: None, evidence_file=path)
+            original = path.read_bytes()
+            unused = FixtureAPI([])
+            with self.assertRaisesRegex(ProbeError, "fixture_evidence_destination_invalid"):
+                run_probe(unused, "probe_bot", "abc", 10, evidence_file=path)
+            self.assertEqual(unused.calls, [])
+            self.assertEqual(path.read_bytes(), original)
+
+    def test_backend_commit_is_not_provider_success(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "evidence.json"
+            api = FixtureAPI([[command()], [callback(2)]], fail="answerCallbackQuery")
+            with self.assertRaisesRegex(ProbeError, "outcome_unknown"):
+                run_probe(api, "probe_bot", "abc", 10, lambda *a, **kw: None, evidence_file=path)
+            self.assertEqual(json.loads(path.read_text())["records"]["abc"]["state"],
+                             "callback_accepted")
+            self.assertNotIn("editMessageText", [method for method, _ in api.calls])
+
     def test_unexpected_bot_never_polls(self):
         api = FixtureAPI([], bot="different_bot")
         with self.assertRaisesRegex(ProbeError, "bot_identity_mismatch"):
