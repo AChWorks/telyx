@@ -1,0 +1,67 @@
+<!doctype html>
+<!--
+SPDX-License-Identifier: AGPL-3.0-only
+Copyright (c) 2026 AChWorks contributors.
+Original project: https://github.com/AChWorks/telyx
+Additional attribution terms: see NOTICE.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Telyx Mini App qualification</title>
+<script src="https://telegram.org/js/telegram-web-app.js?65"></script>
+<style>
+body { font: 16px system-ui, sans-serif; margin: 1rem; background: var(--tg-theme-bg-color, #fff); color: var(--tg-theme-text-color, #222); }
+main { max-width: 35rem; margin: auto; }
+button { font: inherit; padding: .7rem 1rem; margin: .25rem; }
+</style>
+</head>
+<body>
+<main>
+<h1>Telyx Mini App fixture</h1>
+<p id="bridge">Browser only</p>
+<p id="launch">Launch data absent</p>
+<p id="state" role="status">Ready</p>
+<p id="theme">Theme: unavailable</p>
+<p id="viewport">Viewport: unavailable</p>
+<button id="confirm" type="button">Confirm fixture</button>
+<button id="reset" type="button">Reset fixture</button>
+</main>
+<script>
+(() => {
+    const app = window.Telegram?.WebApp;
+    const state = document.getElementById("state");
+    const reset = () => {
+        state.textContent = "Ready";
+        app?.BackButton?.hide();
+    };
+    const confirm = () => {
+        state.textContent = "Confirmed";
+        app?.BackButton?.show();
+    };
+    document.getElementById("confirm").addEventListener("click", confirm);
+    document.getElementById("reset").addEventListener("click", reset);
+    if (!app) return;
+    // SDK presence or supplied launch data is not authentication.
+    document.getElementById("bridge").textContent = "Telegram SDK present";
+    document.getElementById("launch").textContent =
+        app.initData ? "Launch data present (unverified)" : "Launch data absent";
+    const theme = () => {
+        document.getElementById("theme").textContent = "Theme: " + app.colorScheme;
+    };
+    const viewport = () => {
+        document.getElementById("viewport").textContent =
+            "Viewport: " + Math.round(app.viewportHeight) + "px";
+    };
+    app.onEvent("themeChanged", theme);
+    app.onEvent("viewportChanged", viewport);
+    app.BackButton?.onClick(reset);
+    theme();
+    viewport();
+    app.ready();
+})();
+</script>
+</body>
+</html>

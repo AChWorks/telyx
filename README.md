@@ -36,7 +36,7 @@ for details. A complete local source checkout can still run `bash install.sh`.
 - [Runtime guide](docs/RUNTIME.md) — CLI/API/MCP, private state and validation.
 - [Account and bot lifecycle](docs/LIFECYCLE.md) — private registry, dedicated bot management and recovery.
 - [Scenario execution](docs/SCENARIOS.md) — reusable definitions, results and recovery.
-- [Qualification fixture](qualification/README.md) — independent bot-side evidence.
+- [Qualification](qualification/README.md) — independent bot-side evidence, project-owned workload and Mini App fixtures.
 - [Issues](https://github.com/AChWorks/telyx/issues) — current work and evidence.
 
 ## License and origin

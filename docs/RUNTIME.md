@@ -655,11 +655,15 @@ policy. Both take the Core's exclusive state lease and refuse an active
 owner. They do not connect to Telegram, open/copy credentials or change
 accounts. The journal must first have been opened by the current Core.
 Schedule an explicit maintenance window as appropriate; without applying
-cleanup, data is not automatically removed. SQLite changes are atomic; after
-commit the command removes eligible private artifact files and settled
-recovery locators, vacuums SQLite and truncates its WAL. A filesystem or
-reclamation failure after journal commit is a reported partial outcome,
-not a rollback; rerun maintenance after correcting the failure.
+cleanup, data is not automatically removed. The command removes eligible
+settled recovery locators while their identifying journal evidence still
+exists; if that fails, journal retirement does not proceed. SQLite history
+and replay/cursor changes then commit atomically. After commit the command
+removes eligible artifact files, reclaims free SQLite pages and truncates
+its WAL. A filesystem or reclamation failure after journal commit is a
+reported partial outcome, not a rollback; rerun maintenance after correcting
+the failure. The apply result distinguishes whether journal changes were
+committed and reports actual removed counts.
 
 Confirmed/provider-rejected operations expire from their last update;
 settled runs from their final recorded step completion. Retain all operations
@@ -667,7 +671,9 @@ linked to a retained run; retain unfinished/unknown runs and pending or
 unknown operations irrespective of age. Unfinished/uncertain runs hold event,
 message-peer and artifact expiry because their caller-owned remaining
 plan can reference old cursors/files. Unresolved media intents protect
-matching content-addressed bytes; unknown intent holds artifact expiry.
+matching content-addressed bytes, including profile-photo and webhook
+certificate uploads. Unknown intent or older unresolved upload-capable
+setting intent without its artifact association holds artifact expiry.
 Unrelated settled records can still expire. Partial and complete artifact
 files use their own last modification time; expired partial uploads may
 restart from offset zero. A retained reference does not guarantee its

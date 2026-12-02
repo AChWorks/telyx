@@ -2,7 +2,7 @@
 # Copyright (c) 2026 AChWorks contributors.
 # Original project: https://github.com/AChWorks/telyx
 # Additional attribution terms: see NOTICE.
-import asyncio
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -11,6 +11,7 @@ from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from telyx.artifacts import ArtifactRef, ArtifactStore
 from telyx.config import TelyxError, configure
@@ -46,8 +47,10 @@ class RetentionTests(unittest.IsolatedAsyncioTestCase):
     async def restart(self):
         self.core = Core(self.state, adapter=FakeSession)
 
+    @contextmanager
     def database(self):
-        return sqlite3.connect(self.state / "journal.sqlite3")
+        with closing(sqlite3.connect(self.state / "journal.sqlite3")) as db, db:
+            yield db
 
     def set_policy(self, **fields):
         registry = self.state / "config.json"
@@ -164,6 +167,65 @@ class RetentionTests(unittest.IsolatedAsyncioTestCase):
         await self.restart()
         self.assertTrue((await self.core.dispatch("scenario_run", new_plan))["ok"])
         self.assertEqual(self.core.sessions["alice"].sent, [])
+
+    async def test_locator_unlink_failure_does_not_strand_retired_evidence(self):
+        original = await self.core.dispatch("send", send("old"))
+        with self.core.journal.db:
+            self.core.journal.db.execute("UPDATE operations SET updated_at=?", (OLD,))
+        locator = Recovery(self.state).remember("operation", **SCOPE, operation_id="old")
+        await self.stop()
+        with patch.object(Recovery, "forget", side_effect=OSError("synthetic")):
+            failed = cleanup(self.state, stamp=STAMP, apply=True)
+        self.assertFalse(failed["ok"], failed)
+        self.assertFalse(failed["result"]["journal_applied"])
+        self.assertEqual(failed["result"]["operations"], 0)
+        self.assertTrue(locator.exists())
+        await self.restart()
+        self.assertEqual(await self.core.dispatch("send", send("old")), original)
+        self.assertEqual(self.core.sessions["alice"].sent, [])
+        await self.stop()
+        result = cleanup(self.state, stamp=STAMP, apply=True)
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(result["result"]["journal_applied"])
+        self.assertEqual(result["result"]["operations"], 1)
+        self.assertFalse(locator.exists())
+
+    async def test_unresolved_setting_upload_protects_exact_artifact(self):
+        from types import SimpleNamespace
+        from telyx.lifecycle import lifecycle_intent
+        from telyx.models import BotConfigure
+
+        contents = (b"required synthetic certificate", b"unrelated synthetic artifact")
+        refs = [ArtifactRef(sha256=hashlib.sha256(b).hexdigest(), size=len(b)) for b in contents]
+        store = ArtifactStore(self.state, "a"*64)
+        for ref, content in zip(refs, contents):
+            store.put(ref, 0, content)
+            old_stamp = (STAMP-timedelta(days=100)).timestamp()
+            os.utime(store.paths(ref)[0], (old_stamp, old_stamp))
+        await self.core.sessions["alice"].identity("probe")
+        request = BotConfigure.model_validate({**SCOPE, "operation_id": "uncertain-upload",
+            "setting": "profile_photo", "value": {"type": "static", "artifact": refs[0].model_dump()}})
+        target = SimpleNamespace(username="synthetic_bot", token_file="private.token")
+        intent = lifecycle_intent("bot_configure", request, target)
+        self.assertEqual(intent["artifact"], refs[0].model_dump())
+        self.core.journal.begin(request.operation_id, SCOPE_KEY, "fingerprint", intent)
+        self.core.journal.finish(request.operation_id,
+                                 {"ok": False, "outcome": "outcome_unknown"})
+        await self.stop()
+        result = cleanup(self.state, stamp=STAMP, apply=True)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["result"]["artifact_files"], 1)
+        self.assertTrue(store.paths(refs[0])[0].exists())
+        self.assertFalse(store.paths(refs[1])[0].exists())
+        # A legacy intent cannot prove which bytes, if any, were needed.
+        store.put(refs[1], 0, contents[1])
+        os.utime(store.paths(refs[1])[0], (old_stamp, old_stamp))
+        with self.database() as db:
+            db.execute("UPDATE operations SET intent=json_remove(intent,'$.artifact')")
+        result = cleanup(self.state, stamp=STAMP, apply=True)
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(result["result"]["artifact_cleanup_held"])
+        self.assertTrue(store.paths(refs[1])[0].exists())
 
     async def test_artifacts_disabled_policy_and_exact_age_boundary(self):
         content = b"synthetic artifact"

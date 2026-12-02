@@ -77,6 +77,14 @@ def lifecycle_intent(method, req, target, *, known_tokens=()):
         for field in ("audience", "for_channels"):
             if getattr(req, field) is not None:
                 intent[field] = getattr(req, field)
+        if req.setting in ("webhook", "profile_photo"):
+            # Keep the content reference, not uploaded bytes or raw setting
+            # values. Explicit null distinguishes an operation without upload
+            # from an older, incomplete artifact association.
+            field = "certificate" if req.setting == "webhook" else "artifact"
+            source = req.value.get(field)
+            intent["artifact"] = (ArtifactRef.model_validate(source).model_dump()
+                                  if source is not None else None)
         if req.setting == "webhook" and req.value.get("use_configured_secret"):
             intent["webhook_secret_reference"] = str(target.webhook_secret_file)
     return intent

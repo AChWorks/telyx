@@ -18,7 +18,7 @@ import httpx2 as httpx
 import uvicorn
 from mcp.client.session import ClientSession
 from mcp.client.streamable_http import streamable_http_client
-from telethon import functions, types
+from telethon import errors, functions, types
 
 from telyx.core import Core
 from telyx.config import TelyxError
@@ -174,6 +174,43 @@ class MultiAccountTests(unittest.IsolatedAsyncioTestCase):
         test.test_mode = True
         self.assertTrue((await self.core.dispatch("identity", TEST))["ok"])
         self.assertEqual((await self.core.dispatch("events", TEST))["result"][0]["identity"]["network"], "test")
+
+    async def test_provider_boundary_rejection_and_lost_acknowledgement(self):
+        # A narrow native-boundary fixture, not a simulated Telegram service.
+        # Independent synthetic provider history records only applied effects.
+        provider = self.providers["alice"]
+        applied = []
+        attempts = []
+
+        async def send(bot, text, **kwargs):
+            attempts.append(text)
+            if text == "reject":
+                raise errors.FloodWaitError(request=None, capture=3)
+            applied.append(native_message(bot, outgoing=True, text=text, message_id=31))
+            raise TimeoutError("synthetic acknowledgement lost after apply")
+
+        provider.client.send_message.side_effect = send
+        provider.client.get_messages.side_effect = lambda bot, **kw: list(applied)
+        reject = {**ALICE, "operation_id": "reject-before-effect", "text": "reject"}
+        lost = {**ALICE, "operation_id": "lost-after-effect", "text": "applied"}
+        r1 = await self.core.dispatch("send", reject)
+        self.assertEqual(r1["outcome"], "provider_rejected", r1)
+        self.assertEqual(r1["error"]["retry_after"], 3)
+        self.assertEqual(applied, [])
+        r2 = await self.core.dispatch("send", lost)
+        self.assertEqual(r2["outcome"], "outcome_unknown", r2)
+        self.assertEqual(len(applied), 1)
+        history = await self.core.dispatch("history", ALICE)
+        self.assertTrue(history["ok"], history)
+        self.assertEqual([(m["message_id"], m["text"]) for m in history["result"]],
+                         [(31, "applied")])
+        self.assertEqual(await self.core.dispatch("send", reject), r1)
+        self.assertEqual(await self.core.dispatch("send", lost), r2)
+        await self.core.close()
+        self.core = Core(self.state)
+        self.assertEqual(await self.core.dispatch("send", lost), r2)
+        self.assertEqual(attempts, ["reject", "applied"])
+        self.assertEqual(len(applied), 1)
 
     async def test_native_verification_rejections_invalidate_only_affected_binding(self):
         provider = self.providers["test"]

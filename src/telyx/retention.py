@@ -104,6 +104,14 @@ def plan_journal(db, policy, stamp):
                     hold_artifacts = True
                     continue
                 protected_artifacts.add(ArtifactRef(sha256=sha, size=size).name)
+        elif intent.get("action") == "bot_configure" and intent.get("setting") in (
+                "webhook", "profile_photo"):
+            if "artifact" not in intent:
+                # Older configuration intents contain only a value digest;
+                # do not infer that the unresolved effect had no upload.
+                hold_artifacts = True
+            elif intent["artifact"] is not None:
+                protected_artifacts.add(ArtifactRef.model_validate(intent["artifact"]).name)
     return expired_ops, expired_runs, floors, peers, protected_artifacts, hold_artifacts, unresolved_runs
 
 
@@ -216,6 +224,21 @@ def cleanup(state, *, apply=False, stamp=None):
                   "policy": policy.model_dump(), "applied": apply}
         if not apply:
             return {"ok": True, "result": report}
+        removed_locators = 0
+        # Retire only locators with exact settled evidence, while that evidence
+        # still exists. A failed unlink remains eligible on the next attempt;
+        # never strand a locator by deleting its identifying journal row first.
+        try:
+            for path in locators:
+                recovery.forget(path)
+                removed_locators += 1
+        except (OSError, TelyxError) as exc:
+            report.update(operations=0, scenarios=0, events=0,
+                          message_peer_groups=0, artifact_files=0, artifact_bytes=0,
+                          recovery_locators=removed_locators, journal_applied=False,
+                          storage_reclamation="incomplete")
+            return {"ok": False, "result": report,
+                    "error": {"kind": "retention_cleanup_incomplete", "error_type": type(exc).__name__}}
         with db:
             # All evidence removals and the replay/cursor boundary commit together.
             if expired_ops or runs:
@@ -246,7 +269,8 @@ def cleanup(state, *, apply=False, stamp=None):
             if expired_ops or runs or floors or peers:
                 # Older binaries must not ignore the replay/cursor boundary.
                 db.execute("PRAGMA user_version=2")
-        removed, removed_bytes, removed_locators = 0, 0, 0
+        report["journal_applied"] = True
+        removed, removed_bytes = 0, 0
         from .artifacts import sync_dir
         try:
             for store, path, size in artifacts:
@@ -255,13 +279,13 @@ def cleanup(state, *, apply=False, stamp=None):
                 removed += 1
                 removed_bytes += size
                 sync_dir(store.root)
-            for path in locators:
-                recovery.forget(path)
-                removed_locators += 1
-            if expired_ops or runs or floors or peers:
+            # Reclaim any outstanding free pages and WAL even when a prior
+            # invocation already committed retirement before reclamation failed.
+            if expired_ops or runs or floors or peers or db.execute(
+                    "PRAGMA freelist_count").fetchone()[0]:
                 db.execute("VACUUM")
-                if db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
-                    raise TelyxError("journal_checkpoint_busy")
+            if db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
+                raise TelyxError("journal_checkpoint_busy")
         except (OSError, sqlite3.Error, TelyxError) as exc:
             # Journal commit may already be durable; report partial completion.
             report.update(artifact_files=removed, artifact_bytes=removed_bytes,
