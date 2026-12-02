@@ -1,6 +1,7 @@
 """Exercise the installed shared core against an authorized dedicated Telegram bot."""
 import argparse
 import asyncio
+import base64
 import json
 import hashlib
 import os
@@ -15,8 +16,9 @@ from mcp.client.session import ClientSession
 from mcp.client.stdio import StdioServerParameters
 from mcp.client.streamable_http import streamable_http_client
 
-from probe_bot import BotAPI, ProbeError, read_token, run_probe
+from probe_bot import BotAPI, ProbeError, read_token, run_probe, wait_document, echo_document, mutation
 from telyx.config import read_private_json, state_directory, private_stat
+from telyx.bot_api import sync_directory
 from telyx.local_api import request
 
 
@@ -63,15 +65,25 @@ def evidence_file(args, name="qualification-last.json"):
     return args.state / name
 
 
-def save_evidence(args, evidence, name="qualification-last.json"):
+def save_evidence(args, evidence, name="qualification-last.json", *, exclusive=False):
     path = evidence_file(args, name)
     if path.exists() or path.is_symlink():
         private_stat(path)
     temporary = path.with_suffix("." + secrets.token_hex(6) + ".tmp")
     try:
-        with temporary.open("x", encoding="utf-8") as stream:
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
             json.dump(evidence, stream)
-        os.replace(temporary, path)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if exclusive:
+            try:
+                os.link(temporary, path)
+            except FileExistsError:
+                raise QualificationError("media_evidence_exists_reconcile_first") from None
+        else:
+            os.replace(temporary, path)
+        sync_directory(path.parent)
     finally:
         if temporary.exists():
             temporary.unlink()
@@ -317,6 +329,123 @@ async def scenario_recover(args, stdio_client, http_client):
     print("DURABLE SCENARIO RESTART AND EXACT REPLAY PASS", flush=True)
 
 
+async def media_journey(args, stdio_client, http_client):
+    """One new dedicated document/echo/download/deletion journey."""
+    evidence_name = "media-last.json"
+    path = evidence_file(args, evidence_name)
+    require(not (path.exists() or path.is_symlink()), "media_evidence_exists_reconcile_first")
+    require(args.token_file is not None, "bot_token_file_required")
+    sc = scope(args)
+    checkpoint = await tool(stdio_client, "checkpoint", sc)
+    require(checkpoint.get("ok"), "media_checkpoint")
+    identity = {**sc, **{k: checkpoint["result"][k] for k in ("user_id", "bot_id")}}
+    api = BotAPI(read_token(str(args.token_file)), args.network)
+    bot = await asyncio.to_thread(api.call, "getMe")
+    require(bot.get("is_bot") is True and bot.get("id") == identity["bot_id"],
+            "media_bot_identity")
+    webhook = await asyncio.to_thread(api.call, "getWebhookInfo")
+    require(not webhook.get("url"), "media_existing_webhook")
+    challenge = secrets.token_hex(16)
+    content = ("Telyx synthetic file: " + challenge).encode()
+    digest = hashlib.sha256(content).hexdigest()
+    caption = "telyx-media:" + challenge
+    reply_caption = caption + ":echo"
+    send = {**sc, "operation_id": secrets.token_hex(16), "filename": "telyx-fixture.bin",
+            "content_base64": base64.b64encode(content).decode("ascii"),
+            "caption": caption, "force_document": True}
+    evidence = {"scope": sc, "identity": identity, "send": send, "checkpoint": checkpoint,
+                "reply_caption": reply_caption, "expected_sha256": digest}
+
+    def record(stage, *, exclusive=False, **details):
+        evidence.update(stage=stage, **details)
+        save_evidence(args, evidence, evidence_name, exclusive=exclusive)
+        print("MEDIA", stage, flush=True)
+
+    # Persist every intended effect before dispatch. Recovery never repeats
+    # a Bot API echo/deletion solely because its response was lost.
+    record("upload_intent", exclusive=True)
+    try:
+        sent = await cli_call(args, "send_media", send)
+        record("upload_result", sent=sent)
+        require(sent.get("ok") and sent.get("outcome") == "confirmed"
+                and sent.get("identity") == identity
+                and sent["intent"]["content_sha256"] == digest
+                and sent["result"]["media"]["kind"] == "document"
+                and sent["result"]["media"]["size"] == len(content), "media_upload")
+        require(await request(args.state, "send_media", send) == sent, "media_upload_replay")
+
+        received = await asyncio.to_thread(wait_document, api, identity["user_id"], caption,
+                                           send["filename"], len(content), args.seconds)
+        record("echo_intent", bot_received_id=received["message_id"])
+        echo = await asyncio.to_thread(echo_document, api, identity["bot_id"], received, reply_caption)
+        record("echo_confirmed", bot_echo_id=echo["message_id"])
+
+        # The two Telegram clients have their own message-ID namespaces.
+        # Correlate by the fresh caption, reply-to and verified peer, not by
+        # equating a Bot API message ID with a user-client message ID.
+        reply = await tool(stdio_client, "wait_event", {**sc, "after": checkpoint["result"]["cursor"],
+            "match": {"kind": "message", "outgoing": False, "text": reply_caption,
+                      "reply_to": sent["result"]["message_id"]}, "timeout_seconds": args.seconds})
+        record("echo_observation", reply=reply)
+        require(reply.get("ok") and reply["result"]["identity"] == identity
+                and reply["result"]["media"]["kind"] == "document", "media_echo_observed")
+        message_id = reply["result"]["message_id"]
+        downloaded = await tool(http_client, "download_media", {**sc, "message_id": message_id})
+        summary = {**downloaded}
+        if isinstance(summary.get("result"), dict):
+            summary["result"] = {k: v for k, v in summary["result"].items() if k != "content_base64"}
+        record("download_result", download=summary)
+        require(downloaded.get("ok"), "media_download")
+        result = downloaded["result"]
+        require(result["message_id"] == message_id and result["content_sha256"] == digest
+                and result["content_size"] == len(content)
+                and base64.b64decode(result["content_base64"], validate=True) == content,
+                "media_exact_bytes")
+        record("download_verified")
+
+        plan = {"run_id": secrets.token_hex(16), "steps": [
+            {"id": "download", "action": "download_media", "scope": sc,
+             "args": {"message_id": message_id}},
+            {"id": "digest", "action": "assert", "args": {
+                "actual": scenario_reference("download", "result", "content_sha256"), "equals": digest}},
+            {"id": "size", "action": "assert", "args": {
+                "actual": scenario_reference("download", "result", "content_size"), "equals": len(content)}},
+        ]}
+        record("digest_intent", plan=plan)
+        scenario = await request(args.state, "scenario_run", plan)
+        record("digest_result", scenario=scenario)
+        require(scenario.get("ok") and scenario.get("status") == "passed"
+                and "content_base64" not in scenario["steps"][0]["response"]["result"], "media_digest_assertions")
+
+        # Delete only the fresh, independently confirmed bot-side echo.
+        # The original upload and every prior historical test message remain.
+        before = await tool(stdio_client, "checkpoint", sc)
+        require(before.get("ok") and all(before["result"].get(k) == identity[k]
+                for k in ("user_id", "bot_id")), "media_delete_checkpoint")
+        record("delete_intent", delete_cursor=before["result"]["cursor"])
+        await asyncio.to_thread(mutation, api, "deleteMessage",
+            {"chat_id": identity["user_id"], "reply_message_id": echo["message_id"]},
+            lambda result: result is True, chat_id=identity["user_id"], message_id=echo["message_id"])
+        record("delete_confirmed")
+        deletion = await tool(stdio_client, "wait_event", {**sc, "after": before["result"]["cursor"],
+            "match": {"kind": "delete", "message_id": message_id}, "timeout_seconds": args.seconds})
+        record("delete_observation", deletion=deletion)
+        require(deletion.get("ok") and deletion["result"]["identity"] == identity
+                and deletion["result"]["correlation_basis"] == "prior_message_identity",
+                "media_delete_observed")
+        require(await tool(http_client, "scenario_run", plan) == scenario, "media_digest_terminal_replay")
+        record("complete")
+    except Exception as exc:
+        if isinstance(exc, ProbeError):
+            evidence["failure"] = exc.details
+        elif isinstance(exc, QualificationError):
+            evidence["failure"] = {"stage": str(exc)}
+        else:
+            evidence["failure"] = {"error_type": type(exc).__name__}
+        save_evidence(args, evidence, evidence_name)
+        raise
+
+
 async def lifecycle_inspect(args, stdio_client, http_client):
     """Actual read-only verification using the retained dedicated identity."""
     sc = scope(args)
@@ -361,14 +490,14 @@ async def main(args):
                         require(args.bot_meta is not None and args.token_file is not None, "bot_metadata_required")
                     handlers = {"journey": actual_journey, "recover": recover,
                                 "scenario": scenario_journey, "scenario-recover": scenario_recover,
-                                "lifecycle-inspect": lifecycle_inspect}
+                                "lifecycle-inspect": lifecycle_inspect, "media": media_journey}
                     await handlers[args.mode](args, stdio_client, http_client)
 
 
 if __name__ == "__main__":
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("journey", "recover", "scenario", "scenario-recover", "lifecycle-inspect"))
+    parser.add_argument("mode", choices=("journey", "recover", "scenario", "scenario-recover", "lifecycle-inspect", "media"))
     parser.add_argument("--state", required=True, type=Path)
     parser.add_argument("--network", required=True, choices=("main", "test"))
     parser.add_argument("--account", required=True)

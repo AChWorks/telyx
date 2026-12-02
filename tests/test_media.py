@@ -9,7 +9,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
-from telethon import events, types
+from telethon import TelegramClient, events, types
+from telethon.sessions import MemorySession
 
 from telyx.config import TelyxError
 from telyx.core import Core, operation_intent
@@ -56,6 +57,20 @@ class NativeMediaTests(unittest.IsolatedAsyncioTestCase):
         self.bot = types.User(id=202, bot=True, username="fixture_bot")
         self.client = AsyncMock()
         self.session.resolve = AsyncMock(return_value=(self.client, self.bot))
+
+    def downloaded(self, content):
+        async def native_download(message, file, **options):
+            if file is bytes:
+                return content
+            # The native SDK writes chunks to a supplied stream and returns
+            # the same stream for successful photo/document downloads.
+            middle = len(content) // 2
+            self.assertEqual(file.tell(), 0)
+            file.write(content[:middle])
+            self.assertEqual(file.tell(), middle)
+            file.write(content[middle:])
+            return file
+        self.client.download_media.side_effect = native_download
 
     async def test_exact_native_upload_bytes_and_safe_metadata(self):
         media = document(types.DocumentAttributeFilename(file_name="fixture.bin"))
@@ -129,6 +144,84 @@ class NativeMediaTests(unittest.IsolatedAsyncioTestCase):
         result = await self.session.history("probe", 5, None)
         self.assertEqual(result[0]["media"]["kind"], "photo")
 
+    async def test_download_native_document_and_photo_without_path_access(self):
+        native = message(document(types.DocumentAttributeFilename(file_name="/not-a-local-path/fixture.bin")))
+        self.client.get_messages.return_value = native
+        self.downloaded(CONTENT)
+        expected = {"message_id": 71, "media": media_summary(native.media),
+                    "content_size": len(CONTENT), "content_sha256": hashlib.sha256(CONTENT).hexdigest()}
+        self.assertEqual(await self.session.download_media("probe", 71, True),
+                         {**expected, "content_base64": CONTENT64})
+        self.client.get_messages.assert_awaited_once_with(self.bot, ids=71)
+        self.client.download_media.assert_awaited_once_with(native, file=bytes)
+        self.assertEqual(await self.session.download_media("probe", 71, False), expected)
+        self.client.get_messages.return_value = message(photo(), outgoing=False)
+        self.downloaded(b"p" * 400)
+        result = await self.session.download_media("probe", 71, False)
+        self.assertEqual(result["media"]["kind"], "photo")
+        self.assertEqual(result["content_size"], 400)
+        self.assertEqual(result["photo_variant"], "x")
+        self.assertEqual(self.client.download_media.call_args.kwargs["thumb"], "x")
+        self.assertIsNot(self.client.download_media.call_args.kwargs["file"], bytes)
+        self.assertEqual(result["content_sha256"], hashlib.sha256(b"p" * 400).hexdigest())
+        self.assertNotIn("content_base64", result)
+        self.assertNotIn("synthetic-reference", encode(result))
+
+    async def test_download_rejects_wrong_message_and_unconfirmed_content(self):
+        for native in (None, message(document(), peer=203), message(document(), mid=72)):
+            self.client.get_messages.return_value = native
+            with self.assertRaisesRegex(TelyxError, "media_message_unavailable"):
+                await self.session.download_media("probe", 71, True)
+        for media in (None, types.MessageMediaUnsupported(),
+                      types.MessageMediaDocument(document=types.DocumentEmpty(id=5))):
+            self.client.get_messages.return_value = message(media)
+            with self.assertRaisesRegex(TelyxError, "downloadable_media_required"):
+                await self.session.download_media("probe", 71, True)
+        self.client.download_media.assert_not_awaited()
+        self.client.get_messages.return_value = message(document())
+        for content in (None, "not bytes", b"partial"):
+            self.client.download_media.return_value = content
+            with self.assertRaisesRegex(TelyxError, "unconfirmed_media_download"):
+                await self.session.download_media("probe", 71, True)
+        self.client.get_messages.return_value = message(document(size=0))
+        self.downloaded(b"")
+        self.assertEqual((await self.session.download_media("probe", 71, False))["content_size"], 0)
+
+    async def test_photo_download_selects_still_variant_and_checks_size(self):
+        media = photo()
+        media.photo.sizes.append(types.PhotoSizeProgressive(type="y", w=200, h=300, sizes=[500, 800]))
+        media.photo.video_sizes = [types.VideoSize(type="v", w=400, h=500, size=1000)]
+        native = message(media)
+        self.client.get_messages.return_value = native
+        self.downloaded(b"p" * 800)
+        result = await self.session.download_media("probe", 71, False)
+        self.assertEqual(result["photo_variant"], "y")
+        self.assertEqual(result["content_size"], 800)
+        self.assertEqual(self.client.download_media.call_args.kwargs["thumb"], "y")
+        self.assertIsNot(self.client.download_media.call_args.kwargs["file"], bytes)
+        self.downloaded(b"partial")
+        with self.assertRaisesRegex(TelyxError, "unconfirmed_media_download"):
+            await self.session.download_media("probe", 71, False)
+        media.photo.sizes = [types.PhotoSizeEmpty(type="x")]
+        with self.assertRaisesRegex(TelyxError, "downloadable_media_required"):
+            await self.session.download_media("probe", 71, False)
+
+    async def test_native_sdk_cached_photo_stream_contract(self):
+        # Exercise Telethon's real public download_media implementation,
+        # including its file-like sink and native cached-photo handling.
+        client = TelegramClient(MemorySession(), 1, "synthetic")
+        media = photo()
+        media.photo.sizes = [types.PhotoCachedSize(type="m", w=20, h=30, bytes=CONTENT)]
+        native = message(media)
+        with patch.object(client, "get_messages", AsyncMock(return_value=native)):
+            self.session.resolve.return_value = (client, self.bot)
+            for include_content in (True, False):
+                result = await self.session.download_media("probe", 71, include_content)
+                self.assertEqual(result["content_sha256"], hashlib.sha256(CONTENT).hexdigest())
+                self.assertEqual(result["content_size"], len(CONTENT))
+                self.assertEqual(result["photo_variant"], "m")
+                self.assertEqual("content_base64" in result, include_content)
+
     async def test_native_delete_dispatch_excludes_channel_namespace(self):
         self.session.targets = {"probe": self.bot}
         for raw in (types.UpdateDeleteMessages(messages=[71, 99], pts=1, pts_count=1),
@@ -144,6 +237,7 @@ class ObservationSession(FakeSession):
         super().__init__(account, bind, observe, deleted)
         self.bots = {"probe": 202, "other": 203}
         self.uploads = []
+        self.downloads = []
         self.history_messages = {"probe": [], "other": []}
 
     async def identity(self, target):
@@ -153,6 +247,15 @@ class ObservationSession(FakeSession):
     async def history(self, target, limit, before_id):
         await self.identity(target)
         return self.history_messages[target]
+
+    async def download_media(self, target, message_id, include_content):
+        await self.identity(target)
+        self.downloads.append((target, message_id, include_content))
+        result = {"message_id": message_id, "media": {"kind": "document"},
+                  "content_size": len(CONTENT), "content_sha256": hashlib.sha256(CONTENT).hexdigest()}
+        if include_content:
+            result["content_base64"] = CONTENT64
+        return result
 
     async def prepare(self, action, req):
         if action != "send_media":
@@ -302,6 +405,44 @@ class MediaAndDeletionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.deletions(), [])
         session.deleted(101, {"probe": 202}, [41])
         self.assertEqual([e["message_id"] for e in await self.deletions()], [41])
+
+    async def test_download_is_scoped_read_and_records_only_message_association(self):
+        session = self.core.sessions["alice"]
+        for args in ({**SCOPE, "message_id": "41"}, {**SCOPE, "message_id": 0},
+                     {**SCOPE, "message_id": 41, "include_content": "false"}):
+            value = await self.core.dispatch("download_media", args)
+            self.assertEqual(value["error"]["kind"], "invalid_request")
+        value = await self.core.dispatch("download_media", {**SCOPE, "network": "test", "message_id": 41})
+        self.assertEqual(value["error"]["kind"], "account_network_mismatch")
+        self.assertFalse(session.downloads)
+        result = await self.core.dispatch("download_media", {**SCOPE, "message_id": 41})
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["result"]["content_base64"], CONTENT64)
+        self.assertEqual(session.downloads, [("probe", 41, True)])
+        self.assertEqual(self.core.journal.db.execute("SELECT COUNT(*) FROM operations").fetchone()[0], 0)
+        self.assertEqual((await self.core.dispatch("events", SCOPE))["result"], [])
+        await self.restart()
+        await self.identity()
+        session = self.core.sessions["alice"]
+        session.deleted(101, {"probe": 202}, [41])
+        self.assertEqual([e["message_id"] for e in await self.deletions()], [41])
+
+    async def test_scenario_download_assertion_retains_hash_not_content_and_replays(self):
+        plan = {"run_id": "media-digest", "steps": [
+            step("upload", "send_media", {"filename": "fixture.bin", "content_base64": CONTENT64,
+                                          "force_document": True}),
+            step("download", "download_media", {"message_id": ref("upload", "result", "message_id")}),
+            step("assert", "assert", {"actual": ref("download", "result", "content_sha256"),
+                                      "equals": hashlib.sha256(CONTENT).hexdigest()}),
+        ]}
+        result = await self.core.dispatch("scenario_run", plan)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(self.core.sessions["alice"].downloads, [("probe", 71, False)])
+        self.assertNotIn(CONTENT64, encode(self.core.scenarios.store.rows(plan["run_id"])))
+        await self.restart()
+        self.assertEqual(await self.core.dispatch("scenario_run", plan), result)
+        self.assertFalse(self.core.sessions["alice"].downloads)
+        self.assertFalse(self.core.sessions["alice"].uploads)
 
     async def test_upgrade_v1_message_index_preserves_prior_journal(self):
         await self.identity()

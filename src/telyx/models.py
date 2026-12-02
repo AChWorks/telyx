@@ -91,6 +91,11 @@ class SendMedia(Operation):
         return self._content
 
 
+class DownloadMedia(Scope):
+    message_id: int = Field(gt=0)
+    include_content: bool = True
+
+
 class Click(Operation):
     message_id: int = Field(gt=0)
     row: int = Field(ge=0)
@@ -143,5 +148,5 @@ REQUESTS = {
     "bot_rotate": BotOperation, "bot_delete": BotOperation,
     "identity": Scope, "history": History, "events": Events, "operation": Operation,
     "checkpoint": Scope, "wait_event": WaitEvent, "diagnostics": Scope,
-    "send": Send, "send_media": SendMedia, "click": Click,
+    "send": Send, "send_media": SendMedia, "download_media": DownloadMedia, "click": Click,
 }

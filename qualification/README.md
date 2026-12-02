@@ -1,6 +1,6 @@
 # Telegram network qualification fixture
 
-This directory is an evidence-gathering fixture, not the Telyx product runtime, chosen stack, public CLI contract or simulator. It has no third-party dependencies.
+These are evidence-gathering fixtures, not the Telyx product runtime, public CLI contract or a simulator. The standalone bot-side probe uses only the Python standard library; the installed-runtime probe uses the installed toolkit and its native dependencies.
 
 ## Prerequisites (operator-owned)
 
@@ -28,11 +28,44 @@ It prompts locally without echo for the dedicated bot token. For headless execut
 
 `--seconds` configures the one-shot qualification window. Method-specific success results must confirm chat/message identity, content, reply and keyboard correlation, and callback acknowledgement. Unconfirmable mutation responses are reported as unknown outcomes with available correlation IDs. Provider rejections and unknown outcomes are distinct failures; the fixture does not retry mutations, log token-bearing URLs, dump unrelated messages, or silently switch networks. The fixture ends after one successful callback/edit. A new run does not continue an earlier incomplete journey.
 
+## Installed media and deletion qualification
+
+With the installed core and its separate private Streamable HTTP MCP adapter
+running, use the same authorized dedicated test bot/account and exclusive
+Bot API polling ownership:
+
+```sh
+.venv/bin/python qualification/probe_runtime.py media \
+  --state /private/qualification-state --network main \
+  --account TEST_ACCOUNT_ALIAS --target TEST_BOT_ALIAS \
+  --token-file /private/dedicated-bot-token --cli .venv/bin/telyx
+```
+
+The probe sends one new synthetic document via CLI, verifies the exact
+bot-side receipt, and echoes that file using the native Bot API. It observes
+the correlated incoming document through MCP, checks its actual downloaded
+bytes and SHA-256, and runs a durable digest/size assertion scenario.
+It then deletes **only its freshly confirmed bot-side echo**, checks the
+correlated native deletion observation, and verifies terminal scenario
+replay. It never deletes the bot, the original upload or prior messages.
+The user's and bot's message-ID namespaces are not assumed equal.
+
+Use a private qualification state with the intended dedicated account/target,
+and retain the exact `media-last.json` and associated journal for reconciliation.
+Every intended one-shot effect is recorded before dispatch. The probe refuses
+to overwrite existing media evidence; do not delete that file or launch
+another run to resolve uncertainty. Inspect the recorded stage, original
+operation ID via `operation`, the saved scenario via `scenario_status`, and
+the actual scoped history/events instead. Deletion observation is best effort:
+a timeout does not prove that a confirmed Bot API deletion failed. The probe
+does not repeat the send, echo or deletion to manufacture a pass. No token,
+raw provider file reference or attachment bytes are printed in its progress
+output.
+
 ## Offline checks
 
 ```sh
-cd qualification
-python3 -m unittest -v
+.venv/bin/python -m unittest discover -s qualification -p 'test_*.py' -v
 ```
 
 Unit tests supply synthetic update/result data and intercept the HTTPS client; they make no network calls and cannot demonstrate live network acceptance. A Main Network pass is not a Test Network pass. A successful run of this fixture with a real user account still needs a separate user-client library qualification, session ownership/concurrency, and actual ChatGPT and Agent integration proof under [Issue #1](https://github.com/AChWorks/telyx/issues/1).

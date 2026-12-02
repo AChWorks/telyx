@@ -210,6 +210,12 @@ class Core:
                 self.guard_evidence(req)
                 self.journal.remember_history(scope, messages)
                 return {"ok": True, "result": messages}
+            if method == "download_media":
+                result = await session.download_media(req.target, req.message_id, req.include_content)
+                self.guard_evidence(req)
+                # Record only the verified message association, never file bytes.
+                self.journal.remember_history(scope, [result])
+                return {"ok": True, "result": result}
             if method == "events":
                 self.guard_evidence(req)
                 return {"ok": True, "result": self.journal.events(scope, req.after, req.limit)}

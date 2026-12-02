@@ -6,7 +6,7 @@ from pathlib import Path
 import unittest
 from unittest.mock import MagicMock, patch
 
-from probe_bot import ProbeError, BotAPI, read_token, run_probe
+from probe_bot import ProbeError, BotAPI, read_token, run_probe, wait_document, echo_document
 
 
 class FixtureAPI:
@@ -71,7 +71,51 @@ def edited_message():
     return result
 
 
+def document_update(update_id=1, *, user=20, caption="media", size=4):
+    return {"update_id": update_id, "message": {
+        "message_id": 12, "chat": {"id": user, "type": "private"},
+        "from": {"id": user, "is_bot": False}, "caption": caption,
+        "document": {"file_name": "fixture.bin", "file_size": size,
+                     "file_id": "synthetic-file-id", "file_unique_id": "synthetic-unique-id"},
+    }}
+
+
 class ProbeTests(unittest.TestCase):
+    def test_media_poll_and_echo_use_exact_bot_side_correlation(self):
+        incoming = document_update(3)["message"]
+        echo = {**incoming, "message_id": 50, "caption": "echo",
+                "from": {"id": 90, "is_bot": True}, "reply_to_message": incoming}
+        api = FixtureAPI([[document_update(user=21), document_update(2, caption="old")],
+                          [document_update(3)]], results={"sendDocument": echo})
+        received = wait_document(api, 20, "media", "fixture.bin", 4, 10)
+        self.assertEqual(received, incoming)
+        self.assertEqual(echo_document(api, 90, received, "echo"), echo)
+        self.assertEqual(api.calls[-1], ("sendDocument", {"chat_id": 20, "document": "synthetic-file-id",
+            "caption": "echo", "reply_parameters": {"message_id": 12}}))
+        self.assertEqual(api.calls[1][1]["offset"], 3)
+
+    def test_media_wrong_document_cannot_advance_to_echo(self):
+        api = FixtureAPI([[document_update(size=3)]])
+        with self.assertRaisesRegex(ProbeError, "fixture_document_mismatch"):
+            wait_document(api, 20, "media", "fixture.bin", 4, 10)
+        self.assertEqual([method for method, _ in api.calls], ["getUpdates"])
+
+    def test_media_echo_uncertain_or_wrong_file_is_not_retried(self):
+        incoming = document_update()["message"]
+        echo = {**incoming, "message_id": 50, "caption": "echo",
+                "from": {"id": 90, "is_bot": True}, "reply_to_message": incoming}
+        for result in (None, {**echo, "message_id": incoming["message_id"]},
+                       {**echo, "caption": "wrong"}, {**echo, "reply_to_message": None},
+                       {**echo, "document": {**incoming["document"], "file_unique_id": "different"}}):
+            api = FixtureAPI([], results={"sendDocument": result})
+            with self.assertRaisesRegex(ProbeError, "outcome_unknown"):
+                echo_document(api, 90, incoming, "echo")
+            self.assertEqual([method for method, _ in api.calls], ["sendDocument"])
+        api = FixtureAPI([], fail="sendDocument")
+        with self.assertRaisesRegex(ProbeError, "outcome_unknown"):
+            echo_document(api, 90, incoming, "echo")
+        self.assertEqual([method for method, _ in api.calls], ["sendDocument"])
+
     def test_exact_identity_and_correlation(self):
         api = FixtureAPI([[command(challenge="stale"), command(2)], [
             callback(3, chat=21), callback(4, user=22), callback(5, msg=51),

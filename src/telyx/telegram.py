@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 from io import BytesIO
 from functools import partial
@@ -102,6 +103,42 @@ def provider_error(exc):
     if isinstance(getattr(exc, "seconds", None), int):
         error["retry_after"] = exc.seconds
     return error
+
+
+class MediaDigest:
+    """Native download stream for byte-count/hash assertions without buffering."""
+    def __init__(self):
+        self.sha256 = hashlib.sha256()
+        self.size = 0
+
+    def write(self, chunk):
+        self.sha256.update(chunk)
+        self.size += len(chunk)
+        return len(chunk)
+
+    def tell(self):
+        return self.size
+
+
+def photo_download_variant(photo):
+    """Select the largest available still-photo variant, not an attached video."""
+    variants = []
+    for size in photo.sizes:
+        if isinstance(size, types.PhotoSize):
+            count = size.size
+        elif isinstance(size, types.PhotoSizeProgressive) and size.sizes:
+            count = max(size.sizes)
+        elif isinstance(size, (types.PhotoCachedSize, types.PhotoStrippedSize)):
+            count = len(size.bytes)
+        else:
+            continue
+        variants.append((count, size))
+    if not variants:
+        raise TelyxError("downloadable_media_required")
+    count, size = max(variants, key=lambda pair: pair[0])
+    # The native SDK expands stripped thumbnails into JPEG; their serialized
+    # byte count is not the downloaded size.
+    return size.type, None if isinstance(size, types.PhotoStrippedSize) else count
 
 
 class TelegramAccount:
@@ -223,6 +260,44 @@ class TelegramAccount:
             raise TelyxError("history_message_mismatch")
         return [serialize_message(m, self.account.network, self.user_id, bot.id)
                 for m in actual]
+
+    async def download_media(self, target, message_id, include_content):
+        client, bot = await self.resolve(target)
+        message = await client.get_messages(bot, ids=message_id)
+        if (not isinstance(message, types.Message) or message.id != message_id
+                or message.chat_id != bot.id):
+            raise TelyxError("media_message_unavailable")
+        media = message.media
+        document = isinstance(media, types.MessageMediaDocument) and isinstance(media.document, types.Document)
+        photo = isinstance(media, types.MessageMediaPhoto) and isinstance(media.photo, types.Photo)
+        if not (document or photo):
+            raise TelyxError("downloadable_media_required")
+        # Let the native client resolve file references/DCs and fetch the actual
+        # attachment. Never accept a caller path, file reference or URL.
+        options = {}
+        if document:
+            expected_size = media.document.size
+        else:
+            options["thumb"], expected_size = photo_download_variant(media.photo)
+        sink = bytes if include_content else MediaDigest()
+        content = await client.download_media(message, file=sink, **options)
+        if include_content:
+            if type(content) is not bytes:
+                raise TelyxError("unconfirmed_media_download")
+            size, sha256 = len(content), hashlib.sha256(content).hexdigest()
+        else:
+            if content is not sink:
+                raise TelyxError("unconfirmed_media_download")
+            size, sha256 = sink.size, sink.sha256.hexdigest()
+        if (expected_size is not None and size != expected_size) or (photo and not size):
+            raise TelyxError("unconfirmed_media_download")
+        result = {"message_id": message_id, "media": media_summary(media),
+                  "content_size": size, "content_sha256": sha256}
+        if photo:
+            result["photo_variant"] = options["thumb"]
+        if include_content:
+            result["content_base64"] = base64.b64encode(content).decode("ascii")
+        return result
 
     async def prepare(self, action, req):
         client, bot = await self.resolve(req.target)

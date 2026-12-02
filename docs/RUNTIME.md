@@ -88,6 +88,7 @@ JSON request/result. CLI and API operations:
 | events | optional after (sequence cursor), positive limit |
 | send | caller-generated operation_id, text |
 | send_media | operation_id, filename, content_base64, optional caption (default empty) and force_document (default false) |
+| download_media | message_id, optional include_content (default true); actual bytes or digest-only evidence |
 | click | operation_id, message_id, row, column, callback_key from a current keyboard |
 | operation | operation_id; inspect a previous result without sending |
 
@@ -101,8 +102,8 @@ callback data. They are correlation values, not authorization tokens; obtain
 a fresh key from history when a previously observed keyboard is stale.
 After reconnect, use actual history to reconcile missing/uncertain events.
 Other keyboard types are displayed but only ordinary inline callback actions
-are currently implemented. Guided enrollment, additional action types,
-media download and album/voice-note-specific send controls remain open.
+are currently implemented. Guided enrollment, additional action types and album/voice-note-specific
+send controls remain open.
 
 ### Interactive test and diagnostics
 
@@ -211,17 +212,49 @@ type). Available metadata includes name, MIME type, size in bytes, width,
 height, duration, title, performer and sticker emoji. Missing values are
 omitted; photo metadata reflects the available Telegram sizes, not the
 original input. Token-shaped metadata is redacted. No raw file reference,
-access hash or content bytes are returned. A confirmed send means the
+access hash or content bytes are returned by these metadata paths. A confirmed send means the
 native outgoing message, target, caption and actual media were verified;
 forced documents also verify the observed size. It does not prove that the
 bot processed the file or independently verify a remote content hash.
+
+Use `download_media` with a message ID from the selected bot chat (history,
+an observation or a confirmed send). The core retrieves that exact native
+message, verifies its chat/ID and downloads the actual photo or document
+attachment using Telethon, including document-backed audio/video/stickers.
+Absent or foreign messages, unsupported/non-file media, incomplete content
+and size mismatches are distinct safe failures. No server-side destination
+path, raw file reference, access hash or URL is accepted or returned.
+
+```sh
+printf '%s\n' '{"network":"main","account":"test-user","target":"qualification","message_id":34,"include_content":false}' |
+  telyx --state /private/telyx call download_media
+```
+
+The result contains `message_id`, safe `media` metadata, `content_size`
+and `content_sha256` of the downloaded bytes. By default it also returns
+`content_base64`; decode locally if you need the attachment. For hash-only
+assertions, `include_content:false` hashes the native download stream without
+retaining the entire file or encoding it for transport. Photos use the
+largest available still-photo variant (reported as `photo_variant`), not an
+associated video preview; the size/hash describe the actual returned variant,
+not the pre-upload image. Metadata describes the observed Telegram message.
+A hash confirms the bytes received, not the original file or the bot's
+internal processing; compare with an independently expected digest.
+
+Downloads are scoped reads, not durable mutation operations. Each direct
+call reads current Telegram state. Only the verified message association
+is journaled, never attachment bytes. Scenario download steps retain only
+metadata/size/hash for assertions and recovery. Full-content JSON transfers
+have memory and base64/transport overhead; use digest-only when sufficient.
+Only request authorized test content, and do not include credentials in
+attachments. Binary content is returned as data, not interpreted as commands.
 
 Private Telegram deletion updates may contain only message IDs, with no
 peer. The core records a `kind: "delete"` event only for an actual native
 private/small-group deletion update that can be uniquely associated with
 a previously observed message in a currently resolved configured bot chat
 under the verified network/account/user. Associations come from message/edit
-events, confirmed message operations and explicitly retrieved history.
+events, confirmed message operations, explicitly retrieved history and verified downloads.
 An additive private index of identity/message IDs preserves that association
 across restarts. Old events/confirmed operation evidence with recorded
 identities populate the index on first upgrade. No original evidence is
@@ -258,7 +291,7 @@ Or run the official SDK Streamable HTTP server on its separate owner-only
 
 Both adapters expose the same core tools (telyx_status, telyx_identity,
 telyx_history, telyx_events, telyx_checkpoint, telyx_wait_event, telyx_diagnostics,
-telyx_send, telyx_send_media, telyx_click, telyx_operation), plus the
+telyx_send, telyx_send_media, telyx_download_media, telyx_click, telyx_operation), plus the
 [scenario tools](SCENARIOS.md) and [account/lifecycle tools](LIFECYCLE.md),
 with structured application results. Neither owns another Telegram session.
 An approved authenticated remote connector/tunnel would expose only the MCP

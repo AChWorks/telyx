@@ -14,7 +14,7 @@ from .models import Scope, REQUESTS, MESSAGE_MUTATIONS, WaitArgs, decode_media_c
 from .store import digest, encode, now
 
 
-Action = Literal["checkpoint", "identity", "history", "send", "send_media", "click", "wait_event", "assert"]
+Action = Literal["checkpoint", "identity", "history", "send", "send_media", "download_media", "click", "wait_event", "assert"]
 
 
 class Step(StrictModel):
@@ -53,6 +53,7 @@ ARGUMENTS = {
     "history": (set(), {"limit", "before_id"}),
     "send": ({"text"}, set()),
     "send_media": ({"filename", "content_base64"}, {"caption", "force_document"}),
+    "download_media": ({"message_id"}, set()),
     "click": ({"message_id", "row", "column", "callback_key"}, set()),
     "wait_event": ({"after", "match", "timeout_seconds"}, set()),
     "assert": ({"actual", "equals"}, set()),
@@ -131,7 +132,7 @@ def validate_literals(step, run_id):
         if is_reference_free(step.args):
             wait_args(step.args)
             return
-    elif step.action in ("identity", "history") or step.action in MESSAGE_MUTATIONS:
+    elif step.action in ("identity", "history", "download_media") or step.action in MESSAGE_MUTATIONS:
         model = REQUESTS[step.action]
         if is_reference_free(step.args):
             payload = {**step.scope.model_dump(), **step.args}
@@ -381,6 +382,10 @@ class ScenarioRunner:
         if step.action == "wait_event":
             return await self.core.observations.wait(step.scope, wait_args(args), stamp=stamp)
         payload = {**scope, **args}
+        if step.action == "download_media":
+            # Durable assertion evidence needs the hash and byte count, not
+            # another copy of the attachment in the scenario journal.
+            payload["include_content"] = False
         if step.action in MESSAGE_MUTATIONS:
             payload["operation_id"] = operation_id(run_id, step.id)
         return await self.core.dispatch(step.action, payload)

@@ -130,19 +130,10 @@ def mutation(api, method, correlation, validate, **params):
     return result
 
 
-def run_probe(api, expected_bot, challenge, seconds, report=emit):
-    """Perform exactly one correlated command/button/edit journey."""
-    bot = api.call("getMe")
-    if not bot.get("is_bot") or bot.get("username", "").casefold() != expected_bot.lstrip("@").casefold():
-        raise ProbeError("bot_identity_mismatch")
-    if api.call("getWebhookInfo").get("url"):
-        raise ProbeError("existing_webhook", bot_id=bot["id"])
-    report("ready", network=api.network, bot_id=bot["id"], bot=bot["username"],
-           command="/telyx " + challenge)
+def poll_updates(api, seconds):
+    """One exclusive fixture poller; advance offsets within its own run."""
     deadline = time.monotonic() + seconds
     offset = None
-    journey = None
-    callback_data = "telyx:" + challenge + ":ok"
     while time.monotonic() < deadline:
         params = {
             "timeout": min(15, max(0, int(deadline - time.monotonic()))),
@@ -153,69 +144,129 @@ def run_probe(api, expected_bot, challenge, seconds, report=emit):
         for update in api.call("getUpdates", **params):
             update_id = update["update_id"]
             offset = max(offset if offset is not None else 0, update_id + 1)
-            message = update.get("message") or {}
-            sender = message.get("from") or {}
-            chat = message.get("chat") or {}
-            if (journey is None and chat.get("type") == "private"
-                    and sender.get("is_bot") is False
-                    and isinstance(sender.get("id"), int)
-                    and isinstance(chat.get("id"), int)
-                    and message.get("text") == "/telyx " + challenge):
-                report("command_observed", update_id=update_id, chat_id=chat["id"],
-                       user_id=sender["id"], message_id=message["message_id"])
-                correlation = {
-                    "chat_id": chat["id"], "user_id": sender["id"],
-                    "command_message_id": message["message_id"], "update_id": update_id,
-                }
-                reply_text = "telyx:" + challenge + ":ready"
-                keyboard = {"inline_keyboard": [[{"text": "Confirm", "callback_data": callback_data}]]}
+            yield update
 
-                def valid_reply(result):
-                    if not matches_message(result, chat["id"], reply_text):
-                        return False
-                    original = mapping(result.get("reply_to_message"))
-                    return (type(original.get("message_id")) is int
-                            and original["message_id"] == message["message_id"]
-                            and mapping(original.get("chat")).get("id") == chat["id"]
-                            and result.get("reply_markup") == keyboard)
 
-                reply = mutation(
-                    api, "sendMessage", correlation, valid_reply,
-                    chat_id=chat["id"], text=reply_text,
-                    reply_parameters={"message_id": message["message_id"]},
-                    reply_markup=keyboard,
-                )
-                journey = {
-                    "chat_id": chat["id"], "user_id": sender["id"],
-                    "command_message_id": message["message_id"], "reply_message_id": reply["message_id"],
-                }
-                report("reply_confirmed", **journey)
-                continue
-            callback = update.get("callback_query") or {}
-            source = callback.get("message") or {}
-            if (journey is not None
-                    and callback.get("data") == callback_data
-                    and (callback.get("from") or {}).get("id") == journey["user_id"]
-                    and (source.get("chat") or {}).get("id") == journey["chat_id"]
-                    and source.get("message_id") == journey["reply_message_id"]):
-                report("callback_observed", update_id=update_id, **journey)
-                correlation = {**journey, "update_id": update_id, "callback_query_id": callback["id"]}
-                mutation(api, "answerCallbackQuery", correlation,
-                         lambda result: result is True, callback_query_id=callback["id"])
-                confirmed_text = "telyx:" + challenge + ":confirmed"
+def wait_document(api, user_id, caption, filename, size, seconds):
+    """Identify a fresh synthetic upload on the bot side, not by user-side IDs."""
+    for update in poll_updates(api, seconds):
+        message = mapping(update.get("message"))
+        sender = mapping(message.get("from"))
+        chat = mapping(message.get("chat"))
+        if (chat.get("type") != "private" or chat.get("id") != user_id
+                or sender.get("id") != user_id or sender.get("is_bot") is not False
+                or message.get("caption") != caption):
+            continue
+        document = mapping(message.get("document"))
+        if (not message_id(message.get("message_id"))
+                or document.get("file_name") != filename or document.get("file_size") != size
+                or not isinstance(document.get("file_id"), str) or not document["file_id"]
+                or not isinstance(document.get("file_unique_id"), str) or not document["file_unique_id"]):
+            raise ProbeError("fixture_document_mismatch", stage="bot_receive")
+        return message
+    raise ProbeError("probe_timeout", stage="bot_receive")
 
-                def valid_edit(result):
-                    return (matches_message(result, journey["chat_id"], confirmed_text,
-                                            journey["reply_message_id"])
-                            and result.get("reply_markup") in (None, {"inline_keyboard": []}))
 
-                mutation(
-                    api, "editMessageText", correlation, valid_edit,
-                    chat_id=journey["chat_id"], message_id=journey["reply_message_id"],
-                    text=confirmed_text, reply_markup={"inline_keyboard": []},
-                )
-                report("complete", network=api.network, bot_id=bot["id"], update_id=update_id, **journey)
-                return journey
+def echo_document(api, bot_id, received, caption):
+    """Return the exact uploaded provider file in a correlated private reply."""
+    chat_id = received["chat"]["id"]
+    original_id = received["message_id"]
+    document = received["document"]
+
+    def valid(result):
+        result = mapping(result)
+        chat = mapping(result.get("chat"))
+        sender = mapping(result.get("from"))
+        reply = mapping(result.get("reply_to_message"))
+        actual = mapping(result.get("document"))
+        return (message_id(result.get("message_id")) and result["message_id"] != original_id
+                and chat.get("type") == "private" and chat.get("id") == chat_id and sender.get("id") == bot_id
+                and sender.get("is_bot") is True and result.get("caption") == caption
+                and reply.get("message_id") == original_id
+                and mapping(reply.get("chat")).get("id") == chat_id
+                and all(actual.get(k) == document[k] for k in ("file_unique_id", "file_size", "file_name")))
+
+    return mutation(api, "sendDocument", {"chat_id": chat_id, "command_message_id": original_id},
+                    valid, chat_id=chat_id, document=document["file_id"], caption=caption,
+                    reply_parameters={"message_id": original_id})
+
+
+def run_probe(api, expected_bot, challenge, seconds, report=emit):
+    """Perform exactly one correlated command/button/edit journey."""
+    bot = api.call("getMe")
+    if not bot.get("is_bot") or bot.get("username", "").casefold() != expected_bot.lstrip("@").casefold():
+        raise ProbeError("bot_identity_mismatch")
+    if api.call("getWebhookInfo").get("url"):
+        raise ProbeError("existing_webhook", bot_id=bot["id"])
+    report("ready", network=api.network, bot_id=bot["id"], bot=bot["username"],
+           command="/telyx " + challenge)
+    journey = None
+    callback_data = "telyx:" + challenge + ":ok"
+    for update in poll_updates(api, seconds):
+        update_id = update["update_id"]
+        message = update.get("message") or {}
+        sender = message.get("from") or {}
+        chat = message.get("chat") or {}
+        if (journey is None and chat.get("type") == "private"
+                and sender.get("is_bot") is False
+                and isinstance(sender.get("id"), int)
+                and isinstance(chat.get("id"), int)
+                and message.get("text") == "/telyx " + challenge):
+            report("command_observed", update_id=update_id, chat_id=chat["id"],
+                   user_id=sender["id"], message_id=message["message_id"])
+            correlation = {
+                "chat_id": chat["id"], "user_id": sender["id"],
+                "command_message_id": message["message_id"], "update_id": update_id,
+            }
+            reply_text = "telyx:" + challenge + ":ready"
+            keyboard = {"inline_keyboard": [[{"text": "Confirm", "callback_data": callback_data}]]}
+
+            def valid_reply(result):
+                if not matches_message(result, chat["id"], reply_text):
+                    return False
+                original = mapping(result.get("reply_to_message"))
+                return (type(original.get("message_id")) is int
+                        and original["message_id"] == message["message_id"]
+                        and mapping(original.get("chat")).get("id") == chat["id"]
+                        and result.get("reply_markup") == keyboard)
+
+            reply = mutation(
+                api, "sendMessage", correlation, valid_reply,
+                chat_id=chat["id"], text=reply_text,
+                reply_parameters={"message_id": message["message_id"]},
+                reply_markup=keyboard,
+            )
+            journey = {
+                "chat_id": chat["id"], "user_id": sender["id"],
+                "command_message_id": message["message_id"], "reply_message_id": reply["message_id"],
+            }
+            report("reply_confirmed", **journey)
+            continue
+        callback = update.get("callback_query") or {}
+        source = callback.get("message") or {}
+        if (journey is not None
+                and callback.get("data") == callback_data
+                and (callback.get("from") or {}).get("id") == journey["user_id"]
+                and (source.get("chat") or {}).get("id") == journey["chat_id"]
+                and source.get("message_id") == journey["reply_message_id"]):
+            report("callback_observed", update_id=update_id, **journey)
+            correlation = {**journey, "update_id": update_id, "callback_query_id": callback["id"]}
+            mutation(api, "answerCallbackQuery", correlation,
+                     lambda result: result is True, callback_query_id=callback["id"])
+            confirmed_text = "telyx:" + challenge + ":confirmed"
+
+            def valid_edit(result):
+                return (matches_message(result, journey["chat_id"], confirmed_text,
+                                        journey["reply_message_id"])
+                        and result.get("reply_markup") in (None, {"inline_keyboard": []}))
+
+            mutation(
+                api, "editMessageText", correlation, valid_edit,
+                chat_id=journey["chat_id"], message_id=journey["reply_message_id"],
+                text=confirmed_text, reply_markup={"inline_keyboard": []},
+            )
+            report("complete", network=api.network, bot_id=bot["id"], update_id=update_id, **journey)
+            return journey
     raise ProbeError("probe_timeout", stage="callback" if journey else "command")
 
 
