@@ -12,6 +12,7 @@ from pathlib import Path
 import sys
 
 from .config import TelyxError, configure, state_directory
+from .diagnostic import exception_details
 from .surface import PUBLIC_METHODS
 from .local_api import request, serve
 from .mcp_adapter import serve_stdio, serve_mcp
@@ -76,7 +77,8 @@ def main():
     except KeyboardInterrupt:
         result = {"ok": False, "error": {"kind": "interrupted"}}
     except Exception as exc:
-        result = {"ok": False, "error": {"kind": "local_failure", "type": type(exc).__name__}}
+        result = {"ok": False, "error": {"kind": "local_failure", "type": type(exc).__name__,
+                                         **exception_details(exc)}}
     print(json.dumps(result), file=sys.stderr if args.command in ("serve", "mcp") else sys.stdout,
           flush=True)
     return 1

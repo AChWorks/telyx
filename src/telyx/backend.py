@@ -16,6 +16,7 @@ from pydantic import Field
 
 from .bot_api import contains_token
 from .config import TelyxError
+from .diagnostic import exception_details
 from .values import MISSING, digest, encode, select_path
 from .predicates import Comparison, JsonPath
 
@@ -94,12 +95,12 @@ def read_evidence(path, correlation, fields):
             fd = None
             snapshot = json.load(stream, object_pairs_hook=unique_object,
                                  parse_float=finite_float, parse_constant=invalid_constant)
-    except FileNotFoundError:
-        raise TelyxError("backend_evidence_unavailable") from None
-    except (OSError, UnicodeError):
-        raise TelyxError("backend_evidence_unreadable") from None
-    except (ValueError, RecursionError):
-        raise TelyxError("backend_evidence_invalid") from None
+    except FileNotFoundError as exc:
+        raise TelyxError("backend_evidence_unavailable", **exception_details(exc)) from None
+    except (OSError, UnicodeError) as exc:
+        raise TelyxError("backend_evidence_unreadable", **exception_details(exc)) from None
+    except (ValueError, RecursionError) as exc:
+        raise TelyxError("backend_evidence_invalid", **exception_details(exc)) from None
     finally:
         if fd is not None:
             os.close(fd)

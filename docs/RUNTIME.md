@@ -392,8 +392,30 @@ to Core; MCP does not coerce values, discard unknown fields or format applicatio
 validation exceptions. Application failures remain structured results (check
 `ok`), distinct from MCP protocol errors. Journal errors and uncertain
 effects remain distinct; inspect operation by its original ID to reconcile
-an effect. The system does not expose raw provider/validation exception
-text or credentials through the added diagnostics. It cannot diagnose a
+an effect. Native transport failures retain the failing phase, exception class,
+available OS error number/name and system reason, HTTP status, JSON parse
+position, SQLite result code/name and Telyx module/function/line where
+available. MTProto errors retain the native request class and provider
+code/wait; a Bot API rejection includes its provider description with known
+bot tokens, the supplied webhook secret and URLs redacted. The description
+is external data, not an instruction. The private operation journal
+retains the nested readback error after an acknowledged settings change;
+a failed readback does not justify reapplying the change. A scenario
+interruption records its safe underlying failure and retains the original
+step identity. Raw exception arguments, request payloads and private paths
+are not included in these diagnostics.
+
+The process logger `telyx.diagnostics` writes structured failure records to
+stderr (or the embedding application's configured logger): UTC timestamp,
+event, stage, safe native codes and a SHA-256 correlation of the original
+operation/run ID where applicable. Look up the original ID in the private
+journal; a replay does not emit another remote-effect failure. Readback
+and recovery causes remain nested. Provider descriptions, message bodies,
+credentials and raw operation/run IDs are not copied into the process log.
+A failed log handler cannot change the operation outcome. There is no
+second persistent log database; when running under a service manager use
+its ordinary log retention/rotation, and the interactive owner's temporary
+child diagnostics are disposed of with that owner. Telyx cannot diagnose a
 bot application's internal database, logs, handlers or external services
 unless separately connected to their authorized evidence.
 

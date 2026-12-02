@@ -14,6 +14,7 @@ import time
 from pydantic import ValidationError
 from telyx.bot_api import redact_json
 from telyx.config import TelyxError, state_directory
+from telyx.diagnostic import exception_details
 from telyx.local_api import request
 from telyx.scenario import ScenarioRun
 
@@ -50,11 +51,12 @@ async def run_workload(plans, parallel, invoke):
             began = time.monotonic()
             try:
                 response = await invoke(plan)
-            except Exception:
+            except Exception as exc:
                 response = {"ok": False, "status": "outcome_unknown",
-                            "error": {"kind": "workload_transport_failure"}}
+                            "error": {"kind": "workload_transport_failure", **exception_details(exc)}}
             if not isinstance(response, dict):
-                response = {}
+                response = {"error": {"kind": "workload_response_invalid",
+                                      "error_type": type(response).__name__}}
             status = response.get("status")
             if (response.get("run_id") not in (None, run_id) or
                     (status in ("passed", "failed", "running", "interrupted")
@@ -62,6 +64,7 @@ async def run_workload(plans, parallel, invoke):
                     (status == "passed" and response.get("ok") is not True) or
                     (status == "failed" and response.get("ok") is not False)):
                 status = "outcome_unknown"
+                response = {"error": {"kind": "workload_response_identity_or_status_mismatch"}}
             if status not in ("passed", "failed", "running", "interrupted", "outcome_unknown"):
                 status = "unconfirmed"
             record = {"run_id": run_id, "status": status,
@@ -69,6 +72,20 @@ async def run_workload(plans, parallel, invoke):
             error = response.get("error")
             if isinstance(error, dict) and isinstance(error.get("kind"), str):
                 record["error_kind"] = error["kind"]
+                record["error"] = error
+            if status == "failed":
+                # Identify the actual failed step, without copying fixtures,
+                # messages or full assertion values into the workload report.
+                steps = response.get("steps")
+                for step in steps if isinstance(steps, list) else []:
+                    if not isinstance(step, dict):
+                        continue
+                    result = step.get("response")
+                    if isinstance(result, dict) and result.get("ok") is False:
+                        record["failed_step"] = {"id": step.get("id"), "action": step.get("action")}
+                        if isinstance(result.get("error"), dict):
+                            record["failed_step"]["error"] = result["error"]
+                        break
             records[index] = record
 
     await asyncio.gather(*(worker() for _ in range(min(parallel, len(plans)))))

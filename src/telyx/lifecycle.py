@@ -22,7 +22,7 @@ from .bot_api import (BotAPI, TOKEN_FIELD_PATTERN, TOKEN_PATTERN, read_token,
 from .config import TelyxError, private_stat
 from .artifacts import ArtifactRef, disk_io, hash_stream
 from .store import binding_scope, digest
-from .telegram import button_rows
+from .telegram import button_rows, provider_error
 
 
 from .bot_settings import (SETTINGS, LEGACY_SETTINGS, setting_params, setter_params,
@@ -541,8 +541,10 @@ class Lifecycle:
         progress("configuration_acknowledged")
         try:
             observed = await self.read_setting(api, req.setting, params, req=req, bot=bot)
-        except Exception:
-            raise TelyxError("bot_configuration_readback_unavailable") from None
+        except Exception as exc:
+            cause = exc.details if isinstance(exc, TelyxError) else provider_error(exc)
+            raise TelyxError("bot_configuration_readback_unavailable",
+                             readback_error=cause) from None
         photo_verification = None
         if req.setting == "profile_photo":
             current = observed["current"]

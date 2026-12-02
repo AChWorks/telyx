@@ -23,6 +23,7 @@ from starlette.routing import Route
 
 from .config import TelyxError, state_directory
 from .core import Core
+from .diagnostic import exception_details
 from .models import MUTATIONS, CORE_METHODS
 
 API_SOCKET = "api.sock"
@@ -142,6 +143,8 @@ async def request(state, method, payload=None):
     payload = payload if payload is not None else {}
     # No retries across transport uncertainty. Mutations must retain their operation ID.
     unknown = method in MUTATIONS
+    phase = "request"
+    status = None
     try:
         async with httpx.AsyncClient(
             transport=httpx.AsyncHTTPTransport(uds=str(state / API_SOCKET), retries=0),
@@ -150,12 +153,20 @@ async def request(state, method, payload=None):
         ) as client:
             response = (await client.get("/v1/status") if method == "status"
                         else await client.post("/v1/" + method, json=payload))
+            status = response.status_code
+            phase = "response_decode"
             value = response.json()
             if not isinstance(value, dict) or type(value.get("ok")) is not bool:
                 raise ValueError()
             return value
-    except (httpx.HTTPError, ValueError, OSError):
-        value = {"ok": False, "error": {"kind": "core_transport_unavailable"}}
+    except (httpx.HTTPError, ValueError, OSError) as exc:
+        if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
+            phase = "connect"
+        error = {"kind": "core_transport_unavailable", "stage": "local_transport",
+                 "transport_phase": phase, **exception_details(exc)}
+        if status is not None:
+            error["http_status"] = status
+        value = {"ok": False, "error": error}
         if unknown:
             value.update(outcome="outcome_unknown", operation_id=payload.get("operation_id"))
         if method in CORE_METHODS and CORE_METHODS[method].effect == "local_write":

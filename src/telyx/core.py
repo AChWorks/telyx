@@ -19,6 +19,7 @@ from .config import (FileLease, TelyxError, load_accounts, load_backend_hooks,
                      load_config, state_directory, private_stat)
 from .models import REQUESTS, LIFECYCLE_MUTATIONS, MUTATIONS, Scope, validation_issues
 from .bot_api import redact
+from .diagnostic import exception_details, failure_log
 from .artifacts import ArtifactStore, ArtifactRef, disk_io
 from .native_payload import comparable_payload
 from .peers import identity_peer
@@ -358,11 +359,13 @@ class Core:
         except TelyxError as exc:
             return {"ok": False, "error": {"stage": stage, **exc.details}}
         except sqlite3.Error as exc:
-            return {"ok": False, "error": {"kind": "journal_unavailable",
-                    "stage": stage, "error_type": type(exc).__name__}}
+            error = {"kind": "journal_unavailable", "stage": stage, **exception_details(exc)}
+            failure_log("request_failed", error)
+            return {"ok": False, "error": error}
         except Exception as exc:
             error = provider_error(exc)
             error.update(kind="request_unavailable", stage=stage)
+            failure_log("request_failed", error)
             return {"ok": False, "error": error}
 
     @staticmethod
@@ -377,8 +380,9 @@ class Core:
             # Never repeat a remote effect to repair a local write failure.
             unknown = {"ok": False, "operation_id": op_id, "outcome": "outcome_unknown",
                        "error": {"kind": "journal_write_failed", "stage": "journal_finalize",
-                                 "error_type": type(exc).__name__}}
+                                 **exception_details(exc)}}
             self.unfinalized[op_id] = unknown
+            failure_log("operation_finalize_failed", unknown["error"], correlation=op_id)
             return self._terminal(record, unknown)
 
     def operation_result(self, req, scope, fingerprint=None, *, equivalent_fingerprint=None):
@@ -491,6 +495,8 @@ class Core:
             # about earlier accepted effects in the same logical operation.
             response.update(outcome="outcome_unknown" if method in LIFECYCLE_MUTATIONS or method == "send_album"
                             else error["kind"], error=error)
+        if not response["ok"]:
+            failure_log("operation_failed", response["error"], method=method, correlation=op_id)
         return self._finalize(op_id, record, response)
 
     def begin_shutdown(self):

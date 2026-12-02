@@ -3,7 +3,7 @@
 # Original project: https://github.com/AChWorks/telyx
 # Additional attribution terms: see NOTICE.
 
-"""Narrow native Bot API transport; never return provider text or token-bearing URLs."""
+"""Narrow native Bot API transport with redacted provider diagnostics."""
 from __future__ import annotations
 
 import asyncio
@@ -17,6 +17,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from .config import TelyxError, private_stat
+from .diagnostic import exception_details
 from .artifacts import BUFFER, disk_io
 
 # Known credential fields use the same structural check as private token
@@ -125,8 +126,8 @@ def read_private_text(path: Path, *, unavailable_kind):
             if not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.getuid() or meta.st_mode & 0o077:
                 raise TelyxError("private_state_permissions")
             token = stream.read().strip()
-    except (OSError, UnicodeError):
-        raise TelyxError(unavailable_kind) from None
+    except (OSError, UnicodeError) as exc:
+        raise TelyxError(unavailable_kind, **exception_details(exc)) from None
     return token
 
 
@@ -210,6 +211,8 @@ class BotAPI:
 
     def _request(self, method, params, upload=None):
         conn = http.client.HTTPSConnection("api.telegram.org", timeout=self.timeout)
+        phase = "request"
+        status = None
         try:
             route = "/test/" if self.network == "test" else "/"
             body = json.dumps(params).encode() if upload is None else upload
@@ -217,11 +220,16 @@ class BotAPI:
                        {"Content-Type": upload.content_type, "Content-Length": str(upload.length)})
             conn.request("POST", "/bot" + quote(self._token, safe=":") + route + method,
                          body=body, headers=headers)
+            phase = "response_headers"
             response = conn.getresponse()
             status = response.status
+            phase = "response_body"
             data = json.loads(response.read())
-        except (OSError, http.client.HTTPException, ValueError):
-            raise TelyxError("outcome_unknown", method=method) from None
+        except (OSError, http.client.HTTPException, ValueError) as exc:
+            details = {"method": method, "transport_phase": phase, **exception_details(exc)}
+            if status is not None:
+                details["http_status"] = status
+            raise TelyxError("outcome_unknown", **details) from None
         finally:
             conn.close()
         if isinstance(data, dict):
@@ -231,6 +239,21 @@ class BotAPI:
                 details = {"method": method, "http_status": status}
                 if type(data.get("error_code")) is int:
                     details["provider_code"] = data["error_code"]
+                description = data.get("description")
+                if isinstance(description, str):
+                    # Protect the exact credential and configured webhook
+                    # secret, including short values; error URLs may carry
+                    # credentials/secret paths. Never emit these in logs.
+                    description = redact(description, known_tokens=(self._token,))
+                    # Invalid Unicode from a provider must not break the local journal.
+                    description = description.encode("utf-8", "replace").decode("utf-8")
+                    secret = params.get("secret_token")
+                    if isinstance(secret, str) and secret:
+                        for form in {secret, quote(secret, safe="")}:
+                            description = description.replace(form, "[redacted webhook secret]")
+                    details["provider_description"] = re.sub(
+                        r"https?(?:://|%3a%2f%2f)[^\s<>]+", "[redacted URL]", description,
+                        flags=re.IGNORECASE)
                 retry = data.get("parameters")
                 if isinstance(retry, dict) and type(retry.get("retry_after")) is int:
                     details["retry_after"] = retry["retry_after"]

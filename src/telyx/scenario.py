@@ -14,6 +14,7 @@ from typing import Literal
 from pydantic import ConfigDict, Field, JsonValue, TypeAdapter, ValidationError, field_validator, model_validator
 
 from .config import StrictModel, TelyxError
+from .diagnostic import exception_details, failure_log
 from .bot_api import contains_token, redact_json
 from .models import Scope, REQUESTS, CORE_METHODS, MESSAGE_MUTATIONS, WaitArgs, MediaItem, decode_media_content, validation_issues
 from .store import digest, encode, now
@@ -489,10 +490,10 @@ class ScenarioStore:
         with self.db:
             self.db.execute("UPDATE scenario_runs SET status='running',error=NULL WHERE id=?", (run_id,))
 
-    def interrupt(self, run_id, kind):
+    def interrupt(self, run_id, kind, **details):
         with self.db:
             self.db.execute("UPDATE scenario_runs SET status='interrupted',error=? "
-                            "WHERE id=? AND status='running'", (encode({"kind": kind}), run_id))
+                            "WHERE id=? AND status='running'", (encode({"kind": kind, **details}), run_id))
 
     def rows(self, run_id):
         return self.db.execute(
@@ -699,18 +700,22 @@ class ScenarioRunner:
             except Exception:
                 pass
             return {"ok": False, "run_id": plan.run_id, "error": exc.details}
-        except Exception:
+        except Exception as exc:
             # A failed step-state write never justifies another remote effect.
             # Resume the same plan/ID; the core's operation journal owns replay.
+            details = {"stage": "scenario_execute", **exception_details(exc)}
+            failure_log("scenario_interrupted", {"kind": "scenario_execution_interrupted", **details},
+                        correlation=plan.run_id)
             try:
-                self.store.interrupt(plan.run_id, "scenario_execution_interrupted")
+                self.store.interrupt(plan.run_id, "scenario_execution_interrupted", **details)
                 return self.status(plan.run_id)
             except TelyxError as exc:
                 return {"ok": False, "run_id": plan.run_id, "error": exc.details}
-            except Exception:
+            except Exception as recovery:
                 return {"ok": False, "run_id": plan.run_id,
                         "status": "outcome_unknown",
-                        "error": {"kind": "scenario_journal_unavailable"}}
+                        "error": {"kind": "scenario_journal_unavailable", **details,
+                                  "recovery_error": exception_details(recovery)}}
 
     async def execute_step(self, run_id, step, args, stamp):
         if step.action == "fixture":

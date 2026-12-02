@@ -67,6 +67,8 @@ class WorkloadTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sorted(calls), list("abcd"))
         self.assertEqual([x["run_id"] for x in result["runs"]], list("abcd"))
         self.assertEqual(result["counts"], {"passed": 3, "outcome_unknown": 1})
+        self.assertEqual(result["runs"][1]["error"]["error_type"], "TimeoutError")
+        self.assertNotIn("synthetic lost response", json.dumps(result))
 
     async def test_inconsistent_success_cannot_pass(self):
         async def invoke(_):
@@ -75,6 +77,8 @@ class WorkloadTests(unittest.IsolatedAsyncioTestCase):
         result = await run_workload([plan("a")], 1, invoke)
         self.assertFalse(result["ok"])
         self.assertEqual(result["counts"], {"outcome_unknown": 1})
+        self.assertEqual(result["runs"][0]["error_kind"],
+                         "workload_response_identity_or_status_mismatch")
 
     async def test_installed_core_private_api_and_exact_replay(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -107,6 +111,13 @@ class WorkloadTests(unittest.IsolatedAsyncioTestCase):
                                                {"run_id": "local-0"}), first)
                 self.assertEqual(core.journal.db.execute("SELECT count(*) FROM scenario_runs").fetchone()[0], 8)
                 self.assertEqual(core.journal.db.execute("SELECT count(*) FROM operations").fetchone()[0], 0)
+                failing = plan("intentional-failure")
+                failing["steps"][1]["args"]["equals"] = "different"
+                mixed = await run_workload([plans[0], failing], 2, invoke)
+                self.assertEqual(mixed["counts"], {"passed": 1, "failed": 1})
+                self.assertEqual(mixed["runs"][1]["failed_step"]["id"], "check")
+                self.assertEqual(mixed["runs"][1]["failed_step"]["action"], "assert")
+                self.assertEqual((await run_workload([failing], 1, invoke))["counts"], {"failed": 1})
             finally:
                 server.should_exit = True
                 await task

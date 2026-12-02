@@ -17,6 +17,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator, model_serializer
 
+from .diagnostic import exception_details
+
 
 class TelyxError(Exception):
     def __init__(self, kind: str, **details):
@@ -27,8 +29,8 @@ class TelyxError(Exception):
 def private_stat(path: Path, *, directory=False):
     try:
         info = path.lstat()
-    except OSError:
-        raise TelyxError("private_state_missing") from None
+    except OSError as exc:
+        raise TelyxError("private_state_missing", **exception_details(exc)) from None
     expected_type = stat.S_ISDIR if directory else stat.S_ISREG
     if not expected_type(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
         raise TelyxError("private_state_permissions")
@@ -47,8 +49,8 @@ def read_private_json(path: Path):
     private_stat(path)
     try:
         return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, ValueError):
-        raise TelyxError("invalid_private_json") from None
+    except (OSError, UnicodeError, ValueError) as exc:
+        raise TelyxError("invalid_private_json", **exception_details(exc)) from None
 
 
 class StrictModel(BaseModel):

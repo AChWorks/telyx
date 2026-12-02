@@ -16,6 +16,7 @@ from telethon import TelegramClient, events, errors, functions, types
 from telethon.tl.custom.file import File
 
 from .config import TelyxError
+from .diagnostic import exception_details, failure_log
 from .bot_api import redact, redact_json
 from .store import encode, now
 from .native_payload import native_media, payload_metadata, verify_payload
@@ -241,7 +242,11 @@ def provider_error(exc):
         errors.MessageEmptyError,
     )
     error = {"kind": "provider_rejected" if isinstance(exc, definitive) else "outcome_unknown",
-             "provider_error": type(exc).__name__}
+             "provider_error": type(exc).__name__, **exception_details(exc)}
+    if isinstance(exc, errors.RPCError):
+        request = getattr(exc, "request", None)
+        if request is not None:
+            error["provider_request"] = type(request).__name__
     if isinstance(getattr(exc, "code", None), int):
         error["provider_code"] = exc.code
     if isinstance(getattr(exc, "seconds", None), int):
@@ -391,11 +396,14 @@ class TelegramAccount:
 
     def _observation_failed(self, alias, kind, exc):
         previous = self.observation_failures.get(alias)
+        details = exception_details(exc)
+        error_kind = exc.details["kind"] if isinstance(exc, TelyxError) else "observation_failed"
         self.observation_failures[alias] = {
             "count": (previous["count"] if previous else 0) + 1,
-            "event_kind": kind, "at": now(), "error_type": type(exc).__name__,
-            "error_kind": exc.details["kind"] if isinstance(exc, TelyxError) else "observation_failed",
+            "event_kind": kind, "at": now(), "error_kind": error_kind, **details,
         }
+        failure_log("observation_failed", {"kind": error_kind, "stage": kind, **details},
+                    correlation=encode([self.account.network, self.user_id, alias]))
 
     async def _observe(self, kind, event):
         for alias, bot in self.targets.items():
