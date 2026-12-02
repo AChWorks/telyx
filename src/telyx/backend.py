@@ -59,12 +59,30 @@ def check_private(info, kind):
         raise TelyxError("backend_evidence_permissions")
 
 
+def open_canonical_directory(path: Path):
+    """Traverse the configured canonical path without following any symlink."""
+    # O_PATH permits lookup through execute-only ancestors. Each component
+    # is resolved relative to an already opened directory, so replacing an
+    # ancestor with a symlink cannot redirect a later pathname lookup.
+    flags = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    directory = os.open(path.anchor, flags)
+    try:
+        for name in path.parts[1:]:
+            child = os.open(name, flags, dir_fd=directory)
+            os.close(directory)
+            directory = child
+        return directory
+    except BaseException:
+        os.close(directory)
+        raise
+
+
 def read_evidence(path, correlation, fields):
     """Read a single atomic publisher snapshot through a checked file descriptor."""
     path = Path(path)
     directory = fd = None
     try:
-        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        directory = open_canonical_directory(path.parent)
         check_private(os.fstat(directory), stat.S_ISDIR)
         fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
                      dir_fd=directory)

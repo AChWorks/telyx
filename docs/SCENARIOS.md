@@ -104,8 +104,15 @@ The aliases must identify an existing configured account/target on the
 specified network. A relative path is resolved against the Telyx state
 directory. The containing directory must already exist; it and the
 regular evidence file must be operator-owned and private (e.g. 0700/0600).
-The file can be published later. Symlinks and special files are not read
-as evidence. Only the operator chooses the source; a scenario cannot
+The file can be published later. At configuration load the containing
+directory is canonicalized. At read time every component of that canonical
+directory path is opened relative to its parent without following symlinks;
+a redirected ancestor, parent or evidence-file symlink cannot substitute
+another source. Only the containing directory and regular evidence file
+need private ownership/permissions; ordinary searchable ancestors work.
+The publisher may atomically replace the regular file without changing the
+configured source binding. Special files are not read as evidence.
+Only the operator chooses the source; a scenario cannot
 supply a filesystem path, URL, command, query or credentials.
 
 The product publishes a complete UTF-8 JSON snapshot by atomic replacement
@@ -166,7 +173,10 @@ Known token-shaped input/evidence is rejected before retention or reuse;
 the exporter must exclude other secrets by design.
 
 Unknown aliases, incompatible scope and invalid literal arguments fail
-preflight before earlier steps execute. Missing files, unreadable/private
+preflight before scenario reservation or earlier steps execute. This
+includes invalid literal components of a mixed literal/reference path
+and invalid container shapes; only actual reference-dependent values
+are deferred until execution. Missing files, unreadable/private
 state failures, malformed documents (including duplicate JSON keys and
 non-finite numbers), missing correlation/path and sensitive evidence are
 distinct structured failures. A value mismatch is `assertion_failed`.

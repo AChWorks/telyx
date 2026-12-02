@@ -136,9 +136,23 @@ def validate_literals(step, run_id):
             raise TelyxError("invalid_backend_hook_selector")
         if contains_token(step.args):
             raise TelyxError("backend_sensitive_input")
-        if is_reference_free(step.args):
-            model.model_validate(step.args)
-            return
+        # Validate every known part of the typed arguments. Only a direct
+        # reference can stand for an unknown value; a container with nested
+        # references cannot stand for a string, integer or whole path.
+        # check_references has already validated the reference syntax.
+        def substitute_reference(value, placeholder):
+            return placeholder if isinstance(value, dict) and "$ref" in value else value
+
+        literals = dict(step.args)
+        literals["correlation"] = substitute_reference(literals["correlation"], "reference")
+        path = substitute_reference(literals["path"], [])
+        if isinstance(path, list):
+            path = [substitute_reference(item, 0) for item in path]
+        literals["path"] = path
+        # The placeholders are only for validation, never for execution
+        # or fingerprinting. The same model validates the resolved values.
+        model.model_validate(literals)
+        return
     elif step.action == "wait_event":
         model = WaitArgs
         if is_reference_free(step.args):

@@ -135,6 +135,133 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.core.sessions["alice"].sent, [])
         self.assertEqual(self.core.journal.db.execute("SELECT count(*) FROM scenario_runs").fetchone()[0], 0)
 
+    async def test_mixed_invalid_backend_arguments_fail_before_reservation(self):
+        first = step("send", "send", {"text": "state"})
+        dynamic = ref("send", "result", "text")
+        invalid = [
+            assertion(path=[dynamic, -1]),
+            assertion(path=[True, dynamic]),
+            assertion(path=[dynamic, None]),
+            assertion(path=[dynamic, 1.5]),
+            assertion(path=[dynamic, {"nested": dynamic}]),
+            assertion(path=[[dynamic]]),
+            assertion(path={"nested": dynamic}),
+            assertion(correlation=[dynamic]),
+            assertion(correlation={"nested": dynamic}),
+        ]
+        for index, bad in enumerate(invalid):
+            with self.subTest(index=index):
+                result = await self.run_plan(plan("mixed-invalid-" + str(index), first, bad))
+                self.assertFalse(result["ok"], result)
+                self.assertEqual(result.get("error", {}).get("stage"), "scenario_preflight", result)
+                self.assertEqual(result["error"]["step_index"], 1)
+                self.assertEqual(self.core.sessions["alice"].sent, [])
+                self.assertEqual(self.core.journal.db.execute(
+                    "SELECT count(*) FROM scenario_runs").fetchone()[0], 0)
+                self.assertEqual(self.core.journal.db.execute(
+                    "SELECT count(*) FROM operations").fetchone()[0], 0)
+
+    async def test_valid_mixed_and_whole_field_backend_references(self):
+        self.evidence({"items": [{"state": "callback_accepted"}]})
+        payload = plan("mixed-valid",
+                       step("send", "send", {"text": "state"}),
+                       step("index", "assert", {"actual": 0, "equals": 0}),
+                       step("selection", "assert", {"actual": ["items", 0, "state"],
+                                                     "equals": ["items", 0, "state"]}),
+                       assertion(path=["items", ref("index", "result", "actual"),
+                                       ref("send", "result", "text")]),
+                       assertion(path=ref("selection", "result", "actual"), step_id="whole"))
+        result = await self.run_plan(payload)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["steps"][-2]["response"]["result"]["path"], ["items", 0, "state"])
+        self.assertEqual(result["steps"][-1]["response"]["result"]["path"], ["items", 0, "state"])
+        self.assertEqual(self.core.sessions["alice"].sent, [operation_id("mixed-valid", "send")])
+
+    async def test_dynamic_invalid_backend_path_fails_after_resolution(self):
+        self.evidence({"items": [{"state": "callback_accepted"}]})
+        payload = plan("dynamic-invalid",
+                       step("send", "send", {"text": "challenge"}),
+                       step("index", "assert", {"actual": -1, "equals": -1}),
+                       assertion(path=["items", ref("index", "result", "actual")]),
+                       step("later", "send", {"text": "never"}))
+        result = await self.run_plan(payload)
+        self.assertEqual(result["status"], "failed", result)
+        self.assertEqual(result["steps"][-1]["response"]["error"]["kind"],
+                         "invalid_scenario_step")
+        self.assertEqual(self.core.sessions["alice"].sent, [operation_id("dynamic-invalid", "send")])
+        self.assertEqual(await self.run_plan(payload), result)
+
+    async def test_canonical_source_rejects_runtime_symlink_redirection(self):
+        original = self.state / "ancestor" / "parent"
+        original.mkdir(mode=0o700, parents=True)
+        alternate = self.state / "alternate" / "parent"
+        alternate.mkdir(mode=0o700, parents=True)
+        self.source = original / "evidence.json"
+        self.evidence({"state": "original"})
+        private_write(alternate / self.source.name, {
+            "version": 1, "records": {"challenge": {"state": "redirected"}}})
+        configure_hook(self.state, str(self.source))
+        await self.restart()
+        initial = await self.run_plan(plan("original", assertion(equals="original")))
+        self.assertTrue(initial["ok"], initial)
+        fingerprint = initial["steps"][0]["response"]["result"]["source_fingerprint"]
+        # Every configured component is canonical at startup. Redirect one
+        # at a time using only disposable, equally private synthetic sources.
+        for index, (component, destination) in enumerate([
+            (original.parent, alternate.parent),
+            (original, alternate),
+            (self.source, alternate / self.source.name),
+        ]):
+            with self.subTest(component=component.name):
+                saved = component.with_name(component.name + "-saved")
+                component.rename(saved)
+                try:
+                    component.symlink_to(destination)
+                    run_id = "redirect-" + str(index)
+                    result = await self.run_plan(plan(run_id, assertion(equals="redirected")))
+                    self.assertFalse(result["ok"], result)
+                    self.assertEqual(result["status"], "failed")
+                    self.assertEqual(result["steps"][0]["response"]["error"]["kind"],
+                                     "backend_evidence_unreadable")
+                    binding = self.core.journal.db.execute(
+                        "SELECT bindings FROM scenario_hook_bindings WHERE run_id=?",
+                        (run_id,)).fetchone()
+                    self.assertEqual(json.loads(binding[0]), {"backend": fingerprint})
+                    self.assertNotIn(str(destination), json.dumps(result))
+                finally:
+                    if component.is_symlink():
+                        component.unlink()
+                    saved.rename(component)
+        final = await self.run_plan(plan("restored", assertion(equals="original")))
+        self.assertTrue(final["ok"], final)
+        self.assertEqual(final["steps"][0]["response"]["result"]["source_fingerprint"], fingerprint)
+
+    async def test_atomic_publication_keeps_source_binding(self):
+        parent = self.state / "ancestor" / "parent"
+        parent.mkdir(mode=0o700, parents=True)
+        self.source = parent / "evidence.json"
+        configure_hook(self.state, str(self.source))
+        await self.restart()
+        # Traversal must not impose directory-listing permission on ancestors.
+        parent.parent.chmod(0o100)
+        try:
+            publish_evidence(self.source, "challenge", {"state": "first"})
+            first = await self.run_plan(plan("first-publish", assertion(equals="first")))
+            self.assertTrue(first["ok"], first)
+            original_inode = self.source.stat().st_ino
+            replacement = parent / "replacement.json"
+            publish_evidence(replacement, "challenge", {"state": "second"})
+            os.replace(replacement, self.source)
+            self.assertNotEqual(self.source.stat().st_ino, original_inode)
+            second = await self.run_plan(plan("replacement", assertion(equals="second")))
+            self.assertTrue(second["ok"], second)
+            self.assertEqual(first["steps"][0]["response"]["result"]["source_fingerprint"],
+                             second["steps"][0]["response"]["result"]["source_fingerprint"])
+            self.assertEqual(await self.run_plan(plan("first-publish", assertion(equals="first"))),
+                             first)
+        finally:
+            parent.parent.chmod(0o700)
+
     async def test_mismatch_and_missing_are_not_success_or_retried(self):
         self.evidence({"state": True})
         payload = plan("mismatch", assertion(equals=1), step("later", "send", {"text": "never"}))
