@@ -138,7 +138,8 @@ class CredentialTests(unittest.TestCase):
         op.terminal.secret.assert_not_called()
 
     def test_unavailable_managed_store_does_not_block_advanced_import(self):
-        (self.state / "credentials").mkdir(mode=0o755)
+        (self.state / "credentials").mkdir()
+        (self.state / "credentials").chmod(0o755)
         path = self.state / "external.json"
         private_write(path, {"api_id": 1, "api_hash": "synthetic-external"})
         op, out = self.operator("2\nexternal.json\n")
