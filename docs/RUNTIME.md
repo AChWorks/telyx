@@ -417,7 +417,9 @@ an in-memory stream and uses its native media selection; `force_document:
 true` requests a document rather than image conversion. Captions can include
 the same UTF-16 formatting entities as text sends. Use `voice_note:true` or
 `video_note:true` for the respective native modes, with optional MIME type and
-streaming selection where appropriate. `expected_kind` checks the actual
+streaming selection where appropriate. Explicit round-video requests use the native
+`nosound_video` option to avoid Telegram's silent-video-to-animation conversion.
+`expected_kind` checks the actual
 returned media kind rather than assuming conversion worked. `reply_to`
 identifies an existing message in the verified chat. Use a fresh operation ID
 for a new intended send.

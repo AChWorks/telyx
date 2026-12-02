@@ -636,6 +636,11 @@ class TelegramAccount:
                     value = getattr(req, name)
                     if value is not None and value is not False:
                         options[name] = value
+                if req.video_note:
+                    # An explicit round-video request must not let Telegram
+                    # turn a silent video into an animated document.
+                    # inputMediaUploadedDocument.nosound_video preserves video.
+                    options["nosound_video"] = True
                 options["caption"] = req.caption
                 if req.entities is not None:
                     options["formatting_entities"] = native_entities(req.entities)

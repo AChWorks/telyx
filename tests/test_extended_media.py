@@ -50,6 +50,16 @@ class ExtendedMediaNativeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result["media"]["kind"],expected_kind)
             self.assertEqual(result["reply_to"],50)
             self.assertTrue(self.client.send_file.call_args.kwargs[key])
+            if key == "video_note":
+                self.assertIs(self.client.send_file.call_args.kwargs["nosound_video"], True)
+                # If the provider still adds an animated attribute, the
+                # intended round-video presentation has not been confirmed.
+                self.client.send_file.return_value = message(document(
+                    attribute, types.DocumentAttributeAnimated()))
+                with self.assertRaisesRegex(TelyxError,"unconfirmed_media_send_result"):
+                    await (await self.session.prepare("send_media",req))()
+            else:
+                self.assertNotIn("nosound_video", self.client.send_file.call_args.kwargs)
             self.assertEqual(self.client.send_file.call_args.kwargs["reply_to"],50)
             self.client.send_file.return_value = message(document())
             with self.assertRaisesRegex(TelyxError,"unconfirmed_media_send_result"):
