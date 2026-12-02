@@ -12,9 +12,10 @@ from .config import StrictModel, TelyxError
 from .bot_api import contains_token, redact_json
 from .models import Scope, REQUESTS, MESSAGE_MUTATIONS, WaitArgs, decode_media_content, validation_issues
 from .store import digest, encode, now
+from .backend import BackendAssertion, assert_backend, hook_for
 
 
-Action = Literal["checkpoint", "identity", "history", "send", "send_media", "download_media", "click", "wait_event", "assert"]
+Action = Literal["checkpoint", "identity", "history", "send", "send_media", "download_media", "click", "wait_event", "assert", "backend_assert"]
 
 
 class Step(StrictModel):
@@ -57,6 +58,7 @@ ARGUMENTS = {
     "click": ({"message_id", "row", "column", "callback_key"}, set()),
     "wait_event": ({"after", "match", "timeout_seconds"}, set()),
     "assert": ({"actual", "equals"}, set()),
+    "backend_assert": ({"hook", "correlation", "path", "equals"}, set()),
 }
 
 
@@ -127,7 +129,17 @@ def is_reference_free(value):
 
 
 def validate_literals(step, run_id):
-    if step.action == "wait_event":
+    if step.action == "backend_assert":
+        model = BackendAssertion
+        # Resource authority is literal and validated before any earlier effects.
+        if type(step.args["hook"]) is not str or not step.args["hook"]:
+            raise TelyxError("invalid_backend_hook_selector")
+        if contains_token(step.args):
+            raise TelyxError("backend_sensitive_input")
+        if is_reference_free(step.args):
+            model.model_validate(step.args)
+            return
+    elif step.action == "wait_event":
         model = WaitArgs
         if is_reference_free(step.args):
             wait_args(step.args)
@@ -167,6 +179,11 @@ class ScenarioStore:
                 )
             """)
             self.db.execute("""
+                CREATE TABLE IF NOT EXISTS scenario_hook_bindings (
+                    run_id TEXT PRIMARY KEY, bindings TEXT NOT NULL
+                )
+            """)
+            self.db.execute("""
                 CREATE TABLE IF NOT EXISTS scenario_steps (
                     run_id TEXT NOT NULL, position INTEGER NOT NULL,
                     step_id TEXT NOT NULL, action TEXT NOT NULL,
@@ -181,16 +198,30 @@ class ScenarioStore:
         return self.db.execute(
             "SELECT fingerprint,created_at,status,error FROM scenario_runs WHERE id=?", (run_id,)).fetchone()
 
-    def reserve(self, plan):
+    def check_plan(self, plan):
         fingerprint = digest([step.model_dump(mode="json") for step in plan.steps])
         row = self.run(plan.run_id)
         if row is not None and row[0] != fingerprint:
             raise TelyxError("scenario_identity_conflict")
+        return row, fingerprint
+
+    def reserve(self, plan, bindings=None, *, checked=None):
+        row, fingerprint = self.check_plan(plan) if checked is None else checked
+        bindings = bindings or {}
         if row is None:
             with self.db:
                 self.db.execute("INSERT INTO scenario_runs VALUES (?,?,?,?,?)",
                                 (plan.run_id, fingerprint, now(), "interrupted",
                                  encode({"kind": "not_started"})))
+                if bindings:
+                    self.db.execute("INSERT INTO scenario_hook_bindings VALUES (?,?)",
+                                    (plan.run_id, encode(bindings)))
+        elif bindings:
+            record = self.db.execute(
+                "SELECT bindings FROM scenario_hook_bindings WHERE run_id=?", (plan.run_id,)).fetchone()
+            saved = json.loads(record[0]) if record else {}
+            if any(saved.get(step) != value for step, value in bindings.items()):
+                raise TelyxError("backend_hook_configuration_changed")
         return self.run(plan.run_id)
 
     def running(self, run_id):
@@ -273,7 +304,8 @@ class ScenarioRunner:
                     self.core.select(step.scope)
                 validate_literals(step, plan.run_id)
             except ValidationError as exc:
-                model = WaitArgs if step.action == "wait_event" else REQUESTS[step.action]
+                model = (BackendAssertion if step.action == "backend_assert" else
+                         WaitArgs if step.action == "wait_event" else REQUESTS[step.action])
                 raise TelyxError("invalid_request", stage="scenario_preflight",
                                  step_index=index, action=step.action,
                                  issues=validation_issues(exc, model)) from None
@@ -282,10 +314,26 @@ class ScenarioRunner:
                            "step_index": index, "action": step.action}
                 kind = details.pop("kind")
                 raise TelyxError(kind, **details) from None
-        self.store.reserve(plan)
-        current = self.status(plan.run_id)
-        if current["status"] in ("passed", "failed", "running"):
-            return current
+        checked = self.store.check_plan(plan)
+        if checked[0] is not None:
+            current = self.status(plan.run_id)
+            if current["status"] in ("passed", "failed", "running"):
+                return current
+        completed = ({step_id for _, step_id, _, _, _, record in self.store.rows(plan.run_id)
+                      if record is not None} if checked[0] is not None else set())
+        bindings = {}
+        for index, step in enumerate(plan.steps):
+            if step.action == "backend_assert" and step.id not in completed:
+                try:
+                    self.core.guard_evidence(step.scope)
+                    hook = hook_for(self.core, step.scope, step.args["hook"])
+                    bindings[step.id] = digest(hook.model_dump())
+                except TelyxError as exc:
+                    details = dict(exc.details)
+                    raise TelyxError(details.pop("kind"), **details, stage="scenario_preflight",
+                                     step_index=index, action=step.action) from None
+        # Bind all unfinished source selections before executing any effect.
+        self.store.reserve(plan, bindings, checked=checked)
         self.store.running(plan.run_id)
         task = asyncio.create_task(self.execute(plan))
         self.tasks[plan.run_id] = task
@@ -376,6 +424,8 @@ class ScenarioRunner:
             if not passed:
                 result["error"] = {"kind": "assertion_failed"}
             return result
+        if step.action == "backend_assert":
+            return await assert_backend(self.core, step.scope, args)
         scope = step.scope.model_dump()
         if step.action == "checkpoint":
             return await self.core.observations.checkpoint(step.scope)

@@ -67,8 +67,40 @@ class AccountConfig(StrictModel):
     targets: dict[str, TargetConfig]
 
 
+class BackendHookConfig(StrictModel):
+    kind: Literal["json_file"]
+    network: Network
+    account: str = Field(min_length=1)
+    target: str = Field(min_length=1)
+    path: str = Field(min_length=1)
+
+
 class Config(StrictModel):
     accounts: dict[str, AccountConfig]
+    backend_hooks: dict[str, BackendHookConfig] = Field(default_factory=dict)
+
+
+def load_config(path: Path) -> Config:
+    try:
+        return Config.model_validate(read_private_json(path))
+    except ValidationError:
+        raise TelyxError("invalid_account_config") from None
+
+
+def load_backend_hooks(state: Path, config: Config):
+    hooks = {}
+    for alias, hook in config.backend_hooks.items():
+        account = config.accounts.get(hook.account)
+        if (not alias or account is None or account.network != hook.network
+                or hook.target not in account.targets):
+            raise TelyxError("invalid_backend_hook_scope")
+        path = (state / Path(hook.path).expanduser()).absolute()
+        if not path.name:
+            raise TelyxError("invalid_backend_hook_source")
+        # The publisher may not have created the evidence file yet.
+        private_stat(path.parent, directory=True)
+        hooks[alias] = hook.model_copy(update={"path": str(path.parent.resolve() / path.name)})
+    return hooks
 
 
 class APIConfig(StrictModel):
@@ -88,7 +120,7 @@ class Account:
 def load_accounts(state: Path, config: Config | None = None) -> dict[str, Account]:
     try:
         if config is None:
-            config = Config.model_validate(read_private_json(state / "config.json"))
+            config = load_config(state / "config.json")
         accounts = {}
         inodes = set()
         for name, account in config.accounts.items():
@@ -156,11 +188,9 @@ def configure(state: Path, source: Path):
     leases = []
     try:
         leases.append(FileLease(state / "core.lock", create=True))
-        try:
-            config = Config.model_validate(read_private_json(source))
-        except ValidationError:
-            raise TelyxError("invalid_account_config") from None
+        config = load_config(source)
         accounts = load_accounts(state, config)
+        load_backend_hooks(state, config)
         for account in accounts.values():
             leases.append(FileLease(account.session))
         destination = state / "config.json"
@@ -169,7 +199,9 @@ def configure(state: Path, source: Path):
         fd, name = tempfile.mkstemp(prefix=".config-", dir=state)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as stream:
-                stream.write(config.model_dump_json(indent=2, exclude_none=True) + "\n")
+                # Keep a registry without hooks readable by earlier runtimes.
+                excluded = {"backend_hooks"} if not config.backend_hooks else None
+                stream.write(config.model_dump_json(indent=2, exclude_none=True, exclude=excluded) + "\n")
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(name, destination)

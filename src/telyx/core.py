@@ -9,7 +9,8 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
-from .config import FileLease, TelyxError, load_accounts, state_directory, private_stat
+from .config import (FileLease, TelyxError, load_accounts, load_backend_hooks,
+                     load_config, state_directory, private_stat)
 from .models import REQUESTS, LIFECYCLE_MUTATIONS, MUTATIONS, Scope, validation_issues
 from .store import Journal, binding_scope, digest, encode
 from .telegram import TelegramAccount, provider_error
@@ -66,7 +67,9 @@ class Core:
         self.accepting = True
         try:
             self.leases.append(FileLease(self.state / "core.lock", create=True))
-            self.accounts = load_accounts(self.state)
+            config = load_config(self.state / "config.json")
+            self.accounts = load_accounts(self.state, config)
+            self.backend_hooks = load_backend_hooks(self.state, config)
             for alias, account in self.accounts.items():
                 lease = FileLease(account.session)
                 self.leases.append(lease)
