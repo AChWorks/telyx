@@ -24,18 +24,55 @@ TOKEN_PATTERN = re.compile(r"[0-9]+:[A-Za-z0-9_-]+")
 # heuristic for long token-like strings, plus explicit credential contexts.
 # Do not interpret ordinary times, ratios or colon-delimited values as tokens.
 REDACT_PATTERN = re.compile(r"(?<![0-9])[0-9]{5,}(?::|%3[aA])[A-Za-z0-9_-]{25,}")
+# Identify explicit fields independently of the action-specific success
+# grammar and the value delimiter. A malformed field cannot disappear
+# from the ambiguity check merely because its value cannot be extracted.
+TOKEN_FIELD_PATTERN = re.compile(
+    r"\b(?:use\s+this\s+token\s+to\s+access\s+(?:the\s+)?http\s+api|"
+    r"(?:bot|http\s+api)\s+token)\s*:",
+    re.IGNORECASE,
+)
 TOKEN_CONTEXT_PATTERN = re.compile(
-    r"(https?://api\.telegram\.org/bot|(?:use this token to access (?:the )?http api|"
-    r"(?:bot |http api )token):\s*)([0-9]+(?::|%3[aA])[A-Za-z0-9_-]+)",
+    r"(?:https?://api\.telegram\.org/bot|" + TOKEN_FIELD_PATTERN.pattern
+    + r"\s*)([0-9]+(?::|%3[aA])[A-Za-z0-9_-]+)",
     re.IGNORECASE,
 )
 
 
-def redact(value):
-    if not isinstance(value, str):
-        return value
-    value = TOKEN_CONTEXT_PATTERN.sub(r"\1[redacted bot token]", value)
-    return REDACT_PATTERN.sub("[redacted bot token]", value)
+def _context_credentials(value):
+    if isinstance(value, str):
+        for match in TOKEN_CONTEXT_PATTERN.finditer(value):
+            yield re.sub(r"%3[aA]", ":", match.group(1))
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            yield from _context_credentials(key)
+            yield from _context_credentials(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _context_credentials(item)
+
+
+def _redactor(value, known_tokens):
+    # Limit exact-value protection to this projection. No global credential
+    # index, length restriction or new guessing about ordinary text.
+    tokens = set(known_tokens).union(_context_credentials(value))
+    forms = {form for token in tokens for form in (
+        token, token.replace(":", "%3A"), token.replace(":", "%3a"))}
+    forms = sorted(forms, key=lambda v: (-len(v), v))
+
+    def project(text):
+        if not isinstance(text, str):
+            return text
+        # Keep actual credentials out of Python's process-wide regex cache.
+        text = REDACT_PATTERN.sub("[redacted bot token]", text)
+        for form in forms:
+            text = text.replace(form, "[redacted bot token]")
+        return text
+    return project
+
+
+def redact(value, *, known_tokens=()):
+    return _redactor(value, known_tokens)(value)
 
 
 def contains_token(value):
@@ -49,28 +86,33 @@ def contains_token(value):
     return False
 
 
-def redact_json(value):
-    """Project JSON results without modifying the underlying evidence.
+def redact_json(value, *, known_tokens=()):
+    """Project JSON without modifying the source or losing ordinary keys.
 
-    Sensitive keys in arbitrary assertion data must be redacted as well;
-    preserve ordinary keys and avoid collisions with other projected keys.
+    Discover explicitly identified credentials before projecting any field
+    so their other occurrences, including encoded forms and keys, cannot
+    survive elsewhere in the same result.
     """
-    if isinstance(value, dict):
-        result = {}
-        reserved = {key for key in value if not contains_token(key)}
-        for key, item in value.items():
-            projected = redact(key)
-            if projected != key:
-                base = projected
-                suffix = 2
-                while projected in reserved or projected in result:
-                    projected = f"{base} #{suffix}"
-                    suffix += 1
-            result[projected] = redact_json(item)
-        return result
-    if isinstance(value, list):
-        return [redact_json(item) for item in value]
-    return redact(value)
+    project = _redactor(value, known_tokens)
+
+    def visit(item):
+        if isinstance(item, dict):
+            result = {}
+            reserved = {key for key in item if project(key) == key}
+            for key, child in item.items():
+                projected = project(key)
+                if projected != key:
+                    base = projected
+                    suffix = 2
+                    while projected in reserved or projected in result:
+                        projected = f"{base} #{suffix}"
+                        suffix += 1
+                result[projected] = visit(child)
+            return result
+        if isinstance(item, list):
+            return [visit(child) for child in item]
+        return project(item)
+    return visit(value)
 
 
 def read_token(path: Path):

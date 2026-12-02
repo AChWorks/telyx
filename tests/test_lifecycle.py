@@ -14,7 +14,7 @@ from unittest.mock import patch, MagicMock
 
 from telethon import types, errors, functions
 
-from telyx.bot_api import BotAPI, contains_token, read_token, redact, stage_token
+from telyx.bot_api import BotAPI, contains_token, read_token, redact, redact_json, stage_token
 from telyx.config import TelyxError, configure
 from telyx.core import Core
 from telyx.lifecycle import token_stage_path, CONFIRM_DELETE, lifecycle_intent
@@ -370,6 +370,10 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
         # The same lifecycle must rely on getMe in either network.
         with patch(__name__ + ".synthetic_token",
                    side_effect=lambda number, letter: str(number) + ":" + letter * 12):
+            self.provider.overrides["username"] = (
+                "Done! Congratulations on your new bot. You will find it at t.me/synthetic_bot. "
+                "Use this token to access the HTTP API: 123450:aaaaaaaaaaaa\n"
+                "Clock: 12:34 UTC; ratio 1:2; account:main")
             created = await self.call("bot_create", "short-create",
                                       username="synthetic_bot", name="Synthetic")
             self.assertTrue(created["ok"], created)
@@ -386,19 +390,74 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(new, encode(self.core.journal.db.execute(
                 "SELECT response,intent FROM operations").fetchall()))
 
-    async def test_duplicate_explicit_credential_field_cannot_be_selected(self):
-        self.provider.overrides["username"] = (
-            "Done! Congratulations on your new bot. You will find it at t.me/synthetic_bot. "
-            "Use this token to access the HTTP API: 123:synthetic-first. "
-            "Use this token to access the HTTP API: 456:synthetic-second")
-        # A whitespace delimiter, rather than punctuation inside a token,
-        # separates the two legitimate-shaped field candidates.
-        self.provider.overrides["username"] = self.provider.overrides["username"].replace(
-            "synthetic-first. ", "synthetic-first . ")
-        result = await self.call("bot_create", "duplicate-field",
-                                 username="synthetic_bot", name="Synthetic")
-        self.assertEqual(result["error"]["kind"], "bot_creation_unconfirmed")
-        self.assertFalse((self.state / "probe.token").exists())
+    async def test_duplicate_explicit_creation_fields_cannot_be_selected(self):
+        for delimiter in (" . ", ". ", "/\n"):
+            with self.subTest(delimiter=delimiter):
+                # First field must still count even when its value would
+                # fail the action-specific extraction grammar.
+                self.provider.overrides["username"] = (
+                    "Done! Congratulations on your new bot. You will find it at t.me/synthetic_bot. "
+                    "Use this token to access the HTTP API: 123:synthetic-first" + delimiter
+                    + "Use this token to access the HTTP API: " + synthetic_token(123450, "a"))
+                op = "duplicate-create-" + delimiter
+                result = await self.call("bot_create", op, username="synthetic_bot", name="Synthetic")
+                self.assertEqual(result.get("error", {}).get("kind"), "bot_creation_unconfirmed")
+                self.assertEqual(result["outcome"], "outcome_unknown")
+                self.assertFalse((self.state / "probe.token").exists())
+                self.assertFalse(token_stage_path(self.state / "probe.token", op).exists())
+                actions = list(self.provider.actions)
+                self.assertEqual(await self.call("bot_create", op, username="synthetic_bot", name="Synthetic"),
+                                 result)
+                self.assertEqual(self.provider.actions, actions)
+                # Reset only the synthetic provider's newly created remote bot
+                # between independent subcases (no live operations).
+                self.provider.bots.clear()
+                self.provider.tokens.clear()
+
+    async def test_duplicate_explicit_rotation_fields_cannot_be_selected(self):
+        old = self.token()
+        new = synthetic_token(self.provider.bots["synthetic_bot"], "b")
+        self.provider.overrides["revoke"] = (
+            "Your token was replaced with a new one. You can use this token to access HTTP API:\n"
+            + new + "\nUse this token to access the HTTP API: 456:synthetic-second.")
+        result = await self.call("bot_rotate", "duplicate-rotation")
+        self.assertEqual(result.get("error", {}).get("kind"), "bot_rotation_unconfirmed")
+        self.assertEqual(result["outcome"], "outcome_unknown")
+        self.assertEqual(read_token(self.state / "probe.token"), old)
+        self.assertFalse(token_stage_path(self.state / "probe.token", "duplicate-rotation").exists())
+        self.assertEqual(await self.call("bot_rotate", "duplicate-rotation"), result)
+        self.assertEqual(self.provider.actions.count(("BotFather", "/revoke")), 1)
+
+    async def test_known_short_credential_projection_preserves_native_comparison(self):
+        with patch(__name__ + ".synthetic_token",
+                   side_effect=lambda number, letter: str(number) + ":" + letter * 12):
+            created = await self.call("bot_create", "known-create",
+                                      username="synthetic_bot", name="Synthetic")
+        self.assertTrue(created["ok"], created)
+        token = read_token(self.state / "probe.token")
+        ordinary = "12:34 UTC; ratio 1:2; account:main"
+        provider_text = ordinary + "; fixture " + token
+        self.provider.settings["synthetic_bot"]["Description"] = provider_text
+        result = await self.call("bot_inspect")
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["result"]["settings"]["description"],
+                         ordinary + "; fixture [redacted bot token]")
+        commands = [{"command": "start", "description": provider_text}]
+        # A synthetic known credential in another echoed parameter must
+        # not enter the original intent or later result either.
+        configured = await self.call("bot_configure", "known-configure",
+                                     setting="commands", value=commands, language_code=token)
+        self.assertTrue(configured["ok"], configured)
+        self.assertEqual(self.provider.settings["synthetic_bot"]["Commands"], commands)
+        self.assertEqual(configured["result"]["value"],
+                         [{"command": "start", "description": ordinary + "; fixture [redacted bot token]"}])
+        self.assertEqual(configured["intent"]["language_code"], "[redacted bot token]")
+        self.assertEqual(configured["result"]["language_code"], "[redacted bot token]")
+        self.assertNotIn(token, encode(self.core.journal.db.execute(
+            "SELECT response,intent FROM operations").fetchall()))
+        self.assertEqual(await self.call("bot_configure", "known-configure", setting="commands",
+                                         value=commands, language_code=token), configured)
+        self.assertEqual(self.provider.actions.count(("setMyCommands", "synthetic_bot")), 1)
 
     async def test_account_identity_without_target_and_network(self):
         result = await self.core.dispatch("account_identity", {"network":"main","account":"alice"})
@@ -838,6 +897,27 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
         ordinary = "12:34 UTC; ratio 1:2; account:main; bot token count: 2"
         self.assertFalse(contains_token(ordinary))
         self.assertEqual(redact(ordinary), ordinary)
+
+    def test_identified_values_project_across_fields_and_preserve_ordinary_keys(self):
+        token = "42:synthetic-short"
+        label = "[redacted bot token]"
+        value = {
+            token: token.replace(":", "%3a"),
+            label: "ordinary data",
+            "nested": ["12:34 UTC", "ratio 1:2", "Bot token: " + token,
+                       {"echo": token + " / " + token}],
+        }
+        projected = redact_json(value)
+        self.assertNotIn(token, encode(projected))
+        self.assertNotIn(token.replace(":", "%3a"), encode(projected))
+        self.assertEqual(projected[label], "ordinary data")
+        self.assertEqual(projected[label + " #2"], label)
+        self.assertEqual(projected["nested"][:2], value["nested"][:2])
+        self.assertEqual(projected["nested"][3]["echo"], label + " / " + label)
+        self.assertEqual(redact_json(projected), projected)
+        self.assertIn(token, value)
+        self.assertEqual(redact("Repeated " + token + "; Bot token: " + token),
+                         "Repeated " + label + "; Bot token: " + label)
 
     async def test_routes_and_no_token_bearing_errors(self):
         token = synthetic_token(123456, "s")

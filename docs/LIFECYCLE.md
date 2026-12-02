@@ -103,8 +103,9 @@ messages stop the sequence as uncertain, preserving the last durable stage and
 safe message correlation where available; no automatic cancel or retry occurs.
 A later unthreaded message with indistinguishable content or an external
 client changing the dialogue after the read-only check cannot be ruled out
-by Telegram's conversational protocol. Other prompt variants and Test
-Network lifecycle remain unqualified. The shared owner serializes lifecycle
+by Telegram's conversational protocol. See [Issue #1](https://github.com/AChWorks/telyx/issues/1)
+for operation- and network-specific live qualification; other prompt variants
+remain unqualified. The shared owner serializes lifecycle
 dialogs by verified user/network and token/settings operations by target
 network/username, including direct send/click to a configured BotFather
 target. Other external clients or independent cores ignoring these local
@@ -115,10 +116,14 @@ application retry is created.
 Rotation and deletion affect real Telegram credentials/bot state: invoke
 only with explicit authorization for that exact dedicated target. Do not
 use an operational bot as a qualification target. Never put token values in
-requests, arguments, logs, scenario plans or GitHub. Known credential fields and private token adoption share the same structural
+requests, arguments, logs, scenario plans or GitHub. Known credential fields
+and private token adoption share the same structural
 check without guessed numeric ID or secret-length limits. Native Bot API
-identity confirmation is authoritative. Explicit credential contexts are
-redacted in general results; unstructured text also uses a conservative
+identity confirmation is authoritative. Creation and rotation independently
+confirm the action-specific success and unique explicit credential field.
+All occurrences of credentials identified in explicit contexts or already
+known to the lifecycle operation are redacted within the same message
+projection or lifecycle result before persistence. Unstructured text also uses a conservative
 token-like heuristic, not an authorization check. Do not supply arbitrary
 secrets as general message/scenario data. Raw BotFather prompts and
 token-bearing provider URLs are never returned by the lifecycle adapter.

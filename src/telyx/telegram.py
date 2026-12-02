@@ -31,7 +31,7 @@ def button_rows(message):
     return [list(row.buttons) for row in getattr(markup, "rows", [])]
 
 
-def media_summary(media):
+def _media_metadata(media):
     """Project native metadata, never file references/access hashes or bytes."""
     if media is None or isinstance(media, types.MessageMediaEmpty):
         return None
@@ -65,7 +65,11 @@ def media_summary(media):
             value = getattr(f, key)
             if value is not None:
                 result[key] = value
-    return redact_json(result)
+    return result
+
+
+def media_summary(media):
+    return redact_json(_media_metadata(media))
 
 
 def serialize_message(message, network, user_id, chat_id):
@@ -73,7 +77,7 @@ def serialize_message(message, network, user_id, chat_id):
     for r, row in enumerate(button_rows(message)):
         items = []
         for c, btn in enumerate(row):
-            item = {"row": r, "column": c, "text": redact(getattr(btn, "text", "")),
+            item = {"row": r, "column": c, "text": getattr(btn, "text", ""),
                     "kind": type(btn.type).__name__}
             if isinstance(btn.type, types.InlineButtonTypeCallback):
                 item["callback_key"] = callback_key(network, user_id, chat_id, message.id, r, c, btn)
@@ -81,15 +85,17 @@ def serialize_message(message, network, user_id, chat_id):
         buttons.append(items)
     result = {
         "message_id": message.id, "outgoing": bool(message.out),
-        "text": redact(message.raw_text or ""), "reply_to": message.reply_to_msg_id,
+        "text": message.raw_text or "", "reply_to": message.reply_to_msg_id,
         "date": message.date.isoformat() if message.date else None,
         "edit_date": message.edit_date.isoformat() if message.edit_date else None,
         "buttons": buttons, "has_media": bool(message.media),
     }
-    summary = media_summary(message.media)
+    summary = _media_metadata(message.media)
     if summary is not None:
         result["media"] = summary
-    return result
+    # Project once over the complete message; credential values found in
+    # explicit fields must also be hidden from labels and media metadata.
+    return redact_json(result)
 
 
 def provider_error(exc):
