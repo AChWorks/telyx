@@ -1,14 +1,13 @@
-# Shared-core runtime (development candidate)
+# Shared-core runtime
 
-The installable development runtime owns already-enrolled Telegram user sessions
+The installable runtime owns already-enrolled Telegram user sessions
 and offers machine-readable text, media and inline-callback interaction with
 explicitly configured bots, groups and channels. Python 3.11+ follows the official MCP SDK requirement. Telethon
 1.45.0 and the MCP Python SDK 2.3.0 are the qualified integration versions.
-This is a development package, not a published release.
 
 ## Install and configure
 
-On a Linux host, use the [one-line development installer](../README.md#install-or-update-on-linux)
+On a Linux host, use the [one-line release installer](../README.md#install-or-update-on-linux)
 or run the [operator installer and terminal menu](TERMINAL.md) from a complete
 source checkout. Both manage the local environment without routine upgrades:
 
@@ -595,8 +594,8 @@ adapter, not the local API. Offline qualification exercises independent native M
 sessions sharing this core, including concurrent distinct synthetic Main
 Network accounts targeting the same bot, cross-account callback and
 operation identity rejection, and equal numeric IDs on Main/Test Network.
-Only the native Telegram provider boundary is substituted. These checks
-do not establish live provider behavior with two actual accounts.
+Only the native Telegram provider boundary is substituted. These synthetic checks are distinct from the separately recorded actual
+same-network multi-account qualification in [Issue #1](https://github.com/AChWorks/telyx/issues/1).
 Local stdio/HTTP tests do not prove ChatGPT client compatibility,
 remote HTTPS/authentication or connector enrollment; no public endpoint
 is created by these commands. For ChatGPT, use an authorized private

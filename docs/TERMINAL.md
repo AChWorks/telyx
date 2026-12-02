@@ -6,9 +6,11 @@ JSON CLI, private API, MCP tools and durable evidence contracts are unchanged.
 
 ## Install or update
 
-Use the [one-line development installer](../README.md#install-or-update-on-linux)
-for a new Linux installation or update, or use an explicitly selected full
-upstream commit ID with the same bootstrap. Git and curl are needed for the
+Use the [one-line release installer](../README.md#install-or-update-on-linux)
+for a new Linux installation or update. A release asset is pinned to its
+corresponding source commit. For reproducible source-based development,
+fetch bootstrap.sh from an explicitly selected complete upstream commit
+and pass that same commit as --revision. Git and curl are needed for the
 remote entry point; no global Python package install is performed. The remote
 bootstrap downloads an exact Git commit into a temporary source directory,
 checks the fetched commit identity, calls the existing checkout installer,
@@ -16,8 +18,8 @@ and removes only that temporary source on normal exit or handled interruption.
 The persistent environment defaults to `${XDG_DATA_HOME:-$HOME/.local/share}/telyx/venv`;
 `--venv` can reuse another compatible environment. The default private state
 remains `${XDG_STATE_HOME:-$HOME/.local/state}/telyx`; an explicit `--state`
-is forwarded unchanged. The same command with an updated reviewed commit
-updates the selected environment. An interrupted fetch does not touch the
+is forwarded unchanged. The same release command updates the selected environment to the latest
+published stable release; a version-specific release asset remains pinned. An interrupted fetch does not touch the
 environment; an installation failure preserves private state and reports the
 failed stage. Rerun the verified revision after addressing that failure or
 choose a separate environment with `--venv`. A power loss may leave a temporary
@@ -78,6 +80,25 @@ persistent launcher path in place of
 .venv/bin/telyx --state /private/telyx interactive
 .venv/bin/telyx --state /private/telyx enroll
 ```
+
+## Release installer asset
+
+For a reviewed and authorized release, build the public `telyx-install.sh`
+asset from the exact corresponding source commit using:
+
+```sh
+bash scripts/build-release-installer.sh "$REV" > telyx-install.sh
+```
+
+Set `REV` to the complete released commit. The builder reads that commit's
+tracked bootstrap, not the working copy, and inserts the exact default
+revision. Attach the generated script to the matching GitHub Release (not
+a moving branch or a second hand-maintained installer). Verify that the
+asset's default commit, release tag, package metadata and source correspond,
+and test the asset before publishing. The downloaded script preserves the
+caller's stdin and terminal; an explicit `--revision` remains available
+for a verified source-based install. Follow the existing journal guidance
+before downgrading an installation with retained state.
 
 ## Optional persistent MCP tunnel
 

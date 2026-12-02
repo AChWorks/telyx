@@ -11,7 +11,9 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
+from telyx.bot_api import BotAPI
 from telyx.config import TelyxError
 from telyx.core import Core
 from telyx.store import encode, digest
@@ -215,6 +217,121 @@ class ExtendedSettingTests(unittest.IsolatedAsyncioTestCase):
         rows = self.core.journal.db.execute("SELECT intent,response FROM operations").fetchall()
         self.assertNotIn("synthetic_webhook_secret",encode(rows))
         self.assertNotIn("synthetic-endpoint-secret",encode(rows))
+
+    async def test_webhook_native_network_routes_and_delivery_diagnostics(self):
+        # Exercise Core + native BotAPI JSON transport on each selected
+        # network. Only the external HTTPS/provider boundary is synthetic.
+        await self.core.close()
+        path = self.state / "config.json"
+        data = json.loads(path.read_text())
+        data["accounts"]["bob"]["targets"]["probe"].update(
+            username="synthetic_test_bot", token_file="probe-test.token",
+            webhook_secret_file="webhook.secret")
+        private_write(path, data)
+        test_token = self.provider.add("synthetic_test_bot")
+        path = self.state / "probe-test.token"
+        path.write_text(test_token)
+        path.chmod(0o600)
+        self.core = self.make_core()
+        self.core.lifecycle.api = BotAPI
+        for network, alias, username, token in (
+            ("main", "alice", "synthetic_bot", (self.state / "probe.token").read_text()),
+            ("test", "bob", "synthetic_test_bot", test_token),
+        ):
+            with self.subTest(network=network):
+                scope = {"network": network, "account": alias, "target": "probe"}
+                route = "/bot" + token + ("/test/" if network == "test" else "/")
+                endpoint = "https://example.invalid/synthetic-webhook"
+                observed = {"url": "", "pending_update_count": 2,
+                            "has_custom_certificate": False}
+                requests = []
+                mode = "normal"
+                conn = MagicMock()
+                reply = conn.getresponse.return_value
+
+                def response(status, **data):
+                    reply.status = status
+                    reply.read.return_value = json.dumps(data).encode()
+
+                def native_request(method, path, *, body, headers):
+                    self.assertEqual(method, "POST")
+                    self.assertTrue(path.startswith(route))
+                    action = path.removeprefix(route)
+                    arguments = json.loads(body)
+                    requests.append((action, arguments))
+                    if action == "getMe":
+                        response(200, ok=True, result={"id": self.provider.bots[username],
+                                                       "is_bot": True, "username": username})
+                    elif action == "setWebhook":
+                        if mode == "rejected":
+                            response(400, ok=False, error_code=400, description="Bad Request")
+                            return
+                        self.assertFalse(arguments.get("drop_pending_updates", False))
+                        observed["url"] = arguments["url"]
+                        if observed["url"]:
+                            observed.update(last_error_date=1700000000,
+                                            last_error_message="HTTP 503 at " + endpoint,
+                                            last_synchronization_error_date=1700000001,
+                                            allowed_updates=arguments.get("allowed_updates", ["message"]))
+                        response(200, ok=True, result=True)
+                    elif action == "getWebhookInfo":
+                        if mode == "readback_unavailable":
+                            response(503, ok=False, error_code=503)
+                        else:
+                            response(200, ok=True, result=observed)
+                    else:
+                        self.fail("Unexpected synthetic native method: " + action)
+
+                conn.request.side_effect = native_request
+                def writes():
+                    return [args for action, args in requests if action == "setWebhook"]
+                async def configure(op, value):
+                    return await self.core.dispatch("bot_configure", {
+                        **scope, "operation_id": network + "-" + op,
+                        "setting": "webhook", "value": value})
+                value = {"url": endpoint, "allowed_updates": ["message"],
+                         "drop_pending_updates": False, "use_configured_secret": True}
+                with patch("telyx.bot_api.http.client.HTTPSConnection", return_value=conn):
+                    configured = await configure("apply", value)
+                    self.assertTrue(configured["ok"], configured)
+                    self.assertEqual(configured["outcome"], "confirmed")
+                    self.assertEqual(configured["result"]["verification"]["endpoint"], "exact_readback")
+                    self.assertEqual(writes()[0]["secret_token"], "synthetic_webhook_secret")
+                    self.assertEqual(writes()[0]["drop_pending_updates"], False)
+                    read = await self.core.dispatch("bot_inspect", {**scope, "setting": "webhook"})
+                    self.assertTrue(read["ok"], read)
+                    diagnostics = read["result"]["settings"]["webhook"]
+                    self.assertEqual(diagnostics["pending_update_count"], 2)
+                    self.assertEqual(diagnostics["last_error_date"], 1700000000)
+                    self.assertEqual(diagnostics["last_synchronization_error_date"], 1700000001)
+                    self.assertIn("HTTP 503", diagnostics["last_error_message"])
+                    self.assertNotIn(endpoint, encode(read))
+                    self.assertNotIn(token, encode(read))
+                    self.assertNotIn("synthetic_webhook_secret", encode(configured))
+                    self.assertEqual(await configure("apply", value), configured)
+                    self.assertEqual(len(writes()), 1)
+
+                    mode = "rejected"
+                    rejected = await configure("reject", value)
+                    self.assertEqual(rejected["outcome"], "provider_rejected", rejected)
+                    self.assertEqual(rejected["error"]["provider_code"], 400)
+                    self.assertEqual(await configure("reject", value), rejected)
+                    self.assertEqual(len(writes()), 2)
+
+                    mode = "readback_unavailable"
+                    unknown = await configure("unknown", value)
+                    self.assertEqual(unknown["outcome"], "outcome_unknown", unknown)
+                    self.assertEqual(unknown["progress"], "configuration_acknowledged")
+                    self.assertEqual(unknown["error"]["readback_error"]["http_status"], 503)
+                    self.assertEqual(await configure("unknown", value), unknown)
+                    self.assertEqual(len(writes()), 3)
+
+                    mode = "normal"
+                    removed = await configure("remove", {"url": ""})
+                    self.assertTrue(removed["ok"], removed)
+                    self.assertFalse(removed["result"]["value"]["configured"])
+                    self.assertEqual(removed["result"]["value"]["pending_update_count"], 2)
+                    self.assertEqual(len(writes()), 4)
 
     async def test_invalid_values_before_any_effect(self):
         for setting,value,selector in [

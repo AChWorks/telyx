@@ -11,7 +11,12 @@ revision=""
 venv="${XDG_DATA_HOME:-$HOME/.local/share}/telyx/venv"
 args=()
 usage() {
-    printf 'Usage: bootstrap.sh --revision COMMIT [--no-menu] [--state PATH] [--venv PATH]\n'
+    if [[ -n "$revision" ]]; then
+        printf 'Usage: telyx-install.sh [--revision COMMIT] [--no-menu] [--state PATH] [--venv PATH]\n'
+        printf 'Release source commit: %s\n' "$revision"
+    else
+        printf 'Usage: bootstrap.sh --revision COMMIT [--no-menu] [--state PATH] [--venv PATH]\n'
+    fi
     printf 'Install/update an exact Telyx source commit. Default environment: %s\n' "$venv"
     printf 'Requires Git and the checkout installer prerequisites. No release or OS upgrade is performed.\n'
 }

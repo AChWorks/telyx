@@ -128,7 +128,11 @@ delivery metadata. For native secret_token, configure the target's optional
 directory; set `use_configured_secret:true` in the typed webhook value.
 The secret never crosses the CLI/API/MCP request. Telegram does not return
 that secret; the result distinguishes setter acknowledgement from endpoint
-readback. A requested queue drop is not independently counted, and an empty
+readback. A confirmed configuration is not confirmation of delivery: inspect
+`pending_update_count`, `last_error_date`, `last_error_message` and
+`last_synchronization_error_date` when available, and independently correlate
+actual receipt at the configured endpoint. Zero pending updates or absence of
+an error alone does not prove that a particular update was received. A requested queue drop is not independently counted, and an empty
 allowed_updates list requests the provider's effective default. See
 [setWebhook](https://core.telegram.org/bots/api#setwebhook).
 A public PEM certificate can be provided as a verified artifact reference

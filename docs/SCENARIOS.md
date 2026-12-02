@@ -371,10 +371,10 @@ does not enroll accounts or provision/rotate/delete bots.
 Offline tests exercise the independently published backend fixture,
 strict assertion results, configuration and recovery, and the same
 CLI/REST/native MCP paths. They do not establish live Telegram qualification
-of a backend assertion journey. Live multi-account concurrency, richer
-media/delete behavior, final interactive UX and actual remote ChatGPT
-client acceptance are separate work; synthetic scope coverage is not
-live multi-account/Test Network qualification.
+of a backend assertion journey. Live multi-account concurrency, richer media/delete behavior, interactive UX
+and actual remote ChatGPT acceptance are recorded separately in [Issue #1](https://github.com/AChWorks/telyx/issues/1).
+Synthetic scope coverage is not proof of live multi-account/Test Network
+behavior or every provider variant.
 
 
 ## Retention and scenario recovery

@@ -4,25 +4,24 @@ Telegram development, testing and automation toolkit for humans, software and AI
 
 Telyx aims to make genuine Telegram bot interaction and repeatable testing available through a Linux terminal, API and standalone MCP server, including use through an existing AI Server Agent connection without a second MCP connection.
 
-**Status:** first-version development candidate; no published release.
+Published versions are distributed through [GitHub Releases](https://github.com/AChWorks/telyx/releases).
+The `main` branch may include unreleased changes.
 
 ## Install or update on Linux
 
-With Bash, Git and curl installed, fetch the current **development** commit
-of the official repository and run its installer (not a published stable
-release). The same command installs or updates the private environment:
+With Bash, Git and curl installed, run the same command for installation or update:
 
 ```bash
-REV=$(git ls-remote --exit-code https://github.com/AChWorks/telyx.git refs/heads/main) && REV=${REV%%[[:space:]]*} && bootstrap=$(curl -fsSL "https://raw.githubusercontent.com/AChWorks/telyx/$REV/bootstrap.sh") && bash -c "$bootstrap" telyx-bootstrap --revision "$REV"
+BOOTSTRAP=$(curl -fsSL https://github.com/AChWorks/telyx/releases/latest/download/telyx-install.sh) && bash -c "$BOOTSTRAP" telyx
 ```
 
-For reproducible installation, set `REV` to the exact reviewed commit instead
-of resolving main. The command downloads the bootstrap script from that same revision; the
-bootstrap verifies the complete fetched Git commit before delegating to the
-existing installer. Review the selected source before executing it. Stop the selected
-environment's externally managed Core/adapters before updating. The installer
-pauses and restores its own configured tunnel services. Append `--no-menu` for
-headless use, or `--state PATH` / `--venv PATH` for an existing private setup.
+The release installer is pinned to its published source commit and verifies
+the fetched Git commit before installing. For a specific release, use its
+`telyx-install.sh` asset instead of the latest-release URL. Review the selected
+source before executing it. Stop externally managed Core/adapters using the
+selected environment before updating; the installer pauses and restores its
+own configured tunnel services. Append `--no-menu` for headless use, or
+`--state PATH` / `--venv PATH` for an existing private setup.
 
 The default installed launcher is
 `${XDG_DATA_HOME:-$HOME/.local/share}/telyx/venv/bin/telyx`.
