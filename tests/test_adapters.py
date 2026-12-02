@@ -66,6 +66,63 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(scenario["status"], "outcome_unknown")
             self.assertEqual(scenario["run_id"], "run")
 
+    async def test_inconsistent_private_http_reply_is_not_success_through_cli_or_mcp(self):
+        from starlette.applications import Starlette
+        from starlette.responses import JSONResponse
+        from starlette.routing import Route
+
+        requests = []
+        async def broken_reply(req):
+            payload = await req.json()
+            requests.append(payload["operation_id"])
+            if payload["operation_id"] == "bad-status":
+                return JSONResponse({"ok": True, "operation_id": "bad-status",
+                                     "outcome": "confirmed"}, status_code=503)
+            return JSONResponse({"ok": True, "operation_id": "another-fixture",
+                                 "outcome": "confirmed"})
+
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            listener = PrivateSocket(state / "api.sock")
+            app = Starlette(routes=[Route("/v1/send", broken_reply, methods=["POST"])])
+            server = uvicorn.Server(uvicorn.Config(app, lifespan="off",
+                                                   log_level="warning", access_log=False))
+            task = asyncio.create_task(server.serve(sockets=[listener.sock]))
+            try:
+                async with asyncio.timeout(10):
+                    while not server.started:
+                        self.assertFalse(task.done())
+                        await asyncio.sleep(.02)
+                first = {**SCOPE, "operation_id": "bad-status", "text": "synthetic"}
+                cli = await asyncio.create_subprocess_exec(
+                    sys.executable, "-m", "telyx.cli", "--state", directory, "call", "send",
+                    stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE)
+                out, err = await asyncio.wait_for(cli.communicate(json.dumps(first).encode()), 10)
+                self.assertEqual(cli.returncode, 1, err)
+                result = json.loads(out)
+                self.assertEqual(result["outcome"], "outcome_unknown")
+                self.assertEqual(result["operation_id"], first["operation_id"])
+                self.assertEqual(result["error"]["http_status"], 503)
+                self.assertEqual(result["error"]["response_problem"], "unexpected_http_status")
+                second = {**first, "operation_id": "bad-correlation"}
+                async with Client(make_mcp(state)) as client:
+                    response = await client.call_tool("telyx_send", second)
+                    result = response.structured_content
+                    self.assertFalse(response.is_error)
+                    self.assertFalse(result["ok"])
+                    self.assertEqual(result["outcome"], "outcome_unknown")
+                    self.assertEqual(result["operation_id"], second["operation_id"])
+                    self.assertEqual(result["error"]["response_problem"], "operation_id_mismatch")
+                    self.assertNotIn("another-fixture", json.dumps(result))
+                self.assertEqual(requests, ["bad-status", "bad-correlation"])
+            finally:
+                server.should_exit = True
+                try:
+                    await asyncio.wait_for(task, 10)
+                finally:
+                    listener.close()
+
     async def test_mcp_native_sdk_tools_and_arguments(self):
         with patch("telyx.mcp_adapter.request", new_callable=AsyncMock) as invoke:
             invoke.return_value = {"ok": True, "result": "synthetic"}

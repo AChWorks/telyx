@@ -16,6 +16,7 @@ from typing import Literal
 
 from pydantic import Field, JsonValue, PrivateAttr, field_validator, model_validator, model_serializer
 from .config import StrictModel, Network, TelyxError
+from .diagnostic import validation_issues
 from .artifacts import ArtifactRef, NamedStream, disk_io, hash_stream
 from .native_payload import NativePayload, PayloadButton
 from .predicates import Predicate, evaluate, matches_fields
@@ -75,21 +76,6 @@ class WaitArgs(StrictModel):
 
 class WaitEvent(Scope, WaitArgs):
     pass
-
-
-def validation_issues(exc, model):
-    # Never expose rejected input, validator messages/contexts or arbitrary
-    # caller-provided dictionary keys (which could be credentials).
-    issues = []
-    for error in exc.errors(include_input=False, include_context=False, include_url=False):
-        loc = error["loc"]
-        item = {"type": error["type"]}
-        if loc and loc[0] in model.model_fields:
-            item["field"] = loc[0]
-            if len(loc) > 1 and type(loc[1]) is int:
-                item["index"] = loc[1]
-        issues.append(item)
-    return issues
 
 
 class Operation(Scope):

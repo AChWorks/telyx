@@ -17,7 +17,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator, model_serializer
 
-from .diagnostic import exception_details
+from .diagnostic import exception_details, validation_issues
 
 
 class TelyxError(Exception):
@@ -127,11 +127,35 @@ class Config(StrictModel):
         return data
 
 
-def load_config(path: Path) -> Config:
+def config_validation_error(exc, model):
+    issues = validation_issues(exc, model)
+    if model is Config:
+        for item, error in zip(issues, exc.errors(include_input=False, include_context=False, include_url=False)):
+            loc = error["loc"]
+            # Project only declared field names, never dictionary aliases,
+            # rejected values or arbitrary extra fields.
+            if len(loc) >= 3 and loc[0] == "accounts" and loc[2] in AccountConfig.model_fields:
+                item["account_field"] = loc[2]
+                if loc[2] == "targets" and len(loc) >= 5 and loc[4] in TargetConfig.model_fields:
+                    item["target_field"] = loc[4]
+            elif len(loc) >= 3 and loc[0] == "backend_hooks" and loc[2] in BackendHookConfig.model_fields:
+                item["hook_field"] = loc[2]
+            elif len(loc) >= 2 and loc[0] == "retention" and loc[1] in RetentionConfig.model_fields:
+                item["retention_field"] = loc[1]
+    return TelyxError("invalid_account_config",
+                      stage="registry_validation" if model is Config else "api_config_validation",
+                      issues=issues)
+
+
+def validate_registry(value) -> Config:
     try:
-        return Config.model_validate(read_private_json(path))
-    except ValidationError:
-        raise TelyxError("invalid_account_config") from None
+        return Config.model_validate(value)
+    except ValidationError as exc:
+        raise config_validation_error(exc, Config) from None
+
+
+def load_config(path: Path) -> Config:
+    return validate_registry(read_private_json(path))
 
 
 def load_backend_hooks(state: Path, config: Config):
@@ -153,6 +177,13 @@ def load_backend_hooks(state: Path, config: Config):
 class APIConfig(StrictModel):
     api_id: int = Field(gt=0)
     api_hash: str = Field(min_length=1)
+
+
+def load_api_config(path: Path) -> APIConfig:
+    try:
+        return APIConfig.model_validate(read_private_json(path))
+    except ValidationError as exc:
+        raise config_validation_error(exc, APIConfig) from None
 
 
 @dataclass
@@ -183,7 +214,7 @@ def load_accounts(state: Path, config: Config | None = None) -> dict[str, Accoun
             if identity in inodes:
                 raise TelyxError("duplicate_session")
             inodes.add(identity)
-            api = APIConfig.model_validate(read_private_json(locate(account.api_file)))
+            api = load_api_config(locate(account.api_file))
             targets = {}
             for alias, target in account.targets.items():
                 if target.token_file is not None:
@@ -202,8 +233,8 @@ def load_accounts(state: Path, config: Config | None = None) -> dict[str, Accoun
             accounts[name] = Account(account.network, api, session.resolve(),
                                      account.user_id, targets)
         return accounts
-    except ValidationError:
-        raise TelyxError("invalid_account_config") from None
+    except ValidationError as exc:
+        raise config_validation_error(exc, Config) from None
 
 
 class FileLease:

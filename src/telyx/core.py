@@ -237,6 +237,8 @@ class Core:
     async def dispatch(self, method, payload, *, scenario_run_id=None):
         model = None
         stage = "validation"
+        fields = payload if isinstance(payload, dict) else {}
+        correlation = fields.get("operation_id") or fields.get("run_id")
         try:
             if not self.accepting:
                 raise TelyxError("core_stopping", stage="shutdown")
@@ -357,15 +359,21 @@ class Core:
             return {"ok": False, "error": {"kind": "invalid_request", "stage": stage,
                     "issues": validation_issues(exc, model) if model is not None else []}}
         except TelyxError as exc:
-            return {"ok": False, "error": {"stage": stage, **exc.details}}
+            error = {"stage": stage, **exc.details}
+            if any(key in error for key in ("error_type", "provider_code", "provider_error", "cleanup_error")):
+                failure_log("request_failed", error, method=method if method in REQUESTS else None,
+                            correlation=correlation)
+            return {"ok": False, "error": error}
         except sqlite3.Error as exc:
             error = {"kind": "journal_unavailable", "stage": stage, **exception_details(exc)}
-            failure_log("request_failed", error)
+            failure_log("request_failed", error, method=method if method in REQUESTS else None,
+                        correlation=correlation)
             return {"ok": False, "error": error}
         except Exception as exc:
             error = provider_error(exc)
             error.update(kind="request_unavailable", stage=stage)
-            failure_log("request_failed", error)
+            failure_log("request_failed", error, method=method if method in REQUESTS else None,
+                        correlation=correlation)
             return {"ok": False, "error": error}
 
     @staticmethod
@@ -528,13 +536,18 @@ class Core:
                     pass
                 else:
                     self.unfinalized.pop(op_id, None)
-            failed = [alias for alias, result in zip(self.sessions, results)
-                      if isinstance(result, BaseException)]
-            if failed:
-                # Native disconnect can fail before closing its SQLite
-                # session. Keep this Core's journal and leases until retry
-                # succeeds or actual process termination releases resources.
-                raise TelyxError("session_close_failed", accounts=failed)
+            failures = {}
+            for alias, result in zip(self.sessions, results):
+                if isinstance(result, BaseException):
+                    error = (result.details if isinstance(result, TelyxError) else
+                             {"kind": "session_close_failed", **exception_details(result)})
+                    failures[alias] = error
+                    failure_log("session_close_failed", error, correlation=alias)
+            if failures:
+                # Keep ownership until native disconnect succeeds or actual
+                # process termination releases it. Preserve each cause.
+                raise TelyxError("session_close_failed", stage="core_shutdown",
+                                 accounts=list(failures), failures=failures)
             self.journal.close()
             for lease in reversed(self.leases):
                 lease.close()

@@ -156,10 +156,16 @@ def operation_id(run_id, step_id):
     return "scenario:" + digest([run_id, step_id])
 
 
+def step_model(action):
+    return {"fixture": Fixture, "assert": Assertion, "backend_assert": BackendAssertion,
+            "wait_event": WaitArgs}.get(action) or REQUESTS[action]
+
+
 def wait_args(args):
     # No artificial maximum; use caller's finite observation budget.
     if type(args.get("timeout_seconds")) not in (int, float):
-        raise TelyxError("invalid_scenario_step")
+        raise TelyxError("invalid_scenario_step",
+                         issues=[{"field": "timeout_seconds", "type": "numeric_type"}])
     return WaitArgs.model_validate(args)
 
 
@@ -604,9 +610,7 @@ class ScenarioRunner:
                     if fixtures and not is_reference_free(step.args) and references_available(step.args, fixtures):
                         validate_resolved_arguments(step, plan.run_id, resolve(step.args, fixtures))
             except ValidationError as exc:
-                model = (BackendAssertion if step.action == "backend_assert" else
-                         WaitArgs if step.action == "wait_event" else
-                         Assertion if step.action == "assert" else REQUESTS[step.action])
+                model = step_model(step.action)
                 raise TelyxError("invalid_request", stage="scenario_preflight",
                                  step_index=index, action=step.action,
                                  issues=validation_issues(exc, model)) from None
@@ -656,8 +660,14 @@ class ScenarioRunner:
                     response = await self.execute_step(plan.run_id, step, args, stamp)
                 except TelyxError as exc:
                     response = {"ok": False, "error": exc.details}
-                except (ValueError, TypeError, OverflowError):
-                    response = {"ok": False, "error": {"kind": "invalid_scenario_step"}}
+                except ValidationError as exc:
+                    response = {"ok": False, "error": {
+                        "kind": "invalid_scenario_step", "stage": "scenario_step_validation",
+                        "issues": validation_issues(exc, step_model(step.action))}}
+                except (ValueError, TypeError, OverflowError) as exc:
+                    response = {"ok": False, "error": {
+                        "kind": "invalid_scenario_step", "stage": "scenario_step_execution",
+                        **exception_details(exc)}}
                 if (response.get("error", {}).get("kind") == "core_stopping"
                         and "outcome" not in response):
                     self.store.interrupt(plan.run_id, "core_stopping")

@@ -195,12 +195,13 @@ class Operator:
         raw = self.registry_bytes()
         if raw is None:
             return {"accounts": {}}, None
-        from .config import Config
+        from .config import validate_registry
+        from .diagnostic import exception_details
         try:
-            model = Config.model_validate_json(raw)
-        except ValueError:
-            raise TelyxError("invalid_account_config") from None
-        return model.registry_data(), raw
+            value = json.loads(raw)
+        except (UnicodeError, ValueError) as exc:
+            raise TelyxError("invalid_private_json", **exception_details(exc)) from None
+        return validate_registry(value).registry_data(), raw
 
     def snapshot(self):
         try:

@@ -58,7 +58,7 @@ def failure_log(event, error, *, method=None, correlation=None):
         for key in ("stage", "error_type", "provider_error", "provider_code",
                     "http_status", "retry_after", "errno", "errno_name",
                     "sqlite_errorcode", "sqlite_errorname", "origin", "transport_phase",
-                    "provider_request", "json_line", "json_column", "method"):
+                    "provider_request", "json_line", "json_column", "method", "response_problem"):
             if key in value:
                 fields[key] = value[key]
         for key in ("readback_error", "recovery_error", "cleanup_error"):
@@ -78,3 +78,18 @@ def failure_log(event, error, *, method=None, correlation=None):
     except Exception:
         # The response and private journal remain the authoritative diagnostics.
         pass
+
+
+def validation_issues(exc, model):
+    # Never expose rejected input, validator messages/contexts or arbitrary
+    # caller-provided dictionary keys (which could be credentials).
+    issues = []
+    for error in exc.errors(include_input=False, include_context=False, include_url=False):
+        loc = error["loc"]
+        item = {"type": error["type"]}
+        if loc and loc[0] in model.model_fields:
+            item["field"] = loc[0]
+            if len(loc) > 1 and type(loc[1]) is int:
+                item["index"] = loc[1]
+        issues.append(item)
+    return issues

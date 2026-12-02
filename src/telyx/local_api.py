@@ -139,8 +139,48 @@ async def serve(state):
         await core.close()
 
 
+class ResponseMismatch(ValueError):
+    """The private transport did not return evidence for the requested call."""
+
+
+def verify_response(method, payload, status, value):
+    if not isinstance(value, dict) or type(value.get("ok")) is not bool:
+        raise ResponseMismatch("invalid_envelope")
+    # The private server uses HTTP 400 only for an undecodable request. All
+    # dispatched application results, including rejections, use HTTP 200.
+    error = value.get("error")
+    if (status == 400 and value["ok"] is False and isinstance(error, dict)
+            and error.get("kind") == "invalid_request"
+            and not any(key in value for key in ("outcome", "status", "operation_id", "run_id"))):
+        return
+    if not 200 <= status < 300:
+        raise ResponseMismatch("unexpected_http_status")
+    if ("error" in value and (not isinstance(error, dict) or not isinstance(error.get("kind"), str))
+            or not value["ok"] and not any(key in value for key in ("error", "outcome", "status"))):
+        raise ResponseMismatch("invalid_envelope")
+    if method in MUTATIONS or method == "operation":
+        recorded = value["ok"] or "outcome" in value or "operation_id" in value
+        if recorded:
+            if value.get("operation_id") != payload.get("operation_id") or not isinstance(value.get("operation_id"), str):
+                raise ResponseMismatch("operation_id_mismatch")
+            if value["ok"] != (value.get("outcome") == "confirmed"):
+                raise ResponseMismatch("operation_outcome_mismatch")
+    if method in ("scenario_run", "scenario_status"):
+        recorded = value["ok"] or "status" in value or "run_id" in value
+        if recorded:
+            # The scenario result is projected through the existing public
+            # token redactor. Compare the corresponding public run ID.
+            from .bot_api import redact
+            expected = payload.get("run_id")
+            if not isinstance(expected, str) or value.get("run_id") not in (expected, redact(expected)):
+                raise ResponseMismatch("run_id_mismatch")
+            if (value["ok"] or "status" in value) and value["ok"] != (value.get("status") == "passed"):
+                raise ResponseMismatch("scenario_status_mismatch")
+
+
 async def request(state, method, payload=None):
     payload = payload if payload is not None else {}
+    fields = payload if isinstance(payload, dict) else {}
     # No retries across transport uncertainty. Mutations must retain their operation ID.
     unknown = method in MUTATIONS
     phase = "request"
@@ -156,8 +196,8 @@ async def request(state, method, payload=None):
             status = response.status_code
             phase = "response_decode"
             value = response.json()
-            if not isinstance(value, dict) or type(value.get("ok")) is not bool:
-                raise ValueError()
+            phase = "response_verify"
+            verify_response(method, fields, status, value)
             return value
     except (httpx.HTTPError, ValueError, OSError) as exc:
         if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
@@ -166,11 +206,14 @@ async def request(state, method, payload=None):
                  "transport_phase": phase, **exception_details(exc)}
         if status is not None:
             error["http_status"] = status
+        if isinstance(exc, ResponseMismatch):
+            # Only our own static protocol reason; never echo response data.
+            error["response_problem"] = exc.args[0]
         value = {"ok": False, "error": error}
         if unknown:
-            value.update(outcome="outcome_unknown", operation_id=payload.get("operation_id"))
+            value.update(outcome="outcome_unknown", operation_id=fields.get("operation_id"))
         if method in CORE_METHODS and CORE_METHODS[method].effect == "local_write":
             value.update(outcome="local_effect_unknown")
         if method == "scenario_run":
-            value.update(status="outcome_unknown", run_id=payload.get("run_id"))
+            value.update(status="outcome_unknown", run_id=fields.get("run_id"))
         return value

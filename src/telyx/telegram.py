@@ -328,15 +328,15 @@ class TelegramAccount:
                 try:
                     await client.disconnect()
                 except Exception as exc:
-                    # Retain only the exception class, even if the caller
-                    # was cancelled and never collects this task's result.
-                    return type(exc).__name__
+                    # Retain safe native diagnostics, never the exception or
+                    # its arguments, even when the original caller cancelled.
+                    return {k: v for k, v in provider_error(exc).items() if k != "kind"}
             task = self._retirement_task = asyncio.create_task(disconnect())
         # Cancellation of a caller must not abandon a running disconnect
         # or allow the next caller to open a competing session owner.
-        error_type = await asyncio.shield(task)
-        if error_type is not None:
-            raise TelyxError("session_close_failed", error_type=error_type)
+        error = await asyncio.shield(task)
+        if error is not None:
+            raise TelyxError("session_close_failed", stage="native_disconnect", **error)
         self._retiring_client = None
         self._retirement_task = None
 

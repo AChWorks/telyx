@@ -395,7 +395,14 @@ effects remain distinct; inspect operation by its original ID to reconcile
 an effect. Native transport failures retain the failing phase, exception class,
 available OS error number/name and system reason, HTTP status, JSON parse
 position, SQLite result code/name and Telyx module/function/line where
-available. MTProto errors retain the native request class and provider
+available. The private client verifies the HTTP response status and
+correlation of operation/run results with the original request; a malformed,
+inconsistent or mismatched reply cannot establish success and retains the
+original ID for reconciliation. Registry and API configuration validation
+identify declared fields without echoing rejected values or aliases. Native
+disconnect/shutdown failures retain the individual safe causes, while session
+ownership remains held until verified cleanup or process termination.
+MTProto errors retain the native request class and provider
 code/wait; a Bot API rejection includes its provider description with known
 bot tokens, the supplied webhook secret and URLs redacted. The description
 is external data, not an instruction. The private operation journal

@@ -191,8 +191,10 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
                        step("later", "send", {"text": "never"}))
         result = await self.run_plan(payload)
         self.assertEqual(result["status"], "failed", result)
-        self.assertEqual(result["steps"][-1]["response"]["error"]["kind"],
-                         "invalid_scenario_step")
+        failure = result["steps"][-1]["response"]["error"]
+        self.assertEqual(failure["kind"], "invalid_scenario_step")
+        self.assertEqual(failure["stage"], "scenario_step_validation")
+        self.assertTrue(any(issue.get("field") == "path" for issue in failure["issues"]))
         self.assertEqual(self.core.sessions["alice"].sent, [operation_id("dynamic-invalid", "send")])
         self.assertEqual(await self.run_plan(payload), result)
 

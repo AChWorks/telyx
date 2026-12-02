@@ -11,7 +11,8 @@ import tempfile
 
 from telethon import TelegramClient, errors, functions, utils
 
-from .config import APIConfig, TelyxError, read_private_json
+from .config import TelyxError, load_api_config
+from .telegram import provider_error
 from .terminal import Back, EndInput
 from .recovery import Recovery
 
@@ -44,7 +45,7 @@ async def enroll_main(state, api_file, terminal, *, factory=EnrollmentClient):
     network fallback. A possibly authorized session is retained for
     explicit reconciliation instead of blindly creating another login.
     """
-    api = APIConfig.model_validate(read_private_json(Path(api_file)))
+    api = load_api_config(Path(api_file))
     while True:
         phone = utils.parse_phone(terminal.secret("Existing Telegram user's international phone number"))
         if phone:
@@ -108,9 +109,7 @@ async def enroll_main(state, api_file, terminal, *, factory=EnrollmentClient):
         raise
     except Exception as exc:
         # Never render the provider exception's message (may include secrets).
-        details = {"provider_error": type(exc).__name__}
-        if isinstance(getattr(exc, "seconds", None), int):
-            details["retry_after"] = exc.seconds
+        details = {k: v for k, v in provider_error(exc).items() if k != "kind"}
         if submission_started:
             details["retained_session"] = str(session)
         raise TelyxError("enrollment_unconfirmed" if submission_started else "enrollment_failed",
@@ -128,7 +127,8 @@ async def enroll_main(state, api_file, terminal, *, factory=EnrollmentClient):
                         submission_started = True
                     if isinstance(exc, EndInput):
                         raise
-                    raise TelyxError("session_close_failed", provider_error=type(exc).__name__,
+                    raise TelyxError("session_close_failed", stage="native_disconnect",
+                                     **{k: v for k, v in provider_error(exc).items() if k != "kind"},
                                      retained_session=str(session)) from None
         finally:
             if not verified and not submission_started:

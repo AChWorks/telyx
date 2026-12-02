@@ -5,6 +5,7 @@
 
 """Offline qualification at the native SDK boundary, using real local MCP HTTP."""
 import asyncio
+import errno
 from contextlib import AsyncExitStack
 import json
 import sys
@@ -272,12 +273,15 @@ class MultiAccountTests(unittest.IsolatedAsyncioTestCase):
         # Native disconnect may fail after a rejected reconnect. The original
         # identity rejection must survive and the unverified client must not
         # be replaced until its cleanup succeeds.
-        test.client.disconnect.side_effect = OSError("synthetic cleanup failure")
+        test.client.disconnect.side_effect = OSError(errno.EIO, "synthetic cleanup failure")
         try:
             bad = await self.core.dispatch("identity", TEST)
             self.assertEqual(bad["error"]["kind"], "network_mismatch")
-            self.assertEqual(bad["error"]["cleanup_error"],
-                             {"kind": "session_close_failed", "error_type": "OSError"})
+            cleanup = bad["error"]["cleanup_error"]
+            self.assertEqual(cleanup["kind"], "session_close_failed")
+            self.assertEqual(cleanup["error_type"], "OSError")
+            self.assertEqual(cleanup["errno_name"], "EIO")
+            self.assertNotIn("synthetic cleanup failure", json.dumps(cleanup))
             self.assertEqual((await self.core.dispatch("events", TEST))["error"]["kind"],
                              "identity_verification_required")
             status = self.core.sessions[TEST["account"]].local_status("probe")
@@ -434,10 +438,11 @@ class MultiAccountTests(unittest.IsolatedAsyncioTestCase):
         sent = {**TEST, "operation_id": "shutdown-prior", "text": "fixture"}
         original = await self.core.dispatch("send", sent)
         with patch.object(provider.client, "disconnect", AsyncMock(
-                side_effect=OSError("synthetic close failure"))):
+                side_effect=OSError(errno.ENOSPC, "synthetic close failure"))):
             with self.assertRaisesRegex(TelyxError, "session_close_failed") as failure:
                 await self.core.close()
             self.assertEqual(failure.exception.details["accounts"], [TEST["account"]])
+            self.assertEqual(failure.exception.details["failures"][TEST["account"]]["errno_name"], "ENOSPC")
             self.assert_owner_held()
             alice.client.disconnect.assert_awaited_once()
         await asyncio.gather(self.core.close(), self.core.close())
