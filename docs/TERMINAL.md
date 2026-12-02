@@ -6,7 +6,29 @@ JSON CLI, private API, MCP tools and durable evidence contracts are unchanged.
 
 ## Install or update
 
-From a complete, trusted source checkout:
+Use the [one-line development installer](../README.md#install-or-update-on-linux)
+for a new Linux installation or update, or use an explicitly selected full
+upstream commit ID with the same bootstrap. Git and curl are needed for the
+remote entry point; no global Python package install is performed. The remote
+bootstrap downloads an exact Git commit into a temporary source directory,
+checks the fetched commit identity, calls the existing checkout installer,
+and removes only that temporary source on normal exit or handled interruption.
+The persistent environment defaults to `${XDG_DATA_HOME:-$HOME/.local/share}/telyx/venv`;
+`--venv` can reuse another compatible environment. The default private state
+remains `${XDG_STATE_HOME:-$HOME/.local/state}/telyx`; an explicit `--state`
+is forwarded unchanged. The same command with an updated reviewed commit
+updates the selected environment. An interrupted fetch does not touch the
+environment; an installation failure preserves private state and reports the
+failed stage. Rerun the verified revision after addressing that failure or
+choose a separate environment with `--venv`. A power loss may leave a temporary
+source directory; it is not runtime state. Do not remove another active
+installer's files. To recover package versions after a failed update, follow
+the journal compatibility guidance below rather than restoring state blindly.
+
+The command substitution in README preserves the caller's stdin/TTY for the
+existing menu and prerequisite confirmation. In a script or CI, append
+`--no-menu`. The checkout-local installer remains available for a complete,
+trusted source checkout (including independently distributed source):
 
 ```sh
 bash install.sh
@@ -16,7 +38,7 @@ bash install.sh --no-menu
 bash install.sh --state /private/telyx --venv /private/telyx-env
 ```
 
-The installer operates on the **current checkout**, not a remote branch or
+The checkout installer operates on the **current checkout**, not a remote branch or
 automatically downloaded release. Select the intended source revision before
 rerunning it for an update. Stop owners using the selected environment before
 updating and follow the [journal migration and backup guidance](RUNTIME.md#existing-development-journal).
@@ -46,7 +68,9 @@ ready. Build isolation may fetch the declared build requirements when needed.
 On a capable TTY, successful installation/update (including an already-ready
 environment) opens the full-screen menu, clearing the visible screen and
 restoring the prior terminal buffer on exit. Headless install prints the
-exact command to open it later. The equivalent commands are:
+exact command to open it later. For the remote bootstrap, use the printed
+persistent launcher path in place of
+`.venv/bin/telyx` below. For a local checkout, the equivalent commands are:
 
 ```sh
 .venv/bin/telyx --state /private/telyx interactive

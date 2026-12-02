@@ -8,9 +8,9 @@ This is a development package, not a published release.
 
 ## Install and configure
 
-On a Linux host, from the repository checkout, the optional
-[operator installer and terminal menu](TERMINAL.md) manages the local
-environment without routine upgrades:
+On a Linux host, use the [one-line development installer](../README.md#install-or-update-on-linux)
+or run the [operator installer and terminal menu](TERMINAL.md) from a complete
+source checkout. Both manage the local environment without routine upgrades:
 
 ```sh
 bash install.sh
@@ -84,6 +84,44 @@ needed. The CLI is a thin local API client:
 .venv/bin/telyx --state /private/telyx status
 printf '%s\n' '{"network":"main","account":"test-user","target":"qualification"}' |
   .venv/bin/telyx --state /private/telyx call identity
+```
+
+For a remote-bootstrap installation, optionally add the installed environment
+to the PATH of the **current shell** (no shell profile is modified):
+
+```sh
+export PATH="${XDG_DATA_HOME:-$HOME/.local/share}/telyx/venv/bin:$PATH"
+telyx --help
+```
+
+For a headless first-use check with no enrolled accounts, create an owner-only
+configuration and state directory (choose new private paths, not existing
+qualification state). In one terminal:
+
+```sh
+umask 077
+STATE=$(mktemp -d)
+printf '%s\n' '{"accounts":{}}' > "$STATE/config.json"
+printf 'State: %s\n' "$STATE"
+telyx --state "$STATE" serve
+```
+
+In another terminal use the printed state path with `telyx --state PATH status`;
+expect `{"ok":true,"accounts":{}}`. Use Ctrl+C in the serving terminal to
+stop the Core. This is a local startup/API check, not live Telegram proof.
+For actual use, adopt an authorized session and select the intended network
+and target as above or through the interactive menu. Do not run a second
+session owner for the same private session.
+
+With the Core running, a software client can call the same API via curl
+(illustrative scope; replace the aliases and state path with your own):
+
+```sh
+curl --unix-socket /private/telyx/api.sock http://localhost/v1/status
+curl --unix-socket /private/telyx/api.sock \
+  -H 'Content-Type: application/json' \
+  -d '{"network":"main","account":"test-user","target":"qualification"}' \
+  http://localhost/v1/identity
 ```
 
 All calls except status use a JSON object on stdin and return a JSON object.
@@ -305,6 +343,14 @@ definitions are described separately.
 
 ## MCP paths
 
+For an AI using an existing AI Server Agent connection, run the installed
+launcher through that Agent's existing command or terminal tool on the Telyx
+host. Use a supported Agent service/job for the long-lived Core, or reuse an
+already running Core. Invoke `status` to discover aliases, then `call identity`,
+`call history` and other documented methods with JSON on stdin; capture exit
+codes and structured results. This path needs no Telyx-specific Agent adapter,
+remote API exposure or additional ChatGPT plugin.
+
 Run an independent stdio adapter against the same active core:
 
 ```sh
@@ -332,7 +378,15 @@ Only the native Telegram provider boundary is substituted. These checks
 do not establish live provider behavior with two actual accounts.
 Local stdio/HTTP tests do not prove ChatGPT client compatibility,
 remote HTTPS/authentication or connector enrollment; no public endpoint
-is created by these commands.
+is created by these commands. For ChatGPT, use an authorized private
+[Secure MCP Tunnel](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels)
+or supported authenticated remote connector targeting the MCP adapter.
+Associate the private plugin with the tunnel and start the adapter through
+the tunnel's operator-owned configuration; do not expose the REST API.
+Confirm tool discovery and `telyx_status` first, then use the explicitly
+authorized account/target with `telyx_identity` and actual history/interaction.
+The [qualification issue](https://github.com/AChWorks/telyx/issues/1) records
+the specific tested client/transport and access scope.
 
 ## Scenario execution
 

@@ -4,7 +4,32 @@ Telegram development, testing and automation toolkit for humans, software and AI
 
 Telyx aims to make genuine Telegram bot interaction and repeatable testing available through a Linux terminal, API and standalone MCP server, including use through an existing AI Server Agent connection without a second MCP connection.
 
-**Status:** installable development runtime; no published release.
+**Status:** first-version development candidate; no published release.
+
+## Install or update on Linux
+
+With Bash, Git and curl installed, fetch the current **development** commit
+of the official repository and run its installer (not a published stable
+release). The same command installs or updates the private environment:
+
+```bash
+REV=$(git ls-remote --exit-code https://github.com/AChWorks/telyx.git refs/heads/main) && REV=${REV%%[[:space:]]*} && bootstrap=$(curl -fsSL "https://raw.githubusercontent.com/AChWorks/telyx/$REV/bootstrap.sh") && bash -c "$bootstrap" telyx-bootstrap --revision "$REV"
+```
+
+For reproducible installation, set `REV` to the exact reviewed commit instead
+of resolving main. The command downloads the bootstrap script from that same revision; the
+bootstrap verifies the complete fetched Git commit before delegating to the
+existing installer. Review the selected source before executing it. Stop the selected
+environment's running Core/adapters before updating. Append `--no-menu` for
+headless use, or `--state PATH` / `--venv PATH` for an existing private setup.
+
+The default installed launcher is
+`${XDG_DATA_HOME:-$HOME/.local/share}/telyx/venv/bin/telyx`.
+Run it with `interactive` to reopen the menu. Python 3.11+ with venv/ensurepip
+is required; see [installer prerequisites and recovery](docs/TERMINAL.md#install-or-update)
+for details. A complete local source checkout can still run `bash install.sh`.
+
+## Documentation
 
 - [Project specification](docs/PROJECT-SPEC.md) — scope, integration paths and delivery criteria.
 - [Terminal & installer](docs/TERMINAL.md) — install/update, full-screen menu, guided session setup and recovery.
