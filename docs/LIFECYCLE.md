@@ -8,7 +8,11 @@ The shared API/MCP never handles login codes or passwords. The optional
 
 ## Adopt and manage enrolled sessions
 
-The existing private configuration is the single registry. Prepare a
+The existing private configuration is the single registry. The operator
+menu provides Add account (login/adoption with optional reuse of an
+existing API application) and Remove account (local registration and
+dependent registry references only, without deleting sessions or evidence).
+For machine-oriented changes, prepare a
 mode-0600 JSON candidate using the [runtime configuration format](RUNTIME.md).
 An account may have an empty targets object. Add/remove aliases or update
 references by editing this candidate; the command does not delete sessions,

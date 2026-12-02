@@ -7,12 +7,17 @@ from contextlib import closing
 import io
 import json
 import os
+import pty
+import select
+import subprocess
+import sys
+import time
 from pathlib import Path
 import sqlite3
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, call
 
 from telethon import errors
 
@@ -83,9 +88,55 @@ class TerminalTests(unittest.TestCase):
         self.assertGreaterEqual(rendered.count("Telyx | Main menu"), 3)
 
     def test_secret_entry_requires_a_tty(self):
-        t, _ = scripted("do-not-echo\n")
-        with self.assertRaisesRegex(ValueError, "trusted interactive terminal"):
-            t.secret("Password")
+        for echo in (False, True):
+            with self.subTest(echo=echo):
+                t, out = scripted("do-not-echo\n")
+                with self.assertRaisesRegex(ValueError, "trusted interactive terminal"):
+                    t.secret("Private input", echo=echo)
+                self.assertNotIn("do-not-echo", out.getvalue())
+
+    def test_visible_private_input_is_tty_echo_only(self):
+        t, out = scripted("synthetic-input\n", tty=True)
+        self.assertEqual(t.secret("Phone", echo=True), "synthetic-input")
+        self.assertNotIn("synthetic-input", out.getvalue())
+        with self.assertRaises(Back):
+            scripted("\n", tty=True)[0].secret("Login code", echo=True)
+
+    def test_actual_terminal_echo_for_visible_input_and_hidden_password(self):
+        master, slave = pty.openpty()
+        proc = None
+        transcript = bytearray()
+        try:
+            proc = subprocess.Popen([sys.executable, "-c",
+                "from telyx.terminal import Terminal; t=Terminal(); "
+                "assert t.secret('Visible input', echo=True)=='synthetic-visible'; "
+                "assert t.secret('Hidden input')=='synthetic-hidden'; print('COMPLETE', flush=True)"],
+                stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
+            os.close(slave)
+            slave = None
+            def wait_for(marker):
+                deadline = time.monotonic() + 5
+                while marker not in transcript:
+                    remaining = deadline - time.monotonic()
+                    self.assertGreater(remaining, 0, bytes(transcript))
+                    readable, _, _ = select.select([master], [], [], remaining)
+                    self.assertTrue(readable, bytes(transcript))
+                    transcript.extend(os.read(master, 65536))
+            wait_for(b"Visible input")
+            os.write(master, b"synthetic-visible\n")
+            wait_for(b"Hidden input")
+            os.write(master, b"synthetic-hidden\n")
+            wait_for(b"COMPLETE")
+            self.assertEqual(proc.wait(timeout=5), 0)
+            self.assertIn(b"synthetic-visible", transcript)
+            self.assertNotIn(b"synthetic-hidden", transcript)
+        finally:
+            if proc is not None and proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+            os.close(master)
+            if slave is not None:
+                os.close(slave)
 
 
 class OperatorTests(unittest.TestCase):
@@ -113,6 +164,67 @@ class OperatorTests(unittest.TestCase):
         self.assertIn("Registry saved", out.getvalue())
         self.assertEqual((self.state / "alice.session").read_bytes(), b"")
         self.assertEqual(list(self.state.glob(".operator-config-*")), [])
+
+    def test_add_account_reuses_application_and_separate_session(self):
+        private_write(self.state / "config.json", {"accounts": {"alice": {
+            "network": "main", "api_file": "api.json", "session_file": "alice.session", "targets": {}}}})
+        (self.state / "bob.session").touch(mode=0o600)
+        t, out = scripted("1\n1\n1\nbob\n1\n1\nbob.session\n0\n0\n")
+        invoke = Mock(side_effect=AssertionError("No remote operation expected"))
+        op = Operator(self.state, t, invoke=invoke)
+        self.assertEqual(op.run(), 0)
+        invoke.assert_not_called()
+        accounts = json.loads((self.state / "config.json").read_text())["accounts"]
+        self.assertEqual(set(accounts), {"alice", "bob"})
+        self.assertEqual(Path(accounts["bob"]["api_file"]), self.state / "api.json")
+        self.assertEqual(Path(accounts["bob"]["session_file"]), self.state / "bob.session")
+        self.assertIn("Reuse API application for alice", out.getvalue())
+        self.assertNotIn("Path to private API JSON", out.getvalue())
+
+    def test_api_choice_deduplicates_references_and_allows_another_app(self):
+        private_write(self.state / "other.json", {"api_id": 2, "api_hash": "synthetic-other"})
+        accounts = {"alice": {"api_file": "api.json"},
+                    "bob": {"api_file": str(self.state / "api.json")},
+                    "invalid": {"api_file": "missing.json"}}
+        t, out = scripted("2\nother.json\n")
+        op = Operator(self.state, t)
+        self.assertEqual(op.choose_api_file(accounts), str(self.state / "other.json"))
+        self.assertIn("Reuse API application for alice, bob", out.getvalue())
+        self.assertNotIn("Reuse API application for invalid", out.getvalue())
+
+    def test_remove_account_only_removes_selected_registry_references(self):
+        (self.state / "bob.session").touch(mode=0o600)
+        private_write(self.state / "evidence.json", {"synthetic": "retain"})
+        private_write(self.state / "journal-example.json", {"synthetic": "retain"})
+        private_write(self.state / "token.json", {"synthetic": "retain"})
+        accounts = {name: {"network": "main", "api_file": "api.json",
+                    "session_file": f"{name}.session",
+                    "targets": {"probe": {"username": "synthetic_bot", "token_file": "token.json"}}}
+                    for name in ("alice", "bob")}
+        hooks = {name: {"kind": "json_file", "account": name, "network": "main",
+                        "target": "probe", "path": "evidence.json"} for name in accounts}
+        registry = self.state / "config.json"
+        private_write(registry, {"accounts": accounts, "backend_hooks": hooks})
+        files = {p: p.read_bytes() for p in self.state.iterdir()}
+        invoke = Mock(side_effect=AssertionError("No remote operation expected"))
+        # Cancel a removal, then confirm the same local removal from the menu.
+        t, out = scripted("1\n5\n2\n2\n0\n0\n")
+        self.assertEqual(Operator(self.state, t, invoke=invoke).run(), 0)
+        self.assertEqual(registry.read_bytes(), files[registry])
+        t, out = scripted("1\n5\n2\n1\n0\n0\n")
+        op = Operator(self.state, t, invoke=invoke)
+        op.scope = {"network": "main", "account": "bob", "target": "probe"}
+        self.assertEqual(op.run(), 0)
+        invoke.assert_not_called()
+        result = json.loads(registry.read_text())
+        self.assertEqual(result, {"accounts": {"alice": accounts["alice"]},
+                                  "backend_hooks": {"alice": hooks["alice"]}})
+        self.assertIsNone(op.scope)
+        for p, before in files.items():
+            if p != registry:
+                self.assertEqual(p.read_bytes(), before)
+        self.assertIn("Removes 1 target reference(s) and 1 backend hook reference(s).", out.getvalue())
+        self.assertIn("Telegram account, session, API/token files and saved evidence are kept.", out.getvalue())
 
     def test_registry_compare_and_swap_prevents_stale_replacement(self):
         registry = self.state / "config.json"
@@ -232,6 +344,13 @@ class EnrollmentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(Path(session).parent.stat().st_mode & 0o777, 0o700)
         self.client.send_code_request.assert_awaited_once()
         self.assertEqual(self.client.sign_in.await_count, 4)
+        self.assertEqual(t.secret.call_args_list, [
+            call("Existing Telegram user's international phone number", echo=True),
+            call("Existing Telegram user's international phone number", echo=True),
+            call("Telegram login code", echo=True),
+            call("Telegram login code", echo=True),
+            call("Telegram two-step verification password"),
+            call("Telegram two-step verification password")])
         self.client.disconnect.assert_awaited_once()
         for value in ("synthetic-code", "synthetic-password", "private-api-hash", "10000000000"):
             self.assertNotIn(value, str(t.line.call_args_list))

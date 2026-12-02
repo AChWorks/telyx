@@ -187,9 +187,16 @@ class Terminal:
                     pass
                 self.line(f"Invalid choice. Enter 1-{len(options)}, or 0 to {back.lower()}.", "error")
 
-    def secret(self, prompt):
+    def secret(self, prompt, *, echo=False):
         if not (self.stdin.isatty() and self.stdout.isatty()):
             raise ValueError("Secret entry requires a trusted interactive terminal.")
+        if echo:
+            # Leave visible input to the terminal's own echo. Never write the
+            # entered value to application output, diagnostics or history.
+            value = self.read(prompt + " (Enter to cancel)")
+            if not value:
+                raise Back()
+            return value
         try:
             with warnings.catch_warnings():
                 warnings.simplefilter("error", getpass.GetPassWarning)

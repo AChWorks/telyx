@@ -266,7 +266,7 @@ class Operator:
         else:
             t.line(f"Accounts: {len(self.registry['accounts'])}  |  No target selected", "muted")
             if not self.registry["accounts"] and t.size().lines >= 18:
-                t.line("First setup: Accounts & sessions > Enroll / adopt account", "warning")
+                t.line("First setup: Accounts & sessions > Add account", "warning")
         t.line("-" * min(t.width, 72), "muted")
         if self.notice:
             t.line(*self.notice)
@@ -521,6 +521,26 @@ class Operator:
             raise ValueError("The private API file must contain a positive api_id and nonempty api_hash.") from None
         return path
 
+    def choose_api_file(self, accounts):
+        # Reuse valid operator-owned application references, never copy or
+        # display the API credentials. Always allow a different application.
+        existing = {}
+        for alias, account in accounts.items():
+            try:
+                path = self.api_path(account["api_file"])
+            except ValueError:
+                continue
+            existing.setdefault(path, []).append(alias)
+        if existing:
+            paths = list(existing)
+            choice = self.terminal.choice(
+                ["Reuse API application for " + ", ".join(existing[path])
+                 for path in paths] + ["Use another private API JSON file"],
+                prompt="Choose Telegram API application")
+            if choice < len(paths):
+                return paths[choice]
+        return self.terminal.ask("Path to private API JSON (api_id, api_hash)", self.api_path)
+
     def session_path(self, value):
         path = self.private_path(value)
         if Path(path).suffix != ".session":
@@ -548,7 +568,7 @@ class Operator:
         baseline = self.read_registry()
         alias = self.alias_input("Account alias", baseline[0]["accounts"])
         network = ("main", "test")[t.choice(["Main Network", "Test Network"])]
-        api = t.ask("Path to private API JSON (api_id, api_hash)", self.api_path)
+        api = self.choose_api_file(baseline[0]["accounts"])
         for _, record in self.recovery_records("enrollment"):
             if record["network"] == network:
                 t.line(self.recovery_label(record), "warning")
@@ -556,7 +576,7 @@ class Operator:
         self.add_account(alias, network, api, session, baseline=baseline)
 
     def enroll_account(self):
-        self.header("Enroll an account")
+        self.header("Add account")
         t = self.terminal
         t.line("Use an existing authorized session or sign in directly in this trusted terminal.", "muted")
         action = t.choice(["Adopt existing Main/Test Network session", "Sign in to an existing Main Network user"])
@@ -570,9 +590,10 @@ class Operator:
             raise TelyxError("session_owner_active")
         baseline = self.read_registry()
         alias = self.alias_input("New account alias", baseline[0]["accounts"])
-        api = t.ask("Path to private API JSON (api_id, api_hash)", self.api_path)
+        api = self.choose_api_file(baseline[0]["accounts"])
         t.line("Login is for an existing Main Network user only. For Test Network, adopt a separately enrolled session.", "warning")
-        t.line("Secrets are entered locally without echo; never send them to an AI or paste them into logs.", "muted")
+        t.line("Phone and login code are visible while you type in this trusted terminal; the two-step password remains hidden.", "muted")
+        t.line("Never share authentication inputs or record the login terminal.", "warning")
         if t.choice(["Continue with operator login", "Cancel"]) != 0:
             return
         from .enrollment import enroll_main
@@ -591,6 +612,34 @@ class Operator:
             details = exc.details if isinstance(exc, TelyxError) else {"kind": "local_failure", "type": type(exc).__name__}
             self.report({"ok": False, "error": {**details, "retained_session": session}},
                         "Login complete; registration not saved")
+
+    def remove_account(self):
+        baseline = self.read_registry()
+        data = baseline[0]
+        accounts = data["accounts"]
+        if not accounts:
+            self.notice = ("No account configured.", "warning")
+            return
+        aliases = list(accounts)
+        t = self.terminal
+        alias = aliases[t.choice([f"{name} ({accounts[name]['network']})" for name in aliases],
+                                  prompt="Select account to remove")]
+        account = accounts[alias]
+        hooks = [name for name, hook in data.get("backend_hooks", {}).items()
+                 if hook["account"] == alias]
+        t.line(f"Remove local account {alias} ({account['network']})?", "warning")
+        t.line(f"Removes {len(account['targets'])} target reference(s) and {len(hooks)} backend hook reference(s).")
+        t.line("Your Telegram account, session, API/token files and saved evidence are kept.")
+        if t.choice(["Remove local account", "Keep account"]) != 0:
+            return
+        def mutate(registry):
+            del registry["accounts"][alias]
+            for name in hooks:
+                del registry["backend_hooks"][name]
+            if not registry.get("backend_hooks"):
+                registry.pop("backend_hooks", None)
+        self.edit_registry(mutate, baseline=baseline)
+        self.snapshot()
 
     def add_target(self):
         baseline = self.read_registry()
@@ -625,8 +674,9 @@ class Operator:
             for name, account in self.registry["accounts"].items():
                 self.terminal.line(f"{name}  |  {account['network']}  |  {len(account['targets'])} targets")
             try:
-                action = self.terminal.choice(["Enroll / adopt account", "Verify account identity",
-                                               "Select active account and bot", "Apply private registry JSON"],
+                action = self.terminal.choice(["Add account", "Verify account identity",
+                                               "Select active account and bot", "Apply private registry JSON",
+                                               "Remove account"],
                                               redraw=lambda: self.header("Accounts & sessions"))
             except Back:
                 return
@@ -639,6 +689,8 @@ class Operator:
                     self.report(self.call("account_identity", {"network": account["network"], "account": alias}))
                 elif action == 2:
                     self.select_target()
+                elif action == 4:
+                    self.remove_account()
                 else:
                     # Allow a complete, validated replacement to repair a
                     # malformed private registry; still compare exact bytes.

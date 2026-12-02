@@ -47,7 +47,7 @@ async def enroll_main(state, api_file, terminal, *, factory=EnrollmentClient):
     """
     api = load_api_config(Path(api_file))
     while True:
-        phone = utils.parse_phone(terminal.secret("Existing Telegram user's international phone number"))
+        phone = utils.parse_phone(terminal.secret("Existing Telegram user's international phone number", echo=True))
         if phone:
             break
         terminal.line("Enter a valid international phone number, including the country code.", "error")
@@ -72,7 +72,7 @@ async def enroll_main(state, api_file, terminal, *, factory=EnrollmentClient):
         submission_started = True
         sent = await client.send_code_request(phone)
         while True:
-            code = terminal.secret("Telegram login code")
+            code = terminal.secret("Telegram login code", echo=True)
             try:
                 await client.sign_in(phone=phone, code=code, phone_code_hash=sent.phone_code_hash)
                 break

@@ -167,9 +167,13 @@ active target and MCP Tunnel Management.
   Main Network user in the trusted operator terminal. Supply your private
   API JSON with your own positive api_id and api_hash from my.telegram.org,
   mode 0600. The existing native session and credential files are reused
-  in place, not copied. New login uses a unique private session directory,
-  direct hidden operator entry of the phone/code/2FA password, actual
+  in place, not copied. When an application is already configured, select
+  its existing API file by account or choose another private API JSON file.
+  New login uses a unique private session directory, visible local entry of
+  the phone and login code, hidden two-step verification password, actual
   network/user verification and no automatic code resend or network fallback.
+  Use a trusted, unrecorded terminal: entered values are not written to
+  application logs, recovery references, API or MCP responses.
   Explicit provider-directed DC migration continues the same rejected
   request after native Telethon switches DC; ambiguous server or transport
   failures are not retried by the enrollment layer. Provider rejection
@@ -179,7 +183,14 @@ active target and MCP Tunnel Management.
   interruption, including before registry registration. Adopt only after
   verifying the intended session; registration clears its recovery reference.
   New Test Network enrollment requires a separately supported operator
-  flow; adopt an already enrolled Test session. Live login remains unqualified.
+  flow; adopt an already enrolled Test session. Actual guided Main enrollment
+  is recorded in [Issue #1](https://github.com/AChWorks/telyx/issues/1).
+- In **Accounts & sessions**, use **Add account** to sign in or adopt, and
+  **Remove account** to remove only the selected local registry entry. Review
+  its target/backend-hook reference counts and confirm. The Telegram account,
+  session file, credentials, backend evidence and journal remain intact.
+  Adopt the retained session again if needed; use the original alias only
+  for the same identity. Existing ownership and atomic registry checks apply.
 - Add bot targets, inspect dedicated bot settings, create/configure a
   dedicated bot, rotate its token or delete it using the existing lifecycle.
   Token rotation/deletion shows the exact selected scope and requires
@@ -207,7 +218,7 @@ state directory:
   offers saved operation IDs and their exact network/account/target scope.
 - **Run scenario > Inspect saved run** offers saved run IDs. Status lookup
   uses the original run and does not execute the plan again.
-- **Accounts & sessions > Enroll / adopt account > Adopt existing
+- **Accounts & sessions > Add account > Adopt existing
   Main/Test Network session** shows retained session paths for the selected
   network. Verify the intended authorization before adoption; do not request
   another login merely because the first result was lost.
