@@ -1,3 +1,8 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (c) 2026 AChWorks contributors.
+# Original project: https://github.com/AChWorks/telyx
+# Additional attribution terms: see NOTICE.
+
 import asyncio
 import json
 import tempfile
@@ -160,6 +165,53 @@ class ScenarioTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(result["ok"], result)
             self.assertEqual(self.effects(), [])
         self.assertEqual(self.core.journal.db.execute("SELECT count(*) FROM operations").fetchone()[0], 0)
+
+    async def test_invalid_nested_reference_shapes_are_preflight_only(self):
+        first = step("send", "send", {"text": "first"})
+        dynamic = ref("send", "result", "text")
+        invalid = [
+            step("bad", "send", {"text": [dynamic]}),
+            step("bad", "send", {"text": {"nested": dynamic}}),
+            step("bad", "history", {"limit": [dynamic]}),
+            step("bad", "download_media", {"message_id": {"nested": dynamic}}),
+            step("bad", "click", {"message_id": 21, "row": {"nested": dynamic},
+                                  "column": 0, "callback_key": "v2:x"}),
+            step("bad", "send_media", {"filename": "test", "content_base64": [dynamic]}),
+            step("bad", "wait_event", {"after": 0, "match": [dynamic], "timeout_seconds": 1}),
+            step("bad", "wait_event", {"after": 0, "match": {"kind": "message"},
+                                        "timeout_seconds": [dynamic]}),
+        ]
+        for index, bad in enumerate(invalid):
+            with self.subTest(index=index):
+                result = await self.run_plan({"run_id": "invalid-shape-" + str(index),
+                                              "steps": [first, bad]})
+                self.assertEqual(result.get("error", {}).get("stage"),
+                                 "scenario_preflight", result)
+                self.assertEqual(result["error"]["step_index"], 1)
+                self.assertEqual(self.effects(), [])
+                for table in ("scenario_runs", "operations"):
+                    self.assertEqual(self.core.journal.db.execute(
+                        "SELECT count(*) FROM " + table).fetchone()[0], 0)
+
+    async def test_old_failed_shape_run_remains_historical_evidence(self):
+        payload = {"run_id": "old-invalid", "steps": [
+            step("send", "send", {"text": "first"}),
+            step("bad", "send", {"text": [ref("send", "result", "text")]}),
+        ]}
+        # The older preflight skipped a field with a nested reference.
+        with patch("telyx.scenario.validate_literals"):
+            old = await self.run_plan(payload)
+        self.assertEqual(old["status"], "failed", old)
+        self.assertEqual(self.effects(), [operation_id("old-invalid", "send")])
+        await self.restart()
+        self.assertEqual(await self.status("old-invalid"), old)
+        self.assertEqual(await self.run_plan(payload), old)
+        self.assertEqual(self.effects(), [])
+        self.core.journal.invalidate(encode(["main", "alice", "user"]))
+        self.assertEqual((await self.run_plan(payload))["error"]["kind"],
+                         "identity_verification_required")
+        self.assertEqual((await self.status("old-invalid"))["error"]["kind"],
+                         "identity_verification_required")
 
     async def test_changed_plan_and_missing_run(self):
         plan = {"run_id": "once", "steps": [step("send", "send", {"text": "a"})]}

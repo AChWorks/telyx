@@ -1,3 +1,8 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (c) 2026 AChWorks contributors.
+# Original project: https://github.com/AChWorks/telyx
+# Additional attribution terms: see NOTICE.
+
 """Durable observations, verified identities and operation recovery."""
 from __future__ import annotations
 

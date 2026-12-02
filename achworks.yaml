@@ -1,3 +1,8 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (c) 2026 AChWorks contributors.
+# Original project: https://github.com/AChWorks/telyx
+# Additional attribution terms: see NOTICE.
+
 # Descriptor guidance: https://github.com/AChWorks/koinon/blob/main/docs/descriptor.md
 schemaVersion: achworks.dev/v1alpha1
 kind: Product

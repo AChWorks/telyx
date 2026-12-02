@@ -1,3 +1,8 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (c) 2026 AChWorks contributors.
+# Original project: https://github.com/AChWorks/telyx
+# Additional attribution terms: see NOTICE.
+
 """One-shot, operator-authorized Telegram network qualification bot.
 
 Not a Telyx runtime or a simulator. Uses the explicitly selected Main or Test Bot API route.

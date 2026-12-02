@@ -298,8 +298,15 @@ telyx_send, telyx_send_media, telyx_download_media, telyx_click, telyx_operation
 [scenario tools](SCENARIOS.md) and [account/lifecycle tools](LIFECYCLE.md),
 with structured application results. Neither owns another Telegram session.
 An approved authenticated remote connector/tunnel would expose only the MCP
-adapter, not the local API. Local stdio/HTTP tests do not prove ChatGPT client
-compatibility; no public endpoint is created by these commands.
+adapter, not the local API. Offline qualification exercises independent native MCP HTTP client
+sessions sharing this core, including concurrent distinct synthetic Main
+Network accounts targeting the same bot, cross-account callback and
+operation identity rejection, and equal numeric IDs on Main/Test Network.
+Only the native Telegram provider boundary is substituted. These checks
+do not establish live provider behavior with two actual accounts.
+Local stdio/HTTP tests do not prove ChatGPT client compatibility,
+remote HTTPS/authentication or connector enrollment; no public endpoint
+is created by these commands.
 
 ## Scenario execution
 
