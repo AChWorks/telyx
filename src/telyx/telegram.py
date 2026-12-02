@@ -147,48 +147,97 @@ def photo_download_variant(photo):
 
 
 class TelegramAccount:
-    def __init__(self, account, bind, observe, deleted):
+    def __init__(self, account, bind, observe, deleted, invalidate):
         self.account = account
         self.bind = bind
         self.observe = observe
         self.deleted = deleted
+        self.invalidate = invalidate
         self.client = None
         self.user_id = None
         self.targets = {}
         self.observation_failures = {}
         self._lock = asyncio.Lock()
+        self._retiring_client = None
+        self._retirement_task = None
+
+    def _retire(self, client):
+        # Keep the native owner until its disconnect is confirmed. In
+        # particular, never reopen the same SQLite session on cleanup failure.
+        self.client = None
+        self.targets = {}
+        self._retiring_client = client
+        # user_id remains the last verified identity for existing operation
+        # locks; a detached client is never reported as verified or cached.
+
+    async def _finish_retirement(self):
+        client = self._retiring_client
+        if client is None:
+            return
+        task = self._retirement_task
+        if task is None or (task.done() and (task.cancelled() or task.result() is not None)):
+            async def disconnect():
+                try:
+                    await client.disconnect()
+                except Exception as exc:
+                    # Retain only the exception class, even if the caller
+                    # was cancelled and never collects this task's result.
+                    return type(exc).__name__
+            task = self._retirement_task = asyncio.create_task(disconnect())
+        # Cancellation of a caller must not abandon a running disconnect
+        # or allow the next caller to open a competing session owner.
+        error_type = await asyncio.shield(task)
+        if error_type is not None:
+            raise TelyxError("session_close_failed", error_type=error_type)
+        self._retiring_client = None
+        self._retirement_task = None
 
     async def connect(self):
         async with self._lock:
-            if self.client is not None and self.client.is_connected():
-                return
-            # This is an existing authorized session, not enrollment.
-            # Do not repeat a non-idempotent application RPC on ambiguous server errors.
-            client = self.client
-            if client is None:
-                client = TelegramClient(str(self.account.session), self.account.api.api_id,
-                                        self.account.api.api_hash, request_retries=0,
-                                        flood_sleep_threshold=0, raise_last_call_error=True)
+            await self._connect_locked()
+
+    async def _connect_locked(self):
+        await self._finish_retirement()
+        if self.client is not None and self.client.is_connected():
+            return
+        # This is an existing authorized session, not enrollment.
+        # Do not repeat a non-idempotent application RPC on ambiguous server errors.
+        client = self.client
+        fresh = client is None
+        if fresh:
+            client = TelegramClient(str(self.account.session), self.account.api.api_id,
+                                    self.account.api.api_hash, request_retries=0,
+                                    flood_sleep_threshold=0, raise_last_call_error=True)
+        self.client = None
+        self.targets = {}
+        try:
+            await client.connect()
+            config = await client(functions.help.GetConfigRequest())
+            if bool(config.test_mode) != (self.account.network == "test"):
+                self.invalidate("user")
+                raise TelyxError("network_mismatch")
+            me = await client.get_me()
+            if me is None or me.bot:
+                self.invalidate("user")
+                raise TelyxError("authorized_user_required")
+            self.bind("user", me.id)
+            if fresh:
+                client.add_event_handler(partial(self._observe, "message"), events.NewMessage())
+                client.add_event_handler(partial(self._observe, "edit"), events.MessageEdited())
+                client.add_event_handler(self._observe_deleted, events.MessageDeleted())
+            self.user_id = me.id
+            self.client = client
+        except BaseException as primary:
+            self._retire(client)
             try:
-                await client.connect()
-                config = await client(functions.help.GetConfigRequest())
-                if bool(config.test_mode) != (self.account.network == "test"):
-                    raise TelyxError("network_mismatch")
-                me = await client.get_me()
-                if me is None or me.bot:
-                    raise TelyxError("authorized_user_required")
-                self.bind("user", me.id)
-                if self.client is None:
-                    client.add_event_handler(partial(self._observe, "message"), events.NewMessage())
-                    client.add_event_handler(partial(self._observe, "edit"), events.MessageEdited())
-                    client.add_event_handler(self._observe_deleted, events.MessageDeleted())
-                self.targets = {}
-                self.user_id = me.id
-                self.client = client
-            except BaseException:
-                self.client = None
-                await client.disconnect()
-                raise
+                await self._finish_retirement()
+            except (Exception, asyncio.CancelledError) as cleanup:
+                # Verification rejection has already invalidated the binding.
+                # Preserve that error independently of the cleanup result.
+                if isinstance(primary, TelyxError):
+                    primary.details["cleanup_error"] = (cleanup.details if isinstance(cleanup, TelyxError)
+                                                        else {"kind": "session_cleanup_interrupted"})
+            raise
 
     def local_status(self, target):
         connected = self.client is not None and self.client.is_connected()
@@ -233,15 +282,17 @@ class TelegramAccount:
                 self._observation_failed(alias, "delete_batch", exc)
 
     async def resolve(self, target):
-        await self.connect()
         async with self._lock:
+            await self._connect_locked()
             if target in self.targets:
                 return self.client, self.targets[target]
             config = self.account.targets[target]
             entity = await self.client.get_entity(config.username)
             if not isinstance(entity, types.User) or not entity.bot:
+                self.invalidate(("target", target))
                 raise TelyxError("bot_identity_required")
             if (entity.username or "").casefold() != config.username.lstrip("@").casefold():
+                self.invalidate(("target", target))
                 raise TelyxError("bot_username_mismatch")
             self.bind(("target", target), entity.id)
             self.targets[target] = entity
@@ -361,6 +412,7 @@ class TelegramAccount:
         return invoke
 
     async def close(self):
-        if self.client is not None:
-            await self.client.disconnect()
-            self.client = None
+        async with self._lock:
+            if self.client is not None:
+                self._retire(self.client)
+            await self._finish_retirement()

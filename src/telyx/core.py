@@ -70,6 +70,8 @@ class Core:
         self.mutations = {}
         self.unfinalized = {}
         self.accepting = True
+        self._close_lock = asyncio.Lock()
+        self._closed = False
         try:
             self.leases.append(FileLease(self.state / "core.lock", create=True))
             config = load_config(self.state / "config.json")
@@ -86,11 +88,14 @@ class Core:
             finally:
                 os.umask(old_umask)
             for alias, account in self.accounts.items():
-                def bind(kind, remote_id, alias=alias, account=account):
+                def invalidate(kind, alias=alias, account=account):
+                    self.journal.invalidate(binding_scope(account.network, alias, kind))
+                def bind(kind, remote_id, alias=alias, account=account, invalidate=invalidate):
                     self.check_session_file(alias)
                     key = binding_scope(account.network, alias, kind)
                     pin = binding_pin(account, kind)
                     if pin is not None and pin != remote_id:
+                        invalidate(kind)
                         raise TelyxError("user_identity_mismatch" if kind == "user" else "bot_identity_mismatch")
                     self.journal.bind_identity(key, remote_id, binding_config(account, kind, self.session_files[alias]))
                 def observe(target, payload, alias=alias, account=account):
@@ -109,7 +114,7 @@ class Core:
                         if identity["user_id"] == user_id and identity["bot_id"] == bot_id:
                             verified[target] = bot_id
                     self.journal.observe_deletions(account.network, alias, user_id, verified, message_ids)
-                self.sessions[alias] = adapter(account, bind, observe, deleted)
+                self.sessions[alias] = adapter(account, bind, observe, deleted, invalidate)
             self.observations = Observations(self)
             self.scenarios = ScenarioRunner(self)
             self.lifecycle = Lifecycle(self)
@@ -160,22 +165,7 @@ class Core:
             if config_key is not None and config_key != binding_config(account, kind, self.session_files[req.account]):
                 raise TelyxError("identity_configuration_changed")
 
-    def invalidate_detected(self, req, error):
-        if req is None:
-            return
-        kind = error.details["kind"]
-        if kind in ("network_mismatch", "authorized_user_required", "user_identity_mismatch"):
-            identity = "user"
-        elif kind in ("bot_identity_required", "bot_username_mismatch", "bot_identity_mismatch"):
-            if not hasattr(req, "target"):
-                return
-            identity = ("target", req.target)
-        else:
-            return
-        self.journal.invalidate(binding_scope(req.network, req.account, identity))
-
     async def dispatch(self, method, payload):
-        req = None
         model = None
         stage = "validation"
         try:
@@ -242,7 +232,6 @@ class Core:
             return {"ok": False, "error": {"kind": "invalid_request", "stage": stage,
                     "issues": validation_issues(exc, model) if model is not None else []}}
         except TelyxError as exc:
-            self.invalidate_detected(req, exc)
             return {"ok": False, "error": {"stage": stage, **exc.details}}
         except sqlite3.Error as exc:
             return {"ok": False, "error": {"kind": "journal_unavailable",
@@ -367,21 +356,37 @@ class Core:
 
     async def close(self):
         self.begin_shutdown()
-        await self.scenarios.close()
-        await self.observations.close()
-        if self.mutations:
-            await asyncio.gather(*list(self.mutations.values()), return_exceptions=True)
-        results = await asyncio.gather(*(session.close() for session in self.sessions.values()),
-                                       return_exceptions=True)
-        # Best effort local reconciliation on shutdown; unresolved pending
-        # records are conservatively recovered at the next startup.
-        for op_id, unknown in self.unfinalized.items():
-            try:
-                self.journal.finish(op_id, unknown)
-            except Exception:
-                pass
-        self.journal.close()
-        for lease in reversed(self.leases):
-            lease.close()
-        if any(isinstance(value, BaseException) for value in results):
-            raise TelyxError("session_close_failed")
+        # Closing can be retried in the same live process. Do not release
+        # ownership or repeat completed shutdown work on concurrent callers.
+        async with self._close_lock:
+            if self._closed:
+                return
+            await self.scenarios.close()
+            await self.observations.close()
+            if self.mutations:
+                # Cancellation of a close caller must not cancel an already
+                # dispatched mutation. The next close can await the same task.
+                await asyncio.gather(*(asyncio.shield(task) for task in list(self.mutations.values())),
+                                     return_exceptions=True)
+            results = await asyncio.gather(*(session.close() for session in self.sessions.values()),
+                                           return_exceptions=True)
+            # Best effort local reconciliation on shutdown; unresolved pending
+            # records are conservatively recovered at the next startup.
+            for op_id, unknown in list(self.unfinalized.items()):
+                try:
+                    self.journal.finish(op_id, unknown)
+                except Exception:
+                    pass
+                else:
+                    self.unfinalized.pop(op_id, None)
+            failed = [alias for alias, result in zip(self.sessions, results)
+                      if isinstance(result, BaseException)]
+            if failed:
+                # Native disconnect can fail before closing its SQLite
+                # session. Keep this Core's journal and leases until retry
+                # succeeds or actual process termination releases resources.
+                raise TelyxError("session_close_failed", accounts=failed)
+            self.journal.close()
+            for lease in reversed(self.leases):
+                lease.close()
+            self._closed = True

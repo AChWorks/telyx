@@ -21,6 +21,8 @@ from mcp.client.streamable_http import streamable_http_client
 from telethon import functions, types
 
 from telyx.core import Core
+from telyx.config import TelyxError
+from telyx.models import REQUESTS
 from telyx.local_api import PrivateSocket, api_app
 from test_core import config, private_write
 
@@ -111,7 +113,10 @@ class MultiAccountTests(unittest.IsolatedAsyncioTestCase):
         private_write(self.state / "test.json", {"api_id": 1, "api_hash": "synthetic"})
         accounts["test-user"] = {
             "network": "test", "api_file": "test.json", "session_file": "test.session",
-            "user_id": 101, "targets": {"probe": {"username": "synthetic_bot"}}
+            "user_id": 101, "targets": {
+                "probe": {"username": "synthetic_bot", "bot_id": 202},
+                "create": {"username": "new_bot", "token_file": "new.token"},
+            }
         }
         private_write(path, data)
         self.providers = {"alice": ProviderClient(101, "main"),
@@ -169,6 +174,291 @@ class MultiAccountTests(unittest.IsolatedAsyncioTestCase):
         test.test_mode = True
         self.assertTrue((await self.core.dispatch("identity", TEST))["ok"])
         self.assertEqual((await self.core.dispatch("events", TEST))["result"][0]["identity"]["network"], "test")
+
+    async def test_native_verification_rejections_invalidate_only_affected_binding(self):
+        provider = self.providers["test"]
+        self.assertTrue((await self.core.dispatch("identity", TEST))["ok"])
+        await provider.observe()
+        events = await self.core.dispatch("events", TEST)
+        other = {**TEST, "target": "create"}
+        with patch.object(provider.client, "get_entity", AsyncMock(
+                return_value=types.User(id=203, bot=True, username="new_bot"))):
+            self.assertTrue((await self.core.dispatch("identity", other))["ok"])
+
+        # Disconnection and an unavailable transport are not identity rejection.
+        provider.connected = False
+        self.assertEqual(await self.core.dispatch("events", TEST), events)
+        with patch.object(provider.client, "connect", AsyncMock(side_effect=OSError("synthetic"))):
+            self.assertEqual((await self.core.dispatch("identity", TEST))["error"]["kind"],
+                             "request_unavailable")
+        self.assertEqual(await self.core.dispatch("events", TEST), events)
+        self.assertTrue((await self.core.dispatch("identity", TEST))["ok"])
+
+        # These provider-level rejections are recorded before returning from
+        # the verification boundary, not inferred from the enclosing caller.
+        for kind, entity in (
+            ("bot_identity_required", types.User(id=202, bot=False)),
+            ("bot_username_mismatch", types.User(id=202, bot=True, username="different_bot")),
+            ("bot_identity_mismatch", types.User(id=999, bot=True, username="synthetic_bot")),
+        ):
+            with self.subTest(kind=kind):
+                provider.connected = False
+                with patch.object(provider.client, "get_entity", AsyncMock(return_value=entity)):
+                    self.assertEqual((await self.core.dispatch("identity", TEST))["error"]["kind"], kind)
+                self.assertEqual((await self.core.dispatch("events", TEST))["error"]["kind"],
+                                 "identity_verification_required")
+                self.assertTrue((await self.core.dispatch("events", other))["ok"])
+                self.assertTrue((await self.core.dispatch("identity", TEST))["ok"])
+                self.assertEqual(await self.core.dispatch("events", TEST), events)
+
+        for kind, me in (
+            ("authorized_user_required", None),
+            ("user_identity_mismatch", types.User(id=999, bot=False)),
+        ):
+            with self.subTest(kind=kind):
+                provider.connected = False
+                with patch.object(provider.client, "get_me", AsyncMock(return_value=me)):
+                    self.assertEqual((await self.core.dispatch("identity", TEST))["error"]["kind"], kind)
+                for scope in (TEST, other):
+                    self.assertEqual((await self.core.dispatch("events", scope))["error"]["kind"],
+                                     "identity_verification_required")
+                self.assertTrue((await self.core.dispatch("identity", TEST))["ok"])
+                self.assertEqual(await self.core.dispatch("events", TEST), events)
+                self.assertTrue((await self.core.dispatch("events", other))["ok"])
+
+    async def test_reconnect_verification_failure_preserves_identity_and_cleanup(self):
+        test = self.providers["test"]
+        self.assertTrue((await self.core.dispatch("identity", TEST))["ok"])
+        await test.observe()
+        test.connected = False
+        test.test_mode = False
+        # Native disconnect may fail after a rejected reconnect. The original
+        # identity rejection must survive and the unverified client must not
+        # be replaced until its cleanup succeeds.
+        test.client.disconnect.side_effect = OSError("synthetic cleanup failure")
+        try:
+            bad = await self.core.dispatch("identity", TEST)
+            self.assertEqual(bad["error"]["kind"], "network_mismatch")
+            self.assertEqual(bad["error"]["cleanup_error"],
+                             {"kind": "session_close_failed", "error_type": "OSError"})
+            self.assertEqual((await self.core.dispatch("events", TEST))["error"]["kind"],
+                             "identity_verification_required")
+            status = self.core.sessions[TEST["account"]].local_status("probe")
+            self.assertFalse(status["transport_connected"])
+            self.assertFalse(status["account_cached"])
+            self.assertFalse(status["target_cached"])
+            self.assertEqual(self.native.call_count, 1)
+            second = await self.core.dispatch("identity", TEST)
+            self.assertEqual(second["error"]["kind"], "session_close_failed")
+            self.assertEqual(self.native.call_count, 1)
+        finally:
+            test.client.disconnect.side_effect = test.disconnect
+        test.test_mode = True
+        self.assertTrue((await self.core.dispatch("identity", TEST))["ok"])
+        self.assertEqual(self.native.call_count, 2)
+        self.assertEqual(len((await self.core.dispatch("events", TEST))["result"]), 1)
+
+    async def test_cancelled_reconnect_retains_inflight_disconnect(self):
+        provider = self.providers["test"]
+        self.assertTrue((await self.core.dispatch("identity", TEST))["ok"])
+        self.assertTrue((await self.core.dispatch("identity", ALICE))["ok"])
+        await provider.observe()
+        sent = {**TEST, "operation_id": "prior-send", "text": "fixture"}
+        original = await self.core.dispatch("send", sent)
+        self.assertTrue(original["ok"])
+        plan = {"run_id": "prior-run", "steps": [
+            {"id": "verify", "action": "identity", "scope": TEST}]}
+        scenario = await self.core.dispatch("scenario_run", plan)
+        self.assertTrue(scenario["ok"])
+        provider.connected = False
+        provider.test_mode = False
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def disconnect():
+            entered.set()
+            await release.wait()
+            await provider.disconnect()
+
+        with patch.object(provider.client, "disconnect", AsyncMock(side_effect=disconnect)):
+            first = asyncio.create_task(self.core.dispatch("identity", TEST))
+            second = None
+            try:
+                await asyncio.wait_for(entered.wait(), 2)
+                self.assertFalse(first.done())
+                # A rejected identity is authoritative before the cleanup
+                # await returns, across all historical reconciliation paths.
+                for method, payload in (
+                    ("events", TEST),
+                    ("operation", {**TEST, "operation_id": sent["operation_id"]}),
+                    ("send", sent),
+                    ("scenario_status", {"run_id": plan["run_id"]}),
+                    ("scenario_run", plan),
+                ):
+                    result = await self.core.dispatch(method, payload)
+                    self.assertEqual(result["error"]["kind"],
+                                     "identity_verification_required", method)
+                self.assertTrue((await self.core.dispatch("events", ALICE))["ok"])
+                first.cancel()
+                failed = await asyncio.wait_for(first, 2)
+                self.assertEqual(failed["error"]["kind"], "network_mismatch")
+                self.assertEqual(failed["error"]["cleanup_error"]["kind"], "session_cleanup_interrupted")
+                self.assertEqual((await self.core.dispatch("events", TEST))["error"]["kind"],
+                                 "identity_verification_required")
+                provider.test_mode = True
+                second = asyncio.create_task(self.core.dispatch("identity", TEST))
+                await asyncio.sleep(0)
+                self.assertFalse(second.done())
+                self.assertEqual(self.native.call_count, 2)
+                self.assertEqual(provider.client.disconnect.await_count, 1)
+                release.set()
+                self.assertTrue((await asyncio.wait_for(second, 2))["ok"])
+                self.assertEqual(self.native.call_count, 3)
+                self.assertEqual(provider.client.disconnect.await_count, 1)
+                self.assertEqual(await self.core.dispatch("send", sent), original)
+                self.assertEqual(await self.core.dispatch("scenario_run", plan), scenario)
+                provider.client.send_message.assert_awaited_once()
+            finally:
+                release.set()
+                for task in (first, second):
+                    if task is not None and not task.done():
+                        task.cancel()
+                        await asyncio.gather(task, return_exceptions=True)
+
+    async def test_lifecycle_reconnect_rejection_is_durable_after_reservation(self):
+        provider = self.providers["test"]
+        self.assertTrue((await self.core.dispatch("identity", TEST))["ok"])
+        await provider.observe()
+        payload = {**TEST, "target": "create", "operation_id": "reserved-create",
+                   "username": "new_bot", "name": "Fixture"}
+        req = REQUESTS["bot_create"].model_validate(payload)
+        session = self.core.sessions[TEST["account"]]
+        reserved = asyncio.Event()
+        begin = self.core.journal.begin
+
+        def journal_begin(*args, **kwargs):
+            result = begin(*args, **kwargs)
+            reserved.set()
+            return result
+
+        task = None
+        try:
+            async with self.core.lifecycle.account_lock(req, session):
+                with patch.object(self.core.journal, "begin", side_effect=journal_begin):
+                    task = asyncio.create_task(self.core.dispatch("bot_create", payload))
+                    await asyncio.wait_for(reserved.wait(), 2)
+                    provider.connected = False
+                    provider.test_mode = False
+            result = await asyncio.wait_for(task, 2)
+            self.assertEqual(result["outcome"], "outcome_unknown")
+            self.assertEqual(result["operation_id"], payload["operation_id"])
+            self.assertEqual(result["error"]["kind"], "network_mismatch")
+            self.assertEqual((await self.core.dispatch("events", TEST))["error"]["kind"],
+                             "identity_verification_required")
+            provider.client.conversation.assert_not_called()
+            self.assertFalse((self.state / "new.token").exists())
+            await self.core.close()
+            self.core = Core(self.state)
+            self.assertEqual((await self.core.dispatch("events", TEST))["error"]["kind"],
+                             "identity_verification_required")
+            lookup = {**TEST, "target": "create", "operation_id": payload["operation_id"]}
+            self.assertEqual((await self.core.dispatch("operation", lookup))["error"]["kind"],
+                             "identity_verification_required")
+            provider.test_mode = True
+            self.assertTrue((await self.core.dispatch("identity", TEST))["ok"])
+            self.assertEqual(await self.core.dispatch("operation", lookup), result)
+            self.assertEqual(await self.core.dispatch("bot_create", payload), result)
+            provider.client.conversation.assert_not_called()
+            self.assertEqual(len((await self.core.dispatch("events", TEST))["result"]), 1)
+        finally:
+            if task is not None and not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    def assert_owner_held(self):
+        with self.assertRaisesRegex(TelyxError, "session_owner_active"):
+            Core(self.state)
+        # A different registry cannot acquire the same actual session either.
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            data = json.loads((self.state / "config.json").read_text())
+            entry = data["accounts"][TEST["account"]]
+            for key in ("session_file", "api_file"):
+                entry[key] = str(self.state / entry[key])
+            private_write(state / "config.json", {"accounts": {"another": entry}})
+            with self.assertRaisesRegex(TelyxError, "session_owner_active"):
+                Core(state)
+
+    async def test_failed_core_shutdown_retains_leases_until_cleanup(self):
+        provider = self.providers["test"]
+        alice = self.providers["alice"]
+        self.assertTrue((await self.core.dispatch("identity", TEST))["ok"])
+        self.assertTrue((await self.core.dispatch("identity", ALICE))["ok"])
+        await provider.observe()
+        sent = {**TEST, "operation_id": "shutdown-prior", "text": "fixture"}
+        original = await self.core.dispatch("send", sent)
+        with patch.object(provider.client, "disconnect", AsyncMock(
+                side_effect=OSError("synthetic close failure"))):
+            with self.assertRaisesRegex(TelyxError, "session_close_failed") as failure:
+                await self.core.close()
+            self.assertEqual(failure.exception.details["accounts"], [TEST["account"]])
+            self.assert_owner_held()
+            alice.client.disconnect.assert_awaited_once()
+        await asyncio.gather(self.core.close(), self.core.close())
+        alice.client.disconnect.assert_awaited_once()
+        provider.client.disconnect.assert_awaited_once()
+        self.core = Core(self.state)
+        # A transport/cleanup failure alone must not invalidate evidence.
+        self.assertEqual(await self.core.dispatch("send", sent), original)
+        self.assertEqual(len((await self.core.dispatch("events", TEST))["result"]), 1)
+        provider.client.send_message.assert_awaited_once()
+
+    async def test_shutdown_cancellation_retains_existing_retirement(self):
+        provider = self.providers["test"]
+        self.assertTrue((await self.core.dispatch("identity", TEST))["ok"])
+        provider.connected = False
+        provider.test_mode = False
+        entered, release, closing = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        session = self.core.sessions[TEST["account"]]
+        original_close = session.close
+
+        async def disconnect():
+            entered.set()
+            await release.wait()
+            await provider.disconnect()
+
+        async def close():
+            closing.set()
+            await original_close()
+
+        first = shutdown = None
+        with patch.object(provider.client, "disconnect", AsyncMock(side_effect=disconnect)):
+            try:
+                first = asyncio.create_task(self.core.dispatch("identity", TEST))
+                await asyncio.wait_for(entered.wait(), 2)
+                first.cancel()
+                await asyncio.wait_for(first, 2)
+                with patch.object(session, "close", side_effect=close):
+                    shutdown = asyncio.create_task(self.core.close())
+                    await asyncio.wait_for(closing.wait(), 2)
+                    shutdown.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await shutdown
+                self.assert_owner_held()
+                self.assertEqual(self.native.call_count, 1)
+                self.assertEqual(provider.client.disconnect.await_count, 1)
+                release.set()
+                await asyncio.wait_for(self.core.close(), 2)
+                self.assertEqual(provider.client.disconnect.await_count, 1)
+                provider.client.send_message.assert_not_awaited()
+                self.core = Core(self.state)
+                self.assertEqual((await self.core.dispatch("events", TEST))["error"]["kind"],
+                                 "identity_verification_required")
+            finally:
+                release.set()
+                for task in (first, shutdown):
+                    if task is not None and not task.done():
+                        task.cancel()
+                        await asyncio.gather(task, return_exceptions=True)
 
     async def test_independent_mcp_sessions_share_core_without_cross_account_effects(self):
         # Native MCP SDK clients use the actual Unix-socket HTTP adapter process.
