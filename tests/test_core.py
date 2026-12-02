@@ -43,9 +43,10 @@ def config(state):
 
 
 class FakeSession:
-    def __init__(self, account, bind, observe, deleted):
+    def __init__(self, account, bind, observe, deleted, invalidate):
         self.account = account
         self.bind, self.observe, self.deleted = bind, observe, deleted
+        self.invalidate = invalidate
         self.sent = []
         self.release = asyncio.Event()
         self.release.set()
@@ -317,15 +318,6 @@ class CoreTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.core.dispatch("identity", SCOPE))["error"]["kind"], "identity_changed")
         await self.assert_evidence_rejected("identity_verification_required")
 
-    async def test_prebinding_identity_failure_invalidates_evidence(self):
-        await self.core.dispatch("send", send())
-        self.core.sessions["alice"].sent.clear()
-        with patch.object(self.core.sessions["alice"], "identity",
-                          side_effect=TelyxError("bot_username_mismatch")):
-            result = await self.core.dispatch("identity", SCOPE)
-            self.assertEqual(result["error"]["kind"], "bot_username_mismatch")
-        await self.assert_evidence_rejected("identity_verification_required")
-
     async def test_interrupted_intents_recover_without_caller_payload(self):
         await self.core.sessions["alice"].identity("probe")
         scope = encode(["main", "alice", "probe"])
@@ -477,7 +469,7 @@ class KeyboardTests(unittest.IsolatedAsyncioTestCase):
         from telyx.config import Account, APIConfig, TargetConfig
         account = Account("main", APIConfig(api_id=1, api_hash="synthetic"),
                           Path("unused.session"), None, {"probe": TargetConfig(username="probe_bot")})
-        session = TelegramAccount(account, MagicMock(), MagicMock(), MagicMock())
+        session = TelegramAccount(account, MagicMock(), MagicMock(), MagicMock(), MagicMock())
         session.user_id = 101
         bot = MagicMock(spec=types.User)
         bot.id = 202

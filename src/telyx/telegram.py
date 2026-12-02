@@ -147,11 +147,12 @@ def photo_download_variant(photo):
 
 
 class TelegramAccount:
-    def __init__(self, account, bind, observe, deleted):
+    def __init__(self, account, bind, observe, deleted, invalidate):
         self.account = account
         self.bind = bind
         self.observe = observe
         self.deleted = deleted
+        self.invalidate = invalidate
         self.client = None
         self.user_id = None
         self.targets = {}
@@ -213,9 +214,11 @@ class TelegramAccount:
             await client.connect()
             config = await client(functions.help.GetConfigRequest())
             if bool(config.test_mode) != (self.account.network == "test"):
+                self.invalidate("user")
                 raise TelyxError("network_mismatch")
             me = await client.get_me()
             if me is None or me.bot:
+                self.invalidate("user")
                 raise TelyxError("authorized_user_required")
             self.bind("user", me.id)
             if fresh:
@@ -229,8 +232,8 @@ class TelegramAccount:
             try:
                 await self._finish_retirement()
             except (Exception, asyncio.CancelledError) as cleanup:
-                # Preserve the verification rejection so Core can invalidate
-                # historical identity evidence even if disconnect fails.
+                # Verification rejection has already invalidated the binding.
+                # Preserve that error independently of the cleanup result.
                 if isinstance(primary, TelyxError):
                     primary.details["cleanup_error"] = (cleanup.details if isinstance(cleanup, TelyxError)
                                                         else {"kind": "session_cleanup_interrupted"})
@@ -286,8 +289,10 @@ class TelegramAccount:
             config = self.account.targets[target]
             entity = await self.client.get_entity(config.username)
             if not isinstance(entity, types.User) or not entity.bot:
+                self.invalidate(("target", target))
                 raise TelyxError("bot_identity_required")
             if (entity.username or "").casefold() != config.username.lstrip("@").casefold():
+                self.invalidate(("target", target))
                 raise TelyxError("bot_username_mismatch")
             self.bind(("target", target), entity.id)
             self.targets[target] = entity

@@ -190,11 +190,32 @@ class InteractiveTests(unittest.IsolatedAsyncioTestCase):
         self.core.begin_shutdown()
         blocked = await self.call("send", operation_id="new", text="must not send")
         self.assertEqual(blocked["error"]["kind"], "core_stopping")
-        session.release.set()
+        draining = asyncio.Event()
+        close_observations = self.core.observations.close
+
+        async def mark_draining():
+            await close_observations()
+            draining.set()
+
+        try:
+            with patch.object(self.core.observations, "close", side_effect=mark_draining):
+                shutdown = asyncio.create_task(self.core.close())
+                await asyncio.wait_for(draining.wait(), 2)
+                shutdown.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await shutdown
+            self.assertFalse(caller.done())
+            self.assertIn("active", self.core.mutations)
+        finally:
+            session.release.set()
         confirmed = await caller
         self.assertEqual(confirmed["outcome"], "confirmed")
         self.assertEqual(session.sent, ["active"])
         self.assertEqual(self.core.journal.lookup("active", encode(["main", "alice", "probe"])), confirmed)
+        await self.core.close()
+        self.core = Core(self.state, adapter=JourneySession)
+        self.assertEqual(await self.call("send", operation_id="active", text="synthetic"), confirmed)
+        self.assertEqual(self.core.sessions["alice"].sent, [])
 
     async def test_zero_timeout_matches_existing_evidence_without_provider_read(self):
         await self.call("checkpoint")
@@ -251,7 +272,7 @@ class NativeObservationFailureTests(unittest.IsolatedAsyncioTestCase):
     async def test_failed_observation_records_bounded_safe_context_and_continues(self):
         observed = Mock(side_effect=[sqlite3.OperationalError("sensitive-details"), None])
         deleted = Mock(side_effect=TelyxError("private_state_permissions"))
-        account = TelegramAccount(SimpleNamespace(network="main"), Mock(), observed, deleted)
+        account = TelegramAccount(SimpleNamespace(network="main"), Mock(), observed, deleted, Mock())
         account.user_id = 101
         account.targets = {"one": types.User(id=202, bot=True), "two": types.User(id=202, bot=True)}
         native = message(mid=5)

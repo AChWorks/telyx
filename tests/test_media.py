@@ -57,7 +57,7 @@ def message(media=None, *, mid=71, peer=202, outgoing=True, text="fixture captio
 
 class NativeMediaTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        self.session = TelegramAccount(SimpleNamespace(network="main"), Mock(), Mock(), Mock())
+        self.session = TelegramAccount(SimpleNamespace(network="main"), Mock(), Mock(), Mock(), Mock())
         self.session.user_id = 101
         self.bot = types.User(id=202, bot=True, username="fixture_bot")
         self.client = AsyncMock()
@@ -238,8 +238,8 @@ class NativeMediaTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ObservationSession(FakeSession):
-    def __init__(self, account, bind, observe, deleted):
-        super().__init__(account, bind, observe, deleted)
+    def __init__(self, account, bind, observe, deleted, invalidate):
+        super().__init__(account, bind, observe, deleted, invalidate)
         self.bots = {"probe": 202, "other": 203}
         self.uploads = []
         self.downloads = []

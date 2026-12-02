@@ -114,12 +114,15 @@ include the verified network, user, bot/chat, message ID, position, label and
 callback data. They are correlation values, not authorization tokens; obtain
 a fresh key from history when a previously observed keyboard is stale.
 After reconnect, use actual history to reconcile missing/uncertain events.
-If session verification fails and native disconnect also fails, the original
-verification error is retained with a separate cleanup error. That account's
-unverified client is detached from live observation; another native client for
-the same session is not opened until the previous disconnect completes.
-A subsequent live request can finish or retry that cleanup (not any Telegram
-mutation). `session_close_failed` means cleanup is still unconfirmed.
+An actual incompatible network, user or bot identity detected during
+verification invalidates its durable binding immediately, before any
+asynchronous cleanup. Historical evidence for that association requires
+verification of the original identity again; mere disconnection or transport
+failure does not invalidate it. If native disconnect also fails, the original
+verification error is retained with a separate cleanup error. The unverified
+client is detached from live observation; another native client for the same
+session is not opened until the previous disconnect completes. A subsequent
+live request can finish or retry that cleanup (not a Telegram mutation).
 Other keyboard types are displayed but only ordinary inline callback actions
 are currently implemented. Additional action types and album/voice-note-specific
 send controls remain open. Live enrollment and multi-account network
@@ -191,6 +194,12 @@ On graceful core shutdown, long observation waits are released rather than
 holding HTTP drain until their caller's deadline. An interrupted scenario
 retains its unfinished step for explicit recovery; already dispatched
 durable mutations keep their existing finalization/recovery semantics.
+If native session closure fails or shutdown is cancelled, the live Core
+retains its journal and ownership leases until confirmed cleanup or actual
+process termination. `session_close_failed` identifies unconfirmed closure;
+an embedded owner can retry closing the same Core. Already dispatched
+mutations are not cancelled by cancellation of a close caller. Do not start
+a competing owner while the original process still owns the session.
 
 ### Media and deletion observations
 

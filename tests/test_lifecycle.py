@@ -233,8 +233,9 @@ class FakeClient:
 
 
 class LifecycleSession:
-    def __init__(self, provider, account, bind, observe, deleted):
+    def __init__(self, provider, account, bind, observe, deleted, invalidate):
         self.provider, self.account, self.bind = provider, account, bind
+        self.invalidate = invalidate
         self.client = FakeClient(provider)
         self.user_id = 101
         self.targets = {}
@@ -250,6 +251,7 @@ class LifecycleSession:
         await self.connect()
         username = self.account.targets[target].username
         if username not in self.provider.bots:
+            self.invalidate(("target", target))
             raise TelyxError("bot_identity_required")
         bot_id = self.provider.bots[username]
         self.bind(("target", target), bot_id)
