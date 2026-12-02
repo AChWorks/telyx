@@ -236,6 +236,32 @@ def validate_media_spans(item):
             raise TelyxError("invalid_request") from None
 
 
+def media_source_literals(item):
+    if (item.get("content_base64") is None) == (item.get("artifact") is None):
+        raise TelyxError("invalid_request")
+
+
+def artifact_literals(value):
+    if not isinstance(value, dict):
+        return value
+    return {key: reference_placeholder(item, "0" * 64 if key == "sha256" else 0)
+            for key, item in value.items()}
+
+
+def native_payload_literals(value, key):
+    if not isinstance(value, dict):
+        return value
+    defaults = {"kind":"contact", "phone_number":"reference", "first_name":"reference",
+                "last_name":"", "vcard":"", "latitude":0.0, "longitude":0.0,
+                "accuracy_radius":0, "message_id":1, "row":0, "column":0,
+                "button_key":"reference"}
+    if key == "payload" and isinstance(value.get("kind"), dict):
+        # Infer the possible typed shape from the known field names; the
+        # resolved discriminator is still validated before dispatch.
+        defaults["kind"] = "location" if value.keys() & {"latitude","longitude","accuracy_radius"} else "contact"
+    return {field:reference_placeholder(item, defaults.get(field)) for field,item in value.items()}
+
+
 def validate_media_items(value):
     if not isinstance(value, list) or len(value) < 2:
         raise TelyxError("invalid_request")
@@ -245,6 +271,7 @@ def validate_media_items(value):
             continue
         if not isinstance(item, dict) or not required <= item.keys() or item.keys() - MediaItem.model_fields.keys():
             raise TelyxError("invalid_request")
+        media_source_literals(item)
         if is_reference_free(item):
             MediaItem.model_validate(item)
             continue
@@ -253,9 +280,9 @@ def validate_media_items(value):
             if isinstance(value, dict) and "$ref" in value:
                 continue
             field = MediaItem.model_fields[key]
-            literal = entity_literals(value) if key == "entities" else value
+            literal = entity_literals(value) if key == "entities" else artifact_literals(value) if key == "artifact" else value
             TypeAdapter(field.rebuild_annotation(), config=ConfigDict(strict=True)).validate_python(literal)
-            if key == "content_base64":
+            if key == "content_base64" and value is not None:
                 try:
                     decode_media_content(value)
                 except ValueError:
@@ -342,6 +369,7 @@ def validate_literals(step, run_id):
                 TextContent.model_validate({"text": content["text"], "entities": [
                     entity for entity in content["entities"] if is_reference_free(entity)]})
         if step.action == "send_media":
+            media_source_literals(step.args)
             validate_media_spans(step.args)
         if step.action == "click":
             keys = {name: reference_placeholder(step.args.get(name), "reference")
@@ -365,9 +393,10 @@ def validate_literals(step, run_id):
                 validate_media_items(value)
                 continue
             field = model.model_fields[key]
-            literal = entity_literals(value) if key == "entities" else value
+            literal = (entity_literals(value) if key == "entities" else artifact_literals(value) if key == "artifact"
+                       else native_payload_literals(value, key) if step.action == "send_payload" and key in ("payload","button") else value)
             TypeAdapter(field.rebuild_annotation(), config=ConfigDict(strict=True)).validate_python(literal)
-            if step.action == "send_media" and key == "content_base64":
+            if step.action == "send_media" and key == "content_base64" and value is not None:
                 try:
                     decode_media_content(value)
                 except ValueError:

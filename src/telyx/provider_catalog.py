@@ -56,6 +56,10 @@ def native_type_catalog(category, *, typed_entities=()):
                 actions.append("click_callback")
             elif name == "ButtonTypeDefault":
                 actions.append("reply_keyboard_text")
+            elif name == "ButtonTypeRequestPhone":
+                actions.append("send_explicit_contact")
+            elif name == "ButtonTypeRequestGeoLocation":
+                actions.append("send_explicit_location")
         elif category == "media":
             actions = ["observe_kind"]
             if name in ("MessageMediaDocument", "MessageMediaPhoto"):

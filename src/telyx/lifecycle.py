@@ -20,12 +20,13 @@ from telethon import functions, types
 from .bot_api import (BotAPI, TOKEN_FIELD_PATTERN, TOKEN_PATTERN, read_token,
                       redact, redact_json, stage_token, sync_directory, read_private_text)
 from .config import TelyxError, private_stat
+from .artifacts import ArtifactRef, disk_io, hash_stream
 from .store import binding_scope, digest
 from .telegram import button_rows
 
 
 from .bot_settings import (SETTINGS, LEGACY_SETTINGS, setting_params, setter_params,
-                           read_value, public_setting, verify_setting, verify_adaptive_feature_inputs, Features)
+                           read_value, public_setting, verify_setting, verify_adaptive_feature_inputs, Features, public_certificate)
 
 
 def username_key(value):
@@ -325,6 +326,8 @@ class Lifecycle:
     async def read_setting(self, api, setting, params, *, req, bot):
         if setting == "features":
             result = await self.verified_bot_info(api, self.target(req), bot["bot_id"])
+        elif setting == "profile_photo":
+            result = await api.call(SETTINGS[setting].getter, user_id=bot["bot_id"], limit=1)
         else:
             result = await api.call(SETTINGS[setting].getter, **params)
         return read_value(setting, result)
@@ -396,6 +399,17 @@ class Lifecycle:
                     current = await self.read_setting(api, "features", {}, req=req, bot=bot)
                     verify_adaptive_feature_inputs(req.value, current)
         webhook_secret = self.webhook_secret(req) if method == "bot_configure" else None
+        upload = None
+        if method == "bot_configure":
+            value = req.value
+            source = (value.get("certificate") if req.setting == "webhook" else
+                      value.get("artifact") if req.setting == "profile_photo" else None)
+            if source is not None:
+                ref = ArtifactRef.model_validate(source)
+                store = self.core.artifacts(req, self.core.select(req)[1])
+                if store.info(ref)["status"] != "complete":
+                    raise TelyxError("artifact_incomplete")
+                upload = (store, ref)
         if method in ("bot_create", "bot_rotate") and not absent(stage):
             raise TelyxError("staged_token_requires_reconciliation")
         intent = lifecycle_intent(method, req, target, known_tokens=known_tokens)
@@ -417,7 +431,7 @@ class Lifecycle:
                     if self.webhook_secret(req) != webhook_secret:
                         raise TelyxError("private_webhook_secret_changed")
                     return await self.configure(req, api, bot, session.user_id, progress,
-                                                (*known_tokens, old), webhook_secret=webhook_secret)
+                                                (*known_tokens, old), webhook_secret=webhook_secret, upload=upload)
                 if method in ("bot_create", "bot_rotate") and not absent(stage):
                     raise TelyxError("staged_token_requires_reconciliation")
                 client = session.client
@@ -434,7 +448,7 @@ class Lifecycle:
                         for alias, other in self.core.sessions.items():
                             if self.core.accounts[alias].network == req.network:
                                 for key, entity in list(other.targets.items()):
-                                    if entity.id == bot["bot_id"]:
+                                    if self.core.accounts[alias].targets[key].kind == "bot" and entity.id == bot["bot_id"]:
                                         other.targets.pop(key, None)
                         if read_token(path) != old:
                             raise TelyxError("private_token_changed")
@@ -465,7 +479,7 @@ class Lifecycle:
                 return {**fresh, "token_retained": True, "credential_basis": "historical"}
         return invoke, intent
 
-    async def configure(self, req, api, bot, user_id, progress, known_tokens, *, webhook_secret=None):
+    async def configure(self, req, api, bot, user_id, progress, known_tokens, *, webhook_secret=None, upload=None):
         params = setting_params(req, req.setting, user_id)
         value = req.model_dump()["value"]
         arguments = setter_params(req, user_id)
@@ -479,9 +493,36 @@ class Lifecycle:
             # observed native fields when the operator requests a patch.
             current = await self.read_setting(api, req.setting, params, req=req, bot=bot)
             arguments["rights"] = {**current, **value}
-        progress("configuration_intent")
+        previous_photo = None
+        setter = SETTINGS[req.setting].setter
+        if req.setting == "profile_photo":
+            previous_photo = await self.read_setting(api, req.setting, params, req=req, bot=bot)
+            if value["type"] == "remove":
+                setter, arguments = "removeMyProfilePhoto", {}
+            else:
+                field = "photo" if value["type"] == "static" else "animation"
+                photo = {"type":value["type"],field:"attach://profile"}
+                if value.get("main_frame_timestamp") is not None:
+                    photo["main_frame_timestamp"] = value["main_frame_timestamp"]
+                arguments = {"photo":photo}
+
         try:
-            result = await api.call(SETTINGS[req.setting].setter, **arguments)
+            if upload is None:
+                progress("configuration_intent")
+                result = await api.call(setter, **arguments)
+            else:
+                store, ref = upload
+                with store.open_complete(ref) as stream:
+                    if await disk_io(hash_stream, stream) != ref:
+                        raise TelyxError("artifact_integrity_mismatch")
+                    if req.setting == "webhook":
+                        await disk_io(public_certificate, stream)
+                        file_field, filename = "certificate", "certificate.pem"
+                    else:
+                        file_field = "profile"
+                        filename = "profile.jpg" if value["type"] == "static" else "profile.mp4"
+                    progress("configuration_intent")
+                    result = await api.call_file(setter, file_field, filename, stream, ref.size, **arguments)
         except TelyxError as exc:
             if exc.details["kind"] == "provider_rejected":
                 raise ConfigurationRejected("provider_rejected",
@@ -494,15 +535,34 @@ class Lifecycle:
             observed = await self.read_setting(api, req.setting, params, req=req, bot=bot)
         except Exception:
             raise TelyxError("bot_configuration_readback_unavailable") from None
-        if not verify_setting(req.setting, value, observed):
+        photo_verification = None
+        if req.setting == "profile_photo":
+            current = observed["current"]
+            previous = previous_photo["current"]
+            if value["type"] == "remove":
+                if current is not None and (previous is None or current == previous):
+                    raise TelyxError("bot_configuration_readback_mismatch")
+                photo_verification = "removed_or_replaced_by_previous_photo" if previous else "no_previous_photo"
+            else:
+                if current is None or current == previous:
+                    # A successful setter plus unchanged photo metadata
+                    # cannot independently identify the requested input.
+                    raise TelyxError("bot_configuration_readback_mismatch")
+                # Telegram processes uploads and returns new file identities,
+                # not a digest of the supplied bytes.
+                photo_verification = "acknowledged_current_photo_changed"
+        elif not verify_setting(req.setting, value, observed):
             raise TelyxError("bot_configuration_readback_mismatch")
         response = {**bot, "setting": req.setting, "value": public_setting(req.setting, observed),
                     "language_code": req.language_code}
         if req.audience is not None or req.for_channels is not None:
             response["selector"] = params
+        if photo_verification is not None:
+            response["verification"] = {"profile":photo_verification, "input_bytes":"not_returned_by_provider"}
         if req.setting == "webhook":
             response["verification"] = {"endpoint": "exact_readback",
                 "secret": "acknowledged_not_readable" if webhook_secret is not None else "not_supplied",
+                "certificate": "acknowledged_custom_certificate_present" if upload is not None else "not_supplied",
                 "drop_pending_updates": "requested_not_independently_counted" if value.get("drop_pending_updates") else "not_requested",
                 "allowed_updates": "provider_effective_default" if value.get("allowed_updates") == [] else "observed"}
         if webhook_secret is not None:

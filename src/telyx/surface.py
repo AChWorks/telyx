@@ -55,7 +55,7 @@ def runtime_identity():
             "telethon_version": installed_version("Telethon"), "mcp_version": installed_version("mcp")}
 
 
-def describe_methods(req, runtime, *, token_reference=None):
+def describe_methods(req, runtime, *, token_reference=None, target_kind=None):
     if req.method is not None and req.method not in PUBLIC_METHODS:
         raise TelyxError("unknown_method")
     actions = []
@@ -81,4 +81,5 @@ def describe_methods(req, runtime, *, token_reference=None):
     if req.scope is not None:
         result["scope"] = req.scope.model_dump()
         result["configured_token_reference"] = token_reference
+        result["configured_target_kind"] = target_kind
     return result

@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator, model_serializer
 
 
 class TelyxError(Exception):
@@ -59,10 +59,30 @@ Network = Literal["main", "test"]
 
 
 class TargetConfig(StrictModel):
-    username: str = Field(min_length=1)
+    kind: Literal["bot","group","channel"] = "bot"
+    username: str | None = Field(default=None, min_length=1)
+    peer_id: int | None = Field(default=None, lt=0)
     bot_id: int | None = Field(default=None, gt=0)
     token_file: str | None = Field(default=None, min_length=1)
     webhook_secret_file: str | None = Field(default=None, min_length=1)
+
+    @model_validator(mode="after")
+    def target_identity(self):
+        if self.kind == "bot":
+            if self.username is None or self.peer_id is not None:
+                raise ValueError("bot target requires username, not a group/channel peer ID")
+        elif self.peer_id is None or any(value is not None for value in
+                                         (self.bot_id,self.token_file,self.webhook_secret_file)):
+            raise ValueError("group/channel context requires a marked peer ID, not bot credentials")
+        return self
+
+    @model_serializer(mode="wrap")
+    def compatible_shape(self, handler):
+        result = handler(self)
+        if self.kind == "bot":
+            result.pop("kind",None)
+            result.pop("peer_id",None)
+        return result
 
 
 class AccountConfig(StrictModel):

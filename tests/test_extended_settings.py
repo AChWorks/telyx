@@ -5,6 +5,8 @@
 
 """Extended native settings use the existing verified/journaled owner."""
 import json
+import base64
+import hashlib
 import tempfile
 import unittest
 from pathlib import Path
@@ -29,6 +31,9 @@ class ExtendedProvider(FakeProvider):
         self.webhook = {"url": "", "pending_update_count": 2, "has_custom_certificate": False}
         self.requests = []
         self.ignore_feature = None
+        self.profile = {"total_count":0,"photos":[]}
+        self.file_requests = []
+        self.ignore_photo = False
 
     def api(self, token, network, timeout):
         baseline = super().api(token, network, timeout)
@@ -66,6 +71,13 @@ class ExtendedProvider(FakeProvider):
                     raise TelyxError("provider_rejected", provider_code=404)
                 self.flags.update({key: value for key, value in params.items() if key != self.ignore_feature})
                 return True
+            if method == "getUserProfilePhotos":
+                self.asserted_profile_id = params["user_id"]
+                return self.profile
+            if method == "removeMyProfilePhoto":
+                self.requests.append((method, params))
+                self.profile = {"total_count":0,"photos":[]}
+                return True
             if method == "getWebhookInfo":
                 return self.webhook
             if method == "setWebhook":
@@ -76,7 +88,22 @@ class ExtendedProvider(FakeProvider):
                     self.webhook["pending_update_count"] = 0
                 return True
             return await baseline.call(method, **params)
-        return SimpleNamespace(call=call)
+        async def call_file(method, field, filename, stream, size, **params):
+            content = stream.read()
+            if len(content) != size:
+                raise AssertionError("incorrect upload size")
+            self.file_requests.append((method, field, filename, content, params))
+            if method == "setMyProfilePhoto":
+                if not self.ignore_photo:
+                    self.profile = {"total_count":1,"photos":[[{
+                        "file_unique_id":hashlib.sha256(content).hexdigest(),
+                        "file_id":"provider-private-file-reference","width":100,"height":100}]]}
+                return True
+            if method == "setWebhook":
+                self.webhook["has_custom_certificate"] = True
+                return await call(method, **params)
+            raise AssertionError("unexpected multipart request")
+        return SimpleNamespace(call=call, call_file=call_file)
 
 
 class ExtendedSettingTests(unittest.IsolatedAsyncioTestCase):
@@ -209,3 +236,46 @@ class ExtendedSettingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["error"]["kind"],"private_webhook_secret_unavailable")
         self.assertFalse(self.provider.requests)
         self.assertEqual(self.core.journal.db.execute("SELECT count(*) FROM operations").fetchone()[0],0)
+
+    async def stage_artifact(self, content):
+        reference = {"sha256":hashlib.sha256(content).hexdigest(),"size":len(content)}
+        result = await self.core.dispatch("artifact_put",{**SCOPE,"artifact":reference,"offset":0,
+            "content_base64":base64.b64encode(content).decode()})
+        self.assertTrue(result["ok"],result)
+        return reference
+
+    async def test_profile_photo_native_file_and_readback(self):
+        artifact = await self.stage_artifact(b"synthetic-photo-bytes")
+        value = {"type":"static","artifact":artifact}
+        result = await self.write("photo","profile_photo",value)
+        self.assertTrue(result["ok"],result)
+        self.assertEqual(result["result"]["verification"]["profile"],"acknowledged_current_photo_changed")
+        self.assertEqual(self.provider.file_requests[0][0:3],("setMyProfilePhoto","profile","profile.jpg"))
+        self.assertEqual(self.provider.file_requests[0][4],{"photo":{"type":"static","photo":"attach://profile"}})
+        self.assertEqual(self.provider.asserted_profile_id,result["result"]["bot_id"])
+        self.assertNotIn("provider-private-file-reference",encode(result))
+        self.assertEqual(await self.write("photo","profile_photo",value),result)
+        self.assertEqual(len(self.provider.file_requests),1)
+        self.provider.ignore_photo = True
+        changed = await self.stage_artifact(b"other-photo-bytes")
+        unknown = await self.write("photo-unknown","profile_photo",{"type":"animated","artifact":changed,
+                                                                    "main_frame_timestamp":1.0})
+        self.assertEqual(unknown["outcome"],"outcome_unknown")
+        self.assertEqual(self.provider.file_requests[-1][4],{"photo":{"type":"animated",
+            "animation":"attach://profile","main_frame_timestamp":1.0}})
+        removed = await self.write("photo-remove","profile_photo",{"type":"remove"})
+        self.assertTrue(removed["ok"],removed)
+        self.assertIsNone(removed["result"]["value"]["current"])
+
+    async def test_public_webhook_certificate_and_no_private_key_upload(self):
+        cert = b"-----BEGIN CERTIFICATE-----\nYWJj\n-----END CERTIFICATE-----\n"
+        good = await self.stage_artifact(cert)
+        result = await self.write("cert","webhook",{"url":"https://example.invalid/test","certificate":good})
+        self.assertTrue(result["ok"],result)
+        self.assertEqual(result["result"]["verification"]["certificate"],"acknowledged_custom_certificate_present")
+        self.assertEqual(self.provider.file_requests[0][0:4],("setWebhook","certificate","certificate.pem",cert))
+        self.assertNotIn("certificate",self.provider.file_requests[0][4])
+        bad = await self.stage_artifact(cert+b"-----BEGIN PRIVATE KEY-----\nYWJj\n-----END PRIVATE KEY-----\n")
+        rejected = await self.write("private","webhook",{"url":"https://example.invalid/test","certificate":bad})
+        self.assertEqual(rejected["error"]["kind"],"public_certificate_required")
+        self.assertEqual(len(self.provider.file_requests),1)

@@ -12,7 +12,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .config import TelyxError, private_stat
-from .models import MESSAGE_MUTATIONS
+from .models import MESSAGE_MUTATIONS, LIFECYCLE_MUTATIONS
+from .peers import identity_peer, peer_fields, peer_namespace
 from .bot_api import redact_json
 from .values import encode, digest
 
@@ -60,6 +61,7 @@ class Journal:
                     payload TEXT NOT NULL, observed_at TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS events_scope_seq ON events(scope, seq);
+                CREATE INDEX IF NOT EXISTS operations_scope_updated ON operations(scope, updated_at, id);
             """)
             self._migrate()
             self._initialize_message_peers()
@@ -140,12 +142,17 @@ class Journal:
     def _remember_message(self, scope, identity, message_id):
         if (not isinstance(identity, dict) or type(message_id) is not int or message_id <= 0
                 or [identity.get(k) for k in ("network", "account", "target")] != json.loads(scope)
-                or any(type(identity.get(k)) is not int or identity[k] <= 0
-                       for k in ("user_id", "bot_id"))):
+                or type(identity.get("user_id")) is not int or identity["user_id"] <= 0):
+            return
+        peer = identity_peer(identity)
+        # The historical index column is named bot_id. It stores signed
+        # native peer IDs for both private and basic-group message IDs.
+        # Channel-local message IDs must never enter this namespace.
+        if type(peer) is not int or peer == 0 or peer_namespace(peer) == "channel":
             return
         self.db.execute("INSERT OR IGNORE INTO message_peers VALUES (?,?,?,?,?)",
                         (identity["network"], identity["account"], identity["user_id"],
-                         message_id, identity["bot_id"]))
+                         message_id, peer))
 
     def _remember_mutation_messages(self, scope, identity, action, result):
         if not isinstance(result, dict):
@@ -171,7 +178,7 @@ class Journal:
         for alias, bot_id in targets.items():
             scope = encode([network, account, alias])
             identity = self.recorded_identity(scope, verified=True)
-            if identity["user_id"] == user_id and identity["bot_id"] == bot_id:
+            if identity["user_id"] == user_id and identity_peer(identity) == bot_id:
                 scopes.setdefault(bot_id, []).append((scope, encode(identity)))
         with self.db:
             for message_id in dict.fromkeys(message_ids):
@@ -219,7 +226,7 @@ class Journal:
                 raise TelyxError("identity_verification_required")
             return None
         return {"network": network, "account": account, "target": target,
-                "user_id": user[0], "bot_id": None if account_only else bot[0]}
+                "user_id": user[0], **peer_fields(None if account_only else bot[0])}
 
     @staticmethod
     def _metadata(identity, intent, submitted_at):
@@ -242,6 +249,59 @@ class Journal:
         if isinstance(value.get("result"), dict):
             value["result"] = historical_message(value["result"])
         return {**value, **self._metadata(*row[3:])}
+
+    def has_confirmed_send(self, scope, message_id):
+        # Channel/anonymous-admin posts can be attributed to the chat itself.
+        # Only a prior confirmed send by this exact user/peer proves that
+        # such a message is owned by the acting test account.
+        identity = self.recorded_identity(scope)
+        if identity is None:
+            return False
+        row = self.db.execute("""
+            SELECT 1 FROM operations
+            WHERE scope=? AND outcome='confirmed' AND identity=?
+              AND (
+                (json_extract(intent,'$.action') IN ('send','send_media','send_payload')
+                 OR (json_extract(intent,'$.action')='click'
+                     AND json_extract(response,'$.result.button_action')='reply_text'))
+                AND json_extract(response,'$.result.message_id')=?
+                AND json_type(response,'$.result.outgoing')='true'
+                OR (json_extract(intent,'$.action')='send_album'
+                    AND EXISTS (SELECT 1 FROM json_each(response,'$.result.messages') m
+                        WHERE json_extract(m.value,'$.message_id')=?
+                          AND json_type(m.value,'$.outgoing')='true'))
+              )
+            LIMIT 1
+        """,(scope,encode(identity),message_id,message_id)).fetchone()
+        return row is not None
+
+    def list_operations(self, scope, req, username):
+        # Scope association is guarded by Core. Keep summaries lightweight;
+        # the exact operation method retrieves complete historical evidence.
+        filters, parameters = ["scope=?"], [scope]
+        if req.outcome is not None:
+            filters.append("outcome=?")
+            parameters.append(req.outcome)
+        if req.action is not None:
+            filters.append("json_extract(intent,'$.action')=?")
+            parameters.append(req.action)
+        if req.updated_before is not None:
+            filters.append("julianday(updated_at)<julianday(?)")
+            parameters.append(req.updated_before)
+        query = ("SELECT id,outcome,submitted_at,updated_at,intent FROM operations WHERE "
+                 + " AND ".join(filters) + " ORDER BY updated_at,id LIMIT ? OFFSET ?")
+        rows = self.db.execute(query, (*parameters, req.limit, req.offset)).fetchall()
+        results, skipped = [], 0
+        for op_id, outcome, submitted, updated, raw in rows:
+            intent = json.loads(raw) if raw else {}
+            if intent.get("action") in LIFECYCLE_MUTATIONS and intent.get("username") != username:
+                skipped += 1
+                continue
+            results.append({"operation_id": op_id, "outcome": outcome, "submitted_at": submitted,
+                            "updated_at": updated, "action": intent.get("action")})
+        return redact_json({"operations": results,
+            "next_offset": req.offset + len(rows) if len(rows) == req.limit else None,
+            "skipped_unavailable": skipped, "basis": "local_journal"})
 
     def begin(self, op_id, scope, fingerprint, intent, *, account_only=False,
               equivalent_fingerprint=None):

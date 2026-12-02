@@ -23,7 +23,9 @@ telyx --state /private/telyx serve
 ```
 
 The configuration and session leases are shared with the normal core. A
-session must be operator-enrolled on the intended network beforehand. Reuse
+session must be operator-enrolled on the intended network beforehand.
+Telethon uses an application API ID/hash on both networks; separate accounts
+can share the operator-owned application credentials but not a session. Reuse
 the existing session in place; the runtime does not export, copy, revoke or
 re-authenticate it. Authenticate a new account directly in a trusted operator
 terminal using a supported native Telethon workflow, never by sending a login
@@ -95,7 +97,8 @@ printf '%s\n' '{"method":"bot_configure","include_schema":true}' |
 | menu_button | Native default, commands or web_app object; audience default or account_chat. |
 | admin_rights | Boolean-field patch of the bot's suggested default administrator rights; optional for_channels. Existing unrequested rights are retained. |
 | features | Typed patch of native bot settings; inspect first for observed fields and adaptive_boolean_candidates. |
-| webhook | Native endpoint/delivery options; empty url removes the endpoint; optional explicit drop_pending_updates and use_configured_secret. |
+| webhook | Native endpoint/delivery options; empty url removes the endpoint; optional explicit drop_pending_updates, use_configured_secret and certificate artifact. |
+| profile_photo | Native static/animated/remove operation; uploaded media uses a scoped artifact reference. |
 
 For account_chat the provider receives the verified acting user's chat ID,
 not an arbitrary ID supplied in the request. Default administrator rights are
@@ -124,10 +127,18 @@ that secret; the result distinguishes setter acknowledgement from endpoint
 readback. A requested queue drop is not independently counted, and an empty
 allowed_updates list requests the provider's effective default. See
 [setWebhook](https://core.telegram.org/bots/api#setwebhook).
-Custom certificate upload, bot profile photos, chat-specific selectors
-beyond the selected account, and Managed Bots are not implemented here.
-Provider mutations in the new setting families need separate actual
-qualification on dedicated targets.
+A public PEM certificate can be provided as a verified artifact reference
+in the webhook value. Private keys are not accepted as certificates. The
+readback confirms the provider's custom-certificate flag, not the exact
+certificate bytes. Profile photo operations use the same scoped artifacts:
+inspect profile_photo and discover its schema before selecting a static
+or animated upload or removal. Telegram may transform image/video bytes;
+a changed current photo identity or confirmed removal is read back, not
+a hash match to the uploaded source bytes. An unchanged identity does
+not establish a successful change. Chat-specific selectors beyond the
+selected account and Managed Bots are not implemented here. Provider
+mutations in new setting families require actual qualification on dedicated
+targets.
 
 Creation, rotation and deletion use the verified BotFather identity on the
 selected network and the English command flow established by the earlier

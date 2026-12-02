@@ -23,7 +23,7 @@ from starlette.routing import Route
 
 from .config import TelyxError, state_directory
 from .core import Core
-from .models import MUTATIONS
+from .models import MUTATIONS, CORE_METHODS
 
 API_SOCKET = "api.sock"
 MCP_SOCKET = "mcp.sock"
@@ -158,6 +158,8 @@ async def request(state, method, payload=None):
         value = {"ok": False, "error": {"kind": "core_transport_unavailable"}}
         if unknown:
             value.update(outcome="outcome_unknown", operation_id=payload.get("operation_id"))
+        if method in CORE_METHODS and CORE_METHODS[method].effect == "local_write":
+            value.update(outcome="local_effect_unknown")
         if method == "scenario_run":
             value.update(status="outcome_unknown", run_id=payload.get("run_id"))
         return value

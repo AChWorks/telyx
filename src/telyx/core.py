@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import os
 import sqlite3
@@ -18,6 +19,9 @@ from .config import (FileLease, TelyxError, load_accounts, load_backend_hooks,
                      load_config, state_directory, private_stat)
 from .models import REQUESTS, LIFECYCLE_MUTATIONS, MUTATIONS, Scope, validation_issues
 from .bot_api import redact
+from .artifacts import ArtifactStore, ArtifactRef, disk_io
+from .native_payload import comparable_payload
+from .peers import identity_peer
 from .store import Journal, binding_scope, digest, encode
 from .telegram import TelegramAccount, provider_error
 from .scenario import ScenarioRunner, ScenarioRun, ScenarioStatus, ScenarioList
@@ -29,16 +33,23 @@ from .lifecycle import ConfigurationRejected, Lifecycle, username_key
 def binding_config(account, kind, session_file):
     if kind == "user":
         return digest(["session", str(account.session), *session_file])
-    return digest(["bot_username", account.targets[kind[1]].username.lstrip("@").casefold()])
+    target = account.targets[kind[1]]
+    if target.kind == "bot":
+        return digest(["bot_username", target.username.lstrip("@").casefold()])
+    return digest(["native_peer", target.kind, target.peer_id])
 
 
 def binding_pin(account, kind):
-    return account.user_id if kind == "user" else account.targets[kind[1]].bot_id
+    if kind == "user":
+        return account.user_id
+    target = account.targets[kind[1]]
+    return target.bot_id if target.kind == "bot" else target.peer_id
 
 
 def media_intent(item):
-    result = {"content_sha256": hashlib.sha256(item.content).hexdigest(),
-              "content_size": len(item.content), "caption_sha256": hashlib.sha256(item.caption.encode()).hexdigest(),
+    ref = item.content_ref
+    result = {"content_sha256": ref.sha256,
+              "content_size": ref.size, "caption_sha256": hashlib.sha256(item.caption.encode()).hexdigest(),
               "filename_sha256": hashlib.sha256(item.filename.encode()).hexdigest()}
     if item.entities is not None:
         result["entities_sha256"] = digest([entity.model_dump() for entity in item.entities])
@@ -56,6 +67,14 @@ def operation_intent(method, req):
         if method == "edit_message":
             intent["message_id"] = req.message_id
         elif req.reply_to is not None:
+            intent["reply_to"] = req.reply_to
+        return intent
+    if method == "send_payload":
+        intent = {"action":method, "payload_kind":req.payload.kind,
+                  "fields_sha256":digest(comparable_payload(req.payload))}
+        if req.button is not None:
+            intent["button"] = req.button.model_dump()
+        if req.reply_to is not None:
             intent["reply_to"] = req.reply_to
         return intent
     if method == "delete_message":
@@ -111,6 +130,7 @@ class Core:
         self.unfinalized = {}
         self.accepting = True
         self._close_lock = asyncio.Lock()
+        self._artifact_lock = asyncio.Lock()
         self._closed = False
         try:
             self.leases.append(FileLease(self.state / "core.lock", create=True))
@@ -136,7 +156,8 @@ class Core:
                     pin = binding_pin(account, kind)
                     if pin is not None and pin != remote_id:
                         invalidate(kind)
-                        raise TelyxError("user_identity_mismatch" if kind == "user" else "bot_identity_mismatch")
+                        raise TelyxError("user_identity_mismatch" if kind == "user" else
+                                         "bot_identity_mismatch" if account.targets[kind[1]].kind == "bot" else "peer_identity_mismatch")
                     self.journal.bind_identity(key, remote_id, binding_config(account, kind, self.session_files[alias]))
                 def observe(target, payload, alias=alias, account=account):
                     self.guard_evidence(Scope(network=account.network, account=alias, target=target))
@@ -151,7 +172,7 @@ class Core:
                             identity = self.journal.recorded_identity(scope, verified=True)
                         except TelyxError:
                             continue
-                        if identity["user_id"] == user_id and identity["bot_id"] == bot_id:
+                        if identity["user_id"] == user_id and identity_peer(identity) == bot_id:
                             verified[target] = bot_id
                     self.journal.observe_deletions(account.network, alias, user_id, verified, message_ids)
                 self.sessions[alias] = adapter(account, bind, observe, deleted, invalidate)
@@ -205,6 +226,13 @@ class Core:
             if config_key is not None and config_key != binding_config(account, kind, self.session_files[req.account]):
                 raise TelyxError("identity_configuration_changed")
 
+    def artifacts(self, req, scope):
+        self.guard_evidence(req)
+        account = self.accounts[req.account]
+        key = digest([scope, binding_config(account, "user", self.session_files[req.account]),
+                      binding_config(account, ("target", req.target), self.session_files[req.account])])
+        return ArtifactStore(self.state, key)
+
     async def dispatch(self, method, payload):
         model = None
         stage = "validation"
@@ -234,18 +262,22 @@ class Core:
             req = model.model_validate(payload)
             stage = "scope_selection"
             if method == "capabilities":
-                token_reference = None
+                target = None
                 if req.scope is not None:
                     self.select(req.scope)
-                    token_reference = self.accounts[req.scope.account].targets[req.scope.target].token_file is not None
+                    target = self.accounts[req.scope.account].targets[req.scope.target]
                 return {"ok": True, "result": describe_methods(req, self.runtime_identity,
-                                                               token_reference=token_reference)}
+                    token_reference=target.token_file is not None if target else None,
+                    target_kind=target.kind if target else None)}
             if method == "account_identity":
                 session = self.select_account(req)
                 stage = "account_identity"
                 return {"ok": True, "result": await session.account_identity()}
             session, scope = self.select(req)
             stage = method
+            target = self.accounts[req.account].targets[req.target]
+            if (method == "bot_inspect" or method in LIFECYCLE_MUTATIONS) and target.kind != "bot":
+                raise TelyxError("bot_target_required")
             if method == "checkpoint":
                 return await self.observations.checkpoint(req)
             if method == "wait_event":
@@ -266,6 +298,43 @@ class Core:
                 # Record only the verified message association, never file bytes.
                 self.journal.remember_history(scope, [result])
                 return {"ok": True, "result": result}
+            if method.startswith("artifact_"):
+                async with self._artifact_lock:
+                    store = self.artifacts(req, scope)
+                    if method == "artifact_list":
+                        result = await disk_io(store.list, req.after, req.limit, req.modified_before)
+                    elif method == "artifact_info":
+                        result = await disk_io(store.info, req.artifact)
+                    elif method == "artifact_put":
+                        result = await disk_io(store.put, req.artifact, req.offset, req.chunk)
+                    elif method == "artifact_read":
+                        chunk = await disk_io(store.read, req.artifact, req.offset, req.length)
+                        result = {"artifact": req.artifact.model_dump(), "offset": req.offset,
+                                  "content_base64": base64.b64encode(chunk).decode("ascii"),
+                                  "chunk_sha256": hashlib.sha256(chunk).hexdigest(),
+                                  "next_offset": req.offset + len(chunk),
+                                  "eof": req.offset + len(chunk) == req.artifact.size}
+                    else:
+                        result = await disk_io(store.delete, req.artifact)
+                    self.guard_evidence(req)
+                return {"ok": True, "result": result}
+            if method == "download_artifact":
+                store = self.artifacts(req, scope)
+                with store.capture() as stream:
+                    result = await session.download_media(req.target, req.message_id, False, artifact_stream=stream)
+                    self.guard_evidence(req)
+                    ref = ArtifactRef(sha256=result["content_sha256"], size=result["content_size"])
+                    async with self._artifact_lock:
+                        self.guard_evidence(req)
+                        await disk_io(store.publish, stream, ref)
+                self.journal.remember_history(scope, [result])
+                return {"ok": True, "result": {**result, "artifact": ref.model_dump()}}
+            if method == "operation_list":
+                self.guard_evidence(req)
+                return {"ok": True, "result": self.journal.list_operations(
+                    scope, req, username_key(target.username) if target.kind == "bot" else None)}
+            if method == "event_search":
+                return await self.observations.search(req)
             if method == "events":
                 self.guard_evidence(req)
                 return {"ok": True, "result": self.journal.events(scope, req.after, req.limit)}
@@ -318,7 +387,8 @@ class Core:
         self.guard_evidence(req)
         intent = record.get("intent") or {}
         if intent.get("action") in LIFECYCLE_MUTATIONS:
-            if intent["username"] != username_key(self.accounts[req.account].targets[req.target].username):
+            target = self.accounts[req.account].targets[req.target]
+            if target.kind != "bot" or intent["username"] != username_key(target.username):
                 raise TelyxError("identity_configuration_changed")
         if op_id in self.unfinalized:
             unknown = self.unfinalized[op_id]
@@ -350,9 +420,20 @@ class Core:
             if method in LIFECYCLE_MUTATIONS:
                 invoke, intent = await self.lifecycle.prepare(method, req, session)
             else:
+                target = self.accounts[req.account].targets[req.target]
+                if method in ("edit_message","delete_message") and target.kind != "bot":
+                    await session.identity(req.target)
+                    self.guard_evidence(req)
+                    req._recorded_send = self.journal.has_confirmed_send(scope,req.message_id)
+                if method in ("send_media", "send_album"):
+                    items = [req] if method == "send_media" else req.files
+                    if any(item.artifact is not None for item in items):
+                        store = self.artifacts(req, scope)
+                        for item in items:
+                            item.attach_store(store)
                 invoke = await session.prepare(method, req)
                 intent = operation_intent(method, req)
-                if username_key(self.accounts[req.account].targets[req.target].username) == "botfather":
+                if target.kind == "bot" and username_key(target.username) == "botfather":
                     # A normal call to the same chat must not interleave with
                     # the stateful provider dialog. Recheck its button after waiting.
                     async def invoke():

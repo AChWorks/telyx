@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from urllib.parse import unquote, unquote_plus, urlsplit
 
 from pydantic import Field, model_validator, field_validator
-from telethon import types
+from telethon import types, utils
 
 from .config import StrictModel, TelyxError
 from .provider_catalog import span_entity_kinds
@@ -200,7 +200,7 @@ def reply_context(message, chat_id):
     if not isinstance(header, types.MessageReplyHeader):
         return None
     peer = header.reply_to_peer_id
-    result = {"same_chat": peer is None or isinstance(peer, types.PeerUser) and peer.user_id == chat_id}
+    result = {"same_chat": peer is None or utils.get_peer_id(peer) == chat_id}
     for name in ("reply_to_top_id", "quote_text", "quote_offset"):
         value = getattr(header, name)
         if value is not None:

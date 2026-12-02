@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 from pydantic import ConfigDict, Field, TypeAdapter, model_validator
 
 from .config import StrictModel, TelyxError
+from .artifacts import ArtifactRef
 from .message_content import redact_projected_links
 from .values import digest, same_json
 
@@ -49,13 +50,57 @@ class Webhook(StrictModel):
     allowed_updates: list[str] | None = None
     drop_pending_updates: bool | None = None
     use_configured_secret: bool = False
+    certificate: ArtifactRef | None = None
 
     @model_validator(mode="after")
     def removal_options(self):
         if not self.url and (self.ip_address is not None or self.max_connections is not None
-                             or self.allowed_updates is not None or self.use_configured_secret):
+                             or self.allowed_updates is not None or self.use_configured_secret or self.certificate is not None):
             raise ValueError("webhook delivery options require an endpoint")
         return self
+
+
+class RemoveProfilePhoto(StrictModel):
+    type: Literal["remove"]
+
+
+class StaticProfilePhoto(StrictModel):
+    type: Literal["static"]
+    artifact: ArtifactRef
+
+
+class AnimatedProfilePhoto(StrictModel):
+    type: Literal["animated"]
+    artifact: ArtifactRef
+    main_frame_timestamp: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+
+
+ProfilePhoto = Annotated[RemoveProfilePhoto | StaticProfilePhoto | AnimatedProfilePhoto,
+                         Field(discriminator="type")]
+
+
+def public_certificate(stream):
+    """Accept only public PEM certificate blocks, never private-key files."""
+    inside = False
+    body = False
+    count = 0
+    for raw in stream:
+        line = raw.strip()
+        if not line:
+            continue
+        if line == b"-----BEGIN CERTIFICATE-----" and not inside:
+            inside = True
+            body = False
+        elif line == b"-----END CERTIFICATE-----" and inside and body:
+            inside = False
+            count += 1
+        elif not inside or not re.fullmatch(rb"[A-Za-z0-9+/=]+", line):
+            raise TelyxError("public_certificate_required")
+        else:
+            body = True
+    if inside or not count:
+        raise TelyxError("public_certificate_required")
+    stream.seek(0)
 
 
 # Documented setMySettings fields that have a typed getMe readback contract.
@@ -109,6 +154,7 @@ SETTINGS = {
     "admin_rights": SettingContract("getMyDefaultAdministratorRights", "setMyDefaultAdministratorRights", dict[str, bool], "rights", ("for_channels",)),
     "webhook": SettingContract("getWebhookInfo", "setWebhook", Webhook, None),
     "features": SettingContract("getMe", "setMySettings", Features, None),
+    "profile_photo": SettingContract("getUserProfilePhotos", "setMyProfilePhoto", ProfilePhoto, None),
 }
 LEGACY_SETTINGS = ("name", "description", "short_description", "commands")
 
@@ -194,6 +240,24 @@ def read_value(setting, result):
         if not isinstance(result.get(setting), str):
             raise TelyxError("unconfirmed_bot_setting")
         return result[setting]
+    if setting == "profile_photo":
+        count, photos = result.get("total_count"), result.get("photos")
+        if type(count) is not int or count < 0 or not isinstance(photos, list):
+            raise TelyxError("unconfirmed_bot_setting")
+        if count == 0:
+            if photos:
+                raise TelyxError("unconfirmed_bot_setting")
+            return {"total_count":0, "current":None}
+        if not photos or not isinstance(photos[0], list) or not photos[0]:
+            raise TelyxError("unconfirmed_bot_setting")
+        sizes = []
+        for item in photos[0]:
+            if (not isinstance(item,dict) or not isinstance(item.get("file_unique_id"),str)
+                    or type(item.get("width")) is not int or type(item.get("height")) is not int):
+                raise TelyxError("unconfirmed_bot_setting")
+            sizes.append({"identity_sha256":digest(item["file_unique_id"]),
+                          "width":item["width"],"height":item["height"]})
+        return {"total_count":count, "current":sorted(sizes,key=lambda item:(item["width"],item["height"],item["identity_sha256"]))}
     if setting == "features":
         values = feature_values(result)
         # The native contract omits the placeholder when it uses the default.
@@ -240,7 +304,7 @@ def setter_params(req, user_id):
         params[contract.parameter] = value
     elif req.setting == "webhook":
         params.update({key: item for key, item in value.items()
-                       if key != "use_configured_secret" and item is not None})
+                       if key not in ("use_configured_secret", "certificate") and item is not None})
     else:
         params.update(value)
     return params
@@ -251,6 +315,8 @@ def verify_setting(setting, expected, observed):
         return all(key in observed and same_json(value, observed[key]) for key, value in expected.items())
     if setting == "webhook":
         if not same_json(observed["url"], expected["url"]):
+            return False
+        if expected.get("certificate") is not None and observed["has_custom_certificate"] is not True:
             return False
         for key in ("max_connections", "ip_address", "allowed_updates"):
             if expected.get(key) is None:

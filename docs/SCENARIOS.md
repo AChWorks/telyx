@@ -25,10 +25,12 @@ Supported actions:
 | send | `text`, optional `reply_to`, `entities`; core returns the recorded send operation. |
 | edit_message | `message_id`, `text`, optional `entities`; exact outgoing message. |
 | delete_message | `message_id`, explicit `revoke`; exact outgoing message. |
-| send_media | `filename`, `content_base64` and optional caption/entities, document, voice/video, reply and streaming options; same as the [runtime media method](RUNTIME.md#media-and-deletion-observations). |
+| send_media | `filename`, exactly one of `content_base64` or `artifact`, and optional caption/entities, document, voice/video, reply and streaming options; same as the [runtime media method](RUNTIME.md#media-and-deletion-observations). |
 | send_album | Ordered `files` and optional album options; same as the runtime media method. |
 | fixture | Local, unscoped literal JSON `value`; returns it as result for reuse by later references. |
 | download_media | `message_id`; read the actual attachment and retain metadata, size and SHA-256 (not the attachment bytes). Compare the returned digest/size with an expected value using `assert`. |
+| download_artifact | `message_id`; verified stored reference usable by a later scoped send; keep bytes until recovery is complete. |
+| send_payload | Explicit typed contact/location, optional exact request-button reference and reply_to. |
 | click | `message_id`, `row`, `column`, exactly one `callback_key` or `button_key`; recorded action on the exact keyboard. |
 | wait_event | `after` (exclusive event sequence), nonempty exact-field `match` and/or typed `predicate`, finite nonnegative `timeout_seconds`. Returns the first matching recorded event. |
 | assert | `actual`, exactly one of `equals` or `predicate`. |

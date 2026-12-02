@@ -2,7 +2,7 @@
 
 The installable development runtime owns already-enrolled Telegram user sessions
 and offers machine-readable text, media and inline-callback interaction with
-explicitly configured bots. Python 3.11+ follows the official MCP SDK requirement. Telethon
+explicitly configured bots, groups and channels. Python 3.11+ follows the official MCP SDK requirement. Telethon
 1.45.0 and the MCP Python SDK 2.3.0 are the qualified integration versions.
 This is a development package, not a published release.
 
@@ -62,7 +62,9 @@ remain invalid across restarts. A session-file replacement while the core
 is running requires restarting the owner. Local association checks are not
 proof of current remote identity, and routine historical reconciliation
 does not contact Telegram. Each account explicitly selects main or test and uses a separate
-session. A Test Network session must already have been enrolled on that network.
+session. Both networks need the application API ID/hash for Telethon;
+multiple accounts may reference the same operator-owned application JSON.
+A Test Network session must already have been enrolled on that network.
 The core checks the actual network and never switches to another implicitly.
 Optional operator-configured [backend assertion hooks](SCENARIOS.md#backend-assertion-hooks)
 use the same private registry and existing scenario transports. No new
@@ -138,7 +140,7 @@ JSON request/result. CLI and API operations:
 | Method | Additional arguments (all scoped calls require network/account/target) |
 | --- | --- |
 | capabilities | optional scope object, method name, include_schema (default false), provider_types category; installed runtime, typed contracts and SDK discovery without a Telegram request |
-| identity | none; connects/reuses the session and resolves the selected bot |
+| identity | none; connects/reuses the session and resolves the selected peer |
 | history | optional positive limit, before_id |
 | checkpoint | none; resolve the target and return the current scoped event cursor |
 | wait_event | after (exclusive cursor), match and/or predicate, finite nonnegative timeout_seconds |
@@ -147,13 +149,22 @@ JSON request/result. CLI and API operations:
 | send | caller-generated operation_id, text, optional reply_to and entities |
 | edit_message | operation_id, message_id, text, optional entities; exact outgoing message |
 | delete_message | operation_id, message_id, explicit revoke boolean; exact outgoing message |
-| send_media | operation_id, filename, content_base64; optional caption, entities, force_document, reply_to, voice_note, video_note, supports_streaming, mime_type, expected_kind |
-| send_album | operation_id, files (ordered media items with filename/content_base64 and optional caption/entities/expected_kind), optional force_document, reply_to, supports_streaming |
+| send_media | operation_id, filename, exactly one of content_base64 or artifact; optional caption, entities, force_document, reply_to, voice_note, video_note, supports_streaming, mime_type, expected_kind |
+| send_album | operation_id, files (ordered media items with filename and content_base64 or artifact and optional caption/entities/expected_kind), optional force_document, reply_to, supports_streaming |
+| send_payload | operation_id, typed contact or location payload; optional exact request-button reference and reply_to |
 | download_media | message_id, optional include_content (default true); actual bytes or digest-only evidence |
+| download_artifact | message_id; native download to private content-addressed storage, metadata and artifact reference |
+| artifact_put | artifact reference, offset, content_base64 chunk; resume or replay exact bytes |
+| artifact_info | artifact reference; sealed/partial/missing status, received size |
+| artifact_read | artifact reference, optional offset/length; chunk, digest, next_offset, eof |
+| artifact_list | optional after, limit, modified_before; page of local artifact metadata |
+| artifact_delete | artifact reference; explicitly remove local bytes only |
+| event_search | after, limit, optional exact match and/or typed predicate; paginated historical observations |
+| operation_list | optional outcome, action, updated_before, offset/limit; durable operation summaries |
 | click | operation_id, message_id, row, column, exactly one current callback_key or button_key |
 | operation | operation_id; inspect a previous result without sending |
 
-Only previously resolved bot targets are observed by the current live event
+Only previously resolved configured targets are observed by the current live event
 handler. Call identity to establish observation; history and mutations also
 connect/resolve as needed. The journal records message/edit and correlated deletion observations with
 sequence cursors and the actual network/user/bot identity at recording; it is
@@ -172,13 +183,93 @@ client is detached from live observation; another native client for the same
 session is not opened until the previous disconnect completes. A subsequent
 live request can finish or retry that cleanup (not a Telegram mutation).
 Ordinary inline callbacks and plain-text reply keyboard buttons are actionable.
+Contact/location request buttons can be answered using explicitly supplied
+synthetic data with send_payload and an exact current button reference.
 Other keyboard kinds may expose metadata but are not automatically activated;
-the unsupported action returns a structured failure. Additional action types
-remain open. Live enrollment, expanded message/media actions and multi-account
+the unsupported action returns a structured failure. URL/Mini App activation
+belongs to an explicit browser/client workflow, not click. Live enrollment, expanded message/media actions and multi-account
 network qualification require
 separate actual provider evidence.
 
-### Native message content and capability discovery
+## Scoped groups and channels
+
+The existing bot target shape remains valid. Register an already accessible,
+authorized group or channel explicitly in the same account's targets object.
+Use the native marked peer ID (negative basic-group ID or marked channel ID),
+with optional username for resolution. For example (illustrative IDs):
+
+```json
+{
+  "test-group": {"kind":"group","peer_id":-123456},
+  "test-supergroup": {"kind":"group","peer_id":-1001234567890},
+  "test-channel": {"kind":"channel","peer_id":-1001234567891}
+}
+```
+
+The resolved native entity must match both the configured ID and kind.
+This does not join, create or discover unrelated chats. Results distinguish
+peer namespace and actual sender identity; existing bot results retain bot_id.
+Channel/supergroup deletion events use their native channel namespace.
+Peerless basic-group deletion requires prior unambiguous association. Edit
+or delete requires an owned outgoing message; ambiguous anonymous/channel
+senders need an exact confirmed previous send by this scoped account.
+Telegram's channel deletion always revokes for everyone, so an explicit
+revoke:false is not silently converted into a remote revoke. Bot lifecycle
+methods still require a bot target. Group/channel live qualification is separate
+from local synthetic tests. Registration is via private JSON; the existing
+interactive menu remains bot-oriented.
+
+## Artifacts and evidence
+
+Use an artifact reference such as {"sha256":"<64 lowercase hex characters>",
+"size":123} calculated from your exact local bytes. In the selected scope,
+call artifact_info and send contiguous artifact_put chunks starting at the
+reported received offset, with standard base64 content. Exact overlapping
+chunks are safe to replay; a mismatched overlap, missing prefix, excess bytes
+or digest mismatch is reported, not silently corrected. The final chunk
+seals the file only after full SHA-256 and size verification. Zero-byte
+files can be sealed with an empty chunk. A failed integrity check leaves
+the partial file available for explicit cleanup; it is not a usable artifact.
+
+For larger media or albums, pass artifact instead of content_base64 in
+each relevant media item. The native send rechecks the complete digest;
+no caller-supplied filesystem path, arbitrary URL or new remote listener is
+introduced. download_artifact downloads directly to a private local file
+and returns the verified reference; download_media remains available.
+artifact_read permits a caller-selected positive chunk length (default
+131072) and returns a chunk digest and next_offset. Verify the complete
+reassembled size and digest against the reference. artifact_info is a
+status/size check, not a fresh full-file hash. The chunk default and internal
+I/O buffer are not file-size quotas.
+
+Artifact namespaces depend on the configured account/session and peer
+association. Changing a session file or peer association can leave prior
+files in a different namespace; never assume a new identity owns old files.
+Use artifact_list with a caller-selected modified_before ISO-8601 timestamp
+and cursor to inspect cleanup candidates, then explicitly delete selected
+references with artifact_delete. Retain artifacts needed by unfinished runs
+or operations. No automatic expiry, deletion of journal rows or session
+cleanup is performed. Journal rows provide durable operation replay,
+scenario recovery and peer/deletion association; removing those records is
+not equivalent to deleting attachment bytes. Export selected JSON evidence
+with event_search, operation_list, operation, scenario_list and
+scenario_status, using the existing CLI output or local API. Event searches
+return a continuation cursor and a scanned upper bound. Inspect each
+method's current schema via capabilities. A lost response to a local write
+is reported as local_effect_unknown; reconcile artifact_info/list and replay
+the exact chunk if appropriate. Do not repeat a Telegram mutation with a
+fresh operation ID merely because local attachment storage is missing.
+
+Contact and location test payloads are sent through send_payload:
+payload.kind is contact (explicit phone_number, first_name, optional
+last_name and vcard) or location (explicit latitude, longitude, optional
+accuracy_radius). An optional button contains message_id, row, column and
+button_key from the observed request button. Native returned payloads are
+checked and the evidence records kind and a digest of the normalized fields
+instead of raw contact or location data. No device/contact-book data is
+collected. Use only operator-authorized test data.
+
+## Native message content and capability discovery
 
 Send and edit can carry explicitly typed Telegram formatting entities.
 Offsets and lengths refer to UTF-16 code units, not Python characters or
@@ -310,7 +401,7 @@ a competing owner while the original process still owns the session.
 
 Use `send_media` for a single explicitly supplied file; the JSON argument
 `content_base64` is standard base64-encoded bytes, not a file path, Telegram
-file ID or URL. `filename` is a provider filename label. Telethon receives
+file ID or URL. `filename` is a provider filename label. For inline bytes Telethon receives
 an in-memory stream and uses its native media selection; `force_document:
 true` requests a document rather than image conversion. Captions can include
 the same UTF-16 formatting entities as text sends. Use `voice_note:true` or
@@ -340,12 +431,12 @@ PY_MEDIA
 The client supplies only the intended bytes; no server-side path or URL
 fetch is performed. The current JSON transport holds the payload in memory
 and base64 adds overhead. Telegram/SDK and the actual caller's transport
-limits still apply; there is no Telyx file-size quota. The JSON upload
-interface is not a streaming large-file protocol. Do not include credential
+limits still apply; there is no Telyx file-size quota. For larger files, use the separate chunked artifact
+workflow above instead of an inline JSON upload. Do not include credential
 material in test content, filenames, captions or plans.
 
 For an album, use `send_album` with an ordered `files` list of at least two
-media items. Each item has filename, content_base64 and optional caption,
+media items. Each item has filename, one of content_base64 or artifact, and optional caption,
 entities and expected_kind; the operation accepts force_document, reply_to
 and supports_streaming at the album level. Telethon handles its native
 grouping and batch boundaries. The response retains each returned message
@@ -450,7 +541,8 @@ Or run the official SDK Streamable HTTP server on its separate owner-only
 Both adapters expose the same core tools (telyx_status, telyx_identity,
 telyx_history, telyx_events, telyx_checkpoint, telyx_wait_event, telyx_diagnostics,
 telyx_capabilities, telyx_send, telyx_edit_message, telyx_delete_message,
-telyx_send_media, telyx_send_album, telyx_download_media, telyx_click, telyx_operation), plus the
+telyx_send_media, telyx_send_album, telyx_send_payload, telyx_download_media,
+telyx_download_artifact, artifact storage, evidence queries, click and operation tools), plus the
 [scenario tools](SCENARIOS.md) and [account/lifecycle tools](LIFECYCLE.md),
 with structured application results. Neither owns another Telegram session.
 An approved authenticated remote connector/tunnel would expose only the MCP

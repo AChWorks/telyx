@@ -100,3 +100,46 @@ output.
 ```
 
 Unit tests supply synthetic update/result data and intercept the HTTPS client; they make no network calls and cannot demonstrate live network acceptance. A Main Network pass is not a Test Network pass. A successful run of this fixture with a real user account still needs a separate user-client library qualification, session ownership/concurrency, and actual ChatGPT and Agent integration proof under [Issue #1](https://github.com/AChWorks/telyx/issues/1).
+
+## Optional simulator, fault and Mini App checks
+
+Use the existing [tgfake](https://github.com/EvilFreelancer/tgfake) simulator
+as a separate development fixture; it is not a required dependency and
+does not replace Main/Test Network acceptance. The probe reuses the same
+one-shot bot journey, but its adapter can only address a disposable loopback
+simulator using synthetic credentials. It starts and stops its own simulator
+process; no live session, token or operational configuration is used.
+Provide a trusted executable obtained from a reviewed release and verify
+its published checksum. The first evaluated release is v1.6.0.
+
+    python3 qualification/probe_simulator.py --binary /path/to/tgfake --users 8
+
+It exercises real simulator callback/edit behavior, a rejected 429 before
+apply, a lost response after apply (one effect in the transcript and no
+retry), isolated concurrent private chats, and signed synthetic Mini App
+launch data. The count of concurrent users is configurable. This small load
+smoke is not a production throughput benchmark. For a larger benchmark use
+an external load tool against a dedicated simulation target, with measured
+workload and explicit method checks; generic simulator success responses
+are not evidence of an implemented operation.
+
+Optionally supply --challenge and --evidence-file to publish a new
+private JSON record for the existing backend_assert hook. Assert the
+record's basis as well as its specific results. The evidence must never
+be relabeled as live Telegram or a real client rendering result. The
+simulator executable is not bundled with Telyx.
+
+For visual/Mini App testing, the simulator's existing browser chat can
+be used in a separate local-only simulator run. For actual client evidence,
+use an operator-authorized, separately authenticated Telegram client
+(e.g. Telegram Web K on the selected network), select the same dedicated
+bot, inspect the specific keyboard/menu and deliberately open only the
+authorized Mini App. Reuse observed Telyx message and peer identity to
+correlate that independent browser result. The actual browser owns login
+and WebView/navigation; Telyx does not transfer its native session to it
+or expose signed launch credentials. An operator-approved product evidence
+publisher may export a non-secret correlation/result into the existing
+backend assertion hook. Record the browser/client version, network,
+action, viewport and observed result independently of protocol evidence.
+Do not treat the native URL/button metadata or simulated HMAC as proof
+of actual navigation, rendering, or Telegram's third-party signature.

@@ -11,11 +11,13 @@ import http.client
 import json
 import os
 import re
+import secrets
 import stat
 from pathlib import Path
 from urllib.parse import quote
 
 from .config import TelyxError, private_stat
+from .artifacts import BUFFER, disk_io
 
 # Known credential fields use the same structural check as private token
 # adoption. Telegram, not a guessed ID/secret length, verifies authorization.
@@ -157,6 +159,36 @@ def stage_token(path: Path, token: str):
     sync_directory(path.parent)
 
 
+class MultipartFile:
+    """One explicit native InputFile, with known size and streamed content."""
+    def __init__(self, params, field, filename, stream, size):
+        boundary = secrets.token_hex(24)
+        self.content_type = "multipart/form-data; boundary=" + boundary
+        start = b""
+        for name, value in params.items():
+            if value is None:
+                continue
+            data = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+            start += (f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n'
+                      + data + "\r\n").encode("utf-8")
+        start += (f'--{boundary}\r\nContent-Disposition: form-data; name="{field}"; filename="{filename}"\r\n'
+                  "Content-Type: application/octet-stream\r\n\r\n").encode("ascii")
+        self.start, self.end = start, f"\r\n--{boundary}--\r\n".encode("ascii")
+        self.stream, self.size = stream, size
+        self.length = len(self.start) + size + len(self.end)
+
+    def __iter__(self):
+        yield self.start
+        remaining = self.size
+        while remaining:
+            chunk = self.stream.read(min(BUFFER, remaining))
+            if not chunk:
+                raise TelyxError("artifact_read_incomplete")
+            remaining -= len(chunk)
+            yield chunk
+        yield self.end
+
+
 class BotAPI:
     def __init__(self, token, network, timeout_seconds):
         if network not in ("main", "test"):
@@ -170,13 +202,21 @@ class BotAPI:
         # retries or redirects; http.client does not log token-bearing paths.
         return await asyncio.to_thread(self._request, method, params)
 
-    def _request(self, method, params):
+    async def call_file(self, method, field, filename, stream, size, **params):
+        # No caller-supplied HTTP method, URL, filename or arbitrary file
+        # path. The lifecycle contracts choose these multipart fields.
+        return await disk_io(self._request, method, params,
+                             MultipartFile(params, field, filename, stream, size))
+
+    def _request(self, method, params, upload=None):
         conn = http.client.HTTPSConnection("api.telegram.org", timeout=self.timeout)
         try:
             route = "/test/" if self.network == "test" else "/"
+            body = json.dumps(params).encode() if upload is None else upload
+            headers = ({"Content-Type": "application/json"} if upload is None else
+                       {"Content-Type": upload.content_type, "Content-Length": str(upload.length)})
             conn.request("POST", "/bot" + quote(self._token, safe=":") + route + method,
-                         body=json.dumps(params).encode(),
-                         headers={"Content-Type": "application/json"})
+                         body=body, headers=headers)
             response = conn.getresponse()
             status = response.status
             data = json.loads(response.read())

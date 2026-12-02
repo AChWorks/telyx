@@ -9,8 +9,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
-from io import BytesIO
-from contextlib import ExitStack
+from contextlib import AsyncExitStack
 from functools import partial
 
 from telethon import TelegramClient, events, errors, functions, types
@@ -19,6 +18,8 @@ from telethon.tl.custom.file import File
 from .config import TelyxError
 from .bot_api import redact, redact_json
 from .store import encode, now
+from .native_payload import native_media, payload_metadata, verify_payload
+from .peers import peer_id, peer_fields, peer_namespace, matches_context, sent_by_actor, owned_outgoing
 from .message_content import (native_entities, projected_entities, redact_projected_links,
                               reply_context, verify_text, verify_content)
 
@@ -86,6 +87,9 @@ def _media_metadata(media):
     """Project native metadata, never file references/access hashes or bytes."""
     if media is None or isinstance(media, types.MessageMediaEmpty):
         return None
+    payload = payload_metadata(media)
+    if payload is not None:
+        return payload
     if isinstance(media, types.MessageMediaPhoto):
         kind, item = "photo", media.photo
     elif isinstance(media, types.MessageMediaDocument):
@@ -125,13 +129,13 @@ def media_summary(media):
 
 def verified_media_message(message, item, req, user_id, bot_id, error_kind):
     if (not isinstance(message, types.Message) or message.chat_id != bot_id
-            or not message.out or message.id <= 0 or message.sender_id not in (None, user_id)):
+            or message.id <= 0 or not sent_by_actor(message,user_id,bot_id)):
         raise TelyxError(error_kind)
     verify_content(message, item.caption, item.entities, error_kind=error_kind)
     media = message.media
     document = isinstance(media, types.MessageMediaDocument) and isinstance(media.document, types.Document)
     photo = isinstance(media, types.MessageMediaPhoto) and isinstance(media.photo, types.Photo)
-    if not (document or photo) or req.force_document and (not document or media.document.size != len(item.content)):
+    if not (document or photo) or req.force_document and (not document or media.document.size != item.content_ref.size):
         raise TelyxError(error_kind)
     kind = _media_metadata(media)["kind"]
     expected = item.expected_kind
@@ -198,6 +202,11 @@ def serialize_message(message, network, user_id, chat_id):
         "edit_date": message.edit_date.isoformat() if message.edit_date else None,
         "buttons": buttons, "has_media": bool(message.media),
     }
+    if chat_id < 0:
+        result["sender_id"] = message.sender_id
+        result["peer_namespace"] = peer_namespace(chat_id)
+        if getattr(message,"post",False):
+            result["post"] = True
     summary = _media_metadata(message.media)
     if summary is not None:
         result["media"] = summary
@@ -242,11 +251,15 @@ def provider_error(exc):
 
 class MediaDigest:
     """Native download stream for byte-count/hash assertions without buffering."""
-    def __init__(self):
+    def __init__(self, stream=None):
         self.sha256 = hashlib.sha256()
         self.size = 0
+        self.stream = stream
 
     def write(self, chunk):
+        if self.stream is not None:
+            if self.stream.write(chunk) != len(chunk):
+                raise TelyxError("artifact_write_incomplete")
         self.sha256.update(chunk)
         self.size += len(chunk)
         return len(chunk)
@@ -386,9 +399,9 @@ class TelegramAccount:
 
     async def _observe(self, kind, event):
         for alias, bot in self.targets.items():
-            if event.chat_id == bot.id:
+            if event.chat_id == peer_id(bot):
                 try:
-                    payload = serialize_message(event.message, self.account.network, self.user_id, bot.id)
+                    payload = serialize_message(event.message, self.account.network, self.user_id, peer_id(bot))
                     self.observe(alias, {"kind": kind, **payload})
                 except Exception as exc:
                     # A failed local observation is not proof of a missing
@@ -396,18 +409,32 @@ class TelegramAccount:
                     self._observation_failed(alias, kind, exc)
 
     async def _observe_deleted(self, event):
-        # Telethon only supplies a chat for channel deletion events.
-        # Channel-local IDs must never enter private bot correlation.
-        if (not isinstance(event.original_update, types.UpdateDeleteMessages)
-                or event.chat_id is not None or self.user_id is None):
+        if self.user_id is None:
             return
-        targets = {alias: bot.id for alias, bot in self.targets.items()}
+        update = event.original_update
+        if isinstance(update,types.UpdateDeleteChannelMessages):
+            marked = peer_id(types.PeerChannel(update.channel_id))
+            if event.chat_id != marked:
+                return
+            for alias, entity in self.targets.items():
+                if peer_id(entity) == marked:
+                    try:
+                        for mid in dict.fromkeys(event.deleted_ids):
+                            if type(mid) is int and mid > 0:
+                                self.observe(alias,{"kind":"delete","message_id":mid,
+                                                    "correlation_basis":"provider_channel_peer"})
+                    except Exception as exc:
+                        self._observation_failed(alias,"delete_batch",exc)
+            return
+        # Private/basic-group deletion updates have no peer. Use only prior
+        # verified message associations in that native namespace.
+        if not isinstance(update,types.UpdateDeleteMessages) or event.chat_id is not None:
+            return
+        targets = {alias:peer_id(entity) for alias,entity in self.targets.items()
+                   if peer_namespace(peer_id(entity)) != "channel"}
         try:
             self.deleted(self.user_id, targets, event.deleted_ids)
         except Exception as exc:
-            # A peerless batch failure cannot identify the affected chat.
-            # The evidence records a failed shared observation, not a deletion
-            # for each target.
             for alias in targets:
                 self._observation_failed(alias, "delete_batch", exc)
 
@@ -417,14 +444,20 @@ class TelegramAccount:
             if target in self.targets:
                 return self.client, self.targets[target]
             config = self.account.targets[target]
-            entity = await self.client.get_entity(config.username)
-            if not isinstance(entity, types.User) or not entity.bot:
-                self.invalidate(("target", target))
-                raise TelyxError("bot_identity_required")
-            if (entity.username or "").casefold() != config.username.lstrip("@").casefold():
-                self.invalidate(("target", target))
-                raise TelyxError("bot_username_mismatch")
-            self.bind(("target", target), entity.id)
+            if config.kind == "bot":
+                entity = await self.client.get_entity(config.username)
+                if not isinstance(entity, types.User) or not entity.bot:
+                    self.invalidate(("target", target))
+                    raise TelyxError("bot_identity_required")
+                if (entity.username or "").casefold() != config.username.lstrip("@").casefold():
+                    self.invalidate(("target", target))
+                    raise TelyxError("bot_username_mismatch")
+            else:
+                entity = await self.client.get_entity(config.username or config.peer_id)
+                if not matches_context(config,entity):
+                    self.invalidate(("target", target))
+                    raise TelyxError("peer_identity_mismatch")
+            self.bind(("target", target), peer_id(entity))
             self.targets[target] = entity
             # Catch-up is best effort; history remains authoritative for reconciliation.
             await self.client.catch_up()
@@ -436,33 +469,30 @@ class TelegramAccount:
 
     async def identity(self, target):
         _, bot = await self.resolve(target)
-        return {"user_id": self.user_id, "bot_id": bot.id}
+        return {"user_id": self.user_id, **peer_fields(peer_id(bot))}
 
     async def history(self, target, limit, before_id):
         client, bot = await self.resolve(target)
         messages = await client.get_messages(bot, limit=limit, offset_id=before_id or 0)
         actual = [m for m in messages if isinstance(m, types.Message)]
-        if any(m.chat_id != bot.id or m.id <= 0 for m in actual):
+        if any(m.chat_id != peer_id(bot) or m.id <= 0 for m in actual):
             raise TelyxError("history_message_mismatch")
-        return [serialize_message(m, self.account.network, self.user_id, bot.id)
+        return [serialize_message(m, self.account.network, self.user_id, peer_id(bot))
                 for m in actual]
 
-    async def scoped_message(self, client, bot, message_id, error_kind, *, outgoing=None):
+    async def scoped_message(self, client, bot, message_id, error_kind, *, outgoing=None, recorded_send=False):
+        chat_id = peer_id(bot)
         message = await client.get_messages(bot, ids=message_id)
         if (not isinstance(message, types.Message) or message.id != message_id
-                or message.chat_id != bot.id):
+                or message.chat_id != chat_id):
             raise TelyxError(error_kind)
-        if outgoing is not None:
-            sender = self.user_id if outgoing else bot.id
-            # Native private outgoing messages may omit from_id. The
-            # verified session, peer and outgoing flag still establish owner;
-            # an explicitly different sender contradicts that evidence.
-            if (bool(message.out) != outgoing
-                    or message.sender_id != sender and (not outgoing or message.sender_id is not None)):
-                raise TelyxError(error_kind)
+        if outgoing is True and not owned_outgoing(message,self.user_id,chat_id,recorded_send):
+            raise TelyxError(error_kind)
+        if outgoing is False and (message.out or chat_id > 0 and message.sender_id != chat_id):
+            raise TelyxError(error_kind)
         return message
 
-    async def download_media(self, target, message_id, include_content):
+    async def download_media(self, target, message_id, include_content, *, artifact_stream=None):
         client, bot = await self.resolve(target)
         message = await self.scoped_message(client, bot, message_id, "media_message_unavailable")
         media = message.media
@@ -477,7 +507,7 @@ class TelegramAccount:
             expected_size = media.document.size
         else:
             options["thumb"], expected_size = photo_download_variant(media.photo)
-        sink = bytes if include_content else MediaDigest()
+        sink = bytes if include_content else MediaDigest(artifact_stream)
         content = await client.download_media(message, file=sink, **options)
         if include_content:
             if type(content) is not bytes:
@@ -499,6 +529,7 @@ class TelegramAccount:
 
     async def prepare(self, action, req):
         client, bot = await self.resolve(req.target)
+        chat_id = peer_id(bot)
         if action in ("send", "edit_message"):
             options = {"parse_mode": None}
             if req.entities is not None:
@@ -508,7 +539,8 @@ class TelegramAccount:
                     await self.scoped_message(client, bot, req.reply_to, "reply_message_mismatch")
                     options["reply_to"] = req.reply_to
             else:
-                await self.scoped_message(client, bot, req.message_id, "outgoing_message_mismatch", outgoing=True)
+                await self.scoped_message(client, bot, req.message_id, "outgoing_message_mismatch", outgoing=True,
+                                          recorded_send=req._recorded_send)
             async def invoke():
                 if action == "send":
                     message = await client.send_message(bot, req.text, **options)
@@ -516,23 +548,27 @@ class TelegramAccount:
                 else:
                     message = await client.edit_message(bot, req.message_id, req.text, **options)
                     error_kind = "unconfirmed_edit_result"
-                if (not isinstance(message, types.Message) or message.chat_id != bot.id
-                        or not message.out or message.id <= 0
-                        or message.sender_id not in (None, self.user_id)
+                if (not isinstance(message, types.Message) or message.chat_id != chat_id
+                        or message.id <= 0 or not sent_by_actor(message,self.user_id,chat_id)
                         or (action == "edit_message" and message.id != req.message_id)):
                     raise TelyxError(error_kind)
                 verify_text(message, req, error_kind=error_kind)
                 if action == "send" and req.reply_to is not None:
-                    context = reply_context(message, bot.id)
+                    context = reply_context(message, chat_id)
                     if (message.reply_to_msg_id != req.reply_to or context is None or not context["same_chat"]):
                         raise TelyxError("unconfirmed_reply_result")
-                return serialize_message(message, self.account.network, self.user_id, bot.id)
+                return serialize_message(message, self.account.network, self.user_id, chat_id)
             return invoke
         if action == "delete_message":
+            if peer_namespace(chat_id) == "channel" and not req.revoke:
+                # Telethon/Telegram always revoke channel/megagroup deletes.
+                # Never silently widen an explicit local-only request.
+                raise TelyxError("provider_requires_revoke")
             # Native non-channel deletion is ID-based and not made scoped
             # by the peer argument alone. Verify the exact outgoing message
             # in the selected chat before allowing that provider request.
-            await self.scoped_message(client, bot, req.message_id, "outgoing_message_mismatch", outgoing=True)
+            await self.scoped_message(client, bot, req.message_id, "outgoing_message_mismatch", outgoing=True,
+                                          recorded_send=req._recorded_send)
             async def invoke():
                 affected = await client.delete_messages(bot, [req.message_id], revoke=req.revoke)
                 if not (isinstance(affected, (list, tuple)) and len(affected) == 1
@@ -548,6 +584,45 @@ class TelegramAccount:
                     raise TelyxError("unconfirmed_delete_result")
                 return {"message_id": req.message_id, "revoke": req.revoke, "absence_confirmed": True}
             return invoke
+        if action == "send_payload":
+            options = {"parse_mode": None}
+            if req.reply_to is not None:
+                await self.scoped_message(client, bot, req.reply_to, "reply_message_mismatch")
+                options["reply_to"] = req.reply_to
+            if req.button is not None:
+                source = await self.scoped_message(client, bot, req.button.message_id,
+                                                  "callback_message_mismatch", outgoing=False)
+                rows = button_rows(source)
+                row, column = req.button.row, req.button.column
+                if row >= len(rows) or column >= len(rows[row]):
+                    raise TelyxError("button_not_found")
+                button = rows[row][column]
+                expected = button_key(self.account.network, self.user_id, chat_id,
+                                      source.id, row, column, button)
+                if expected != req.button.button_key:
+                    raise TelyxError("button_identity_changed")
+                kind = (types.ButtonTypeRequestPhone if req.payload.kind == "contact"
+                        else types.ButtonTypeRequestGeoLocation)
+                if not isinstance(source.reply_markup, types.ReplyKeyboardMarkup) or not isinstance(button.type, kind):
+                    raise TelyxError("native_payload_button_mismatch")
+            media = native_media(req.payload)
+
+            async def invoke_payload():
+                message = await client.send_file(bot, media, **options)
+                if (not isinstance(message, types.Message) or message.chat_id != chat_id
+                        or message.id <= 0 or not sent_by_actor(message,self.user_id,chat_id)
+                        or (message.raw_text or "") != ""):
+                    raise TelyxError("unconfirmed_native_payload")
+                verify_payload(message.media, req.payload)
+                if req.reply_to is not None:
+                    context = reply_context(message, chat_id)
+                    if message.reply_to_msg_id != req.reply_to or context is None or not context["same_chat"]:
+                        raise TelyxError("unconfirmed_reply_result")
+                result = serialize_message(message, self.account.network, self.user_id, chat_id)
+                if req.button is not None:
+                    result["button_message_id"] = req.button.message_id
+                return {**result, "payload_verified": True}
+            return invoke_payload
         if action in ("send_media", "send_album"):
             items = [req] if action == "send_media" else req.files
             options = {"force_document": req.force_document, "parse_mode": None}
@@ -571,23 +646,21 @@ class TelegramAccount:
             async def invoke():
                 # Only supplied content streams; names are provider filenames,
                 # never interpreted as a filesystem source or URL.
-                with ExitStack() as stack:
+                async with AsyncExitStack() as stack:
                     streams = []
                     for item in items:
-                        stream = stack.enter_context(BytesIO(item.content))
-                        stream.name = item.filename
-                        streams.append(stream)
+                        streams.append(await stack.enter_async_context(item.open_content()))
                     if action == "send_media":
                         message = await client.send_file(bot, streams[0], **options)
-                        verified_media_message(message, req, req, self.user_id, bot.id,
+                        verified_media_message(message, req, req, self.user_id, chat_id,
                                                "unconfirmed_media_send_result")
-                        return serialize_message(message, self.account.network, self.user_id, bot.id)
+                        return serialize_message(message, self.account.network, self.user_id, chat_id)
                     messages = await client.send_file(bot, streams, **options)
                 if not isinstance(messages, (list, tuple)) or len(messages) != len(items):
                     raise TelyxError("unconfirmed_album_result")
                 for message, item in zip(messages, items):
-                    verified_media_message(message, item, req, self.user_id, bot.id, "unconfirmed_album_result")
-                return {"messages": [serialize_message(message, self.account.network, self.user_id, bot.id)
+                    verified_media_message(message, item, req, self.user_id, chat_id, "unconfirmed_album_result")
+                return {"messages": [serialize_message(message, self.account.network, self.user_id, chat_id)
                                      for message in messages],
                         "groups": media_groups(messages)}
             return invoke
@@ -599,7 +672,7 @@ class TelegramAccount:
             raise TelyxError("button_not_found")
         button = rows[req.row][req.column]
         if req.button_key is not None:
-            expected = button_key(self.account.network, self.user_id, bot.id,
+            expected = button_key(self.account.network, self.user_id, chat_id,
                                   message.id, req.row, req.column, button)
             if expected != req.button_key:
                 raise TelyxError("button_identity_changed")
@@ -608,16 +681,16 @@ class TelegramAccount:
                 raise TelyxError("button_action_not_supported", button_kind=type(button.type).__name__)
             async def invoke_reply_button():
                 sent = await client.send_message(bot, button.text, parse_mode=None)
-                if (not isinstance(sent, types.Message) or sent.chat_id != bot.id
-                        or not sent.out or sent.id <= 0 or sent.sender_id not in (None, self.user_id)
+                if (not isinstance(sent, types.Message) or sent.chat_id != chat_id
+                        or sent.id <= 0 or not sent_by_actor(sent,self.user_id,chat_id)
                         or sent.raw_text != button.text):
                     raise TelyxError("unconfirmed_reply_button_result")
-                return {**serialize_message(sent, self.account.network, self.user_id, bot.id),
+                return {**serialize_message(sent, self.account.network, self.user_id, chat_id),
                         "button_action": "reply_text", "button_message_id": message.id}
             return invoke_reply_button
         if not isinstance(button.type, types.InlineButtonTypeCallback):
             raise TelyxError("callback_button_required")
-        expected_key = callback_key(self.account.network, self.user_id, bot.id,
+        expected_key = callback_key(self.account.network, self.user_id, chat_id,
                                     message.id, req.row, req.column, button)
         if expected_key != req.callback_key:
             raise TelyxError("button_identity_changed")
