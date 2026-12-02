@@ -170,9 +170,18 @@ The installer stops and disables the selected managed units before changing
 their package, saves the prior running/boot state and restores it after
 successful installation. A failed/interrupted update keeps that recovery
 record until the intended local running and boot state is verified; rerun
-the installer to complete it. A transient lack of remote polling does not
-by itself prevent recovery of active local services. Unrelated environments and
-external service supervisors remain the operator's responsibility. For
+the installer to complete it. Package recovery and remote authentication
+are separate: when the local services and boot policy are restored, an
+explicit remote rejection is reported as a connection error, not a failed
+package update or a successful tunnel start. Correct it in the existing
+**Configure / edit tunnel** screen; standalone Core use does not depend on
+remote authentication. If local service restoration itself fails after
+package verification, the saved intent remains available for retry. The
+same screen can correct the connection or explicitly remove the optional
+integration; an unsuccessful correction keeps the original recovery
+intent. During package replacement the existing service-start and
+configuration guards remain in effect. Unrelated environments and external
+service supervisors remain the operator's responsibility. For
 headless installation the existing `--no-menu` option never asks for tunnel
 credentials or provisions the optional service. For local automation the
 CLI has `tunnel status`, `start`, `stop`, `restart`, `doctor`, `enable`,

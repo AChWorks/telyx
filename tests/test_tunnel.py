@@ -376,35 +376,243 @@ class TunnelTests(unittest.TestCase):
         self.assertTrue(result["connection_confirmed"])
         self.assertEqual(m.actions[before:].count(("start", m.tunnel_unit)), 1)
 
-    def test_update_recovery_preserves_exact_marker_on_failure_and_retries(self):
+    def test_update_recovery_preserves_original_intent_on_local_failure_and_retries(self):
         m = self.manager
         m.configure_fixture()
         original = m.load()
-        for state in ("inactive", "failed", "activating", "deactivating", "rejected"):
+        for state in ("inactive", "failed", "activating", "deactivating"):
             with self.subTest(state=state):
                 self.assertTrue(m.action("update-pause")["ok"])
-                marker = m.update_marker.read_bytes()
-                if state == "rejected":
-                    m.poll_ok, m.poll_code = False, 403
+                intent = m.read_update()
+                with self.observe_tunnel_state(state), self.expire_start_wait():
                     code, result = self.cli("update-resume")
-                    m.poll_ok, m.poll_code = True, None
-                    self.assertEqual(result["error"]["kind"], "tunnel_control_plane_rejected")
-                else:
-                    with self.observe_tunnel_state(state), self.expire_start_wait():
-                        code, result = self.cli("update-resume")
-                    expected = "tunnel_start_failed" if state in ("inactive", "failed") else "tunnel_start_unconfirmed"
-                    self.assertEqual(result["error"]["kind"], expected)
+                expected = "tunnel_start_failed" if state in ("inactive", "failed") else "tunnel_start_unconfirmed"
+                self.assertEqual(result["error"]["kind"], expected)
                 self.assertEqual(code, 1)
                 self.assertTrue(result["update_pending"])
-                self.assertEqual(m.update_marker.read_bytes(), marker)
-                self.assertTrue(m.action("status")["update_pending"])
+                self.assertEqual(m.read_update(), {**intent, "restoring": True})
+                self.assertEqual(m.action("status")["update_phase"], "restoring_services")
                 code, result = self.cli("update-resume")
                 self.assertEqual(code, 0)
+                self.assertTrue(result["local_services_restored"])
                 self.assertFalse(result["update_pending"])
                 self.assertFalse(m.update_marker.exists())
                 self.assertEqual(m.running, {m.core_unit, m.tunnel_unit})
                 self.assertEqual(m.enabled, {m.tunnel_unit})
                 self.assertEqual(m.load(), original)
+
+    def test_persistent_remote_rejection_allows_existing_menu_correction(self):
+        for rejected_code in (401, 403, 404):
+            with self.subTest(code=rejected_code), tempfile.TemporaryDirectory() as tmp:
+                m = SimulatedManager(Path(tmp))
+                private_write(m.state / "config.json", {"accounts": {}})
+                m.configure_fixture()
+                m.ctl("enable", m.core_unit)
+                old = m.load()
+                old_key = m.root / old["key_file"]
+                def health():
+                    current = m.load()
+                    rejected = (current["tunnel_id"] == old["tunnel_id"] if rejected_code == 404 else
+                                (m.root / current["key_file"]).read_text().strip() != "corrected-synthetic-key")
+                    return {"live": True, "ready": not rejected, "control_plane": {
+                        "poll_success_observed": not rejected,
+                        "poll_observations": {"http_status": rejected_code if rejected else 200}}}
+                m.action("update-pause")
+                with patch.object(m, "health", side_effect=health):
+                    code, result = self.cli("update-resume", m)
+                    self.assertEqual(code, 0)
+                    self.assertTrue(result["local_services_restored"])
+                    self.assertFalse(result["connection_confirmed"])
+                    self.assertEqual(result["connection_error"]["http_status"], rejected_code)
+                    self.assertFalse(result["update_pending"])
+                    self.assertFalse(m.update_marker.exists())
+                    self.assertEqual(m.running, {m.core_unit, m.tunnel_unit})
+                    self.assertEqual(m.enabled, {m.core_unit, m.tunnel_unit})
+                    self.assertTrue(m.core_live())
+                    terminal, out = scripted("\n0\n", columns=110, rows=100)
+                    op = Operator(m.state, terminal, invoke=Mock(side_effect=AssertionError("no Core calls")),
+                                  tunnel_manager=m)
+                    op.tunnel_result(m.action("status"))
+                    op.tunnel_menu()
+                    self.assertIn(f"OpenAI rejected the connection (HTTP {rejected_code})", out.getvalue())
+                    self.assertIn(f"Connection rejected (HTTP {rejected_code})", out.getvalue())
+                    self.assertNotIn("Ready; polling observed", out.getvalue())
+                    # The same invalid connection is still rejected by ordinary
+                    # lifecycle actions; we did not fake a provider recovery.
+                    code, result = self.cli("restart", m)
+                    self.assertEqual(code, 1)
+                    self.assertEqual(result["error"]["http_status"], rejected_code)
+                    terminal, out = scripted(
+                        "1\ncorrected-tunnel-id\n1\n2\n\n" if rejected_code == 404 else
+                        "1\n\n2\n2\n\n", columns=110, rows=100)
+                    op = Operator(m.state, terminal, invoke=Mock(side_effect=AssertionError("no Core calls")),
+                                  tunnel_manager=m)
+                    with patch.object(terminal, "secret", return_value="corrected-synthetic-key"):
+                        op.configure_tunnel()
+                    self.assertIn("Ready; successful OpenAI polling observed", out.getvalue())
+                    self.assertNotIn("corrected-synthetic-key", out.getvalue())
+                    self.assertTrue(m.action("start")["connection_confirmed"])
+                    self.assertEqual(m.enabled, {m.core_unit})
+                    if rejected_code == 404:
+                        self.assertEqual(m.load()["tunnel_id"], "corrected-tunnel-id")
+                        self.assertTrue(old_key.exists())
+                    else:
+                        self.assertNotEqual(m.load()["key_file"], old["key_file"])
+                        self.assertFalse(old_key.exists())
+
+    def test_verified_local_failure_can_be_corrected_without_discarding_original_intent(self):
+        m = self.manager
+        m.configure_fixture()
+        m.ctl("enable", m.core_unit)
+        old = m.load()
+        m.action("update-pause")
+        original = m.read_update()
+        before = len(m.actions)
+        # Package replacement is still protected, even for corrective actions.
+        for operation in (lambda: m.configure("corrected-id"), lambda: m.action("remove"), m.start_core):
+            with self.assertRaisesRegex(TelyxError, "tunnel_update_pending"):
+                operation()
+        self.assertEqual(len(m.actions), before)
+        ctl = m.ctl
+        def local_exit(*args, **kwargs):
+            result = ctl(*args, **kwargs)
+            if args == ("start", m.tunnel_unit) and m.load()["tunnel_id"] != "corrected-id":
+                m.running.discard(m.tunnel_unit)
+            return result
+        with patch.object(m, "ctl", side_effect=local_exit):
+            code, result = self.cli("update-resume")
+            self.assertEqual(code, 1)
+            self.assertEqual(result["error"]["kind"], "tunnel_start_failed")
+            self.assertEqual(m.read_update(), {**original, "restoring": True})
+            marker = m.update_marker.read_bytes()
+            # A valid installed package can still operate the independent Core.
+            m.start_core()
+            terminal, _ = scripted("")
+            op = Operator(m.state, terminal, invoke=Mock(side_effect=AssertionError("no Core calls")),
+                          tunnel_manager=m)
+            def snapshot():
+                op.running = m.core_unit in m.running
+            with patch.object(op, "snapshot", side_effect=snapshot):
+                op.edit_registry(lambda registry: None)
+            self.assertTrue(m.core_live())
+            self.assertEqual(m.update_marker.read_bytes(), marker)
+            # An unsuccessful edit restores the prior profile and the same
+            # intent, without requiring the unusable prior tunnel to start.
+            with self.assertRaisesRegex(TelyxError, "tunnel_start_failed"):
+                m.configure("another-invalid-id", "bad-synthetic-key", auto_start=False)
+            self.assertEqual(m.load(), old)
+            self.assertFalse(m.pending.exists())
+            self.assertEqual(m.update_marker.read_bytes(), marker)
+            self.assertEqual([p.name for p in m.root.glob("key-*")], [old["key_file"]])
+            self.assertTrue(m.core_live())
+            # A new package replacement closes the correction phase, but
+            # cannot overwrite the saved original active/boot state.
+            self.assertTrue(m.action("update-pause")["ok"])
+            self.assertEqual(m.read_update(), original)
+            with self.assertRaisesRegex(TelyxError, "tunnel_update_pending"):
+                m.configure("corrected-id")
+            self.assertEqual(self.cli("update-resume")[0], 1)
+            result = m.configure("corrected-id", auto_start=False)
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["connection_confirmed"])
+        self.assertTrue(result["local_services_restored"])
+        self.assertFalse(m.update_marker.exists())
+        self.assertFalse(m.pending.exists())
+        self.assertEqual(m.load()["tunnel_id"], "corrected-id")
+        self.assertEqual(m.running, {m.core_unit, m.tunnel_unit})
+        self.assertEqual(m.enabled, {m.core_unit})
+
+    def test_rejection_then_local_failure_keeps_intent_and_scoped_removal_resumes(self):
+        m = self.manager
+        m.configure_fixture()
+        old_key = m.root / m.load()["key_file"]
+        m.action("update-pause")
+        intent = m.read_update()
+        m.poll_code, m.poll_ok = 403, False
+        ctl = m.ctl
+        def fail_after_rejection(*args, **kwargs):
+            result = ctl(*args, **kwargs)
+            if args == ("enable", m.tunnel_unit):
+                m.running.discard(m.tunnel_unit)
+            return result
+        with patch.object(m, "ctl", side_effect=fail_after_rejection):
+            code, result = self.cli("update-resume")
+        self.assertEqual(code, 1)
+        self.assertEqual(result["error"]["kind"], "tunnel_update_restore_incomplete")
+        self.assertEqual(result["connection_error"]["http_status"], 403)
+        self.assertEqual(m.read_update(), {**intent, "restoring": True})
+        marker = m.update_marker.read_bytes()
+        unrelated = m.state / "unrelated.session"
+        atomic_write(unrelated, b"retained")
+        original = Path.unlink
+        def interrupt(path, *args, **kwargs):
+            original(path, *args, **kwargs)
+            if path == m.unit_dir / m.tunnel_unit:
+                raise KeyboardInterrupt
+        with patch.object(Path, "unlink", interrupt):
+            self.assertEqual(self.cli("remove")[0], 1)
+        self.assertEqual(m.update_marker.read_bytes(), marker)
+        self.assertTrue(m.pending.exists())
+        self.assertEqual(self.cli("recover"), (0, {"ok": True, "configured": False}))
+        self.assertFalse(m.update_marker.exists())
+        self.assertFalse(m.pending.exists())
+        self.assertFalse(old_key.exists())
+        self.assertEqual(unrelated.read_bytes(), b"retained")
+        self.assertTrue((m.state / "config.json").exists())
+        self.assertTrue(m.binary.exists())
+
+    def test_correction_commit_boundary_preserves_selected_or_original_intent(self):
+        m = self.manager
+        m.configure_fixture()
+        old = m.load()
+        m.action("update-pause")
+        m.fail_start = True
+        self.assertEqual(self.cli("update-resume")[0], 1)
+        intent = m.read_update()
+        marker = m.update_marker.read_bytes()
+        writer = m.write_update
+        def interrupt_target(record):
+            writer(record)
+            if record["enabled"][1] is False:
+                raise KeyboardInterrupt
+        # Keep the durable record as if rollback was interrupted too;
+        # recovery must work in a newly opened manager, not rely on memory.
+        with patch.object(m, "write_update", side_effect=interrupt_target), \
+             patch.object(m, "restore_setup", side_effect=TelyxError("synthetic_rollback_interrupted")):
+            with self.assertRaises(TelyxError) as caught:
+                m.configure("corrected-id", "replacement-key", auto_start=False)
+        self.assertIn("rollback_error", caught.exception.details)
+        self.assertTrue(m.pending.exists())
+        self.assertEqual(m.read_update()["enabled"], [False, False])
+        reopened = TunnelManager(m.state, unit_dir=m.unit_dir, runtime_dir=m.runtime_dir)
+        with patch.object(reopened, "ctl", side_effect=m.ctl), \
+             patch.object(reopened, "service_state", side_effect=m.service_state), \
+             patch.object(reopened, "linger", return_value=True):
+            code, result = self.cli("recover", reopened)
+        self.assertEqual(code, 0)
+        self.assertTrue(result["update_pending"])
+        self.assertEqual(m.update_marker.read_bytes(), marker)
+        self.assertEqual(m.load(), old)
+        self.assertFalse(m.pending.exists())
+        self.assertEqual(m.read_update(), intent)
+        # A failure to retire the update marker after the setup commit must
+        # retain the new verified profile and newly selected boot policy.
+        unlink = Path.unlink
+        def cannot_retire(path, *args, **kwargs):
+            if path == m.update_marker:
+                raise PermissionError(13, "synthetic marker cleanup failure")
+            return unlink(path, *args, **kwargs)
+        with patch.object(Path, "unlink", cannot_retire):
+            result = m.configure("corrected-id", "replacement-key", auto_start=False)
+        self.assertFalse(result["ok"])
+        self.assertTrue(result["update_pending"])
+        self.assertEqual(m.load()["tunnel_id"], "corrected-id")
+        self.assertFalse(m.pending.exists())
+        self.assertEqual(m.read_update(), {"active": [True, True], "enabled": [False, False], "restoring": True})
+        self.assertFalse((m.root / old["key_file"]).exists())
+        self.assertEqual(self.cli("update-resume")[0], 0)
+        self.assertFalse(m.update_marker.exists())
+        self.assertEqual(m.enabled, set())
 
     def test_update_checks_pause_and_boot_restoration_without_requiring_remote_poll(self):
         m = self.manager
@@ -433,7 +641,7 @@ class TunnelTests(unittest.TestCase):
             code, result = self.cli("update-resume")
         self.assertEqual(code, 1)
         self.assertEqual(result["error"]["kind"], "tunnel_update_restore_incomplete")
-        self.assertEqual(m.update_marker.read_bytes(), marker)
+        self.assertEqual(m.read_update(), {**json.loads(marker), "restoring": True})
         with self.expire_start_wait():
             code, result = self.cli("update-resume")
         self.assertEqual(code, 0)

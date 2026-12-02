@@ -28,6 +28,7 @@ from .config import TelyxError, configure, private_stat, state_directory
 from .local_api import request
 from .recovery import Recovery
 from .terminal import Back, EndInput, Terminal
+from .tunnel import connection_rejection
 
 
 ERRORS = {
@@ -119,7 +120,7 @@ ERRORS = {
     "tunnel_removal_recovery_invalid": "The private removal recovery record is invalid. Inspect the retained record before retrying.",
     "tunnel_removal_incomplete": "Local tunnel removal is incomplete. The recovery record was kept; check the service status and resume removal.",
     "tunnel_new_connection_unconfirmed": "The changed connection was not confirmed within the setup wait. The previous configuration is restored unless rollback_error is reported.",
-    "tunnel_update_pending": "An installer update is incomplete. Rerun the installer before starting the managed services.",
+    "tunnel_update_pending": "An installer update is incomplete. Rerun the installer; after package verification you can also edit or remove the local tunnel.",
 }
 
 
@@ -473,8 +474,9 @@ class Operator:
         mutate(data)
         previous = None
         resumed = None
+        update = None
         if managed:
-            self.tunnel.require_no_update()
+            update = self.tunnel.verified_update()
             if managed_restart or self.tunnel.active(self.tunnel.core_unit):
                 self.terminal.line("Applying registry: gracefully restarting the Telyx-managed services.", "muted")
                 previous = self.tunnel.pause_core()
@@ -491,7 +493,7 @@ class Operator:
                 Path(name).unlink(missing_ok=True)
         finally:
             if previous is not None and start_after:
-                resumed = self.tunnel.resume_core(previous)
+                resumed = self.tunnel.resume_core(previous, updating=update is not None)
                 self.snapshot()
             elif restart and start_after:
                 self.start_core()
@@ -974,6 +976,8 @@ class Operator:
         control = health.get("control_plane", {})
         if not result.get("configured", True):
             label, role = "Tunnel is not configured.", "muted"
+        elif (rejection := connection_rejection(result)) is not None:
+            label, role = f"OpenAI rejected the connection (HTTP {rejection}). Check Configure / edit tunnel.", "warning"
         elif health.get("ready") and control.get("poll_success_observed"):
             label, role = "Ready; successful OpenAI polling observed. Verify actual ChatGPT calls.", "success"
         elif result.get("tunnel_service", {}).get("ActiveState") == "active":
@@ -1051,10 +1055,18 @@ class Operator:
                     t.line("Not configured", "muted")
                 else:
                     health = state["health"]
-                    connected = health.get("ready") and health.get("control_plane", {}).get("poll_success_observed")
-                    t.line("Ready; polling observed" if connected else state["tunnel_service"].get("ActiveState", "unknown"),
-                           "success" if connected else "warning")
+                    control = health.get("control_plane", {})
+                    rejection = connection_rejection(state)
+                    connected = health.get("ready") and control.get("poll_success_observed") and rejection is None
+                    label = ("Ready; polling observed" if connected else
+                             f"Connection rejected (HTTP {rejection})" if rejection is not None else
+                             state["tunnel_service"].get("ActiveState", "unknown"))
+                    t.line(label, "success" if connected else "warning")
                     t.line("Auto-start: " + ("Enabled" if state["auto_start"] else "Disabled"), "muted")
+                    if state.get("update_pending"):
+                        t.line("Service recovery incomplete. Rerun the installer or use Configure / edit tunnel."
+                               if state.get("update_phase") == "restoring_services" else
+                               "Package update incomplete. Rerun the installer.", "warning")
             except TelyxError as exc:
                 t.line(describe({"error": exc.details})[0], "warning")
             try:

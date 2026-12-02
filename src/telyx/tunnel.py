@@ -47,6 +47,11 @@ def exists(path):
     return path.exists() or path.is_symlink()
 
 
+def connection_rejection(status):
+    code = status.get("health", {}).get("control_plane", {}).get("poll_observations", {}).get("http_status")
+    return code if code in (401, 403, 404) else None
+
+
 def private_directory(path):
     path.mkdir(parents=True, exist_ok=True, mode=0o700)
     private_stat(path, directory=True)
@@ -478,7 +483,11 @@ class TunnelManager:
             # Recovery remains discoverable even without a user service bus.
             return {"ok": False, "configured": self.configured(), "error": exc.details}
         result = self.current_status()
-        return {**result, "update_pending": True} if exists(self.update_marker) else result
+        update = self.read_update()
+        if update is not None:
+            result.update(update_pending=True,
+                          update_phase="restoring_services" if update.get("restoring") else "package_update")
+        return result
 
     def current_status(self):
         if not self.configured():
@@ -496,9 +505,36 @@ class TunnelManager:
         if exists(self.update_marker):
             raise TelyxError("tunnel_update_pending", stage="package_update")
 
-    def start_core(self, *, updating=False, configuring=False):
-        if not updating:
+    @staticmethod
+    def validate_update(record):
+        if (not isinstance(record, dict) or set(record) - {"active", "enabled", "restoring"}
+                or not {"active", "enabled"} <= record.keys()
+                or any(not isinstance(record[k], list) or len(record[k]) != 2
+                       or any(type(x) is not bool for x in record[k]) for k in ("active", "enabled"))
+                or ("restoring" in record and type(record["restoring"]) is not bool)):
+            raise TelyxError("tunnel_update_state_invalid", stage="package_update")
+        return record
+
+    def read_update(self):
+        if not exists(self.update_marker):
+            return None
+        private_stat(self.root, directory=True)
+        return self.validate_update(read_private_json(self.update_marker))
+
+    def write_update(self, record):
+        atomic_write(self.update_marker, json.dumps(record).encode())
+        sync_directory(self.root)
+
+    def verified_update(self):
+        # update-resume is the installer's handoff after package integrity
+        # checks. No service startup/correction during package replacement.
+        update = self.read_update()
+        if update is not None and not update.get("restoring"):
             self.require_no_update()
+        return update
+
+    def start_core(self, *, configuring=False):
+        self.verified_update()
         if not configuring:
             self.require_no_pending()
         self.verify_units()
@@ -520,10 +556,10 @@ class TunnelManager:
     def start_observation(self, status, *, final=False):
         """Interpret one status snapshot as a start action, not an inspection."""
         control = status["health"].get("control_plane", {})
-        code = control.get("poll_observations", {}).get("http_status")
+        code = connection_rejection(status)
         core, tunnel = status["core_service"], status["tunnel_service"]
         failure = None
-        if code in (401, 403, 404):
+        if code is not None:
             failure = {"kind": "tunnel_control_plane_rejected", "http_status": code}
         elif tunnel.get("LoadState") == "not-found" or self.stopped_service(tunnel):
             failure = {"kind": "tunnel_start_failed"}
@@ -545,12 +581,14 @@ class TunnelManager:
         return None
 
     def start(self, *, updating=False, configuring=False):
-        if not updating:
+        if updating:
+            self.verified_update()
+        else:
             self.require_no_update()
         if not configuring:
             self.require_no_pending()
         self.ensure_supervisor()
-        self.start_core(updating=updating, configuring=configuring)
+        self.start_core(configuring=configuring)
         self.service_state(self.tunnel_unit)
         self.ctl("start", self.tunnel_unit)
         # Native initial long poll normally waits up to 30s. This is a
@@ -590,18 +628,24 @@ class TunnelManager:
         if tunnel_active:
             return self.start(updating=updating)
         if core_active:
-            self.start_core(updating=updating)
+            self.start_core()
 
     def pause_update(self):
         # The durable intent survives a cancelled/failed installer. A retry
         # must not forget which services were running before it stopped them.
         self.verify_units()
-        if not exists(self.update_marker):
+        previous = self.read_update()
+        if previous is None:
             previous = {"active": [self.active(self.core_unit), self.active(self.tunnel_unit)],
                         "enabled": [self.service_state(name).get("UnitFileState") == "enabled"
                                     for name in (self.core_unit, self.tunnel_unit)]}
-            atomic_write(self.update_marker, json.dumps(previous).encode())
-        sync_directory(self.root)
+            self.write_update(previous)
+        elif "restoring" in previous:
+            # A subsequent package replacement must close the correction
+            # window first without losing the original running/boot intent.
+            self.write_update({k: v for k, v in previous.items() if k != "restoring"})
+        else:
+            sync_directory(self.root)
         # Prevent automatic boot of a partly updated environment. The marker
         # records the original enable state before either service changes.
         self.ctl("disable", self.tunnel_unit)
@@ -613,20 +657,7 @@ class TunnelManager:
                 raise TelyxError("tunnel_update_pause_incomplete", stage="package_update", service=service)
         return {"ok": True, "update_pending": True}
 
-    def resume_update(self):
-        if not exists(self.update_marker):
-            return {"ok": True, "update_pending": False}
-        previous = read_private_json(self.update_marker)
-        if (not isinstance(previous, dict) or set(previous) != {"active", "enabled"}
-                or any(not isinstance(v, list) or len(v) != 2 or any(type(x) is not bool for x in v)
-                       for v in previous.values())):
-            raise TelyxError("tunnel_update_state_invalid", stage="package_update")
-        result = self.resume_core(previous["active"], updating=True)
-        if result is not None and not result["ok"]:
-            return {**result, "update_pending": True}
-        for name, enabled in zip((self.core_unit, self.tunnel_unit), previous["enabled"]):
-            self.ctl("enable" if enabled else "disable", name)
-        status = self.current_status()
+    def update_service_error(self, previous, status):
         expected_active = (any(previous["active"]), previous["active"][1])
         for name, service, active, enabled in zip(
                 ("core", "tunnel"), (status["core_service"], status["tunnel_service"]),
@@ -635,15 +666,48 @@ class TunnelManager:
                 service.get("LoadState") == "loaded" and self.stopped_service(service))
             boot_restored = service.get("UnitFileState") == ("enabled" if enabled else "disabled")
             if not restored or not boot_restored:
-                return {**status, "ok": False, "update_pending": True,
-                        "error": {"kind": "tunnel_update_restore_incomplete", "stage": "package_update",
-                                  "service": name, "expected_active": active, "expected_enabled": enabled}}
+                return {"kind": "tunnel_update_restore_incomplete", "stage": "package_update",
+                        "service": name, "expected_active": active, "expected_enabled": enabled}
+        return None
+
+    def resume_update(self):
+        previous = self.read_update()
+        if previous is None:
+            return {"ok": True, "update_pending": False}
+        if not previous.get("restoring"):
+            previous = {**previous, "restoring": True}
+            self.write_update(previous)
+        result = self.resume_core(previous["active"], updating=True)
+        rejection = None
+        if result is not None and not result["ok"]:
+            if result["error"]["kind"] != "tunnel_control_plane_rejected":
+                return {**result, "update_pending": True}
+            rejection = result["error"]
+        for name, enabled in zip((self.core_unit, self.tunnel_unit), previous["enabled"]):
+            self.ctl("enable" if enabled else "disable", name)
+        status = self.current_status()
+        error = self.update_service_error(previous, status)
+        if error:
+            return {**status, "ok": False, "update_pending": True, "error": error,
+                    **({"connection_error": rejection} if rejection else {})}
         if previous["active"][1]:
-            status = self.start_observation(status, final=True)
-            if not status["ok"]:
-                return {**status, "update_pending": True}
+            observation = self.start_observation(status, final=True)
+            if observation["ok"]:
+                status = observation
+                if status["connection_confirmed"]:
+                    rejection = None
+            elif observation["error"]["kind"] == "tunnel_control_plane_rejected":
+                rejection = observation["error"]
+            else:
+                return {**observation, "update_pending": True}
+            if rejection:
+                # Package and local running/boot state are restored, even
+                # when remote authentication needs operator correction.
+                # This is NOT a successful tunnel start/restart outcome.
+                status = {**status, "connection_confirmed": False, "connection_error": rejection}
         self.update_marker.unlink()
-        return {**status, "update_pending": False}
+        sync_directory(self.root)
+        return {**status, "local_services_restored": True, "update_pending": False}
 
     def action(self, action):
         if action == "status":
@@ -668,7 +732,7 @@ class TunnelManager:
             if action == "remove" and not self.configured():
                 return {"ok": True, "configured": False}
             self.load()
-            if action not in ("update-pause", "update-resume", "stop"):
+            if action not in ("update-pause", "update-resume", "stop", "remove"):
                 self.require_no_update()
             return {
                 "start": self.start, "stop": self.stop, "restart": self.restart,
@@ -680,6 +744,7 @@ class TunnelManager:
             lease.close()
 
     def remove(self):
+        self.verified_update()
         data = self.load()
         self.verify_units()
         for name in self.unit_contents():
@@ -696,6 +761,7 @@ class TunnelManager:
                 or record["operation"] != "remove"):
             raise TelyxError("tunnel_removal_recovery_invalid", stage="removal_recovery")
         data = self.validate_settings(record["configuration"], require_key=False)
+        update = self.verified_update()
         if self.configured() and read_private_json(self.settings) != data:
             raise TelyxError("tunnel_removal_recovery_conflict", stage="removal_recovery")
         key = self.root / data["key_file"]
@@ -736,6 +802,10 @@ class TunnelManager:
                 private_stat(key)
                 key.unlink()
             self.settings.unlink(missing_ok=True)
+            # Explicit removal supersedes the optional service restoration.
+            # Never retire the update record before exact cleanup completes.
+            if update is not None:
+                self.update_marker.unlink(missing_ok=True)
             # Commit the cleanup before retiring the intent; an interruption
             # before this point can always resume with the original record.
             sync_directory(self.root)
@@ -760,13 +830,21 @@ class TunnelManager:
     def restore_setup(self):
         """Roll back the exact private transaction, including after a lost TTY."""
         record = read_private_json(self.pending)
-        if (not isinstance(record, dict) or set(record) !=
-                {"old", "candidate", "previous_active", "previous_core", "previous_enabled", "new_units", "new_key"}
+        fields = {"old", "candidate", "previous_active", "previous_core", "previous_enabled", "new_units", "new_key"}
+        if (not isinstance(record, dict) or not fields <= record.keys() or set(record) - fields - {"update"}
                 or any(type(record[k]) is not bool for k in
                        ("previous_active", "previous_core", "previous_enabled"))
                 or not isinstance(record["new_units"], list)
                 or any(name not in self.unit_contents() for name in record["new_units"])):
             raise TelyxError("tunnel_setup_recovery_invalid", stage="setup_recovery")
+        update = record.get("update")
+        if update is not None:
+            if not isinstance(update, dict) or set(update) != {"previous", "target"}:
+                raise TelyxError("tunnel_setup_recovery_invalid", stage="setup_recovery")
+            previous, target = (self.validate_update(update[k]) for k in ("previous", "target"))
+            if (not previous.get("restoring") or not target.get("restoring")
+                    or self.read_update() not in (previous, target)):
+                raise TelyxError("tunnel_setup_recovery_conflict", stage="setup_recovery")
         old = self.validate_settings(record["old"]) if record["old"] is not None else None
         candidate = record["candidate"]
         # After interrupted rollback the new key may already be gone. The
@@ -804,16 +882,23 @@ class TunnelManager:
                     raise TelyxError("tunnel_unit_conflict", stage="setup_recovery")
                 path.unlink()
         self.ctl("daemon-reload")
-        if record["previous_core"]:
-            self.start_core(configuring=True)
-        if record["previous_enabled"]:
-            self.ctl("enable", self.tunnel_unit)
-        if record["previous_active"]:
-            self.ctl("start", self.tunnel_unit)
-            service = self.service_state(self.tunnel_unit)
-            if not self.running_service(service):
-                kind = "tunnel_start_failed" if self.stopped_service(service) else "tunnel_start_unconfirmed"
-                raise TelyxError(kind, stage="setup_recovery", service=service)
+        if update is not None:
+            # A rejected/failed old connection may not be restartable. The
+            # update record already owns restoration; finish configuration
+            # rollback without requiring that rejected connection to work.
+            self.ctl("disable", self.core_unit)
+            self.write_update(previous)
+        else:
+            if record["previous_core"]:
+                self.start_core(configuring=True)
+            if record["previous_enabled"]:
+                self.ctl("enable", self.tunnel_unit)
+            if record["previous_active"]:
+                self.ctl("start", self.tunnel_unit)
+                service = self.service_state(self.tunnel_unit)
+                if not self.running_service(service):
+                    kind = "tunnel_start_failed" if self.stopped_service(service) else "tunnel_start_unconfirmed"
+                    raise TelyxError(kind, stage="setup_recovery", service=service)
         if record["new_key"] is not None:
             path = self.root / record["new_key"]
             if exists(path):
@@ -835,8 +920,8 @@ class TunnelManager:
         previous_core = False
         new_units = []
         try:
-            self.require_no_update()
             self.require_no_pending()
+            update = self.verified_update()
             self.ensure_supervisor(allow_linger=allow_linger)
             self.verify_units(allow_missing=True)
             if self.configured():
@@ -873,28 +958,63 @@ class TunnelManager:
             transaction = {"old": old, "candidate": data, "previous_active": previous_active,
                            "previous_core": previous_core, "previous_enabled": previous_enabled,
                            "new_units": new_units, "new_key": new_key.name if new_key else None}
+            if update is not None:
+                # An explicit connection edit starts the selected services
+                # now and sets the chosen tunnel boot policy. Preserve the
+                # original intent until that new local state is verified.
+                target = {"active": [True, True], "enabled": [update["enabled"][0], auto_start],
+                          "restoring": True}
+                transaction["update"] = {"previous": update, "target": target}
             atomic_write(self.pending, json.dumps(transaction).encode())
+            if update is not None:
+                sync_directory(self.root)
             self.install_units()
             # Do not automatically boot an uncommitted replacement.
             self.ctl("disable", self.tunnel_unit)
             if previous_active:
                 self.ctl("stop", self.tunnel_unit)
             atomic_write(self.settings, json.dumps(data).encode())
-            result = self.start(configuring=True)
+            result = self.start(updating=update is not None, configuring=True)
             # A local readiness timeout is not proof of credential rejection.
-            # Keep the new config and report its actual health; only explicit
-            # launch/config errors enter rollback below.
-            if not result["ok"] and result.get("outcome") != "outcome_unknown":
+            # First setup may remain unconfirmed. During managed update
+            # correction the original restoration intent must stay recoverable.
+            if not result["ok"] and (update is not None or result.get("outcome") != "outcome_unknown"):
                 error = result["error"]
                 raise TelyxError(error["kind"], **{k: v for k, v in error.items() if k != "kind"},
                                  service=result["tunnel_service"], core_service=result["core_service"])
             if previous_active and not result["connection_confirmed"]:
                 raise TelyxError("tunnel_new_connection_unconfirmed", stage="tunnel_start")
             self.ctl("enable" if auto_start else "disable", self.tunnel_unit)
+            if update is not None:
+                self.ctl("enable" if target["enabled"][0] else "disable", self.core_unit)
+                status = self.current_status()
+                error = self.update_service_error(target, status)
+                if error:
+                    raise TelyxError(error["kind"], **{k: v for k, v in error.items() if k != "kind"})
+                result = self.start_observation(status, final=True)
+                if not result["ok"]:
+                    error = result["error"]
+                    raise TelyxError(error["kind"], **{k: v for k, v in error.items() if k != "kind"})
+                # If interrupted before the setup transaction commits,
+                # rollback restores the previous intent; after commit, any
+                # update retry sees the verified, explicitly selected intent.
+                self.write_update(target)
             # Commit only after the service and boot policy are established.
             # Keep the old key until the recovery record is retired.
             self.pending.unlink()
             transaction = None
+            if update is not None:
+                sync_directory(self.root)
+                try:
+                    self.update_marker.unlink()
+                except OSError as exc:
+                    # The explicit edit has committed. Keep the updated
+                    # restoration intent for retry, not the rejected profile.
+                    result.update(ok=False, update_pending=True,
+                                  error={"kind": "tunnel_update_restore_incomplete",
+                                         "stage": "package_update", **exception_details(exc)})
+                else:
+                    result.update(local_services_restored=True, update_pending=False)
             # The new configuration is committed. A later read failure must
             # not pretend the old configuration was restored.
             result["auto_start"] = auto_start
