@@ -17,7 +17,8 @@ from pathlib import Path
 
 from telethon import functions, types
 
-from .bot_api import BotAPI, TOKEN_PATTERN, read_token, redact, redact_json, stage_token, sync_directory
+from .bot_api import (BotAPI, TOKEN_PATTERN, read_token, redact,
+                      redact_json, stage_token, sync_directory)
 from .config import TelyxError, private_stat
 from .store import binding_scope, digest
 from .telegram import button_rows
@@ -33,6 +34,32 @@ SETTINGS = {
 
 def username_key(value):
     return value.lstrip("@").casefold()
+
+
+async def resolve_botfather(client, network):
+    # The caller has already verified the enrolled user's actual network.
+    # Main keeps its established verified-account contract. Telegram's
+    # documented Test Network service lacks the production verified badge.
+    if network == "test":
+        resolved = await client(functions.contacts.ResolveUsernameRequest("BotFather"))
+        if not isinstance(resolved.peer, types.PeerUser):
+            raise TelyxError("unexpected_botfather_identity")
+        matches = [user for user in resolved.users
+                   if user.id == resolved.peer.user_id]
+        if len(matches) != 1:
+            raise TelyxError("unexpected_botfather_identity")
+        bf = matches[0]
+    else:
+        bf = await client.get_entity("BotFather")
+    if (not isinstance(bf, types.User) or not bf.bot
+            or username_key(bf.username or "") != "botfather"):
+        raise TelyxError("unexpected_botfather_identity")
+    if network == "test":
+        if bf.deleted or bf.scam or bf.fake:
+            raise TelyxError("unexpected_botfather_identity")
+    elif not bf.verified:
+        raise TelyxError("unexpected_botfather_identity")
+    return bf
 
 
 def lifecycle_intent(method, req, target):
@@ -187,12 +214,14 @@ class BotFather:
     def success_token(self, message, kind, marker):
         # Only the credential in the expected success field is a candidate.
         # A token elsewhere in an error, warning or unrelated message is not.
-        match = re.search(marker + r"\s*(" + TOKEN_PATTERN.pattern + r")(?=\s|$)",
-                          message.raw_text, re.IGNORECASE | re.MULTILINE)
-        tokens = TOKEN_PATTERN.findall(message.raw_text)
-        if match is None or tokens != [match.group(1)]:
+        fields = re.findall(marker + r"\s*(" + TOKEN_PATTERN.pattern + r")(?=\s|$)",
+                            message.raw_text, re.IGNORECASE | re.MULTILINE)
+        if len(fields) != 1:
             raise self.unexpected(kind, message)
-        return match.group(1)
+        # Only this unique action-specific field is authoritative. Do not
+        # guess from unrelated token-like text; the native Bot API confirms
+        # the selected credential's actual target before publication.
+        return fields[0]
 
     async def delete(self, username):
         confirm = await self.select("deletebot", username)
@@ -355,10 +384,7 @@ class Lifecycle:
                 if method in ("bot_create", "bot_rotate") and not absent(stage):
                     raise TelyxError("staged_token_requires_reconciliation")
                 client = session.client
-                bf = await client.get_entity("BotFather")
-                if (not isinstance(bf, types.User) or not bf.bot or not bf.verified
-                        or username_key(bf.username or "") != "botfather"):
-                    raise TelyxError("unexpected_botfather_identity")
+                bf = await resolve_botfather(client, req.network)
                 username = target.username.lstrip("@")
                 async with client.conversation(bf, timeout=req.timeout_seconds, exclusive=True) as conv:
                     father = BotFather(client, bf, conv, progress)

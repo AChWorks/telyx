@@ -14,7 +14,7 @@ from unittest.mock import patch, MagicMock
 
 from telethon import types, errors, functions
 
-from telyx.bot_api import BotAPI, read_token, redact
+from telyx.bot_api import BotAPI, contains_token, read_token, redact, stage_token
 from telyx.config import TelyxError, configure
 from telyx.core import Core
 from telyx.lifecycle import token_stage_path, CONFIRM_DELETE, lifecycle_intent
@@ -200,6 +200,8 @@ class FakeClient:
         self.provider = provider
         self.entity = types.User(id=900, bot=True, verified=True, username="BotFather")
         self.active_conversation = None
+        self.resolved = None
+        self.resolution_calls = []
 
     async def get_entity(self, username):
         if username != "BotFather":
@@ -216,6 +218,11 @@ class FakeClient:
         return [self.provider.latest] if self.provider.latest else []
 
     async def __call__(self, request):
+        if isinstance(request, functions.contacts.ResolveUsernameRequest):
+            self.resolution_calls.append(request.username)
+            assert request.username == "BotFather"
+            return self.resolved or types.contacts.ResolvedPeer(
+                peer=types.PeerUser(self.entity.id), chats=[], users=[self.entity])
         if not isinstance(request, functions.messages.GetBotCallbackAnswerRequest):
             raise AssertionError("unexpected RPC")
         conv = self.active_conversation
@@ -358,12 +365,106 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(new, encode(rows))
         self.assertEqual(list(self.state.glob(".telyx-token-*")), [])
 
+    async def test_provider_confirmed_credentials_do_not_require_guessed_lengths(self):
+        # Synthetic provider acceptance, not a claim about live token length.
+        # The same lifecycle must rely on getMe in either network.
+        with patch(__name__ + ".synthetic_token",
+                   side_effect=lambda number, letter: str(number) + ":" + letter * 12):
+            created = await self.call("bot_create", "short-create",
+                                      username="synthetic_bot", name="Synthetic")
+            self.assertTrue(created["ok"], created)
+            old = read_token(self.state / "probe.token")
+            rotated = await self.call("bot_rotate", "short-rotate")
+            self.assertTrue(rotated["ok"], rotated)
+            new = read_token(self.state / "probe.token")
+            self.assertNotEqual(old, new)
+            self.assertTrue((await self.call("bot_inspect"))["ok"])
+            self.assertNotIn(old, encode([created, rotated]))
+            self.assertNotIn(new, encode([created, rotated]))
+            self.assertNotIn(old, encode(self.core.journal.db.execute(
+                "SELECT response,intent FROM operations").fetchall()))
+            self.assertNotIn(new, encode(self.core.journal.db.execute(
+                "SELECT response,intent FROM operations").fetchall()))
+
+    async def test_duplicate_explicit_credential_field_cannot_be_selected(self):
+        self.provider.overrides["username"] = (
+            "Done! Congratulations on your new bot. You will find it at t.me/synthetic_bot. "
+            "Use this token to access the HTTP API: 123:synthetic-first. "
+            "Use this token to access the HTTP API: 456:synthetic-second")
+        # A whitespace delimiter, rather than punctuation inside a token,
+        # separates the two legitimate-shaped field candidates.
+        self.provider.overrides["username"] = self.provider.overrides["username"].replace(
+            "synthetic-first. ", "synthetic-first . ")
+        result = await self.call("bot_create", "duplicate-field",
+                                 username="synthetic_bot", name="Synthetic")
+        self.assertEqual(result["error"]["kind"], "bot_creation_unconfirmed")
+        self.assertFalse((self.state / "probe.token").exists())
+
     async def test_account_identity_without_target_and_network(self):
         result = await self.core.dispatch("account_identity", {"network":"main","account":"alice"})
         self.assertEqual(result, {"ok": True, "result": {"user_id": 101}})
         result = await self.core.dispatch("account_identity", {"network":"test","account":"alice"})
         self.assertEqual(result["error"]["kind"], "account_network_mismatch")
         self.assertFalse(self.provider.actions)
+
+    async def test_test_network_unverified_botfather_lifecycle(self):
+        await self.core.close()
+        path = self.state / "config.json"
+        data = json.loads(path.read_text())
+        data["accounts"]["alice"]["network"] = "test"
+        private_write(path, data)
+        self.core = self.make_core()
+        client = self.core.sessions["alice"].client
+        client.entity.verified = False
+        # The provider resolves the exact canonical username on Test Network.
+        # The observed Test service ID is not embedded in the implementation.
+        create = await self.call("bot_create", "test-create", network="test",
+                                 username="synthetic_bot", name="Synthetic")
+        self.assertTrue(create["ok"], create)
+        self.assertTrue((await self.call("bot_rotate", "test-rotate", network="test"))["ok"])
+        self.assertTrue((await self.call("bot_delete", "test-delete", network="test"))["ok"])
+        self.assertEqual(client.resolution_calls, ["BotFather"] * 3)
+        self.assertTrue(all(network == "test" for network, _ in self.provider.calls))
+        self.assertEqual(await self.call("bot_create", "test-create", network="test",
+                                         username="synthetic_bot", name="Synthetic"), create)
+        self.assertEqual(client.resolution_calls, ["BotFather"] * 3)
+
+    async def test_main_network_still_requires_verified_botfather(self):
+        client = self.core.sessions["alice"].client
+        client.entity.verified = False
+        result = await self.call("bot_create", "main-unverified",
+                                 username="synthetic_bot", name="Synthetic")
+        self.assertEqual(result["error"]["kind"], "unexpected_botfather_identity")
+        self.assertFalse(self.provider.actions)
+        self.assertFalse(client.resolution_calls)
+
+    async def test_test_network_rejects_inconsistent_or_suspicious_botfather(self):
+        await self.core.close()
+        path = self.state / "config.json"
+        data = json.loads(path.read_text())
+        data["accounts"]["alice"]["network"] = "test"
+        private_write(path, data)
+        self.core = self.make_core()
+        client = self.core.sessions["alice"].client
+        good = dict(id=900, bot=True, username="BotFather", verified=False)
+        cases = [
+            ("non-user-peer", types.PeerChannel(900), [types.User(**good)]),
+            ("wrong-peer", types.PeerUser(901), [types.User(**good)]),
+            ("duplicate-peer", types.PeerUser(900), [types.User(**good), types.User(**good)]),
+            ("empty-user", types.PeerUser(900), [types.UserEmpty(900)]),
+        ]
+        for field, value in (("bot", False), ("username", "AnotherBot"),
+                             ("deleted", True), ("scam", True), ("fake", True)):
+            cases.append((field, types.PeerUser(900), [types.User(**{**good, field: value})]))
+        for name, peer, users in cases:
+            with self.subTest(name=name):
+                client.resolved = types.contacts.ResolvedPeer(peer=peer, chats=[], users=users)
+                result = await self.call("bot_create", "test-bad-" + name, network="test",
+                                         username="synthetic_bot", name="Synthetic")
+                self.assertEqual(result["error"]["kind"], "unexpected_botfather_identity")
+                self.assertFalse(self.provider.actions)
+                self.assertFalse((self.state / "probe.token").exists())
+        self.assertEqual(client.resolution_calls, ["BotFather"] * len(cases))
 
     async def test_wrong_token_target_and_command_name_do_not_mutate(self):
         self.token("unrelated_bot")
@@ -714,6 +815,30 @@ class ConfigurationTests(unittest.TestCase):
 
 
 class TransportTests(unittest.IsolatedAsyncioTestCase):
+    def test_private_credential_shape_and_contextual_redaction(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "token"
+            for token in ("42:synthetic-short", "123456789012:" + "s" * 80):
+                with self.subTest(length=len(token)):
+                    stage_token(path, token)
+                    self.assertEqual(read_token(path), token)
+                    self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                    path.unlink()
+                    for text in (
+                        "Use this token to access the HTTP API:\n" + token,
+                        "Your token was replaced with a new one. You can use this token to access HTTP API:\n" + token,
+                        "https://api.telegram.org/bot" + token + "/test/getMe",
+                        "https://api.telegram.org/bot" + token.replace(":", "%3A") + "/getMe",
+                    ):
+                        self.assertTrue(contains_token(text))
+                        self.assertNotIn(token, redact(text))
+                        self.assertNotIn(token.replace(":", "%3A"), redact(text))
+            with self.assertRaises(TelyxError):
+                stage_token(path, "not-a-credential")
+        ordinary = "12:34 UTC; ratio 1:2; account:main; bot token count: 2"
+        self.assertFalse(contains_token(ordinary))
+        self.assertEqual(redact(ordinary), ordinary)
+
     async def test_routes_and_no_token_bearing_errors(self):
         token = synthetic_token(123456, "s")
         for network, route in (("main", "/"), ("test", "/test/")):

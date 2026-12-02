@@ -17,18 +17,31 @@ from urllib.parse import quote
 
 from .config import TelyxError, private_stat
 
-# Token format observed in BotFather and the independently qualified fixture.
-TOKEN_PATTERN = re.compile(r"(?<!\d)\d{5,}:[A-Za-z0-9_-]{25,}")
-REDACT_PATTERN = re.compile(r"(?<!\d)\d{5,}(?::|%3[aA])[A-Za-z0-9_-]{25,}")
+# Known credential fields use the same structural check as private token
+# adoption. Telegram, not a guessed ID/secret length, verifies authorization.
+TOKEN_PATTERN = re.compile(r"[0-9]+:[A-Za-z0-9_-]+")
+# Unstructured text has no authoritative token grammar: retain the existing
+# heuristic for long token-like strings, plus explicit credential contexts.
+# Do not interpret ordinary times, ratios or colon-delimited values as tokens.
+REDACT_PATTERN = re.compile(r"(?<![0-9])[0-9]{5,}(?::|%3[aA])[A-Za-z0-9_-]{25,}")
+TOKEN_CONTEXT_PATTERN = re.compile(
+    r"(https?://api\.telegram\.org/bot|(?:use this token to access (?:the )?http api|"
+    r"(?:bot |http api )token):\s*)([0-9]+(?::|%3[aA])[A-Za-z0-9_-]+)",
+    re.IGNORECASE,
+)
 
 
 def redact(value):
-    return REDACT_PATTERN.sub("[redacted bot token]", value) if isinstance(value, str) else value
+    if not isinstance(value, str):
+        return value
+    value = TOKEN_CONTEXT_PATTERN.sub(r"\1[redacted bot token]", value)
+    return REDACT_PATTERN.sub("[redacted bot token]", value)
 
 
 def contains_token(value):
     if isinstance(value, str):
-        return REDACT_PATTERN.search(value) is not None
+        return (REDACT_PATTERN.search(value) is not None
+                or TOKEN_CONTEXT_PATTERN.search(value) is not None)
     if isinstance(value, dict):
         return any(contains_token(key) or contains_token(item) for key, item in value.items())
     if isinstance(value, list):
@@ -72,7 +85,7 @@ def read_token(path: Path):
         raise TelyxError("private_token_unavailable") from None
     # Do not send accidentally referenced API JSON/session/other secrets
     # to Telegram as a URL. Validate the intrinsic token shape, not a length.
-    if not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]+", token):
+    if not TOKEN_PATTERN.fullmatch(token):
         raise TelyxError("invalid_private_token")
     return token
 
