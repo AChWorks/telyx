@@ -615,7 +615,95 @@ A transport failure from a caller is conservative outcome_unknown until
 reconciled with the core. Journal and event/message contents are private state;
 do not put them or tokens into logs, GitHub or chat. Keep that state across
 restarts; intentionally deleting it also removes the operation evidence.
-No automatic retention deletion is performed in this candidate.
+### Configurable local retention
+
+History is not permanent storage. The private registry accepts an optional
+`retention` object (values are positive days; an explicit JSON null disables
+expiry for that class):
+
+```json
+{"retention":{"events_days":30,"operations_days":90,"scenarios_days":90,
+              "artifacts_days":30,"message_peers_days":90}}
+```
+
+Merge this object into the existing registry; do not replace its accounts or
+hooks. These are the defaults when retention is absent. Expiry is evaluated
+at operator-controlled maintenance time, not a hard runtime action quota.
+There is no implicit deletion on startup, no remote cleanup tool, and no
+mandatory permanent archive. Stop the owner of the selected private state,
+then use the same installed runtime:
+
+```sh
+telyx --state /private/telyx retention
+telyx --state /private/telyx retention --apply
+```
+
+The first command previews counts, bytes, held classes and whether the replay
+generation will change; the second recomputes and applies the configured
+policy. Both take the Core's exclusive state lease and refuse an active
+owner. They do not connect to Telegram, open/copy credentials or change
+accounts. The journal must first have been opened by the current Core.
+Schedule an explicit maintenance window as appropriate; without applying
+cleanup, data is not automatically removed. SQLite changes are atomic; after
+commit the command removes eligible private artifact files and settled
+recovery locators, vacuums SQLite and truncates its WAL. A filesystem or
+reclamation failure after journal commit is a reported partial outcome,
+not a rollback; rerun maintenance after correcting the failure.
+
+Confirmed/provider-rejected operations expire from their last update;
+settled runs from their final recorded step completion. Retain all operations
+linked to a retained run; retain unfinished/unknown runs and pending or
+unknown operations irrespective of age. Unfinished/uncertain runs hold event,
+message-peer and artifact expiry because their caller-owned remaining
+plan can reference old cursors/files. Unresolved media intents protect
+matching content-addressed bytes; unknown intent holds artifact expiry.
+Unrelated settled records can still expire. Partial and complete artifact
+files use their own last modification time; expired partial uploads may
+restart from offset zero. A retained reference does not guarantee its
+settled artifact bytes still exist; inspect artifact_info, or download
+again where authorized. Recovery locators for unresolved effects and
+enrollment are not silently removed. Non-content ownership proofs for
+previously confirmed outgoing group/channel messages are retained as
+necessary live authorization evidence, not full operation history, and
+removed on confirmed/correlated deletion. Message-peer correlation groups
+expire together; deletion attribution may become unavailable until fresh
+verified evidence exists.
+
+**Replay after retirement:** while a result is retained, the exact ID,
+scope and intent continue to replay unchanged, even from an earlier
+generation. Once cleanup retires operation or scenario evidence, it
+atomically installs a new unpredictable ID prefix. Discover it with
+`capabilities` (result.replay.new_id_prefix). Prefix each **new intended**
+operation ID or new scenario run ID with that exact string and append
+your own unique suffix; the prefix is empty before the first retirement.
+The interactive terminal automatically does this for newly generated
+operation IDs. Never change an existing ID solely to retry an uncertain
+effect. Retained interrupted runs resume with their original ID and
+deterministic step IDs. An unrecorded ID outside the current generation
+returns `history_unavailable`, not a new external effect; it may be
+expired or never recorded. A current-generation missing ID remains
+unknown; a newly intended current-generation ID can be reserved. A
+later cleanup that retires more evidence replaces the prefix. IDs not
+yet submitted from a retired generation must be explicitly treated as
+new intent before allocating a replacement. The journal does not claim
+indefinite exactly-once delivery or keep a per-ID permanent tombstone.
+
+Event cleanup removes only a contiguous expired prefix per scope.
+Checkpoints remain monotonic even when all prior observations were
+retired. A cursor preceding the retained floor returns
+`event_cursor_expired` with retained_after and current_cursor rather
+than an apparent empty match; resume from retained_after to inspect
+remaining observations or take a fresh checkpoint for a new journey.
+Operation/scenario list offsets and artifact name cursors are local
+pagination, not immutable snapshots across maintenance; restart a list
+after cleanup. Scope and identity bindings are not pruned.
+
+The cleanup transaction marks the journal version 2 whenever durable
+history/correlation is retired. Older runtimes must reject that journal;
+otherwise they could silently repeat a retired operation. Before applying
+retention, take a private backup if needed for recovery; never restore an
+older snapshot over newer effects. Backups are operator-owned and not
+automatically created or purged by Telyx.
 
 ### Existing development journal
 
@@ -635,8 +723,8 @@ inspection only; retrieve a fresh scoped callback_key from live history
 before any new click. Exact replay of an already recorded operation remains
 non-mutating, including an older click request. The v1 journal's additive
 message-peer table is populated transactionally on first startup, without
-rewriting existing operation/event/identity/scenario rows. The existing
-journal version stays unchanged. Retain the private backup for migration
+rewriting existing operation/event/identity/scenario rows. The journal version stays unchanged during additive startup migration;
+explicit retention retirement advances it as documented above. Retain the private backup for migration
 recovery; never restore an older snapshot over newer evidence without
 reconciling intervening operations.
 

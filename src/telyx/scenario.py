@@ -555,6 +555,7 @@ class ScenarioRunner:
     def status(self, run_id):
         row = self.store.run(run_id)
         if row is None:
+            self.core.journal.require_new_id(run_id)
             raise TelyxError("unknown_scenario")
         task = self.tasks.get(run_id)
         if row[2] == "running" and (task is None or task.done()):
@@ -582,6 +583,8 @@ class ScenarioRunner:
 
     async def run(self, plan):
         checked = self.store.check_plan(plan)
+        if checked[0] is None:
+            self.core.journal.require_new_id(plan.run_id)
         current = self.status(plan.run_id) if checked[0] is not None else None
         replay = current is not None and current["status"] in ("passed", "failed", "running")
         completed = ({step_id for _, step_id, _, _, _, record in self.store.rows(plan.run_id)
@@ -729,7 +732,7 @@ class ScenarioRunner:
             payload["include_content"] = False
         if step.action in MESSAGE_MUTATIONS:
             payload["operation_id"] = operation_id(run_id, step.id)
-        return await self.core.dispatch(step.action, payload)
+        return await self.core.dispatch(step.action, payload, scenario_run_id=run_id)
 
     async def close(self):
         tasks = list(self.tasks.values())

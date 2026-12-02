@@ -233,7 +233,7 @@ class Core:
                       binding_config(account, ("target", req.target), self.session_files[req.account])])
         return ArtifactStore(self.state, key)
 
-    async def dispatch(self, method, payload):
+    async def dispatch(self, method, payload, *, scenario_run_id=None):
         model = None
         stage = "validation"
         try:
@@ -266,9 +266,11 @@ class Core:
                 if req.scope is not None:
                     self.select(req.scope)
                     target = self.accounts[req.scope.account].targets[req.scope.target]
-                return {"ok": True, "result": describe_methods(req, self.runtime_identity,
+                result = describe_methods(req, self.runtime_identity,
                     token_reference=target.token_file is not None if target else None,
-                    target_kind=target.kind if target else None)}
+                    target_kind=target.kind if target else None)
+                result["replay"] = self.journal.replay_policy()
+                return {"ok": True, "result": result}
             if method == "account_identity":
                 session = self.select_account(req)
                 stage = "account_identity"
@@ -341,13 +343,14 @@ class Core:
             if method == "operation":
                 result = self.operation_result(req, scope)
                 if result is None:
+                    self.journal.require_new_id(req.operation_id)
                     raise TelyxError("unknown_operation")
                 return result
             if method == "bot_inspect":
                 return {"ok": True, "result": await self.lifecycle.inspect(req, session)}
             if method in MUTATIONS:
                 stage = "operation_prepare_or_replay"
-                return await self.mutate(method, req, session, scope)
+                return await self.mutate(method, req, session, scope, scenario_run_id=scenario_run_id)
             raise TelyxError("unknown_method")
         except ValidationError as exc:
             return {"ok": False, "error": {"kind": "invalid_request", "stage": stage,
@@ -409,13 +412,21 @@ class Core:
             return self._finalize(op_id, record, unknown)
         return record
 
-    async def mutate(self, method, req, session, scope):
+    async def mutate(self, method, req, session, scope, *, scenario_run_id=None):
         fingerprint, equivalent = operation_fingerprints(method, req)
         # Do not reconcile a journal-only replay under an incompatible current
         # configuration; new requests may verify a relocated/renamed identity.
         existing = self.operation_result(req, scope, fingerprint, equivalent_fingerprint=equivalent)
         if existing is not None:
             return existing
+        # Only the internal runner of a retained, unfinished scenario can
+        # reserve deterministic step IDs from a retired generation.
+        if scenario_run_id is None:
+            self.journal.require_new_id(req.operation_id)
+        else:
+            row = self.scenarios.store.run(scenario_run_id)
+            if row is None or row[2] != "running":
+                raise TelyxError("scenario_not_active")
         try:
             if method in LIFECYCLE_MUTATIONS:
                 invoke, intent = await self.lifecycle.prepare(method, req, session)

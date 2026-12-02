@@ -1,0 +1,277 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (c) 2026 AChWorks contributors.
+# Original project: https://github.com/AChWorks/telyx
+# Additional attribution terms: see NOTICE.
+
+"""Explicit, offline retention with atomic replay and event-cursor boundaries."""
+from datetime import datetime, timedelta, timezone
+import json
+import sqlite3
+from uuid import uuid4
+
+from .artifacts import ArtifactRef, ArtifactStore, NAME
+from .config import FileLease, RetentionConfig, TelyxError, load_config, private_stat
+from .models import MESSAGE_MUTATIONS
+from .peers import identity_peer
+from .scenario import operation_id
+from .store import encode
+from .recovery import Recovery
+
+
+def cutoff(stamp, days):
+    if days is None:
+        return None
+    try:
+        return (stamp - timedelta(days=days)).isoformat()
+    except OverflowError:
+        # A lifetime longer than the representable calendar cannot expire data.
+        return datetime.min.replace(tzinfo=timezone.utc).isoformat()
+
+
+def plan_journal(db, policy, stamp):
+    """Plan from a single offline snapshot. Unknown outcomes are not settled."""
+    ops = dict(db.execute("SELECT id,outcome FROM operations"))
+    runs = db.execute("SELECT id,status FROM scenario_runs").fetchall()
+    steps = {}
+    for run_id, step_id, action, missing, completion, outcome in db.execute("""
+            SELECT run_id,step_id,action,record IS NULL,
+                   json_extract(record,'$.completed_at'),json_extract(record,'$.response.outcome')
+            FROM scenario_steps ORDER BY run_id,position
+        """):
+        steps.setdefault(run_id, []).append((step_id, action, missing, completion, outcome))
+    run_cutoff = cutoff(stamp, policy.scenarios_days)
+    expired_runs, protected_ops = [], set()
+    unresolved_runs = 0
+    for run_id, status in runs:
+        records = steps.get(run_id, [])
+        linked = {operation_id(run_id, step_id) for step_id, action, *_ in records
+                  if action in MESSAGE_MUTATIONS}
+        unsettled = (status not in ("passed", "failed")
+                     or any(record[2] for record in records)
+                     or any(ops[op] not in ("confirmed", "provider_rejected")
+                            for op in linked if op in ops)
+                     or any(record[4] in ("pending", "outcome_unknown") for record in records))
+        # created_at is not a completion time; an unknown completion is retained.
+        completion = records[-1][3] if records else None
+        if (not unsettled and run_cutoff is not None and completion is not None
+                and datetime.fromisoformat(completion) < datetime.fromisoformat(run_cutoff)):
+            expired_runs.append(run_id)
+        else:
+            protected_ops.update(linked)
+        unresolved_runs += int(unsettled)
+    op_cutoff = cutoff(stamp, policy.operations_days)
+    expired_ops = [(op, scope) for op, scope, updated in db.execute(
+        "SELECT id,scope,updated_at FROM operations WHERE outcome IN ('confirmed','provider_rejected')")
+        if op_cutoff is not None and op not in protected_ops
+        and datetime.fromisoformat(updated) < datetime.fromisoformat(op_cutoff)]
+    # Retain all observations while any run is resumable/uncertain: the full
+    # remaining scenario plan is caller-owned and may reference old cursors.
+    event_cutoff = cutoff(stamp, policy.events_days)
+    floors = []
+    if event_cutoff is not None and not unresolved_runs:
+        # Remove only a contiguous prefix in each scope, even if wall-clock
+        # timestamps moved backwards. A stale cursor must never imply no match.
+        floors = db.execute("""
+            SELECT e.scope, MAX(e.seq) FROM events e
+            LEFT JOIN (SELECT scope,MIN(seq) AS first_kept FROM events
+                       WHERE julianday(observed_at)>=julianday(?)
+                          OR julianday(observed_at) IS NULL GROUP BY scope) k
+                ON k.scope=e.scope
+            WHERE julianday(e.observed_at)<julianday(?)
+                AND (k.first_kept IS NULL OR e.seq<k.first_kept)
+            GROUP BY e.scope
+        """, (event_cutoff, event_cutoff)).fetchall()
+    peer_cutoff = cutoff(stamp, policy.message_peers_days)
+    peers = []
+    if peer_cutoff is not None and not unresolved_runs:
+        peers = db.execute("""
+            SELECT network,account,user_id,message_id FROM message_peer_activity
+            WHERE julianday(seen_at)<julianday(?)
+        """, (peer_cutoff,)).fetchall()
+    # Preserve referenced bytes of unresolved media operations; an unknown
+    # historical intent cannot establish that no artifact is needed.
+    protected_artifacts = set()
+    hold_artifacts = bool(unresolved_runs)
+    for (raw_intent,) in db.execute(
+            "SELECT intent FROM operations WHERE outcome NOT IN ('confirmed','provider_rejected')"):
+        intent = json.loads(raw_intent) if raw_intent else None
+        if not intent:
+            hold_artifacts = True
+        elif intent.get("action") in ("send_media", "send_album"):
+            for item in intent.get("files", [intent]):
+                sha, size = item.get("content_sha256"), item.get("content_size")
+                if not isinstance(sha, str) or type(size) is not int:
+                    hold_artifacts = True
+                    continue
+                protected_artifacts.add(ArtifactRef(sha256=sha, size=size).name)
+    return expired_ops, expired_runs, floors, peers, protected_artifacts, hold_artifacts, unresolved_runs
+
+
+def artifact_plan(state, policy, stamp, protected, hold):
+    threshold = cutoff(stamp, policy.artifacts_days)
+    root = state / "artifacts"
+    if hold or threshold is None or (not root.exists() and not root.is_symlink()):
+        return []
+    private_stat(root, directory=True)
+    result = []
+    for folder in root.iterdir():
+        # Only canonical scope-hash directories and generated artifact names.
+        if len(folder.name) != 64 or any(c not in "0123456789abcdef" for c in folder.name):
+            continue
+        private_stat(folder, directory=True)
+        store = ArtifactStore(state, folder.name)
+        for path in folder.iterdir():
+            match = NAME.fullmatch(path.name)
+            if match is None:
+                continue
+            ref = ArtifactRef(sha256=match[1], size=int(match[2]))
+            if ref.name in protected:
+                continue
+            info = private_stat(path)
+            # Use each exact file, not a compound delete that could erase a
+            # newer sealed/partial sibling.
+            if datetime.fromtimestamp(info.st_mtime, timezone.utc) < datetime.fromisoformat(threshold):
+                result.append((store, path, info.st_size))
+    return result
+
+
+def preserve_ownership(db, row):
+    """Minimal live authorization evidence, not historical content/replay."""
+    _, scope, raw_identity, raw_intent, raw_response, outcome, _ = row
+    if outcome != "confirmed" or raw_identity is None or raw_intent is None:
+        return
+    identity, intent, response = json.loads(raw_identity), json.loads(raw_intent), json.loads(raw_response)
+    peer = identity_peer(identity)
+    if type(peer) is not int or peer >= 0:
+        return
+    action = intent.get("action")
+    result = response.get("result")
+    if not isinstance(result, dict):
+        return
+    if action == "send_album":
+        messages = result.get("messages", [])
+    elif action in ("send", "send_media", "send_payload") or (
+            action == "click" and result.get("button_action") == "reply_text"):
+        messages = [result]
+    else:
+        return
+    for message in messages:
+        if not isinstance(message, dict) or message.get("outgoing") is not True:
+            continue
+        message_id = message.get("message_id")
+        if type(message_id) is not int or message_id <= 0:
+            continue
+        if db.execute("""
+            SELECT 1 FROM operations WHERE scope=? AND identity=? AND outcome='confirmed'
+            AND json_extract(intent,'$.action')='delete_message'
+            AND json_extract(intent,'$.message_id')=?
+        """, (scope, raw_identity, message_id)).fetchone():
+            continue
+        db.execute("INSERT OR IGNORE INTO owned_messages VALUES (?,?,?)",
+                   (scope, raw_identity, message_id))
+
+
+def cleanup(state, *, apply=False, stamp=None):
+    """Local operator only; never start a Telegram session or touch credentials."""
+    stamp = stamp or datetime.now(timezone.utc)
+    lease = FileLease(state / "core.lock", create=True)
+    db = None
+    try:
+        policy = load_config(state / "config.json").retention or RetentionConfig()
+        path = state / "journal.sqlite3"
+        private_stat(path)
+        db = sqlite3.connect(path.as_uri() + ("?mode=rw" if apply else "?mode=ro"), uri=True)
+        # Require the installed Core to have initialized the additive schema.
+        # A preview does not migrate, recover, or delete anything.
+        if apply:
+            db.execute("PRAGMA synchronous=FULL")
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if version not in (1, 2) or not {
+            "scenario_runs", "scenario_steps", "scenario_hook_bindings", "retention_epoch",
+            "event_floors", "message_peer_activity", "owned_messages"
+        }.issubset(tables):
+            raise TelyxError("retention_initialization_required")
+        expired_ops, runs, floors, peers, protected, hold, unresolved = plan_journal(db, policy, stamp)
+        artifacts = artifact_plan(state, policy, stamp, protected, hold)
+        event_count = sum(db.execute("SELECT count(*) FROM events WHERE scope=? AND seq<=?",
+                                      (scope, seq)).fetchone()[0] for scope, seq in floors)
+        # Only locators whose exact settled journal evidence is being retired
+        # are removed; unknown/enrollment or malformed locators stay untouched.
+        expired_by_id = dict(expired_ops)
+        expired_runs = set(runs)
+        recovery = Recovery(state)
+        entries, invalid_locators = recovery.records()
+        locators = [path for path, record in entries if
+                    (record["kind"] == "scenario" and record["run_id"] in expired_runs) or
+                    (record["kind"] == "operation" and
+                     expired_by_id.get(record["operation_id"]) ==
+                     encode([record["network"], record["account"], record["target"]]))]
+        report = {"recovery_locators": len(locators), "unreadable_locators": invalid_locators,
+                  "operations": len(expired_ops), "scenarios": len(runs), "events": event_count,
+                  "message_peer_groups": len(peers), "artifact_files": len(artifacts),
+                  "artifact_bytes": sum(size for _, _, size in artifacts),
+                  "unresolved_scenarios": unresolved, "artifact_cleanup_held": hold,
+                  "replay_generation_will_change": bool(expired_ops or runs),
+                  "policy": policy.model_dump(), "applied": apply}
+        if not apply:
+            return {"ok": True, "result": report}
+        with db:
+            # All evidence removals and the replay/cursor boundary commit together.
+            if expired_ops or runs:
+                prefix = "epoch:" + uuid4().hex + ":"
+                db.execute("INSERT OR REPLACE INTO retention_epoch VALUES (1,?)", (prefix,))
+                report["new_id_prefix"] = prefix
+            for op_id, _ in expired_ops:
+                row = db.execute(
+                    "SELECT id,scope,identity,intent,response,outcome,updated_at FROM operations WHERE id=?",
+                    (op_id,)).fetchone()
+                preserve_ownership(db, row)
+            db.executemany("DELETE FROM operations WHERE id=?", [(row[0],) for row in expired_ops])
+            for run_id in runs:
+                db.execute("DELETE FROM scenario_steps WHERE run_id=?", (run_id,))
+                db.execute("DELETE FROM scenario_hook_bindings WHERE run_id=?", (run_id,))
+                db.execute("DELETE FROM scenario_runs WHERE id=?", (run_id,))
+            for scope, seq in floors:
+                db.execute("""
+                    INSERT INTO event_floors VALUES (?,?)
+                    ON CONFLICT(scope) DO UPDATE SET seq=MAX(seq,excluded.seq)
+                """, (scope, seq))
+                db.execute("DELETE FROM events WHERE scope=? AND seq<=?", (scope, seq))
+            for group in peers:
+                # Keep/remove a whole collision group; never turn ambiguous
+                # old associations into a false positive by removing one peer.
+                db.execute("DELETE FROM message_peers WHERE network=? AND account=? AND user_id=? AND message_id=?", group)
+                db.execute("DELETE FROM message_peer_activity WHERE network=? AND account=? AND user_id=? AND message_id=?", group)
+            if expired_ops or runs or floors or peers:
+                # Older binaries must not ignore the replay/cursor boundary.
+                db.execute("PRAGMA user_version=2")
+        removed, removed_bytes, removed_locators = 0, 0, 0
+        from .artifacts import sync_dir
+        try:
+            for store, path, size in artifacts:
+                private_stat(path)
+                path.unlink()
+                removed += 1
+                removed_bytes += size
+                sync_dir(store.root)
+            for path in locators:
+                recovery.forget(path)
+                removed_locators += 1
+            if expired_ops or runs or floors or peers:
+                db.execute("VACUUM")
+                if db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
+                    raise TelyxError("journal_checkpoint_busy")
+        except (OSError, sqlite3.Error, TelyxError) as exc:
+            # Journal commit may already be durable; report partial completion.
+            report.update(artifact_files=removed, artifact_bytes=removed_bytes,
+                          recovery_locators=removed_locators, storage_reclamation="incomplete")
+            return {"ok": False, "result": report,
+                    "error": {"kind": "retention_cleanup_incomplete", "error_type": type(exc).__name__}}
+        report.update(artifact_files=removed, artifact_bytes=removed_bytes,
+                      storage_reclamation="completed")
+        return {"ok": True, "result": report}
+    finally:
+        if db is not None:
+            db.close()
+        lease.close()

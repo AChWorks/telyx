@@ -129,8 +129,38 @@ record's basis as well as its specific results. The evidence must never
 be relabeled as live Telegram or a real client rendering result. The
 simulator executable is not bundled with Telyx.
 
-For visual/Mini App testing, the simulator's existing browser chat can
-be used in a separate local-only simulator run. For actual client evidence,
+### Browser-driven Mini App acceptance
+
+Use a separate disposable loopback tgfake instance and an isolated browser
+context (for example Playwright through an existing Agent). No browser
+dependency or native session transfer is required. The operator selects the
+app and browser runner; the browser interacts with the actual app UI, not
+just the simulated launch endpoint.
+
+1. Start the verified simulator binary on an unused loopback port with
+   `--token 123456:synthetic-test-only`; serve a synthetic Mini App on a
+   separate loopback origin. Configure the simulator's menu with
+   `setChatMenuButton` and a `web_app` URL pointing only at that fixture.
+2. Open the simulator's chat page with its synthetic user 4242. Click
+   `#menuButton` and use `frameLocator("#miniappFrame")` in Playwright.
+   Assert that the real iframe renders the intended fixture and receives
+   the synthetic launch fields. Do not export raw launch data.
+3. Have the fixture signal `web_app_ready` and assert that
+   `#miniappLoading` becomes hidden. Exercise a product-specific action
+   inside the frame and assert the resulting app state; for a fixture
+   which emits `web_app_setup_back_button`, assert that `#miniappBack`
+   becomes visible. Exercise the simulator's theme and viewport selectors
+   (`#miniappTheme`, `#miniappSize`) and close with `#miniappClose`;
+   assert that `#miniapp` becomes hidden. Test actual theme/viewport
+   behavior inside the app separately if it is part of product acceptance.
+4. Record browser version, exact simulator version, correlation, assertions
+   and evidence basis `actual_isolated_chromium_simulated_telegram_miniapp`.
+   Shut down the disposable browser, simulator and app. The existing
+   `backend_assert` JSON hook can consume an independently published,
+   sanitized application result. No simulator success proves genuine
+   Telegram WebView or provider signature verification.
+
+For actual client evidence,
 use an operator-authorized, separately authenticated Telegram client
 (e.g. Telegram Web K on the selected network), select the same dedicated
 bot, inspect the specific keyboard/menu and deliberately open only the

@@ -128,6 +128,35 @@ class ContextTests(unittest.IsolatedAsyncioTestCase):
         deleted = await self.call("channel","delete_message",operation_id="remove",message_id=71,revoke=True)
         self.assertTrue(deleted["ok"],deleted)
 
+    async def test_retired_channel_send_preserves_live_ownership(self):
+        from datetime import datetime, timezone, timedelta
+        from telyx.retention import cleanup
+        post = native_message(CHANNEL,sender=types.PeerChannel(CHANNEL.id))
+        self.client.send_message.return_value = post
+        sent = await self.call("channel","send",operation_id="retire-post",text="synthetic")
+        self.assertTrue(sent["ok"],sent)
+        stamp = datetime.now(timezone.utc)
+        with self.core.journal.db:
+            self.core.journal.db.execute("UPDATE operations SET updated_at=?",((stamp-timedelta(days=100)).isoformat(),))
+        await self.core.close()
+        result = cleanup(self.state,apply=True,stamp=stamp)
+        self.assertTrue(result["ok"],result)
+        self.assertEqual(result["result"]["operations"],1)
+        prefix = result["result"]["new_id_prefix"]
+        self.core = Core(self.state,adapter=NativeContextSession)
+        self.session = self.core.sessions["alice"]
+        self.client = self.session.fake
+        self.assertEqual(self.core.journal.db.execute("SELECT count(*) FROM owned_messages").fetchone()[0],1)
+        self.client.get_messages.return_value = post
+        self.client.edit_message.return_value = native_message(CHANNEL,sender=types.PeerChannel(CHANNEL.id),text="changed")
+        edited = await self.call("channel","edit_message",operation_id=prefix+"edit",message_id=71,text="changed")
+        self.assertTrue(edited["ok"],edited)
+        self.client.get_messages.side_effect = [post,None]
+        self.client.delete_messages.return_value = [types.messages.AffectedMessages(pts=1,pts_count=1)]
+        deleted = await self.call("channel","delete_message",operation_id=prefix+"remove",message_id=71,revoke=True)
+        self.assertTrue(deleted["ok"],deleted)
+        self.assertEqual(self.core.journal.db.execute("SELECT count(*) FROM owned_messages").fetchone()[0],0)
+
     async def test_distinct_deletion_namespaces_and_group_reply(self):
         for alias, entity in (("probe",BOT),("group",GROUP),("channel",CHANNEL),("supergroup",SUPERGROUP)):
             self.assertTrue((await self.call(alias,"identity"))["ok"])

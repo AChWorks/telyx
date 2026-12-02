@@ -44,7 +44,7 @@ class Journal:
         self.db = sqlite3.connect(path)
         try:
             private_stat(path)
-            if self.db.execute("PRAGMA user_version").fetchone()[0] not in (0, 1):
+            if self.db.execute("PRAGMA user_version").fetchone()[0] not in (0, 1, 2):
                 raise TelyxError("unsupported_journal_version")
             self.db.executescript("""
                 PRAGMA journal_mode=WAL;
@@ -64,7 +64,13 @@ class Journal:
                 CREATE INDEX IF NOT EXISTS operations_scope_updated ON operations(scope, updated_at, id);
             """)
             self._migrate()
+            self._initialize_retention()
             self._initialize_message_peers()
+            with self.db:
+                self.db.execute("""
+                    INSERT OR IGNORE INTO message_peer_activity
+                    SELECT DISTINCT network,account,user_id,message_id,? FROM message_peers
+                """, (now(),))
             with self.db:
                 for op_id, response in self.db.execute(
                         "SELECT id,response FROM operations WHERE outcome='pending'").fetchall():
@@ -79,7 +85,7 @@ class Journal:
 
     def _migrate(self):
         version = self.db.execute("PRAGMA user_version").fetchone()[0]
-        if version == 1:
+        if version in (1, 2):
             return
         if version != 0:
             raise TelyxError("unsupported_journal_version")
@@ -106,6 +112,39 @@ class Journal:
                                         (encode(identity), scope))
             self.db.execute("UPDATE operations SET submitted_at=updated_at WHERE outcome='pending'")
             self.db.execute("PRAGMA user_version=1")
+
+    def _initialize_retention(self):
+        self.db.executescript("""
+            CREATE TABLE IF NOT EXISTS retention_epoch (
+                singleton INTEGER PRIMARY KEY CHECK(singleton=1), prefix TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS event_floors (
+                scope TEXT PRIMARY KEY, seq INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS message_peer_activity (
+                network TEXT NOT NULL, account TEXT NOT NULL, user_id INTEGER NOT NULL,
+                message_id INTEGER NOT NULL, seen_at TEXT NOT NULL,
+                PRIMARY KEY(network,account,user_id,message_id)
+            );
+            CREATE TABLE IF NOT EXISTS owned_messages (
+                scope TEXT NOT NULL, identity TEXT NOT NULL, message_id INTEGER NOT NULL,
+                PRIMARY KEY(scope,identity,message_id)
+            );
+        """)
+
+    def replay_policy(self):
+        row = self.db.execute("SELECT prefix FROM retention_epoch WHERE singleton=1").fetchone()
+        return {"new_id_prefix": row[0] if row else "",
+                "missing_old_id": "history_unavailable" if row else "unknown"}
+
+    def require_new_id(self, value):
+        prefix = self.replay_policy()["new_id_prefix"]
+        if prefix and (not value.startswith(prefix) or len(value) == len(prefix)):
+            raise TelyxError("history_unavailable", new_id_prefix=prefix)
+
+    def event_floor(self, scope):
+        row = self.db.execute("SELECT seq FROM event_floors WHERE scope=?", (scope,)).fetchone()
+        return row[0] if row else 0
 
     def _initialize_message_peers(self):
         # Private/small-group message IDs are unique per actual user/network,
@@ -153,6 +192,10 @@ class Journal:
         self.db.execute("INSERT OR IGNORE INTO message_peers VALUES (?,?,?,?,?)",
                         (identity["network"], identity["account"], identity["user_id"],
                          message_id, peer))
+        self.db.execute("""
+            INSERT INTO message_peer_activity VALUES (?,?,?,?,?)
+            ON CONFLICT(network,account,user_id,message_id) DO UPDATE SET seen_at=excluded.seen_at
+        """, (identity["network"], identity["account"], identity["user_id"], message_id, now()))
 
     def _remember_mutation_messages(self, scope, identity, action, result):
         if not isinstance(result, dict):
@@ -194,6 +237,8 @@ class Journal:
                                "correlation_basis": "prior_message_identity"}
                     self.db.execute("INSERT INTO events(scope,payload,observed_at,identity) VALUES (?,?,?,?)",
                                     (scope, encode(payload), now(), identity))
+                    self.db.execute("DELETE FROM owned_messages WHERE scope=? AND identity=? AND message_id=?",
+                                    (scope, identity, message_id))
 
     def binding(self, scope):
         return self.db.execute("SELECT remote_id,config_key,invalid FROM identities WHERE scope=?",
@@ -257,6 +302,9 @@ class Journal:
         identity = self.recorded_identity(scope)
         if identity is None:
             return False
+        if self.db.execute("SELECT 1 FROM owned_messages WHERE scope=? AND identity=? AND message_id=?",
+                           (scope, encode(identity), message_id)).fetchone():
+            return True
         row = self.db.execute("""
             SELECT 1 FROM operations
             WHERE scope=? AND outcome='confirmed' AND identity=?
@@ -349,7 +397,11 @@ class Journal:
             if (value["outcome"] == "confirmed" and row[2] is not None and row[3] is not None
                     and json.loads(row[3]).get("action") in MESSAGE_MUTATIONS):
                 result = value.get("result")
-                self._remember_mutation_messages(row[1], json.loads(row[2]), json.loads(row[3])["action"], result)
+                action = json.loads(row[3])["action"]
+                self._remember_mutation_messages(row[1], json.loads(row[2]), action, result)
+                if action == "delete_message" and isinstance(result, dict):
+                    self.db.execute("DELETE FROM owned_messages WHERE scope=? AND identity=? AND message_id=?",
+                                    (row[1], row[2], json.loads(row[3]).get("message_id")))
         return value
 
     def observe(self, scope, payload):
@@ -359,12 +411,19 @@ class Journal:
                             (scope, encode(payload), now(), encode(identity)))
             if payload.get("kind") in ("message", "edit"):
                 self._remember_message(scope, identity, payload.get("message_id"))
+            elif payload.get("kind") == "delete":
+                self.db.execute("DELETE FROM owned_messages WHERE scope=? AND identity=? AND message_id=?",
+                                (scope, encode(identity), payload.get("message_id")))
 
     def event_cursor(self, scope):
-        return self.db.execute("SELECT COALESCE(MAX(seq),0) FROM events WHERE scope=?",
-                               (scope,)).fetchone()[0]
+        return max(self.event_floor(scope), self.db.execute(
+            "SELECT COALESCE(MAX(seq),0) FROM events WHERE scope=?", (scope,)).fetchone()[0])
 
     def events(self, scope, after, limit):
+        floor = self.event_floor(scope)
+        if after < floor:
+            raise TelyxError("event_cursor_expired", retained_after=floor,
+                             current_cursor=self.event_cursor(scope))
         rows = self.db.execute(
             "SELECT seq,payload,observed_at,identity FROM events WHERE scope=? AND seq>? ORDER BY seq LIMIT ?",
             (scope, after, limit)).fetchall()

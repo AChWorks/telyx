@@ -375,3 +375,20 @@ of a backend assertion journey. Live multi-account concurrency, richer
 media/delete behavior, final interactive UX and actual remote ChatGPT
 client acceptance are separate work; synthetic scope coverage is not
 live multi-account/Test Network qualification.
+
+
+## Retention and scenario recovery
+
+Use the [local retention policy](RUNTIME.md#configurable-local-retention).
+A retained terminal run returns its exact recorded result; a retained
+interrupted run can resume its original plan and ID, including deterministic
+operation identities from earlier replay generations. Unfinished or
+uncertain runs and linked operation evidence are not aged out. Settled
+runs and their linked results become eligible according to their independent
+configured lifetimes and the maintenance-time cutoff. Do not expect
+indefinite artifact bytes, event observations or terminal results.
+An expired/unrecorded old run ID returns `history_unavailable` without
+executing steps. Obtain result.replay.new_id_prefix through capabilities
+before allocating a new run ID and append a unique caller suffix; do not
+replace the ID of an unresolved journey to rerun it. A wait with an expired
+event cursor reports that fact rather than asserting absence of an event.

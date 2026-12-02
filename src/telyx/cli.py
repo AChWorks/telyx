@@ -28,6 +28,8 @@ def main():
     sub.add_parser("enroll", help="Guided operator login or adoption of an enrolled account")
     edit = sub.add_parser("configure", help="Validate and install a private account configuration with the core stopped")
     edit.add_argument("file", type=Path)
+    retention = sub.add_parser("retention", help="Preview or explicitly apply configured retention with the core stopped")
+    retention.add_argument("--apply", action="store_true", help="Apply the previewed retention policy and reclaim storage")
     call = sub.add_parser("call", help="Invoke a method with a JSON object on stdin")
     call.add_argument("method", choices=sorted(name for name in PUBLIC_METHODS if name != "status"))
     mcp = sub.add_parser("mcp", help="Run an independent MCP adapter to the local core")
@@ -43,6 +45,11 @@ def main():
         if args.command == "configure":
             print(json.dumps(configure(state, args.file.expanduser().absolute()), ensure_ascii=False))
             return 0
+        if args.command == "retention":
+            from .retention import cleanup
+            result = cleanup(state, apply=args.apply)
+            print(json.dumps(result, ensure_ascii=False))
+            return 0 if result.get("ok") else 1
         if args.command == "serve":
             asyncio.run(serve(state))
             return 0

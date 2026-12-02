@@ -144,6 +144,8 @@ class OperatorTests(unittest.TestCase):
                 return {"ok": True, "result": [{"message_id": 12, "outgoing": False,
                         "text": "synthetic\x1b[2J", "buttons": [[{"row": 0, "column": 0,
                         "text": "Confirm", "callback_key": "v2:synthetic"}]]}]}
+            if method == "capabilities":
+                return {"ok": True, "result": {"replay": {"new_id_prefix": ""}}}
             if method == "send":
                 return {"ok": False, "outcome": "outcome_unknown", "operation_id": payload["operation_id"],
                         "error": {"kind": "core_transport_unavailable"}}

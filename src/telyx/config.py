@@ -101,9 +101,28 @@ class BackendHookConfig(StrictModel):
     path: str = Field(min_length=1)
 
 
+class RetentionConfig(StrictModel):
+    # null disables expiry for that class; cleanup is explicitly operator-run.
+    events_days: int | None = Field(default=30, gt=0)
+    operations_days: int | None = Field(default=90, gt=0)
+    scenarios_days: int | None = Field(default=90, gt=0)
+    artifacts_days: int | None = Field(default=30, gt=0)
+    message_peers_days: int | None = Field(default=90, gt=0)
+
+
 class Config(StrictModel):
     accounts: dict[str, AccountConfig]
     backend_hooks: dict[str, BackendHookConfig] = Field(default_factory=dict)
+    retention: RetentionConfig | None = None
+
+    def registry_data(self):
+        data = self.model_dump(exclude_none=True)
+        if not self.backend_hooks:
+            data.pop("backend_hooks", None)
+        if self.retention is not None:
+            # Null lifetime values mean deliberately disabled, not omitted.
+            data["retention"] = self.retention.model_dump()
+        return data
 
 
 def load_config(path: Path) -> Config:
@@ -242,8 +261,7 @@ def configure(state: Path, source: Path, *, expected_config=...):
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as stream:
                 # Keep a registry without hooks readable by earlier runtimes.
-                excluded = {"backend_hooks"} if not config.backend_hooks else None
-                stream.write(config.model_dump_json(indent=2, exclude_none=True, exclude=excluded) + "\n")
+                stream.write(json.dumps(config.registry_data(), indent=2, ensure_ascii=False) + "\n")
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(name, destination)

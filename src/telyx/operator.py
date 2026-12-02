@@ -200,7 +200,7 @@ class Operator:
             model = Config.model_validate_json(raw)
         except ValueError:
             raise TelyxError("invalid_account_config") from None
-        return model.model_dump(exclude_none=True), raw
+        return model.registry_data(), raw
 
     def snapshot(self):
         try:
@@ -350,7 +350,11 @@ class Operator:
                     self.recovery.forget(path)
 
     def perform(self, method, payload):
-        op = str(uuid4())
+        discovery = self.call("capabilities", {"method": method})
+        if not discovery.get("ok"):
+            self.report(discovery)
+            return
+        op = discovery["result"].get("replay", {}).get("new_id_prefix", "") + str(uuid4())
         self.last_operation = {**self.scope, "operation_id": op}
         # Persist the exact locator before dispatch, without duplicating
         # arguments, results or credentials from the core journal.
@@ -604,7 +608,7 @@ class Operator:
                     baseline = ({}, self.registry_bytes())
                     path = Path(self.terminal.ask("Path to private registry JSON", self.private_path))
                     from .config import load_config
-                    config = load_config(path).model_dump(exclude_none=True)
+                    config = load_config(path).registry_data()
                     self.terminal.line("Apply the selected registry? Existing session and journal files will not be deleted.", "warning")
                     if self.terminal.choice(["Apply registry", "Keep current registry"]) == 0:
                         self.edit_registry(lambda data: (data.clear(), data.update(config)), baseline=baseline)
