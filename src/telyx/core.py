@@ -41,6 +41,19 @@ def operation_intent(method, req):
             "column": req.column, "callback_key": req.callback_key}
 
 
+def operation_fingerprints(method, req):
+    payload = req.model_dump()
+    fingerprint = digest([method, payload])
+    # Earlier Core/CLI requests with the omitted lifecycle timeout stored the
+    # unvalidated integer default; explicit values (including old MCP defaults)
+    # were floats. Recognize only this historical equivalent, without changing
+    # the rest of the request or rewriting an existing journal record.
+    equivalent = None
+    if method in LIFECYCLE_MUTATIONS and payload["timeout_seconds"] == 30.0:
+        equivalent = digest([method, {**payload, "timeout_seconds": 30}])
+    return fingerprint, equivalent
+
+
 class Core:
     def __init__(self, state: Path, *, adapter=TelegramAccount):
         self.state = state_directory(state)
@@ -241,9 +254,10 @@ class Core:
             self.unfinalized[op_id] = unknown
             return self._terminal(record, unknown)
 
-    def operation_result(self, req, scope, fingerprint=None):
+    def operation_result(self, req, scope, fingerprint=None, *, equivalent_fingerprint=None):
         op_id = req.operation_id
-        record = self.journal.lookup(op_id, scope, fingerprint)
+        record = self.journal.lookup(op_id, scope, fingerprint,
+                                     equivalent_fingerprint=equivalent_fingerprint)
         if record is None:
             return None
         self.guard_evidence(req)
@@ -271,10 +285,10 @@ class Core:
         return record
 
     async def mutate(self, method, req, session, scope):
-        fingerprint = digest([method, req.model_dump()])
+        fingerprint, equivalent = operation_fingerprints(method, req)
         # Do not reconcile a journal-only replay under an incompatible current
         # configuration; new requests may verify a relocated/renamed identity.
-        existing = self.operation_result(req, scope, fingerprint)
+        existing = self.operation_result(req, scope, fingerprint, equivalent_fingerprint=equivalent)
         if existing is not None:
             return existing
         try:
@@ -295,7 +309,7 @@ class Core:
         except Exception:
             # A concurrent identical request may have completed while this
             # preflight was awaiting the provider. Prefer its durable outcome.
-            existing = self.operation_result(req, scope, fingerprint)
+            existing = self.operation_result(req, scope, fingerprint, equivalent_fingerprint=equivalent)
             if existing is not None:
                 return existing
             raise
@@ -303,9 +317,10 @@ class Core:
             raise TelyxError("core_stopping")
         self.guard_evidence(req)
         created, record = self.journal.begin(req.operation_id, scope, fingerprint,
-                                             intent, account_only=method == "bot_create")
+                                             intent, account_only=method == "bot_create",
+                                             equivalent_fingerprint=equivalent)
         if not created:
-            return self.operation_result(req, scope, fingerprint)
+            return self.operation_result(req, scope, fingerprint, equivalent_fingerprint=equivalent)
         task = asyncio.create_task(self._run_mutation(req.operation_id, record, invoke, method))
         self.mutations[req.operation_id] = task
         task.add_done_callback(lambda _: self.mutations.pop(req.operation_id, None))

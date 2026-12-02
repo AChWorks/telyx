@@ -275,6 +275,10 @@ CLI/API/MCP.
 
 Use stable operation IDs unique to each intended effect. Identical requests
 return the durable result; conflicting reuse returns operation_identity_conflict.
+For lifecycle mutations, an omitted timeout and an explicit default of 30
+seconds are equivalent. Existing integer- and float-default fingerprints
+remain replayable without changing stored records; a different validated
+timeout or other changed argument still conflicts.
 Before any mutation, the core journals the action, verified remote scope,
 original UTC submission time and correlation intent. Sends retain a SHA-256
 digest of the UTF-8 message text (not a second plaintext copy); use it and

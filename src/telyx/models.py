@@ -99,7 +99,7 @@ class Click(Operation):
 
 
 class BotOperation(Operation):
-    timeout_seconds: float = Field(default=30, gt=0, allow_inf_nan=False)
+    timeout_seconds: float = Field(default=30.0, gt=0, allow_inf_nan=False)
 
 
 class BotCreate(BotOperation):
@@ -116,7 +116,7 @@ BotSetting = Literal["name", "description", "short_description", "commands"]
 
 
 class BotInspect(Scope):
-    timeout_seconds: float = Field(default=30, gt=0, allow_inf_nan=False)
+    timeout_seconds: float = Field(default=30.0, gt=0, allow_inf_nan=False)
     language_code: str | None = None
 
 
