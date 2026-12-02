@@ -17,7 +17,8 @@ from pathlib import Path
 
 from telethon import functions, types
 
-from .bot_api import BotAPI, TOKEN_PATTERN, read_token, redact, redact_json, stage_token, sync_directory
+from .bot_api import (BotAPI, TOKEN_FIELD_PATTERN, TOKEN_PATTERN, read_token,
+                      redact, redact_json, stage_token, sync_directory)
 from .config import TelyxError, private_stat
 from .store import binding_scope, digest
 from .telegram import button_rows
@@ -35,7 +36,33 @@ def username_key(value):
     return value.lstrip("@").casefold()
 
 
-def lifecycle_intent(method, req, target):
+async def resolve_botfather(client, network):
+    # The caller has already verified the enrolled user's actual network.
+    # Main keeps its established verified-account contract. Telegram's
+    # documented Test Network service lacks the production verified badge.
+    if network == "test":
+        resolved = await client(functions.contacts.ResolveUsernameRequest("BotFather"))
+        if not isinstance(resolved.peer, types.PeerUser):
+            raise TelyxError("unexpected_botfather_identity")
+        matches = [user for user in resolved.users
+                   if user.id == resolved.peer.user_id]
+        if len(matches) != 1:
+            raise TelyxError("unexpected_botfather_identity")
+        bf = matches[0]
+    else:
+        bf = await client.get_entity("BotFather")
+    if (not isinstance(bf, types.User) or not bf.bot
+            or username_key(bf.username or "") != "botfather"):
+        raise TelyxError("unexpected_botfather_identity")
+    if network == "test":
+        if bf.deleted or bf.scam or bf.fake:
+            raise TelyxError("unexpected_botfather_identity")
+    elif not bf.verified:
+        raise TelyxError("unexpected_botfather_identity")
+    return bf
+
+
+def lifecycle_intent(method, req, target, *, known_tokens=()):
     # Capture the original private *file association*, not its contents.
     # A later registry edit must not relocate or reinterpret a historical effect.
     path = Path(target.token_file)
@@ -47,7 +74,8 @@ def lifecycle_intent(method, req, target):
     if method == "bot_create":
         intent["name_sha256"] = digest(req.name)
     if method == "bot_configure":
-        intent.update(setting=req.setting, language_code=redact(req.language_code),
+        intent.update(setting=req.setting,
+                      language_code=redact(req.language_code, known_tokens=known_tokens),
                       value_sha256=digest(req.model_dump()["value"]))
     return intent
 
@@ -185,13 +213,18 @@ class BotFather:
         return token
 
     def success_token(self, message, kind, marker):
-        # Only the credential in the expected success field is a candidate.
-        # A token elsewhere in an error, warning or unrelated message is not.
-        match = re.search(marker + r"\s*(" + TOKEN_PATTERN.pattern + r")(?=\s|$)",
-                          message.raw_text, re.IGNORECASE | re.MULTILINE)
-        tokens = TOKEN_PATTERN.findall(message.raw_text)
-        if match is None or tokens != [match.group(1)]:
+        # The explicit field count is independent of the success preamble
+        # and token delimiter. A second malformed/contradictory field must
+        # not vanish merely because the extraction grammar cannot use it.
+        text = message.raw_text
+        if len(TOKEN_FIELD_PATTERN.findall(text)) != 1:
             raise self.unexpected(kind, message)
+        match = re.search(marker + r"\s*(" + TOKEN_PATTERN.pattern + r")(?=\s|$)",
+                          text, re.IGNORECASE | re.MULTILINE)
+        if match is None:
+            raise self.unexpected(kind, message)
+        # Native Bot API confirms the selected credential's target.
+        # Ordinary colon-delimited prose is not another credential field.
         return match.group(1)
 
     async def delete(self, username):
@@ -305,10 +338,11 @@ class Lifecycle:
         account_lock, bot_lock = self.locks(req, session)
         async with account_lock, bot_lock:
             self.core.check_session_file(req.account)
-            _, api, bot = await self.existing(req, session)
+            token, api, bot = await self.existing(req, session)
             settings = {key: await self.read_setting(api, key, self.setting_params(req))
                         for key in SETTINGS}
-            return redact_json({**bot, "settings": settings, "language_code": req.language_code})
+            return redact_json({**bot, "settings": settings, "language_code": req.language_code},
+                               known_tokens=(token,))
 
     def check_create(self, req, target, path):
         # A creation intent targets a preconfigured username, never an
@@ -330,12 +364,15 @@ class Lifecycle:
         path = self.token_path(req)
         stage = token_stage_path(path, req.operation_id)
         await session.connect()
+        known_tokens = ()
         if method == "bot_create":
             self.check_create(req, target, path)
         else:
-            await self.existing(req, session)
+            token, _, _ = await self.existing(req, session)
+            known_tokens = (token,)
         if method in ("bot_create", "bot_rotate") and not absent(stage):
             raise TelyxError("staged_token_requires_reconciliation")
+        intent = lifecycle_intent(method, req, target, known_tokens=known_tokens)
 
         def progress(value):
             self.core.journal.progress(req.operation_id, value)
@@ -351,14 +388,11 @@ class Lifecycle:
                 else:
                     old, api, bot = await self.existing(req, session)
                 if method == "bot_configure":
-                    return await self.configure(req, api, bot, progress)
+                    return await self.configure(req, api, bot, progress, (*known_tokens, old))
                 if method in ("bot_create", "bot_rotate") and not absent(stage):
                     raise TelyxError("staged_token_requires_reconciliation")
                 client = session.client
-                bf = await client.get_entity("BotFather")
-                if (not isinstance(bf, types.User) or not bf.bot or not bf.verified
-                        or username_key(bf.username or "") != "botfather"):
-                    raise TelyxError("unexpected_botfather_identity")
+                bf = await resolve_botfather(client, req.network)
                 username = target.username.lstrip("@")
                 async with client.conversation(bf, timeout=req.timeout_seconds, exclusive=True) as conv:
                     father = BotFather(client, bf, conv, progress)
@@ -400,9 +434,9 @@ class Lifecycle:
                     stage.unlink()
                 sync_directory(path.parent)
                 return {**fresh, "token_retained": True, "credential_basis": "historical"}
-        return invoke
+        return invoke, intent
 
-    async def configure(self, req, api, bot, progress):
+    async def configure(self, req, api, bot, progress, known_tokens):
         params = self.setting_params(req)
         value = req.model_dump()["value"]
         progress("configuration_intent")
@@ -423,7 +457,7 @@ class Lifecycle:
         if observed != value:
             raise TelyxError("bot_configuration_readback_mismatch")
         return redact_json({**bot, "setting": req.setting, "value": observed,
-                         "language_code": req.language_code})
+                            "language_code": req.language_code}, known_tokens=known_tokens)
 
     @staticmethod
     async def rejected_token(api, codes):

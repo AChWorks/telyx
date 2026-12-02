@@ -87,8 +87,12 @@ No generic arbitrary Bot API proxy is added.
 
 Creation, rotation and deletion use the verified BotFather identity on the
 selected network and the English command flow established by the earlier
-provider-feasibility experiments. Each stage checks the expected action-specific
-prompt, not generic keywords. When Telegram supplies a reply reference, it
+provider-feasibility experiments. Main Network retains the verified-account
+requirement. On the provider-confirmed Test Network, native fresh resolution
+of the canonical BotFather username must identify the matching bot user
+(not deleted, scam or fake); the production verified badge is not required
+there. No fixed numeric service ID is assumed. Each stage checks the
+expected action-specific prompt, not generic keywords. When Telegram supplies a reply reference, it
 must identify the particular preceding message; before advancing, the latest
 dialogue message must still match the accepted prompt and keyboard. Target
 selection checks the requested username and any provided options; deletion
@@ -99,8 +103,9 @@ messages stop the sequence as uncertain, preserving the last durable stage and
 safe message correlation where available; no automatic cancel or retry occurs.
 A later unthreaded message with indistinguishable content or an external
 client changing the dialogue after the read-only check cannot be ruled out
-by Telegram's conversational protocol. Other prompt variants and Test
-Network lifecycle remain unqualified. The shared owner serializes lifecycle
+by Telegram's conversational protocol. See [Issue #1](https://github.com/AChWorks/telyx/issues/1)
+for operation- and network-specific live qualification; other prompt variants
+remain unqualified. The shared owner serializes lifecycle
 dialogs by verified user/network and token/settings operations by target
 network/username, including direct send/click to a configured BotFather
 target. Other external clients or independent cores ignoring these local
@@ -111,8 +116,16 @@ application retry is created.
 Rotation and deletion affect real Telegram credentials/bot state: invoke
 only with explicit authorization for that exact dedicated target. Do not
 use an operational bot as a qualification target. Never put token values in
-requests, arguments, logs, scenario plans or GitHub. Observed token-shaped
-message text is redacted in general results; raw BotFather prompts and
+requests, arguments, logs, scenario plans or GitHub. Known credential fields
+and private token adoption share the same structural
+check without guessed numeric ID or secret-length limits. Native Bot API
+identity confirmation is authoritative. Creation and rotation independently
+confirm the action-specific success and unique explicit credential field.
+All occurrences of credentials identified in explicit contexts or already
+known to the lifecycle operation are redacted within the same message
+projection or lifecycle result before persistence. Unstructured text also uses a conservative
+token-like heuristic, not an authorization check. Do not supply arbitrary
+secrets as general message/scenario data. Raw BotFather prompts and
 token-bearing provider URLs are never returned by the lifecycle adapter.
 
 ## Recover a lifecycle operation

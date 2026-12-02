@@ -21,7 +21,7 @@ from .store import Journal, binding_scope, digest, encode
 from .telegram import TelegramAccount, provider_error
 from .scenario import ScenarioRunner, ScenarioRun, ScenarioStatus
 from .observations import Observations
-from .lifecycle import ConfigurationRejected, Lifecycle, lifecycle_intent, username_key
+from .lifecycle import ConfigurationRejected, Lifecycle, username_key
 
 
 def binding_config(account, kind, session_file):
@@ -296,8 +296,7 @@ class Core:
             return existing
         try:
             if method in LIFECYCLE_MUTATIONS:
-                invoke = await self.lifecycle.prepare(method, req, session)
-                intent = lifecycle_intent(method, req, self.accounts[req.account].targets[req.target])
+                invoke, intent = await self.lifecycle.prepare(method, req, session)
             else:
                 invoke = await session.prepare(method, req)
                 intent = operation_intent(method, req)

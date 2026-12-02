@@ -269,6 +269,40 @@ class InteractiveTests(unittest.IsolatedAsyncioTestCase):
 
 
 class NativeObservationFailureTests(unittest.IsolatedAsyncioTestCase):
+    async def test_explicit_short_credential_is_removed_before_observation_storage(self):
+        # Use real native projection and journal, only synthetic data.
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            config(state)
+            core = Core(state)
+            try:
+                account = core.sessions["alice"]
+                account.bind("user", 101)
+                account.bind(("target", "probe"), 202)
+                account.user_id = 101
+                account.targets = {"probe": types.User(id=202, bot=True)}
+                token = "42:synthetic-short"
+                encoded = token.replace(":", "%3A")
+                ordinary = "12:34 UTC; ratio 1:2; account:main"
+                native = message(mid=5, outgoing=False, text=(
+                    ordinary + "; " + token + "\nUse this token to access the HTTP API:\n"
+                    + token + "\nRepeated: " + encoded))
+                native.reply_markup = types.ReplyInlineMarkup(rows=[
+                    types.KeyboardInlineButtonRow(buttons=[
+                        types.KeyboardInlineButton(text=token,
+                            type=types.InlineButtonTypeCallback(data=b"synthetic"))])])
+                await account._observe("message", SimpleNamespace(chat_id=202, message=native))
+                rows = core.journal.db.execute("SELECT payload FROM events").fetchall()
+                self.assertEqual(len(rows), 1)
+                self.assertNotIn(token, encode(rows))
+                self.assertNotIn(encoded, encode(rows))
+                value = core.journal.events(encode(["main", "alice", "probe"]), 0, 10)[0]
+                self.assertIn(ordinary, value["text"])
+                self.assertEqual(value["buttons"][0][0]["text"], "[redacted bot token]")
+                self.assertTrue(value["buttons"][0][0]["callback_key"].startswith("v2:"))
+            finally:
+                await core.close()
+
     async def test_failed_observation_records_bounded_safe_context_and_continues(self):
         observed = Mock(side_effect=[sqlite3.OperationalError("sensitive-details"), None])
         deleted = Mock(side_effect=TelyxError("private_state_permissions"))
