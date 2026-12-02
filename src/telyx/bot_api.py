@@ -115,7 +115,7 @@ def redact_json(value, *, known_tokens=()):
     return visit(value)
 
 
-def read_token(path: Path):
+def read_private_text(path: Path, *, unavailable_kind):
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, "r", encoding="utf-8") as stream:
@@ -124,7 +124,12 @@ def read_token(path: Path):
                 raise TelyxError("private_state_permissions")
             token = stream.read().strip()
     except (OSError, UnicodeError):
-        raise TelyxError("private_token_unavailable") from None
+        raise TelyxError(unavailable_kind) from None
+    return token
+
+
+def read_token(path: Path):
+    token = read_private_text(path, unavailable_kind="private_token_unavailable")
     # Do not send accidentally referenced API JSON/session/other secrets
     # to Telegram as a URL. Validate the intrinsic token shape, not a length.
     if not TOKEN_PATTERN.fullmatch(token):

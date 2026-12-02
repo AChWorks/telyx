@@ -106,8 +106,14 @@ printf 'State: %s\n' "$STATE"
 telyx --state "$STATE" serve
 ```
 
-In another terminal use the printed state path with `telyx --state PATH status`;
-expect `{"ok":true,"accounts":{}}`. Use Ctrl+C in the serving terminal to
+In another terminal use the installed launcher and the printed state path
+(replace PATH below; for a checkout use its launcher instead):
+
+```sh
+"${XDG_DATA_HOME:-$HOME/.local/share}/telyx/venv/bin/telyx" --state PATH status
+```
+
+Expect `{"ok":true,"accounts":{}}`. Use Ctrl+C in the serving terminal to
 stop the Core. This is a local startup/API check, not live Telegram proof.
 For actual use, adopt an authorized session and select the intended network
 and target as above or through the interactive menu. Do not run a second
@@ -131,7 +137,7 @@ JSON request/result. CLI and API operations:
 
 | Method | Additional arguments (all scoped calls require network/account/target) |
 | --- | --- |
-| capabilities | optional scope object, method name, include_schema (default false); local runtime and method discovery without a Telegram request |
+| capabilities | optional scope object, method name, include_schema (default false), provider_types category; installed runtime, typed contracts and SDK discovery without a Telegram request |
 | identity | none; connects/reuses the session and resolves the selected bot |
 | history | optional positive limit, before_id |
 | checkpoint | none; resolve the target and return the current scoped event cursor |
@@ -141,7 +147,8 @@ JSON request/result. CLI and API operations:
 | send | caller-generated operation_id, text, optional reply_to and entities |
 | edit_message | operation_id, message_id, text, optional entities; exact outgoing message |
 | delete_message | operation_id, message_id, explicit revoke boolean; exact outgoing message |
-| send_media | operation_id, filename, content_base64, optional caption (default empty) and force_document (default false) |
+| send_media | operation_id, filename, content_base64; optional caption, entities, force_document, reply_to, voice_note, video_note, supports_streaming, mime_type, expected_kind |
+| send_album | operation_id, files (ordered media items with filename/content_base64 and optional caption/entities/expected_kind), optional force_document, reply_to, supports_streaming |
 | download_media | message_id, optional include_content (default true); actual bytes or digest-only evidence |
 | click | operation_id, message_id, row, column, exactly one current callback_key or button_key |
 | operation | operation_id; inspect a previous result without sending |
@@ -166,9 +173,9 @@ session is not opened until the previous disconnect completes. A subsequent
 live request can finish or retry that cleanup (not a Telegram mutation).
 Ordinary inline callbacks and plain-text reply keyboard buttons are actionable.
 Other keyboard kinds may expose metadata but are not automatically activated;
-the unsupported action returns a structured failure. Album/voice-note-specific
-send controls and additional action types remain open. Live enrollment,
-expanded message actions and multi-account network qualification require
+the unsupported action returns a structured failure. Additional action types
+remain open. Live enrollment, expanded message/media actions and multi-account
+network qualification require
 separate actual provider evidence.
 
 ### Native message content and capability discovery
@@ -212,6 +219,18 @@ value or validity. Runtime identity includes the package version, dependencies
 and SHA-256 of the actual Python package source captured at startup; this
 hash is not a Git commit ID. Local capability discovery is not proof of
 provider availability, authorization or successful execution.
+
+The optional `provider_types` selector discovers native constructors in the
+installed Telethon schema for entities, buttons, media or document_attributes,
+including their TL Layer, fields, required fields and locally supported actions.
+For example, combine `{"method":"send","include_schema":true,"provider_types":"entities"}`
+to inspect formatting contracts. Compatible span-only formatting constructors
+are derived from the actual SDK family and signature, so a new supported
+constructor can become usable after an SDK update without another per-type
+adapter. Typed payload entities retain their own conversion and verification
+contracts. An unfamiliar constructor or field does not authorize arbitrary
+RPC execution. Use the setting-specific schemas returned by capability
+discovery for [bot settings](LIFECYCLE.md#bot-configuration-and-lifecycle).
 
 ### Interactive test and diagnostics
 
@@ -293,8 +312,13 @@ Use `send_media` for a single explicitly supplied file; the JSON argument
 `content_base64` is standard base64-encoded bytes, not a file path, Telegram
 file ID or URL. `filename` is a provider filename label. Telethon receives
 an in-memory stream and uses its native media selection; `force_document:
-true` requests a document rather than image conversion. The caption is
-plain text. Use a fresh operation ID for a new intended send.
+true` requests a document rather than image conversion. Captions can include
+the same UTF-16 formatting entities as text sends. Use `voice_note:true` or
+`video_note:true` for the respective native modes, with optional MIME type and
+streaming selection where appropriate. `expected_kind` checks the actual
+returned media kind rather than assuming conversion worked. `reply_to`
+identifies an existing message in the verified chat. Use a fresh operation ID
+for a new intended send.
 
 For example, create a request from a locally selected test file without
 putting file content into command-line arguments (illustrative scope):
@@ -316,9 +340,20 @@ PY_MEDIA
 The client supplies only the intended bytes; no server-side path or URL
 fetch is performed. The current JSON transport holds the payload in memory
 and base64 adds overhead. Telegram/SDK and the actual caller's transport
-limits still apply; there is no Telyx file-size quota. This is a single-file
-transfer interface, not a streaming large-file upload protocol. Do not
-include credential material in test content, filenames, captions or plans.
+limits still apply; there is no Telyx file-size quota. The JSON upload
+interface is not a streaming large-file protocol. Do not include credential
+material in test content, filenames, captions or plans.
+
+For an album, use `send_album` with an ordered `files` list of at least two
+media items. Each item has filename, content_base64 and optional caption,
+entities and expected_kind; the operation accepts force_document, reply_to
+and supports_streaming at the album level. Telethon handles its native
+grouping and batch boundaries. The response retains each returned message
+and the corresponding group IDs. One stable operation ID covers the entire
+album and the journal keeps each input's size and digest. A partial or
+unconfirmed native result is not a confirmed album; reconcile history before
+any further effect. The runtime never blindly resends a whole group. Native
+voice/video/album modes need separate live qualification.
 
 Results/history/message and edit events keep the existing `has_media` flag.
 When present, `media` describes the actual observed native media (photo,
@@ -415,7 +450,7 @@ Or run the official SDK Streamable HTTP server on its separate owner-only
 Both adapters expose the same core tools (telyx_status, telyx_identity,
 telyx_history, telyx_events, telyx_checkpoint, telyx_wait_event, telyx_diagnostics,
 telyx_capabilities, telyx_send, telyx_edit_message, telyx_delete_message,
-telyx_send_media, telyx_download_media, telyx_click, telyx_operation), plus the
+telyx_send_media, telyx_send_album, telyx_download_media, telyx_click, telyx_operation), plus the
 [scenario tools](SCENARIOS.md) and [account/lifecycle tools](LIFECYCLE.md),
 with structured application results. Neither owns another Telegram session.
 An approved authenticated remote connector/tunnel would expose only the MCP

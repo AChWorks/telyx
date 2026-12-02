@@ -25,7 +25,7 @@ from telyx.core import Core
 from telyx.models import REQUESTS
 from telyx.lifecycle import lifecycle_intent
 from telyx.store import binding_scope, digest, encode
-from telyx.scenario import ScenarioRun, ScenarioStatus
+from telyx.scenario import ScenarioRun, ScenarioStatus, ScenarioList
 from test_core import config, private_write, FakeSession, SCOPE
 from test_backend import configure_hook, assertion, plan as backend_plan
 from qualification.probe_bot import publish_evidence
@@ -75,12 +75,12 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual({tool.name for tool in tools.tools},
                                  {"telyx_status", "telyx_capabilities", "telyx_identity", "telyx_history",
                                   "telyx_events", "telyx_operation", "telyx_send", "telyx_send_media", "telyx_download_media", "telyx_click",
-                                  "telyx_edit_message", "telyx_delete_message",
-                                  "telyx_scenario_run", "telyx_scenario_status",
+                                  "telyx_edit_message", "telyx_delete_message", "telyx_send_album",
+                                  "telyx_scenario_run", "telyx_scenario_status", "telyx_scenario_list",
                                   "telyx_checkpoint", "telyx_wait_event", "telyx_diagnostics",
                                   "telyx_account_identity", "telyx_bot_inspect", "telyx_bot_create",
                                   "telyx_bot_configure", "telyx_bot_rotate", "telyx_bot_delete"})
-                models = {**REQUESTS, "scenario_run": ScenarioRun, "scenario_status": ScenarioStatus}
+                models = {**REQUESTS, "scenario_run": ScenarioRun, "scenario_status": ScenarioStatus, "scenario_list": ScenarioList}
                 for tool in tools.tools:
                     method = tool.name.removeprefix("telyx_")
                     self.assertEqual(tool.output_schema, {"type": "object", "additionalProperties": True})
@@ -261,7 +261,7 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(process.returncode, 1)
                         self.assertEqual(json.loads(output), direct)
 
-                    cap_args = {"scope": SCOPE, "method": "wait_event", "include_schema": True}
+                    cap_args = {"scope": SCOPE, "method": "wait_event", "include_schema": True, "provider_types": "entities"}
                     capabilities = await core.dispatch("capabilities", cap_args)
                     self.assertTrue(capabilities["ok"], capabilities)
                     discovered = capabilities["result"]
@@ -270,6 +270,9 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                     self.assertRegex(discovered["runtime"]["source_sha256"], r"^[a-f0-9]{64}$")
                     self.assertIn("predicate", discovered["actions"][0]["input_schema"]["properties"])
                     self.assertIn("delete_message", discovered["scenario_actions"])
+                    self.assertIn("send_album", discovered["scenario_actions"])
+                    self.assertIn("fixture", discovered["scenario_actions"])
+                    self.assertTrue(discovered["provider_schema"]["types"])
                     self.assertEqual((await local.post("/v1/capabilities", json=cap_args)).json(), capabilities)
                     typed_plan = {"run_id": "typed-assertion", "steps": [
                         {"id": "check", "action": "assert",
@@ -281,7 +284,17 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                                   ]}}}]}
                     typed_result = (await local.post("/v1/scenario_run", json=typed_plan)).json()
                     self.assertTrue(typed_result["ok"], typed_result)
+                    setting_args = {"method": "bot_configure", "include_schema": True}
+                    setting_result = await core.dispatch("capabilities", setting_args)
+                    self.assertIn("webhook", setting_result["result"]["bot_settings"])
+                    self.assertEqual((await local.post("/v1/capabilities", json=setting_args)).json(), setting_result)
+                    list_args = {"status": "passed", "limit": 20}
+                    list_result = await core.dispatch("scenario_list", list_args)
+                    self.assertIn("typed-assertion", [row["run_id"] for row in list_result["result"]["runs"]])
+                    self.assertEqual((await local.post("/v1/scenario_list", json=list_args)).json(), list_result)
                     for method, payload, expected_result in (
+                        ("capabilities", setting_args, setting_result),
+                        ("scenario_list", list_args, list_result),
                         ("capabilities", cap_args, capabilities),
                         ("scenario_run", typed_plan, typed_result),
                     ):
@@ -360,6 +373,8 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
 
                     async def check_mcp(session, transport):
                         for method, payload, expected_result in (
+                            ("capabilities", setting_args, setting_result),
+                            ("scenario_list", list_args, await core.dispatch("scenario_list", list_args)),
                             ("capabilities", cap_args, capabilities),
                             ("scenario_run", typed_plan, typed_result),
                         ):
@@ -379,7 +394,7 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(failed.structured_content["steps"][0]["response"]["error"]["kind"],
                                          "assertion_failed")
                         tools = await session.list_tools()
-                        self.assertEqual(len(tools.tools), len(REQUESTS) + 3)
+                        self.assertEqual(len(tools.tools), len(REQUESTS) + 4)
                         for (method, payload), direct in zip(cases, expected):
                             with self.subTest(transport="MCP", method=method):
                                 result = await session.call_tool("telyx_" + method, payload)

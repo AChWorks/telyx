@@ -17,9 +17,10 @@ from pydantic import ValidationError
 from .config import (FileLease, TelyxError, load_accounts, load_backend_hooks,
                      load_config, state_directory, private_stat)
 from .models import REQUESTS, LIFECYCLE_MUTATIONS, MUTATIONS, Scope, validation_issues
+from .bot_api import redact
 from .store import Journal, binding_scope, digest, encode
 from .telegram import TelegramAccount, provider_error
-from .scenario import ScenarioRunner, ScenarioRun, ScenarioStatus
+from .scenario import ScenarioRunner, ScenarioRun, ScenarioStatus, ScenarioList
 from .observations import Observations
 from .surface import describe_methods, runtime_identity
 from .lifecycle import ConfigurationRejected, Lifecycle, username_key
@@ -35,6 +36,17 @@ def binding_pin(account, kind):
     return account.user_id if kind == "user" else account.targets[kind[1]].bot_id
 
 
+def media_intent(item):
+    result = {"content_sha256": hashlib.sha256(item.content).hexdigest(),
+              "content_size": len(item.content), "caption_sha256": hashlib.sha256(item.caption.encode()).hexdigest(),
+              "filename_sha256": hashlib.sha256(item.filename.encode()).hexdigest()}
+    if item.entities is not None:
+        result["entities_sha256"] = digest([entity.model_dump() for entity in item.entities])
+    if item.expected_kind is not None:
+        result["expected_kind"] = redact(item.expected_kind)
+    return result
+
+
 def operation_intent(method, req):
     if method in ("send", "edit_message"):
         # Match a candidate in actual history without duplicating text or links.
@@ -48,11 +60,21 @@ def operation_intent(method, req):
         return intent
     if method == "delete_message":
         return {"action": method, "message_id": req.message_id, "revoke": req.revoke}
-    if method == "send_media":
-        return {"action": method, "content_sha256": hashlib.sha256(req.content).hexdigest(),
-                "content_size": len(req.content), "caption_sha256": hashlib.sha256(req.caption.encode()).hexdigest(),
-                "filename_sha256": hashlib.sha256(req.filename.encode()).hexdigest(),
-                "force_document": req.force_document}
+    if method in ("send_media", "send_album"):
+        intent = {"action": method, "force_document": req.force_document}
+        if method == "send_media":
+            intent.update(media_intent(req))
+            for key in ("voice_note", "video_note", "mime_type"):
+                value = getattr(req, key)
+                if value is not None and value is not False:
+                    intent[key] = redact(value)
+        else:
+            intent["files"] = [media_intent(item) for item in req.files]
+        for key in ("reply_to", "supports_streaming"):
+            value = getattr(req, key)
+            if value is not None:
+                intent[key] = value
+        return intent
     if method == "click":
         key = {"callback_key": req.callback_key} if req.callback_key is not None else {"button_key": req.button_key}
         return {"action": method, "message_id": req.message_id, "row": req.row,
@@ -201,6 +223,11 @@ class Core:
                 plan = model.model_validate(payload)
                 stage = "scenario_status"
                 return self.scenarios.status(plan.run_id)
+            if method == "scenario_list":
+                model = ScenarioList
+                req = model.model_validate(payload)
+                stage = "scenario_list"
+                return self.scenarios.list_runs(req)
             model = REQUESTS.get(method)
             if model is None:
                 raise TelyxError("unknown_method")
@@ -368,9 +395,9 @@ class Core:
             response["error"] = {"stage": "operation_effect", **exc.details}
         except Exception as exc:
             error = {"stage": "operation_effect", **provider_error(exc)}
-            # A rejected later BotFather step says nothing conclusive about
-            # earlier accepted steps in the same lifecycle operation.
-            response.update(outcome="outcome_unknown" if method in LIFECYCLE_MUTATIONS
+            # A rejected later BotFather/album group says nothing conclusive
+            # about earlier accepted effects in the same logical operation.
+            response.update(outcome="outcome_unknown" if method in LIFECYCLE_MUTATIONS or method == "send_album"
                             else error["kind"], error=error)
         return self._finalize(op_id, record, response)
 

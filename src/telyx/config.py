@@ -62,6 +62,7 @@ class TargetConfig(StrictModel):
     username: str = Field(min_length=1)
     bot_id: int | None = Field(default=None, gt=0)
     token_file: str | None = Field(default=None, min_length=1)
+    webhook_secret_file: str | None = Field(default=None, min_length=1)
 
 
 class AccountConfig(StrictModel):
@@ -150,6 +151,12 @@ def load_accounts(state: Path, config: Config | None = None) -> dict[str, Accoun
                     if token.exists() or token.is_symlink():
                         private_stat(token)
                     target = target.model_copy(update={"token_file": str(token.parent.resolve() / token.name)})
+                if target.webhook_secret_file is not None:
+                    secret = locate(target.webhook_secret_file)
+                    private_stat(secret.parent, directory=True)
+                    if secret.exists() or secret.is_symlink():
+                        private_stat(secret)
+                    target = target.model_copy(update={"webhook_secret_file": str(secret.parent.resolve() / secret.name)})
                 targets[alias] = target
             accounts[name] = Account(account.network, api, session.resolve(),
                                      account.user_id, targets)

@@ -25,7 +25,9 @@ Supported actions:
 | send | `text`, optional `reply_to`, `entities`; core returns the recorded send operation. |
 | edit_message | `message_id`, `text`, optional `entities`; exact outgoing message. |
 | delete_message | `message_id`, explicit `revoke`; exact outgoing message. |
-| send_media | `filename`, `content_base64`, optional `caption`, `force_document`; same as the [runtime media method](RUNTIME.md#media-and-deletion-observations). |
+| send_media | `filename`, `content_base64` and optional caption/entities, document, voice/video, reply and streaming options; same as the [runtime media method](RUNTIME.md#media-and-deletion-observations). |
+| send_album | Ordered `files` and optional album options; same as the runtime media method. |
+| fixture | Local, unscoped literal JSON `value`; returns it as result for reuse by later references. |
 | download_media | `message_id`; read the actual attachment and retain metadata, size and SHA-256 (not the attachment bytes). Compare the returned digest/size with an expected value using `assert`. |
 | click | `message_id`, `row`, `column`, exactly one `callback_key` or `button_key`; recorded action on the exact keyboard. |
 | wait_event | `after` (exclusive event sequence), nonempty exact-field `match` and/or typed `predicate`, finite nonnegative `timeout_seconds`. Returns the first matching recorded event. |
@@ -37,7 +39,14 @@ Arguments may contain references to earlier successful step responses:
 String path components select object keys; nonnegative integer components
 select array positions. A reference resolves to a JSON value, never to
 executable code or a second interpreted reference. Scopes and actions are
-literal and explicit. The definition is checked before execution, including
+explicit; a top-level `scopes` object can name reusable literal scope objects
+and a step can refer to one by its string alias. A fixture step has no scope
+and returns its JSON value without evaluating any embedded references.
+Use it for test inputs and expected values, not credential material or
+binary artifact storage. Known fixture references are checked before
+external steps when their arguments are resolvable. Aliases resolve into the
+same scoped action contract and plan fingerprint. The definition is checked
+before execution, including
 literal field validation; values dependent on previous results are validated
 when resolved. There is no arbitrary step-count or timeout cap imposed by
 the runner; actual storage, SDK and provider limits still apply.
@@ -253,10 +262,23 @@ printf '%s\n' '{"run_id":"example-001"}' |
   telyx --state /private/telyx call scenario_status
 ```
 
-REST: POST `/v1/scenario_run` with the definition and
-POST `/v1/scenario_status` with the run ID. MCP tools:
-`telyx_scenario_run`, `telyx_scenario_status`. No new socket, credential
-or network exposure is required.
+Discover retained runs without a new Telegram connection:
+
+```sh
+printf '%s\n' '{"status":"passed","limit":20}' |
+  telyx --state /private/telyx call scenario_list
+```
+
+The list returns summaries and next_offset (or null); an optional scope
+filters started steps by their explicit association. Unavailable or
+incompatible historical identities are skipped. Pagination describes the
+current local journal, not a frozen snapshot. Use scenario_status for the
+full retained result and save the JSON locally when an export is needed.
+
+REST: POST `/v1/scenario_run` with the definition,
+POST `/v1/scenario_status` with the run ID, or POST `/v1/scenario_list`
+with the filter object. MCP tools use the same names with the `telyx_`
+prefix. No new socket, credential or network exposure is required.
 
 Results contain the run ID, status, creation timestamp, ordered started
 steps, step timestamps, recorded identity and response. Newly completed steps

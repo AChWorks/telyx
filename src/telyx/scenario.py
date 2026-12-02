@@ -9,26 +9,27 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+from typing import Literal
 
 from pydantic import ConfigDict, Field, JsonValue, TypeAdapter, ValidationError, field_validator, model_validator
 
 from .config import StrictModel, TelyxError
 from .bot_api import contains_token, redact_json
-from .models import Scope, REQUESTS, CORE_METHODS, MESSAGE_MUTATIONS, WaitArgs, decode_media_content, validation_issues
+from .models import Scope, REQUESTS, CORE_METHODS, MESSAGE_MUTATIONS, WaitArgs, MediaItem, decode_media_content, validation_issues
 from .store import digest, encode, now
 from .backend import BackendAssertion, assert_backend, hook_for
 from .predicates import Assertion
-from .message_content import TextContent
+from .message_content import TextContent, FormattingEntity, validate_text_spans
 from .values import MISSING, select_path
 
 
-SCENARIO_ACTIONS = frozenset(name for name, spec in CORE_METHODS.items() if spec.scenario) | {"assert", "backend_assert"}
+SCENARIO_ACTIONS = frozenset(name for name, spec in CORE_METHODS.items() if spec.scenario) | {"assert", "backend_assert", "fixture"}
 
 
 class Step(StrictModel):
     id: str = Field(min_length=1)
     action: str = Field(json_schema_extra={"enum": sorted(SCENARIO_ACTIONS)})
-    scope: Scope | None = None
+    scope: Scope | str | None = None
     args: dict[str, JsonValue] = Field(default_factory=dict)
 
     @field_validator("action")
@@ -43,7 +44,26 @@ class ScenarioStatus(StrictModel):
     run_id: str = Field(min_length=1)
 
 
+class Fixture(StrictModel):
+    value: JsonValue
+
+    @model_validator(mode="after")
+    def literal_data(self):
+        json.dumps(self.value, allow_nan=False)
+        if contains_token(self.value):
+            raise ValueError("fixture must not contain credentials")
+        return self
+
+
+class ScenarioList(StrictModel):
+    scope: Scope | None = None
+    status: Literal["passed", "failed", "running", "interrupted"] | None = None
+    offset: int = Field(default=0, ge=0)
+    limit: int = Field(default=50, gt=0)
+
+
 class ScenarioRun(ScenarioStatus):
+    scopes: dict[str, Scope] = Field(default_factory=dict)
     steps: list[Step] = Field(min_length=1)
 
     @model_validator(mode="after")
@@ -52,7 +72,11 @@ class ScenarioRun(ScenarioStatus):
         for step in self.steps:
             if step.id in known:
                 raise ValueError("duplicate step id")
-            if (step.action == "assert") != (step.scope is None):
+            if isinstance(step.scope, str):
+                if step.scope not in self.scopes:
+                    raise ValueError("unknown scope alias")
+                step.scope = self.scopes[step.scope]
+            if (step.action in ("assert", "fixture")) != (step.scope is None):
                 raise ValueError("scoped actions require an explicit scope")
             required, optional = ARGUMENTS[step.action]
             if not required <= step.args.keys() or step.args.keys() - required - optional:
@@ -62,7 +86,10 @@ class ScenarioRun(ScenarioStatus):
                     raise ValueError("provide exactly one comparison")
             if step.action == "wait_event" and not step.args.keys() & {"match", "predicate"}:
                 raise ValueError("provide a match or predicate")
-            check_references(step.args, known)
+            if step.action == "fixture":
+                Fixture.model_validate(step.args)
+            else:
+                check_references(step.args, known)
             known.add(step.id)
         return self
 
@@ -80,6 +107,7 @@ ARGUMENTS = {
     **{name: action_arguments(spec.model, omit=spec.scenario_omit)
        for name, spec in CORE_METHODS.items() if spec.scenario},
     "assert": action_arguments(Assertion),
+    "fixture": action_arguments(Fixture),
     "backend_assert": action_arguments(BackendAssertion),
 }
 
@@ -187,11 +215,79 @@ def entity_literals(value):
         if isinstance(item, dict):
             item = dict(item)
             for field, placeholder in (("offset", 0), ("length", 1), ("document_id", 1),
-                                       ("url", "reference"), ("language", ""), ("collapsed", False)):
+                                       ("url", "reference"), ("language", ""), ("collapsed", False),
+                                       ("date", "2000-01-01T00:00:00Z"), ("old_text", ""),
+                                       ("relative", False), ("short_time", False),
+                                       ("long_time", False), ("short_date", False),
+                                       ("long_date", False), ("day_of_week", False)):
                 if field in item:
                     item[field] = reference_placeholder(item[field], placeholder)
         result.append(item)
     return result
+
+
+def validate_media_spans(item):
+    caption, entities = item.get("caption", ""), item.get("entities")
+    if isinstance(caption, str) and isinstance(entities, list):
+        known = [entity for entity in entities if is_reference_free(entity)]
+        try:
+            validate_text_spans(caption, TypeAdapter(list[FormattingEntity]).validate_python(known))
+        except ValueError:
+            raise TelyxError("invalid_request") from None
+
+
+def validate_media_items(value):
+    if not isinstance(value, list) or len(value) < 2:
+        raise TelyxError("invalid_request")
+    required = {key for key, field in MediaItem.model_fields.items() if field.is_required()}
+    for item in value:
+        if isinstance(item, dict) and "$ref" in item:
+            continue
+        if not isinstance(item, dict) or not required <= item.keys() or item.keys() - MediaItem.model_fields.keys():
+            raise TelyxError("invalid_request")
+        if is_reference_free(item):
+            MediaItem.model_validate(item)
+            continue
+        validate_media_spans(item)
+        for key, value in item.items():
+            if isinstance(value, dict) and "$ref" in value:
+                continue
+            field = MediaItem.model_fields[key]
+            literal = entity_literals(value) if key == "entities" else value
+            TypeAdapter(field.rebuild_annotation(), config=ConfigDict(strict=True)).validate_python(literal)
+            if key == "content_base64":
+                try:
+                    decode_media_content(value)
+                except ValueError:
+                    raise TelyxError("invalid_request") from None
+
+
+def references_available(value, results):
+    if isinstance(value, dict):
+        if "$ref" in value:
+            return value["$ref"] in results
+        return all(references_available(item, results) for item in value.values())
+    if isinstance(value, list):
+        return all(references_available(item, results) for item in value)
+    return True
+
+
+def validate_resolved_arguments(step, run_id, args):
+    # Used for inputs whose literal fixture references are already known.
+    # The inserted value is data even if it contains a reserved-looking key.
+    if step.action == "assert":
+        Assertion.model_validate(args)
+    elif step.action == "backend_assert":
+        BackendAssertion.model_validate(args)
+        if contains_token(args):
+            raise TelyxError("backend_sensitive_input")
+    elif step.action == "wait_event":
+        wait_args(args)
+    elif step.action in CORE_METHODS:
+        payload = {**step.scope.model_dump(), **args}
+        if step.action in MESSAGE_MUTATIONS:
+            payload["operation_id"] = operation_id(run_id, step.id)
+        REQUESTS[step.action].model_validate(payload)
 
 
 def validate_literals(step, run_id):
@@ -245,6 +341,8 @@ def validate_literals(step, run_id):
                 # other spans. Validate the fully known subset now.
                 TextContent.model_validate({"text": content["text"], "entities": [
                     entity for entity in content["entities"] if is_reference_free(entity)]})
+        if step.action == "send_media":
+            validate_media_spans(step.args)
         if step.action == "click":
             keys = {name: reference_placeholder(step.args.get(name), "reference")
                     for name in ("callback_key", "button_key")}
@@ -263,6 +361,9 @@ def validate_literals(step, run_id):
     # a scalar). Validate the known outer shape of core method arguments.
     for key, value in step.args.items():
         if not (isinstance(value, dict) and "$ref" in value):
+            if step.action == "send_album" and key == "files":
+                validate_media_items(value)
+                continue
             field = model.model_fields[key]
             literal = entity_literals(value) if key == "entities" else value
             TypeAdapter(field.rebuild_annotation(), config=ConfigDict(strict=True)).validate_python(literal)
@@ -331,6 +432,30 @@ class ScenarioStore:
                 raise TelyxError("backend_hook_configuration_changed")
         return self.run(plan.run_id)
 
+    def list_rows(self, req):
+        filters, parameters = [], []
+        if req.status is not None:
+            filters.append("r.status=?")
+            parameters.append(req.status)
+        if req.scope is not None:
+            filters.append("EXISTS (SELECT 1 FROM scenario_steps s WHERE s.run_id=r.id AND s.scope=?)")
+            parameters.append(encode(req.scope.model_dump()))
+        where = " WHERE " + " AND ".join(filters) if filters else ""
+        # SQL structure comes exclusively from the fixed filters above; all
+        # operator-provided values remain parameters.
+        query = (
+            "SELECT r.id,r.created_at,r.status,"
+            "(SELECT count(*) FROM scenario_steps s WHERE s.run_id=r.id),"
+            "(SELECT count(*) FROM scenario_steps s WHERE s.run_id=r.id AND s.record IS NOT NULL) "
+            "FROM scenario_runs r" + where + " ORDER BY r.created_at,r.id LIMIT ? OFFSET ?"
+        )
+        return self.db.execute(query, (*parameters, req.limit, req.offset)).fetchall()
+
+    def scopes(self, run_id):
+        return [Scope.model_validate_json(row[0]) for row in self.db.execute(
+            "SELECT DISTINCT scope FROM scenario_steps WHERE run_id=? AND scope IS NOT NULL",
+            (run_id,))]
+
     def running(self, run_id):
         with self.db:
             self.db.execute("UPDATE scenario_runs SET status='running',error=NULL WHERE id=?", (run_id,))
@@ -375,6 +500,29 @@ class ScenarioRunner:
     def checked_scope(self, scope):
         return self.core.observations.checked_scope(scope)
 
+    def list_runs(self, req):
+        if req.scope is not None:
+            self.checked_scope(req.scope)
+        rows = self.store.list_rows(req)
+        runs = []
+        skipped = 0
+        for run_id, created_at, status, started, finished in rows:
+            try:
+                for scope in self.store.scopes(run_id):
+                    self.checked_scope(scope)
+            except TelyxError:
+                # Don't expose a reconfigured/removed identity's run ID or
+                # details through a new discovery surface.
+                skipped += 1
+                continue
+            runs.append({"run_id": run_id, "created_at": created_at,
+                         "status": status, "started_steps": started,
+                         "finished_steps": finished})
+        return redact_json({"ok": True, "result": {
+            "runs": runs, "basis": "local_journal",
+            "next_offset": req.offset + len(rows) if len(rows) == req.limit else None,
+            "skipped_unavailable": skipped}})
+
     def status(self, run_id):
         row = self.store.run(run_id)
         if row is None:
@@ -411,12 +559,17 @@ class ScenarioRunner:
                       if record is not None} if current is not None and not replay else set())
         # Always validate scope selectors. Historical terminal evidence and
         # completed steps are not revalidated against newer argument rules.
+        fixtures = {}
         for index, step in enumerate(plan.steps):
             try:
                 if step.scope:
                     self.core.select(step.scope)
-                if not replay and step.id not in completed:
+                if step.action == "fixture":
+                    fixtures[step.id] = {"ok": True, "result": step.args["value"]}
+                elif not replay and step.id not in completed:
                     validate_literals(step, plan.run_id)
+                    if fixtures and not is_reference_free(step.args) and references_available(step.args, fixtures):
+                        validate_resolved_arguments(step, plan.run_id, resolve(step.args, fixtures))
             except ValidationError as exc:
                 model = (BackendAssertion if step.action == "backend_assert" else
                          WaitArgs if step.action == "wait_event" else
@@ -466,7 +619,7 @@ class ScenarioRunner:
                 stamp = self.store.start_step(plan.run_id, position, step)
                 attempt_start = asyncio.get_running_loop().time()
                 try:
-                    args = resolve(step.args, results)
+                    args = step.args if step.action == "fixture" else resolve(step.args, results)
                     response = await self.execute_step(plan.run_id, step, args, stamp)
                 except TelyxError as exc:
                     response = {"ok": False, "error": exc.details}
@@ -528,6 +681,8 @@ class ScenarioRunner:
                         "error": {"kind": "scenario_journal_unavailable"}}
 
     async def execute_step(self, run_id, step, args, stamp):
+        if step.action == "fixture":
+            return {"ok": True, "result": Fixture.model_validate(args).value}
         if step.action == "assert":
             req = Assertion.model_validate(args)
             return req.compare(req.actual)

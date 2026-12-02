@@ -8,9 +8,14 @@ import hashlib
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
+from pydantic import TypeAdapter
+
 from .config import TelyxError
 from .models import CORE_METHODS, MethodContract
-from .scenario import ScenarioRun, ScenarioStatus, SCENARIO_ACTIONS
+from .bot_settings import SETTINGS
+from .message_content import TYPED_ENTITIES
+from .provider_catalog import native_type_catalog
+from .scenario import ScenarioRun, ScenarioStatus, ScenarioList, SCENARIO_ACTIONS
 
 
 PUBLIC_METHODS = {
@@ -18,6 +23,7 @@ PUBLIC_METHODS = {
     **CORE_METHODS,
     "scenario_run": MethodContract(ScenarioRun, "Execute or recover an exact declarative scenario with a stable run ID.", "scenario"),
     "scenario_status": MethodContract(ScenarioStatus, "Inspect durable scenario progress without executing a step."),
+    "scenario_list": MethodContract(ScenarioList, "Discover recorded scenario summaries with status, scope and pagination; no Telegram call."),
 }
 
 
@@ -65,6 +71,13 @@ def describe_methods(req, runtime, *, token_reference=None):
         actions.append(item)
     result = {"runtime": runtime, "basis": "local_contract_not_provider_verification",
               "actions": actions, "scenario_actions": sorted(SCENARIO_ACTIONS)}
+    if req.provider_types is not None:
+        result["provider_schema"] = native_type_catalog(req.provider_types, typed_entities=TYPED_ENTITIES)
+    if req.include_schema and req.method in (None, "bot_configure", "bot_inspect"):
+        result["bot_settings"] = {name: {"selectors": list(spec.selectors),
+            "value_schema": TypeAdapter(spec.value_type).json_schema(),
+            "native_getter": spec.getter, "native_setter": spec.setter}
+            for name, spec in SETTINGS.items()}
     if req.scope is not None:
         result["scope"] = req.scope.model_dump()
         result["configured_token_reference"] = token_reference

@@ -10,10 +10,11 @@ import json
 from dataclasses import dataclass
 from typing import Literal
 
-from pydantic import Field, JsonValue, PrivateAttr, field_validator, model_validator
+from pydantic import Field, JsonValue, PrivateAttr, field_validator, model_validator, model_serializer
 from .config import StrictModel, Network
 from .predicates import Predicate, evaluate, matches_fields
-from .message_content import TextContent
+from .message_content import TextContent, FormattingEntity, validate_text_spans
+from .bot_settings import (BotCommand, SETTINGS, SettingSelectors, known_setting, normalize_value)
 
 
 class AccountScope(StrictModel):
@@ -29,6 +30,7 @@ class Capabilities(StrictModel):
     scope: Scope | None = None
     method: str | None = Field(default=None, min_length=1)
     include_schema: bool = False
+    provider_types: Literal["entities", "buttons", "media", "document_attributes"] | None = None
 
 
 class History(Scope):
@@ -108,21 +110,67 @@ def decode_media_content(value):
         raise ValueError("invalid base64 media content") from None
 
 
-class SendMedia(Operation):
+class MediaItem(StrictModel):
     filename: str = Field(min_length=1)
     content_base64: str
     caption: str = ""
-    force_document: bool = False
+    entities: list[FormattingEntity] | None = None
+    expected_kind: str | None = Field(default=None, min_length=1)
     _content: bytes = PrivateAttr()
 
     @model_validator(mode="after")
     def decode_content(self):
         self._content = decode_media_content(self.content_base64)
+        validate_text_spans(self.caption, self.entities)
         return self
 
     @property
     def content(self):
         return self._content
+
+    @model_serializer(mode="wrap")
+    def content_shape(self, handler):
+        result = handler(self)
+        for key in ("entities", "expected_kind"):
+            if result.get(key) is None:
+                result.pop(key, None)
+        return result
+
+
+class SendMedia(Operation, MediaItem):
+    force_document: bool = False
+    reply_to: int | None = Field(default=None, gt=0)
+    voice_note: bool = False
+    video_note: bool = False
+    supports_streaming: bool | None = None
+    mime_type: str | None = None
+
+    @model_validator(mode="after")
+    def media_mode(self):
+        if self.voice_note and self.video_note:
+            raise ValueError("voice note and video note are distinct modes")
+        if (self.voice_note and self.expected_kind not in (None, "voice")
+                or self.video_note and self.expected_kind not in (None, "video_note")):
+            raise ValueError("media kind contradicts the requested mode")
+        return self
+
+    @model_serializer(mode="wrap")
+    def legacy_shape(self, handler):
+        result = handler(self)
+        for key in ("entities", "expected_kind", "reply_to", "supports_streaming", "mime_type"):
+            if result.get(key) is None:
+                result.pop(key, None)
+        for key in ("voice_note", "video_note"):
+            if not result[key]:
+                result.pop(key)
+        return result
+
+
+class SendAlbum(Operation):
+    files: list[MediaItem] = Field(min_length=2)
+    force_document: bool = False
+    reply_to: int | None = Field(default=None, gt=0)
+    supports_streaming: bool | None = None
 
 
 class DownloadMedia(Scope):
@@ -153,29 +201,43 @@ class BotCreate(BotOperation):
     name: str = Field(min_length=1)
 
 
-class BotCommand(StrictModel):
-    command: str
-    description: str
-
-
-BotSetting = Literal["name", "description", "short_description", "commands"]
-
-
-class BotInspect(Scope):
+class BotInspect(Scope, SettingSelectors):
     timeout_seconds: float = Field(default=30.0, gt=0, allow_inf_nan=False)
-    language_code: str | None = None
+    setting: str | None = Field(default=None, json_schema_extra={"enum": [None, *SETTINGS]})
+
+    @model_validator(mode="after")
+    def selection(self):
+        if self.setting is not None:
+            known_setting(self.setting)
+        self.check_selection(self.setting)
+        return self
 
 
-class BotConfigure(BotOperation):
-    setting: BotSetting
-    value: str | list[BotCommand]
-    language_code: str | None = None
+class BotConfigure(BotOperation, SettingSelectors):
+    setting: str = Field(json_schema_extra={"enum": list(SETTINGS)})
+    value: str | list[BotCommand] | dict[str, JsonValue] = Field(description="Typed per setting; use capabilities for bot_configure with include_schema to discover exact value contracts.")
 
     @model_validator(mode="after")
     def matching_value(self):
-        if (self.setting == "commands") != isinstance(self.value, list):
-            raise ValueError("setting value type mismatch")
+        known_setting(self.setting)
+        self.check_selection(self.setting)
+        value = [item.model_dump() for item in self.value] if isinstance(self.value, list) else self.value
+        normalized = normalize_value(self.setting, value)
+        # Preserve the public legacy command-model contract, including its
+        # serialized fingerprint, while normalizing new object settings.
+        if isinstance(normalized, dict):
+            self.value = normalized
         return self
+
+    @model_serializer(mode="wrap")
+    def legacy_shape(self, handler):
+        result = handler(self)
+        # Earlier recorded integer and float timeout fingerprints both remain
+        # compatible. Absent new selectors never change old request identity.
+        for field in ("audience", "for_channels"):
+            if result.get(field) is None:
+                result.pop(field, None)
+        return result
 
 
 @dataclass(frozen=True)
@@ -193,9 +255,9 @@ class MethodContract:
 CORE_METHODS = {
     "capabilities": MethodContract(Capabilities, "Discover local runtime identity and supported method contracts; optional selected scope or schema, no Telegram call."),
     "account_identity": MethodContract(AccountScope, "Connect/reuse and verify the selected enrolled account without a bot target."),
-    "bot_inspect": MethodContract(BotInspect, "Verify a dedicated bot's private token and read settings.", token_reference=True),
+    "bot_inspect": MethodContract(BotInspect, "Verify the dedicated bot identity and read legacy or selected native settings.", token_reference=True),
     "bot_create": MethodContract(BotCreate, "Create the explicitly configured dedicated bot via BotFather; retain its token privately.", "bot_mutation", token_reference=True),
-    "bot_configure": MethodContract(BotConfigure, "Change one dedicated bot setting and verify actual readback; never return tokens.", "bot_mutation", token_reference=True),
+    "bot_configure": MethodContract(BotConfigure, "Change one typed dedicated-bot setting and verify actual readback; webhook effects are explicit.", "bot_mutation", token_reference=True),
     "bot_rotate": MethodContract(BotOperation, "Rotate an authorized dedicated bot token, verify the same bot and old-token rejection.", "bot_mutation", token_reference=True),
     "bot_delete": MethodContract(BotOperation, "Irreversibly delete only the explicitly authorized dedicated bot after exact target confirmation.", "bot_mutation", token_reference=True),
     "identity": MethodContract(Scope, "Connect/reuse the selected session and verify the actual user and bot identities.", scenario=True),
@@ -208,7 +270,8 @@ CORE_METHODS = {
     "send": MethodContract(Send, "Send text with optional native UTF-16 entities or a reply to an exact message in the selected bot chat. Reuse the operation ID.", "message_mutation", scenario=True),
     "edit_message": MethodContract(EditMessage, "Edit text/entities of an exact outgoing message in the selected bot chat; verify the returned message.", "message_mutation", scenario=True),
     "delete_message": MethodContract(DeleteMessage, "Delete an exact outgoing message with explicit revoke choice; verify acknowledgement and local absence.", "message_mutation", scenario=True),
-    "send_media": MethodContract(SendMedia, "Send explicitly supplied base64 media bytes; no path/URL access. Reuse the operation ID.", "message_mutation", scenario=True),
+    "send_media": MethodContract(SendMedia, "Send supplied media, native voice/video notes, optional caption entities and reply; no path/URL access.", "message_mutation", scenario=True),
+    "send_album": MethodContract(SendAlbum, "Send supplied grouped media with per-file captions and native verification; one durable operation intent.", "message_mutation", scenario=True),
     "download_media": MethodContract(DownloadMedia, "Download actual scoped attachment bytes and SHA-256, or request digest-only evidence.", scenario=True, scenario_omit=("include_content",)),
     "click": MethodContract(Click, "Activate a matching observed inline callback or reply-keyboard text button using its scoped key; other kinds are observed metadata.", "message_mutation", scenario=True),
 }

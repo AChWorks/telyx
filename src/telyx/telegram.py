@@ -10,6 +10,7 @@ import asyncio
 import base64
 import hashlib
 from io import BytesIO
+from contextlib import ExitStack
 from functools import partial
 
 from telethon import TelegramClient, events, errors, functions, types
@@ -19,7 +20,7 @@ from .config import TelyxError
 from .bot_api import redact, redact_json
 from .store import encode, now
 from .message_content import (native_entities, projected_entities, redact_projected_links,
-                              reply_context, verify_text)
+                              reply_context, verify_text, verify_content)
 
 
 def callback_key(network, user_id, chat_id, message_id, row, column, button):
@@ -120,6 +121,59 @@ def _media_metadata(media):
 
 def media_summary(media):
     return redact_json(_media_metadata(media))
+
+
+def verified_media_message(message, item, req, user_id, bot_id, error_kind):
+    if (not isinstance(message, types.Message) or message.chat_id != bot_id
+            or not message.out or message.id <= 0 or message.sender_id not in (None, user_id)):
+        raise TelyxError(error_kind)
+    verify_content(message, item.caption, item.entities, error_kind=error_kind)
+    media = message.media
+    document = isinstance(media, types.MessageMediaDocument) and isinstance(media.document, types.Document)
+    photo = isinstance(media, types.MessageMediaPhoto) and isinstance(media.photo, types.Photo)
+    if not (document or photo) or req.force_document and (not document or media.document.size != len(item.content)):
+        raise TelyxError(error_kind)
+    kind = _media_metadata(media)["kind"]
+    expected = item.expected_kind
+    if getattr(req, "voice_note", False):
+        expected = "voice"
+    elif getattr(req, "video_note", False):
+        expected = "video_note"
+    if expected is not None and kind != expected:
+        raise TelyxError(error_kind, expected_kind=redact(expected), observed_kind=kind)
+    if req.reply_to is not None:
+        context = reply_context(message, bot_id)
+        if message.reply_to_msg_id != req.reply_to or context is None or not context["same_chat"]:
+            raise TelyxError("unconfirmed_reply_result")
+
+
+def media_groups(messages):
+    groups = []
+    seen_ids, seen_groups = set(), set()
+    for index, message in enumerate(messages):
+        if message.id in seen_ids:
+            raise TelyxError("unconfirmed_album_result")
+        seen_ids.add(message.id)
+        group = getattr(message, "grouped_id", None)
+        if group is None:
+            # The installed SDK may split a long album into native groups
+            # and a final single message. Do not invent a group for it.
+            if index != len(messages) - 1 or not groups:
+                raise TelyxError("unconfirmed_album_result")
+        elif type(group) is not int or group == 0:
+            raise TelyxError("unconfirmed_album_result")
+        if groups and groups[-1]["grouped_id"] == group:
+            groups[-1]["message_ids"].append(message.id)
+        else:
+            if group in seen_groups:
+                raise TelyxError("unconfirmed_album_result")
+            seen_groups.add(group)
+            groups.append({"grouped_id": group, "message_ids": [message.id]})
+    if not groups or any(len(group["message_ids"]) < 2 for group in groups[:-1]):
+        raise TelyxError("unconfirmed_album_result")
+    if len(groups) == 1 and len(groups[0]["message_ids"]) < 2:
+        raise TelyxError("unconfirmed_album_result")
+    return groups
 
 
 def serialize_message(message, network, user_id, chat_id):
@@ -494,25 +548,48 @@ class TelegramAccount:
                     raise TelyxError("unconfirmed_delete_result")
                 return {"message_id": req.message_id, "revoke": req.revoke, "absence_confirmed": True}
             return invoke
-        if action == "send_media":
+        if action in ("send_media", "send_album"):
+            items = [req] if action == "send_media" else req.files
+            options = {"force_document": req.force_document, "parse_mode": None}
+            if req.reply_to is not None:
+                await self.scoped_message(client, bot, req.reply_to, "reply_message_mismatch")
+                options["reply_to"] = req.reply_to
+            if req.supports_streaming is not None:
+                options["supports_streaming"] = req.supports_streaming
+            if action == "send_media":
+                for name in ("voice_note", "video_note", "mime_type"):
+                    value = getattr(req, name)
+                    if value is not None and value is not False:
+                        options[name] = value
+                options["caption"] = req.caption
+                if req.entities is not None:
+                    options["formatting_entities"] = native_entities(req.entities)
+            else:
+                options["caption"] = [item.caption for item in items]
+                if any(item.entities is not None for item in items):
+                    options["formatting_entities"] = [native_entities(item.entities) or [] for item in items]
             async def invoke():
-                # Content is supplied explicitly. The name is a provider
-                # filename, never a local filesystem path or URL to fetch.
-                with BytesIO(req.content) as stream:
-                    stream.name = req.filename
-                    message = await client.send_file(bot, stream, caption=req.caption,
-                        force_document=req.force_document, parse_mode=None)
-                if (not isinstance(message, types.Message) or message.chat_id != bot.id
-                        or not message.out or message.id <= 0
-                        or (message.raw_text or "") != req.caption):
-                    raise TelyxError("unconfirmed_media_send_result")
-                media = message.media
-                document = isinstance(media, types.MessageMediaDocument) and isinstance(media.document, types.Document)
-                photo = isinstance(media, types.MessageMediaPhoto) and isinstance(media.photo, types.Photo)
-                if (not (document or photo)
-                        or req.force_document and (not document or media.document.size != len(req.content))):
-                    raise TelyxError("unconfirmed_media_send_result")
-                return serialize_message(message, self.account.network, self.user_id, bot.id)
+                # Only supplied content streams; names are provider filenames,
+                # never interpreted as a filesystem source or URL.
+                with ExitStack() as stack:
+                    streams = []
+                    for item in items:
+                        stream = stack.enter_context(BytesIO(item.content))
+                        stream.name = item.filename
+                        streams.append(stream)
+                    if action == "send_media":
+                        message = await client.send_file(bot, streams[0], **options)
+                        verified_media_message(message, req, req, self.user_id, bot.id,
+                                               "unconfirmed_media_send_result")
+                        return serialize_message(message, self.account.network, self.user_id, bot.id)
+                    messages = await client.send_file(bot, streams, **options)
+                if not isinstance(messages, (list, tuple)) or len(messages) != len(items):
+                    raise TelyxError("unconfirmed_album_result")
+                for message, item in zip(messages, items):
+                    verified_media_message(message, item, req, self.user_id, bot.id, "unconfirmed_album_result")
+                return {"messages": [serialize_message(message, self.account.network, self.user_id, bot.id)
+                                     for message in messages],
+                        "groups": media_groups(messages)}
             return invoke
         if action != "click":
             raise TelyxError("unknown_message_action")

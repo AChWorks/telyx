@@ -7,12 +7,14 @@
 from __future__ import annotations
 
 from typing import Annotated, Literal
+from datetime import datetime, timezone
 from urllib.parse import unquote, unquote_plus, urlsplit
 
-from pydantic import Field, model_validator
+from pydantic import Field, model_validator, field_validator
 from telethon import types
 
 from .config import StrictModel, TelyxError
+from .provider_catalog import span_entity_kinds
 
 
 class Span(StrictModel):
@@ -21,13 +23,7 @@ class Span(StrictModel):
 
 
 class BasicEntity(Span):
-    kind: Literal[
-        "MessageEntityBold", "MessageEntityItalic", "MessageEntityUnderline",
-        "MessageEntityStrike", "MessageEntityCode", "MessageEntitySpoiler",
-        "MessageEntityMention", "MessageEntityHashtag", "MessageEntityBotCommand",
-        "MessageEntityUrl", "MessageEntityEmail", "MessageEntityPhone",
-        "MessageEntityCashtag", "MessageEntityBankCard",
-    ]
+    kind: Literal[span_entity_kinds()]
 
 
 class PreEntity(Span):
@@ -50,10 +46,56 @@ class EmojiEntity(Span):
     document_id: int = Field(gt=0)
 
 
+class DateEntity(Span):
+    kind: Literal["MessageEntityFormattedDate"]
+    date: str
+    relative: bool = False
+    short_time: bool = False
+    long_time: bool = False
+    short_date: bool = False
+    long_date: bool = False
+    day_of_week: bool = False
+
+    @field_validator("date")
+    @classmethod
+    def valid_date(cls, value):
+        parsed = datetime.fromisoformat(value)
+        if parsed.utcoffset() is None:
+            raise ValueError("date must include timezone")
+        return value
+
+
+class DiffEntity(Span):
+    kind: Literal["MessageEntityDiffReplace"]
+    old_text: str
+
+
+TYPED_ENTITIES = ("MessageEntityPre", "MessageEntityTextUrl", "MessageEntityBlockquote",
+                  "MessageEntityCustomEmoji", "MessageEntityFormattedDate", "MessageEntityDiffReplace")
+
+
 FormattingEntity = Annotated[
-    BasicEntity | PreEntity | LinkEntity | QuoteEntity | EmojiEntity,
+    BasicEntity | PreEntity | LinkEntity | QuoteEntity | EmojiEntity | DateEntity | DiffEntity,
     Field(discriminator="kind"),
 ]
+
+
+def validate_text_spans(text, entities):
+    # Telegram offsets/lengths count UTF-16 code units, not Python
+    # characters or UTF-8 bytes. Reject only intrinsically invalid spans.
+    try:
+        text.encode("utf-8")
+    except UnicodeError:
+        raise ValueError("invalid Unicode text") from None
+    if entities:
+        boundaries = {0}
+        end = 0
+        for character in text:
+            end += 2 if ord(character) > 0xffff else 1
+            boundaries.add(end)
+        if any(entity.offset not in boundaries or entity.offset + entity.length not in boundaries
+               for entity in entities):
+            raise ValueError("invalid UTF-16 entity span")
 
 
 class TextContent(StrictModel):
@@ -62,21 +104,7 @@ class TextContent(StrictModel):
 
     @model_validator(mode="after")
     def entity_ranges(self):
-        # Telegram offsets/lengths count UTF-16 code units, not Python
-        # characters or UTF-8 bytes. Reject only intrinsically invalid spans.
-        try:
-            self.text.encode("utf-8")
-        except UnicodeError:
-            raise ValueError("invalid Unicode text") from None
-        if self.entities:
-            boundaries = {0}
-            end = 0
-            for character in self.text:
-                end += 2 if ord(character) > 0xffff else 1
-                boundaries.add(end)
-            if any(entity.offset not in boundaries or entity.offset + entity.length not in boundaries
-                   for entity in self.entities):
-                raise ValueError("invalid UTF-16 entity span")
+        validate_text_spans(self.text, self.entities)
         return self
 
 
@@ -84,31 +112,40 @@ def native_entities(entities):
     if entities is None:
         return None
     # Only the typed declared entity variants can reach this converter.
-    return [getattr(types, entity.kind)(**entity.model_dump(exclude={"kind"}))
-            for entity in entities]
+    result = []
+    for entity in entities:
+        constructor = getattr(types, entity.kind, None)
+        if constructor is None:
+            raise TelyxError("native_entity_unavailable", entity_kind=entity.kind)
+        params = entity.model_dump(exclude={"kind"})
+        if isinstance(entity, DateEntity):
+            params["date"] = datetime.fromisoformat(params["date"]).astimezone(timezone.utc).replace(microsecond=0)
+        result.append(constructor(**params))
+    return result
 
 
 def entity_metadata(entity):
-    # Project public content fields, never the raw TL object, access hash,
-    # file references or arbitrary provider internals.
-    result = {"kind": type(entity).__name__, "offset": entity.offset, "length": entity.length}
-    if isinstance(entity, types.MessageEntityTextUrl):
-        result["url"] = entity.url
-    elif isinstance(entity, types.MessageEntityPre):
-        result["language"] = entity.language
-    elif isinstance(entity, types.MessageEntityBlockquote):
-        result["collapsed"] = bool(entity.collapsed)
-    elif isinstance(entity, types.MessageEntityCustomEmoji):
-        result["document_id"] = entity.document_id
-    elif isinstance(entity, types.MessageEntityMentionName):
-        result["user_id"] = entity.user_id
-    elif isinstance(entity, types.MessageEntityFormattedDate):
-        result["date"] = entity.date.isoformat() if entity.date is not None else None
+    # Keep new/unknown native spans observable even when a newer SDK adds
+    # fields; never blindly export credentials/peer objects from TL internals.
+    kind = type(entity).__name__
+    result = {"kind": kind, "offset": entity.offset, "length": entity.length}
+    fields = {
+        "MessageEntityTextUrl": ("url",),
+        "MessageEntityPre": ("language",),
+        "MessageEntityBlockquote": ("collapsed",),
+        "MessageEntityCustomEmoji": ("document_id",),
+        "MessageEntityMentionName": ("user_id",),
+        "MessageEntityDiffReplace": ("old_text",),
+    }
+    for field in fields.get(kind, ()):
+        value = getattr(entity, field, None)
+        result[field] = bool(value) if field == "collapsed" else value
+    if kind == "MessageEntityFormattedDate":
+        date = getattr(entity, "date", None)
+        result["date"] = date.astimezone(timezone.utc).replace(microsecond=0).isoformat() if date is not None else None
         for field in ("relative", "short_time", "long_time", "short_date", "long_date", "day_of_week"):
-            if getattr(entity, field):
+            if getattr(entity, field, False):
                 result[field] = True
-    elif isinstance(entity, types.MessageEntityDiffReplace):
-        result["old_text"] = entity.old_text
     return result
 
 
@@ -131,14 +168,18 @@ def projected_entities(entities, text=None):
 
 
 def verify_text(message, req, *, error_kind):
-    if (message.raw_text or "") != req.text:
+    verify_content(message, req.text, req.entities, error_kind=error_kind)
+
+
+def verify_content(message, text, entities, *, error_kind):
+    if (message.raw_text or "") != text:
         raise TelyxError(error_kind)
-    if req.entities is not None:
+    if entities is not None:
         # Telegram may supply additional automatic entities. Verify that every
         # explicitly requested entity (including metadata and multiplicity)
         # is present, without promising normalization the provider never did.
         remaining = projected_entities(message.entities)
-        for expected in projected_entities(native_entities(req.entities)):
+        for expected in projected_entities(native_entities(entities)):
             try:
                 remaining.remove(expected)
             except ValueError:
@@ -148,7 +189,8 @@ def verify_text(message, req, *, error_kind):
         manual = {"MessageEntityBold", "MessageEntityItalic", "MessageEntityUnderline",
                   "MessageEntityStrike", "MessageEntityCode", "MessageEntitySpoiler",
                   "MessageEntityPre", "MessageEntityTextUrl", "MessageEntityBlockquote",
-                  "MessageEntityCustomEmoji", "MessageEntityMentionName"}
+                  "MessageEntityCustomEmoji", "MessageEntityMentionName",
+                  "MessageEntityFormattedDate", "MessageEntityDiffReplace"}
         if any(entity["kind"] in manual for entity in remaining):
             raise TelyxError("unconfirmed_message_entities", verification=error_kind)
 

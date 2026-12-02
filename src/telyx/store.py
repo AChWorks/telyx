@@ -135,8 +135,7 @@ class Journal:
                     "WHERE outcome='confirmed' AND identity IS NOT NULL AND intent IS NOT NULL"):
                 if json.loads(intent).get("action") in MESSAGE_MUTATIONS:
                     result = json.loads(response).get("result")
-                    if isinstance(result, dict):
-                        self._remember_message(scope, json.loads(identity), result.get("message_id"))
+                    self._remember_mutation_messages(scope, json.loads(identity), json.loads(intent)["action"], result)
 
     def _remember_message(self, scope, identity, message_id):
         if (not isinstance(identity, dict) or type(message_id) is not int or message_id <= 0
@@ -147,6 +146,16 @@ class Journal:
         self.db.execute("INSERT OR IGNORE INTO message_peers VALUES (?,?,?,?,?)",
                         (identity["network"], identity["account"], identity["user_id"],
                          message_id, identity["bot_id"]))
+
+    def _remember_mutation_messages(self, scope, identity, action, result):
+        if not isinstance(result, dict):
+            return
+        if action == "send_album":
+            for message in result.get("messages", []):
+                if isinstance(message, dict):
+                    self._remember_message(scope, identity, message.get("message_id"))
+        else:
+            self._remember_message(scope, identity, result.get("message_id"))
 
     def remember_history(self, scope, messages):
         identity = self.recorded_identity(scope, verified=True)
@@ -280,8 +289,7 @@ class Journal:
             if (value["outcome"] == "confirmed" and row[2] is not None and row[3] is not None
                     and json.loads(row[3]).get("action") in MESSAGE_MUTATIONS):
                 result = value.get("result")
-                if isinstance(result, dict):
-                    self._remember_message(row[1], json.loads(row[2]), result.get("message_id"))
+                self._remember_mutation_messages(row[1], json.loads(row[2]), json.loads(row[3])["action"], result)
         return value
 
     def observe(self, scope, payload):
