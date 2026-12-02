@@ -166,7 +166,7 @@ class RegistrationRecoveryTests(unittest.TestCase):
             client.return_value = SimpleNamespace(test_mode=False)
             client.get_me.return_value = SimpleNamespace(id=101, bot=False)
             client.send_code_request.return_value = SimpleNamespace(phone_code_hash="synthetic")
-            t, output = scripted("2\nalice\napi.json\n1\n", tty=True)
+            t, output = scripted("2\nalice\n2\napi.json\n1\n", tty=True)
             t.secret = Mock(side_effect=["+10000000000", "synthetic-code"])
             op = Operator(state, t)
             async def login(*args):
@@ -183,7 +183,7 @@ class RegistrationRecoveryTests(unittest.TestCase):
             client.sign_in.assert_awaited_once()
             client.disconnect.assert_awaited_once()
             # Reopen via the existing adoption flow. No additional native login.
-            t, output = scripted(f"1\nalice\n1\napi.json\n{record['session']}\n0\n")
+            t, output = scripted(f"1\nalice\n1\n2\napi.json\n{record['session']}\n0\n")
             self.assertEqual(Operator(state, t).run(enroll=True), 0)
             self.assertIn("Session for verification/adoption", output.getvalue())
             registry = json.loads((state / "config.json").read_text())

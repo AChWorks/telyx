@@ -18,7 +18,8 @@ from pathlib import Path
 from telethon import functions, types
 
 from .bot_api import (BotAPI, TOKEN_FIELD_PATTERN, TOKEN_PATTERN, read_token,
-                      redact, redact_json, stage_token, sync_directory, read_private_text)
+                      redact, redact_json, stage_token, sync_directory, read_private_text,
+                      WEBHOOK_SECRET_PATTERN)
 from .config import TelyxError, private_stat
 from .artifacts import ArtifactRef, disk_io, hash_stream
 from .store import binding_scope, digest
@@ -350,7 +351,7 @@ class Lifecycle:
                                    unavailable_kind="private_webhook_secret_unavailable")
         # The native documented character set prevents accidental submission
         # of unrelated credential JSON/session files as a webhook secret.
-        if not re.fullmatch(r"[A-Za-z0-9_-]+", secret):
+        if not WEBHOOK_SECRET_PATTERN.fullmatch(secret):
             raise TelyxError("invalid_webhook_secret")
         return secret
 

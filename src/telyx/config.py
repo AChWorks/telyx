@@ -37,6 +37,27 @@ def private_stat(path: Path, *, directory=False):
     return info
 
 
+def private_directory(path):
+    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    private_stat(path, directory=True)
+    return path
+
+
+def atomic_write(path, content, mode=0o600):
+    if path.exists() or path.is_symlink():
+        private_stat(path)
+    fd, tmp = tempfile.mkstemp(prefix=".telyx-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+            os.fchmod(stream.fileno(), mode)
+        os.replace(tmp, path)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+
 def state_directory(path: Path, *, create=False) -> Path:
     path = path.expanduser().absolute()
     if create:

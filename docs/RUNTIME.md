@@ -49,7 +49,10 @@ Example structure (all values below are illustrative, not real credentials):
 ```
 
 Save as `config.json` under the private state directory. The referenced API
-JSON holds the Telegram `api_id` and `api_hash` and must be operator-provisioned.
+JSON holds the Telegram `api_id` and `api_hash`. The interactive terminal
+creates and reuses private API application files and bot/webhook credentials
+without requiring hand-written files; existing private-file references remain
+supported. See [guided setup](TERMINAL.md#use-the-menu).
 Optional `user_id` and target `bot_id` pin a known remote identity; otherwise
 the first verified identity is durably bound in the journal. Reconfiguration
 must preserve account/target identity semantics; use a new alias for a different

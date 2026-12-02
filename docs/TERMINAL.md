@@ -204,11 +204,15 @@ active target and MCP Tunnel Management.
   or wait. NO_COLOR disables semantic colors; a non-TTY or TERM=dumb
   uses plain text without screen-control sequences.
 - Adopt existing authorized Main/Test sessions or sign in to an existing
-  Main Network user in the trusted operator terminal. Supply your private
-  API JSON with your own positive api_id and api_hash from my.telegram.org,
-  mode 0600. The existing native session and credential files are reused
-  in place, not copied. When an application is already configured, select
-  its existing API file by account or choose another private API JSON file.
+  Main Network user in the trusted operator terminal. Select or create your
+  Telegram API application from [my.telegram.org](https://my.telegram.org): choose
+  **Add new API application**, enter its name and positive API ID, then the
+  hidden API Hash. Telyx creates and saves its private files automatically.
+  Choose **Reuse existing API application** for another account (including
+  after a cancelled login or removal of the last account), or **Import
+  existing API JSON file (advanced)** to use an already prepared owner-only
+  file in place. The registry continues to store references; application
+  credentials are not exposed through the Core API or MCP.
   New login uses a unique private session directory, visible local entry of
   the phone and login code, hidden two-step verification password, actual
   network/user verification and no automatic code resend or network fallback.
@@ -242,7 +246,7 @@ active target and MCP Tunnel Management.
   with guided entry, JSON entry or explicit clear.
 - **Webhook Management** is available on both configured networks, with
   inspection, configuration, removal, delivery diagnostics and a local
-  private secret-file reference. The selected account determines the
+  private secret entry/reference. The selected account determines the
   provider network; the terminal does not choose another route. The
   guided form exposes the existing typed delivery options, including
   optional public certificate, connection count, IP and update types.
@@ -250,10 +254,20 @@ active target and MCP Tunnel Management.
   discarding them. The display reports observed delivery errors and
   pending counts, not an inferred delivery success. See [native setting
   semantics](LIFECYCLE.md) for provider readback and receipt limitations.
-  **Private bot token reference** edits the existing target's local token
-  reference, without changing the bot or deleting the file. Secret values
-  are not printed or entered in these forms. Registry changes follow
-  existing owner/restart and atomic configuration checks.
+  **Add bot target** offers an unmanaged target, hidden Bot Token entry,
+  automatic unused token storage for a future dedicated bot, or an advanced
+  existing private file/destination. **Private bot token reference** and
+  **Private webhook secret reference** accept hidden values, save owner-only
+  files automatically, or reuse explicit private paths. Changing or removing
+  a local reference neither changes Telegram nor overwrites/deletes the old
+  file. Private managed credentials live under the selected state directory
+  in `credentials/` (0700 directories, 0600 files); entered values are
+  not printed. Registry changes follow the existing owner/restart and atomic
+  configuration checks. If a new credential is saved but its registry update
+  fails, its private path is retained in the diagnostic; check the current
+  target before reusing it through the advanced file option. Media, public
+  certificates, existing sessions, advanced registry imports and scenario
+  plans still take real file inputs.
 - Chat history displays message IDs, text, media summaries and keyboard
   labels. Select a callback from the current returned message, send
   text/slash commands verbatim, reply to an exact message, edit/delete

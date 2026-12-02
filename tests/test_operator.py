@@ -149,8 +149,8 @@ class OperatorTests(unittest.TestCase):
 
     def test_adoption_invalid_input_recovers_and_target_saved_offline(self):
         t, out = scripted(
-            "bad\n1\n1\n1\nalice\n9\n1\nmissing.json\napi.json\napi.json\nalice.session\n"
-            "0\n2\n1\n1\nprobe\nsynthetic_bot\n\n0\n7\n1\n1\n0\n")
+            "bad\n1\n1\n1\nalice\n9\n1\n2\nmissing.json\napi.json\napi.json\nalice.session\n"
+            "0\n2\n1\n1\nprobe\nsynthetic_bot\n1\n0\n7\n1\n1\n0\n")
         invoke = Mock(side_effect=AssertionError("Unexpected network or API invocation"))
         op = Operator(self.state, t, invoke=invoke)
         self.assertEqual(op.run(), 0)
@@ -169,7 +169,7 @@ class OperatorTests(unittest.TestCase):
         private_write(self.state / "config.json", {"accounts": {"alice": {
             "network": "main", "api_file": "api.json", "session_file": "alice.session", "targets": {}}}})
         (self.state / "bob.session").touch(mode=0o600)
-        t, out = scripted("1\n1\n1\nbob\n1\n1\nbob.session\n0\n0\n")
+        t, out = scripted("1\n1\n1\nbob\n1\n2\n1\nbob.session\n0\n0\n")
         invoke = Mock(side_effect=AssertionError("No remote operation expected"))
         op = Operator(self.state, t, invoke=invoke)
         self.assertEqual(op.run(), 0)
@@ -178,7 +178,7 @@ class OperatorTests(unittest.TestCase):
         self.assertEqual(set(accounts), {"alice", "bob"})
         self.assertEqual(Path(accounts["bob"]["api_file"]), self.state / "api.json")
         self.assertEqual(Path(accounts["bob"]["session_file"]), self.state / "bob.session")
-        self.assertIn("Reuse API application for alice", out.getvalue())
+        self.assertIn("API application for alice", out.getvalue())
         self.assertNotIn("Path to private API JSON", out.getvalue())
 
     def test_api_choice_deduplicates_references_and_allows_another_app(self):
@@ -186,11 +186,13 @@ class OperatorTests(unittest.TestCase):
         accounts = {"alice": {"api_file": "api.json"},
                     "bob": {"api_file": str(self.state / "api.json")},
                     "invalid": {"api_file": "missing.json"}}
-        t, out = scripted("2\nother.json\n")
+        t, out = scripted("3\nother.json\n")
         op = Operator(self.state, t)
         self.assertEqual(op.choose_api_file(accounts), str(self.state / "other.json"))
-        self.assertIn("Reuse API application for alice, bob", out.getvalue())
-        self.assertNotIn("Reuse API application for invalid", out.getvalue())
+        op.terminal, out = scripted("2\n1\n")
+        self.assertEqual(op.choose_api_file(accounts), str(self.state / "api.json"))
+        self.assertIn("API application for alice, bob", out.getvalue())
+        self.assertNotIn("API application for invalid", out.getvalue())
 
     def test_remove_account_only_removes_selected_registry_references(self):
         (self.state / "bob.session").touch(mode=0o600)

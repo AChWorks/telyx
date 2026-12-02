@@ -156,7 +156,7 @@ class OperatorSettingTests(unittest.TestCase):
         path.chmod(0o600)
         before = json.loads((self.state / "config.json").read_text())
         self.close_core()
-        menu, out = self.menu("5\n1\nalternate.secret\n1\n", "test")
+        menu, out = self.menu("5\n2\nalternate.secret\n1\n", "test")
         menu.webhook()
         self.assertFalse(self.providers["test"].requests)
         after = json.loads((self.state / "config.json").read_text())
@@ -168,7 +168,7 @@ class OperatorSettingTests(unittest.TestCase):
     def test_token_destination_offline_via_bot_menu(self):
         self.close_core()
         self.op.ready = Mock(side_effect=AssertionError("Reference change requires no active Core"))
-        menu, out = self.menu("9\n1\nnew-token-file\n1\n0\n", "test")
+        menu, out = self.menu("9\n3\nnew-token-file\n1\n0\n", "test")
         self.op.bots()
         data = json.loads((self.state / "config.json").read_text())
         self.assertEqual(data["accounts"]["bob"]["targets"]["probe"]["token_file"], str(self.state / "new-token-file"))

@@ -13,6 +13,7 @@ from pydantic import ValidationError
 
 from .bot_settings import BotCommand, Features, SETTINGS, public_certificate, normalize_value
 from .config import TelyxError
+from .operator_credentials import CredentialFiles, secret_entry
 from .terminal import Back
 
 LABELS = {
@@ -239,27 +240,34 @@ class BotSettingsMenu:
                 raise KeyError()
         except KeyError:
             raise TelyxError("registry_changed") from None
-        label = "Bot token file" if field == "token_file" else "Webhook secret file"
+        label = "Bot Token" if field == "token_file" else "Webhook Secret"
         self.t.line(label + ": " + ("configured" if target.get(field) else "not configured"))
-        select_label = ("Select token file or private destination" if field == "token_file"
-                        else "Select existing private file")
-        action = self.t.choice([select_label, "Remove local reference", "Keep current reference"])
-        if action == 2:
+        actions = [("enter", "Enter new " + label + " (hidden)")]
+        if field == "token_file":
+            actions.append(("prepare", "Prepare token storage for a new dedicated bot"))
+        actions.extend([("file", "Use existing private file" +
+                         (" or destination" if field == "token_file" else "") + " (advanced)"),
+                        ("remove", "Remove local reference"), ("keep", "Keep current reference")])
+        action = actions[self.t.choice([text for _, text in actions], prompt="Manage private " + label)][0]
+        if action == "keep":
             return
-        def validate(raw):
-            candidate = (self.op.state / Path(raw).expanduser()).absolute()
-            return self.op.private_path(raw, existing=(
-                field != "token_file" or candidate.exists() or candidate.is_symlink()))
-        path = self.t.ask(label + " path", validate) if action == 0 else None
-        if not self.confirm(f"Change local {label.lower()} reference only (files and Telegram state are kept)?"):
+        value, path = None, None
+        if action == "enter":
+            value = secret_entry(self.t, field)
+        elif action == "file":
+            path = self.op.credential_path(field, allow_destination=field == "token_file")
+        if not self.confirm(f"Change local {label.lower()} reference only (existing files and Telegram state are kept)?"):
             return
+        allocated = action in ("enter", "prepare")
+        if allocated:
+            path = CredentialFiles(self.op.state).secret_path(field, value)
         def mutate(data):
             entry = data["accounts"][scope["account"]]["targets"][scope["target"]]
             if path is None:
                 entry.pop(field, None)
             else:
                 entry[field] = path
-        self.op.edit_registry(mutate, baseline=baseline)
+        self.op.edit_credential_registry(mutate, baseline=baseline, retained_path=path if allocated else None)
 
     def webhook(self):
         t = self.t

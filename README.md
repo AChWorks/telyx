@@ -29,6 +29,8 @@ Run it with `interactive` to reopen the menu. Interactive installation can
 optionally configure a persistent OpenAI Secure MCP Tunnel; manage it from
 **MCP Tunnel Management** without keeping a terminal open. Local/Agent use
 does not require this integration. See the [tunnel setup guide](docs/TERMINAL.md#optional-persistent-mcp-tunnel).
+For account setup, the [guided terminal menu](docs/TERMINAL.md#use-the-menu)
+accepts API credentials directly and manages the private files for you.
 Python 3.11+ with venv/ensurepip
 is required; see [installer prerequisites and recovery](docs/TERMINAL.md#install-or-update)
 for details. A complete local source checkout can still run `bash install.sh`.
