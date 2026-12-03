@@ -907,6 +907,10 @@ class ScenarioRunner:
         if checked[0] is None:
             self.core.journal.require_new_id(plan.run_id)
         current = self.status(plan.run_id, method="scenario_run") if checked[0] is not None else None
+        if current and (current.get("error") or {}).get("kind")=="restored_snapshot_requires_reconciliation":
+            # Missing steps may have executed after the snapshot. Preserve
+            # the old run and require explicit new intent after reconciliation.
+            raise TelyxError("restored_snapshot_requires_reconciliation")
         replay = current is not None and current["status"] in ("passed", "failed", "running", "cancelled")
         completed = ({step_id for _, step_id, _, _, _, record in self.store.rows(plan.run_id)
                       if record is not None} if current is not None and not replay else set())

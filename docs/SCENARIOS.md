@@ -609,3 +609,11 @@ from an unknown acknowledgement effect. Do not resume uncertain effects
 by blindly creating a new operation. For media, the nested `media` object
 can contain a scoped artifact reference or inline bytes, with the explicit
 `media_kind`. User-side history/download verifies actual delivery separately.
+
+### Restored snapshot recovery
+
+An offline state restore preserves exact plans, step records and settled
+results but cannot establish effects after the snapshot. Unfinished restored
+runs require reconciliation before new work; use the current replay ID
+generation for explicitly authored remaining actions. See the
+[private backup and restore contract](RUNTIME.md#private-state-backup-and-restore).

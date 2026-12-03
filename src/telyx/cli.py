@@ -30,6 +30,9 @@ def main():
     sub.add_parser("enroll", help="Guided operator login or adoption of an enrolled account")
     edit = sub.add_parser("configure", help="Validate and install a private account configuration with the core stopped")
     edit.add_argument("file", type=Path)
+    backup = sub.add_parser("backup",help="Create, verify or restore a private offline state snapshot")
+    backup.add_argument("action",choices=("create","verify","restore"))
+    backup.add_argument("snapshot",type=Path)
     retention = sub.add_parser("retention", help="Preview or explicitly apply configured retention with the core stopped")
     retention.add_argument("--apply", action="store_true", help="Apply the previewed retention policy and reclaim storage")
     call = sub.add_parser("call", help="Invoke a method with a JSON object on stdin")
@@ -59,6 +62,12 @@ def main():
             from .operator import interactive
             return interactive(args.state, enroll=args.command == "enroll",
                                offer_tunnel=getattr(args, "offer_tunnel", False))
+        if args.command=="backup":
+            from .backup import create, verify, restore
+            result=(create(args.state,args.snapshot) if args.action=="create" else
+                    verify(args.snapshot) if args.action=="verify" else restore(args.state,args.snapshot))
+            print(json.dumps(result,ensure_ascii=False),flush=True)
+            return 0 if result.get("ok") else 1
         state = state_directory(args.state, create=args.command == "configure")
         if args.command == "configure":
             print(json.dumps(configure(state, args.file.expanduser().absolute()), ensure_ascii=False))

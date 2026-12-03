@@ -41,9 +41,13 @@ from .registry import TargetRegistry, REGISTRY_METHODS
 from .authority import EffectiveAuthority, caller, is_operator
 
 
+def session_binding_key(path, session_file):
+    return digest(["session", str(path), *session_file])
+
+
 def binding_config(account, kind, session_file):
     if kind == "user":
-        return digest(["session", str(account.session), *session_file])
+        return session_binding_key(account.session,session_file)
     target = account.targets[kind[1]]
     if target.kind == "bot":
         if target.username is None:
@@ -349,7 +353,9 @@ class Core:
     def artifact_namespace(self, req, scope):
         self.guard_evidence(req)
         account = self.accounts[req.account]
-        parts = [scope, binding_config(account, "user", self.session_files[req.account]),
+        physical_key=binding_config(account,"user",self.session_files[req.account])
+        anchor=self.journal.session_artifact_key(binding_scope(req.network,req.account,"user"),physical_key)
+        parts = [scope, anchor,
                  binding_config(account, ("target", req.target), self.session_files[req.account])]
         context = {k:getattr(req,k,None) for k in ("topic_id","thread_peer_id")
                    if getattr(req,k,None) is not None}

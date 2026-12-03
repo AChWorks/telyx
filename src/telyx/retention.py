@@ -226,7 +226,7 @@ def cleanup(state, *, apply=False, stamp=None, expected_preview=None):
             db.execute("PRAGMA synchronous=FULL")
         version = db.execute("PRAGMA user_version").fetchone()[0]
         tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        if version not in (1, 2, 3) or not {
+        if version not in (1, 2, 3, 4) or not {
             "scenario_runs", "scenario_steps", "scenario_hook_bindings", "retention_epoch",
             "event_floors", "message_peer_activity", "owned_messages"
         }.issubset(tables):

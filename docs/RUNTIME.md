@@ -1260,10 +1260,97 @@ retention, take a private backup if needed for recovery; never restore an
 older snapshot over newer effects. Backups are operator-owned and not
 automatically created or purged by Telyx.
 
+## Private state backup and restore
+
+The local installation owner can create and verify an offline snapshot,
+then recover the state at its original absolute location when that state
+is lost or has been explicitly retired. This is a local maintenance
+command, not a delegated API/MCP method or a remote credential export.
+
+1. Stop the selected Core, MCP/tunnel services, other session owners and
+   interactive writers. Do not back up while another terminal is enrolling
+   or editing local state. The command takes the existing Core, session,
+   MCP and applicable local maintenance leases; it detects changing files
+   and refuses conflicting owners. No Telegram request is dispatched.
+2. Choose a new private backup directory outside the selected state root.
+   Create it using the command below, then verify it independently.
+   The snapshot is an owner-only directory with a private manifest and
+   state payload. Keep it in trusted private storage: it includes sensitive
+   API/session/token files, not a public report. Telyx does not require
+   a separate encryption service or prescribe off-host storage.
+3. Before recovery, reconcile any actions that could have occurred after
+   the snapshot; retire the original state/session owner and retain newer
+   evidence separately. Use the original absolute state path, which must
+   not exist. Restore never overwrites a present directory, writes external
+   dependency files, starts services, or contacts Telegram. Do not run an
+   original session copy and its restored copy concurrently.
+4. Start the intended Core only after a successful restore; verify the
+   actual account/network identity and provider state, reacquire event
+   checkpoints, and inspect retained unresolved operations and runs.
+
+Example (paths are illustrative; select your actual private paths):
+
+```sh
+telyx --state /private/telyx backup create /private/recovery/telyx-snapshot
+telyx backup verify /private/recovery/telyx-snapshot
+# Only when /private/telyx is absent and the original owner is retired:
+telyx --state /private/telyx backup restore /private/recovery/telyx-snapshot
+```
+
+The snapshot captures the selected private directory, including registry,
+in-root credentials, enrolled/retained SQLite sessions, Journal, sealed
+and partial artifacts, plans, recovery locators and local tunnel settings.
+SQLite's backup API produces standalone consistent database files including
+committed WAL pages. Runtime sockets/locks and SQLite sidecars are not
+copied. File SHA-256/size, SQLite integrity and content-addressed artifact
+identity are checked. Original file modification times are retained for
+retention. The manifest includes format, source location, runtime identity,
+journal schema and exact external dependency references. The commands emit
+only aggregate counts and non-secret recovery metadata; the manifest and
+payload remain private. Checksums detect corruption, not a malicious
+archive supplied by an untrusted party.
+
+Existing registry/lifecycle records use absolute credential paths and
+filesystem identity. Restore deliberately preserves the same layout;
+moving to a different absolute path is not yet a supported migration.
+Configured private files outside the selected state root are not silently
+copied: they are listed as external dependencies in the private manifest.
+Keep their own private backups and restore them separately at the recorded
+paths. Restore checks exact file content/absence, including external
+session database sidecars, and locks external sessions. A snapshot with
+external dependencies or external backend hooks reports
+`self_contained:false`. External publishers, installed binaries outside
+the state, OS service definitions and remote tunnel registration remain
+separate operational dependencies. No automatic activation is performed.
+
+The new physical session-file association is rebound only for the
+captured original association; the original Artifact namespace is retained,
+including unbound/partial artifacts. An unrelated later session replacement
+does not inherit it. Current remote identity is not asserted by local
+restore. Exact retained operations and settled scenarios remain replayable;
+unknown effects remain unknown. Restore advances the replay ID generation
+so missing old IDs cannot be executed as fresh work. Unfinished restored
+scenarios are retained with `restored_snapshot_requires_reconciliation`:
+inspect their recorded steps and actual provider effects, then explicitly
+author reconciled remaining work with the current ID generation rather
+than automatically replaying missing historical steps. New live events
+require a fresh checkpoint; an older snapshot cannot recover unknown
+intervening event cursors. Journal schema 4 identifies the restore
+association and replay boundary; older runtimes reject it. No normal
+(non-restored) journal requires a schema bump for this feature.
+
+A backup/restore publishes an entire staged directory atomically without
+replacing an existing destination. Integrity or preparation failures leave
+no published partial destination. If publication's directory sync is
+unconfirmed, inspect the exact destination and verify the archive or
+restored state before retrying. Never delete newer state or retry by
+overwriting an existing destination. Restoring a snapshot does not undo
+remote Telegram effects.
+
 ### Existing development journal
 
-With all owners stopped, retain a private SQLite backup before updating
-from the earlier development candidate. The core migrates the existing
+With all owners stopped, retain a verified private state snapshot before
+a material journal migration when recovery is required. The core migrates the existing
 journal transactionally without deleting operations, events or bindings.
 Historical identities are reconstructed only from the earlier immutable
 verified bindings; missing identity evidence remains unavailable. Old

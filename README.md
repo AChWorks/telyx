@@ -60,6 +60,8 @@ verified resource references, conditional phases, parallel groups, parameterized
 [runtime guide](docs/RUNTIME.md#configured-authority-development-candidate)
 for implemented contracts and [Issue #22](https://github.com/AChWorks/telyx/issues/22)
 for the remaining comprehensive development and qualification.
+The local installation owner can create, verify and recover private offline
+state snapshots using the [backup and restore commands](docs/RUNTIME.md#private-state-backup-and-restore).
 Python 3.11+ with venv/ensurepip
 is required; see [installer prerequisites and recovery](docs/TERMINAL.md#install-or-update)
 for details. A complete local source checkout can still run `bash install.sh`.

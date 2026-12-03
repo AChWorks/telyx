@@ -44,7 +44,7 @@ class Journal:
         self.db = sqlite3.connect(path)
         try:
             private_stat(path)
-            if self.db.execute("PRAGMA user_version").fetchone()[0] not in (0, 1, 2, 3):
+            if self.db.execute("PRAGMA user_version").fetchone()[0] not in (0, 1, 2, 3, 4):
                 raise TelyxError("unsupported_journal_version")
             self.db.executescript("""
                 PRAGMA journal_mode=WAL;
@@ -89,7 +89,10 @@ class Journal:
 
     def _migrate(self):
         version = self.db.execute("PRAGMA user_version").fetchone()[0]
-        if version == 3:
+        if version in (3, 4):
+            if version==4 and not self.db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='restored_session_anchors'").fetchone():
+                raise TelyxError("restored_journal_anchor_missing")
             return
         if version in (1, 2):
             self.db.execute("BEGIN IMMEDIATE")
@@ -144,7 +147,27 @@ class Journal:
                 scope TEXT NOT NULL, identity TEXT NOT NULL, message_id INTEGER NOT NULL,
                 PRIMARY KEY(scope,identity,message_id)
             );
+            CREATE TABLE IF NOT EXISTS restored_session_anchors (
+                scope TEXT PRIMARY KEY, file_key TEXT NOT NULL, namespace_key TEXT NOT NULL
+            );
         """)
+
+    def session_artifact_key(self, scope, file_key):
+        # An exact restored file can retain its old artifact namespace. A
+        # subsequently adopted/replaced session must never inherit that key.
+        row = self.db.execute(
+            "SELECT namespace_key FROM restored_session_anchors WHERE scope=? AND file_key=?",
+            (scope,file_key)).fetchone()
+        return row[0] if row else file_key
+
+    def restore_session_binding(self, scope, old_key, new_key):
+        anchor = self.session_artifact_key(scope, old_key)
+        self.db.execute("INSERT OR REPLACE INTO restored_session_anchors VALUES (?,?,?)",
+                        (scope,new_key,anchor))
+        # Preserve invalidation and mismatched historical associations.
+        # Only the exact file association captured in the backup is rebased.
+        self.db.execute("UPDATE identities SET config_key=? WHERE scope=? AND config_key=?",
+                        (new_key,scope,old_key))
 
     def replay_policy(self):
         row = self.db.execute("SELECT prefix FROM retention_epoch WHERE singleton=1").fetchone()
