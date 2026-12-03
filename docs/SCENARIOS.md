@@ -590,7 +590,8 @@ connect to a real Telegram account.
 
 Use `bot_actor_identity`, `bot_actor_chat_read`, `bot_actor_member_read`,
 `bot_actor_updates_peek`, `bot_actor_updates_capture`, `bot_actor_updates_ack`,
-`bot_actor_send`, `bot_actor_send_payload`, `bot_actor_send_media`, `bot_actor_edit`,
+`bot_actor_send`, `bot_actor_send_payload`, `bot_actor_send_media`,
+`bot_actor_send_album`, `bot_actor_edit_media`, `bot_actor_edit`,
 `bot_actor_delete`, `bot_actor_answer_callback`,
 `bot_actor_business_read`, `bot_actor_transfer`, `bot_actor_caption_set`,
 `bot_actor_keyboard_set`, `bot_actor_poll_send`, `bot_actor_poll_stop`,
@@ -600,7 +601,9 @@ Use `bot_actor_identity`, `bot_actor_chat_read`, `bot_actor_member_read`,
 `managed_bot_access_set` in typed scenarios. The scope selects the acting
 bot; destination IDs are explicit action arguments. Reference the returned
 Bot API message ID for later bot-side edits or deletion. User-session
-history and clicks have their own native IDs. Related identities, including
+history and clicks have their own native IDs. Album results expose ordered
+`message_ids` and per-message source/metadata; reference an exact member
+for media replacement, independent recipient readback or explicit cleanup. Related identities, including
 the Business owner and access-setting recipients, remain subject to
 authority at execution and retained evidence readback. Update peek does not
 acknowledge or guarantee delivery of any queued event. Capture and peek accept optional native long-poll `wait_seconds` without holding ordinary actor mutation locks. To process a page,

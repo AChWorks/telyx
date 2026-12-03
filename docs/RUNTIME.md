@@ -1547,6 +1547,8 @@ or member rights, and explicitly select a Business connection when required.
 | bot_actor_updates_ack | explicit acknowledgement of an exact captured, still-current and authorized native queue prefix |
 | bot_actor_send_payload | native contact/location, optional reply/keyboard/Business routing; payload digest and verification |
 | bot_actor_send_media | native document/photo/audio/video/animation/voice/video note/sticker from verified scoped artifact or inline bytes; source digest and actual returned media identity |
+| bot_actor_send_album | one native 2-10 item media group; each file specifies media_kind, filename, inline content or scoped artifact, optional caption/entities; native audio/document groups are homogeneous, photo/video may mix |
+| bot_actor_edit_media | exact chat/message and optional Business connection, one explicit document/photo/audio/video/animation, caption/entities and optional inline keyboard; native media replacement acknowledgement |
 | bot_actor_send / bot_actor_edit | exact destination, text/entities, optional callback/URL keyboard and Business connection; send supports native topic and reply selectors |
 | bot_actor_delete | delete exact ordinary Bot API chat/message, native acknowledgement |
 | bot_actor_transfer | native Forward/Copy, explicit source and destination, ordered native IDs, actual delivered count; incomplete batch does not invent source mapping |
@@ -1561,6 +1563,20 @@ or member rights, and explicitly select a Business connection when required.
 
 Bot API acknowledgements are not independent message readback. Confirm
 delivery/edit/delete separately through the enrolled user when applicable.
+Album files use the same scoped Artifact and streamed multipart transport as
+single media; one native `sendMediaGroup` request is one group, not a series
+of independent sends. Validate count, exact routing, distinct message IDs,
+shared media-group ID, order, kind and caption/entities. Retain route-verified
+acknowledged message identities even on an incomplete or mismatched response;
+do not assign source files to partial responses. Exact media replacement uses
+`editMessageMedia`, verifies the same message and returned content metadata.
+Local source digests do not prove received bytes; independently download as
+the enrolled recipient. A confirmed Business album can supply exact member
+message evidence for the existing Business deletion workflow. Unresolved
+media operations preserve their scoped artifact references in retention.
+Native group size and supported homogeneous/mixed types follow the
+[Bot API](https://core.telegram.org/bots/api#sendmediagroup); live photos
+and inline-message file replacement are separate workflows.
 Uncertain effects retain the original operation ID; replay does not send the
 request again. Update peek does not establish exhaustive delivery and may
 conflict with an existing polling consumer or webhook. Do not implicitly

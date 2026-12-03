@@ -258,6 +258,26 @@ class RetentionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(store.paths(refs[0])[0].exists())
         self.assertFalse(store.paths(refs[1])[0].exists())
 
+    async def test_unresolved_album_and_replacement_keep_every_referenced_artifact(self):
+        contents=(b"album one",b"album two",b"edit",b"unrelated")
+        refs=[ArtifactRef(sha256=hashlib.sha256(raw).hexdigest(),size=len(raw)) for raw in contents]
+        store=ArtifactStore(self.state,"a"*64)
+        for ref,raw in zip(refs,contents):
+            store.put(ref,0,raw)
+            stamp=(STAMP-timedelta(days=100)).timestamp()
+            os.utime(store.paths(ref)[0],(stamp,stamp))
+        await self.core.sessions["alice"].identity("probe")
+        for op,intent in (("album",{"action":"bot_actor_send_album","files":[
+                {"artifact":refs[0].model_dump()},{"artifact":None},{"artifact":refs[1].model_dump()}]}),
+                ("edit",{"action":"bot_actor_edit_media","artifact":refs[2].model_dump()})):
+            self.core.journal.begin(op,SCOPE_KEY,"fingerprint",intent)
+            self.core.journal.finish(op,{"ok":False,"outcome":"outcome_unknown"})
+        await self.stop()
+        result=cleanup(self.state,stamp=STAMP,apply=True)
+        self.assertTrue(result["ok"],result)
+        self.assertTrue(all(store.paths(ref)[0].exists() for ref in refs[:3]))
+        self.assertFalse(store.paths(refs[3])[0].exists())
+
     async def test_unknown_ack_observations_survive_epoch_rotation(self):
         await self.core.sessions["alice"].identity("probe")
         journal=self.core.journal

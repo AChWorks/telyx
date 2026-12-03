@@ -5,7 +5,7 @@
 
 """Explicit Bot API actor operations, never a user-session impersonation."""
 import asyncio
-from contextlib import nullcontext
+from contextlib import nullcontext, AsyncExitStack
 
 from .bot_api import redact_json
 from .config import TelyxError
@@ -261,6 +261,22 @@ def verify_format(row,expected_entities,expected_markup,*,field="entities"):
     if expected_markup is not None and row.get("inline_keyboard",[])!=expected_markup["inline_keyboard"]:
         raise TelyxError("bot_actor_keyboard_unconfirmed")
     return row
+
+
+def verify_media(row,media,kind,entities,keyboard=None):
+    if kind not in row["media_kinds"] or kind not in row.get("media",{}):
+        raise TelyxError("bot_actor_media_unconfirmed")
+    if row.get("caption","")!=media.caption:
+        raise TelyxError("bot_actor_caption_unconfirmed")
+    verify_format(row,entities,keyboard,field="caption_entities")
+    return {**row,"source":media.content_ref.model_dump(),"delivery_bytes_verified":False}
+
+
+def input_media(media,kind,field,entities):
+    item={"type":kind,"media":"attach://"+field,"caption":media.caption}
+    if entities is not None:
+        item["caption_entities"]=entities
+    return item
 
 
 def verify_message(value,req,bot_id,business,expected_entities,expected_markup):
@@ -782,10 +798,16 @@ class BotActor:
             if (record is None or record.get("outcome")!="confirmed"
                     or record.get("identity")!=self.core.journal.recorded_identity(scope,verified=True)
                     or intent.get("action") not in ("bot_actor_send","bot_actor_send_media","bot_actor_send_payload",
+                        "bot_actor_send_album","bot_actor_edit_media",
                         "bot_actor_poll_send","bot_actor_edit","bot_actor_caption_set","bot_actor_keyboard_set")):
                 raise TelyxError("bot_actor_business_message_unconfirmed",effect_dispatched=False)
             self.core.authority.check_related_evidence(req,method,intent["action"],row,intent,record.get("progress"))
             affected=row.get("affected_peer_ids",[])
+            if intent["action"]=="bot_actor_send_album":
+                matches=[item for item in row.get("messages",[]) if item.get("message_id")==req.message_id]
+                if len(matches)!=1:
+                    raise TelyxError("bot_actor_business_message_unconfirmed",effect_dispatched=False)
+                row=matches[0]
         if (row.get("business_connection_id")!=req.business_connection_id or row.get("chat_id")!=req.chat_id
                 or row.get("message_id")!=req.message_id):
             raise TelyxError("bot_actor_business_message_unconfirmed",effect_dispatched=False)
@@ -799,19 +821,27 @@ class BotActor:
         expected=bot["bot_id"]
         expected_entities=text_entities(req.entities) if hasattr(req,"entities") else None
         scope=encode([req.network,req.account,req.target])
-        if method=="bot_actor_send_media":
-            expected_entities=text_entities(req.media.entities)
-            if req.media.artifact is not None:
-                req.media.attach_store(self.core.artifacts(
-                    Scope(network=req.network,account=req.account,target=req.target),scope))
+        files=req.files if method=="bot_actor_send_album" else [req.media] if method in (
+            "bot_actor_send_media","bot_actor_edit_media") else []
+        if files:
+            entities=[text_entities(item.entities) for item in files]
+            expected_entities=entities if method=="bot_actor_send_album" else entities[0]
+            if any(item.artifact is not None for item in files):
+                store=self.core.artifacts(Scope(network=req.network,account=req.account,target=req.target),scope)
+                for item in files:
+                    item.attach_store(store)
         expected_markup=markup(req)
         intent={"action":method,"username":bot["username"].casefold(),
                 "bot_actor_id":expected,"affected_peer_ids":sorted(set(self.input_ids(req))),
                 "parameters_sha256":digest(req.model_dump(mode="json",exclude={"operation_id"}))}
-        if method=="bot_actor_send_media":
-            intent["artifact"]=req.media.artifact.model_dump() if req.media.artifact is not None else None
-            intent["content_sha256"]=req.media.content_ref.sha256
-            intent["content_size"]=req.media.content_ref.size
+        if files:
+            def evidence(item):
+                return {"artifact":item.artifact.model_dump() if item.artifact is not None else None,
+                        "content_sha256":item.content_ref.sha256,"content_size":item.content_ref.size}
+            if method=="bot_actor_send_album":
+                intent["files"]=[{**evidence(item),"media_kind":item.media_kind} for item in files]
+            else:
+                intent.update(evidence(files[0]))
         if method=="bot_actor_updates_ack":
             intent["update_keys"]=list(req.update_keys)
         for field in ("update_key","source_update_key"):
@@ -906,7 +936,18 @@ class BotActor:
                 # A provider success is a native acknowledgement, not an
                 # independent getMessage readback (Bot API has no such RPC).
                 try:
-                    result=await self.effect(method,req,api,actor,business,expected_entities,expected_markup)
+                    def record_media_ack(rows):
+                        for row in rows:
+                            if row.get("thread_peer_id") is not None:
+                                affected.add(row["thread_peer_id"])
+                        self.authorize(req,method,*affected)
+                        self.core.journal.progress(req.operation_id,self.project({"stage":"native_bot_media_ack",
+                            "bot_actor_id":expected,"affected_peer_ids":sorted(affected),
+                            "messages":[{k:row[k] for k in ("chat_id","message_id","media_group_id",
+                                "topic_id","business_connection_id","thread_peer_id") if k in row}
+                                for row in rows]},token))
+                    result=await self.effect(method,req,api,actor,business,expected_entities,expected_markup,
+                                             record_media_ack)
                 except TelyxError as exc:
                     # A native 4xx on a single effect is definitive. A
                     # rejection of post-effect readback is not.
@@ -933,7 +974,7 @@ class BotActor:
             params["reply_parameters"]={"message_id":req.reply_to,"allow_sending_without_reply":False}
         return params
 
-    async def effect(self,method,req,api,actor,business,entities,keyboard):
+    async def effect(self,method,req,api,actor,business,entities,keyboard,record_media_ack):
         basis="native_bot_api_acknowledgement"
         if method=="bot_actor_transfer":
             params=self.send_arguments(req,None,None)
@@ -1105,27 +1146,68 @@ class BotActor:
             value=await api.call("sendContact" if req.payload.kind=="contact" else "sendLocation",**params,**data)
             return {**verify_payload(value,req,actor["bot_id"],business,keyboard),
                     "basis":"native_bot_api_message_acknowledgement"}
-        if method=="bot_actor_send_media":
+        if method=="bot_actor_send_album":
+            params=self.send_arguments(req,business,None)
+            if req.silent is not None:
+                params["disable_notification"]=req.silent
+            if req.protect_content is not None:
+                params["protect_content"]=req.protect_content
+            params["media"]=[input_media(item,item.media_kind,f"file{i}",entity)
+                             for i,(item,entity) in enumerate(zip(req.files,entities))]
+            async with AsyncExitStack() as stack:
+                uploads=[]
+                for i,item in enumerate(req.files):
+                    stream=await stack.enter_async_context(item.open_content())
+                    uploads.append((f"file{i}",item.filename,stream,item.content_ref.size))
+                values=await api.call_files("sendMediaGroup",uploads,**params)
+            if not isinstance(values,list):
+                raise TelyxError("bot_actor_album_unconfirmed")
+            rows=[]
+            for value in values:
+                # Only journal exact verified route identities. An incomplete
+                # array is not proof of the full native group or source order.
+                row=verify_route(value,req,actor["bot_id"],business)
+                if any(r["message_id"]==row["message_id"] for r in rows):
+                    raise TelyxError("bot_actor_album_identity_unconfirmed")
+                rows.append(row)
+                record_media_ack(rows)
+            if len(rows)!=len(req.files):
+                raise TelyxError("bot_actor_album_count_unconfirmed")
+            group=rows[0].get("media_group_id")
+            if not group or any(row.get("media_group_id")!=group for row in rows):
+                raise TelyxError("bot_actor_album_group_unconfirmed")
+            if [row["message_id"] for row in rows]!=sorted(row["message_id"] for row in rows):
+                raise TelyxError("bot_actor_album_order_unconfirmed")
+            messages=[verify_media(row,item,item.media_kind,entity)
+                      for row,item,entity in zip(rows,req.files,entities)]
+            return {"chat_id":req.chat_id,"media_group_id":group,"messages":messages,
+                    "message_ids":[row["message_id"] for row in rows],"complete":True,
+                    "delivery_bytes_verified":False,
+                    "basis":"native_bot_api_message_group_acknowledgement"}
+        if method in ("bot_actor_send_media","bot_actor_edit_media"):
             methods={"document":"sendDocument","photo":"sendPhoto","audio":"sendAudio",
                      "video":"sendVideo","animation":"sendAnimation","voice":"sendVoice",
                      "video_note":"sendVideoNote","sticker":"sendSticker"}
             params=self.send_arguments(req,business,keyboard)
-            if req.media_kind not in ("video_note","sticker"):
-                params["caption"]=req.media.caption
-                if entities is not None:
-                    params["caption_entities"]=entities
+            if method=="bot_actor_edit_media":
+                field="file0"
+                native="editMessageMedia"
+                params.update(message_id=req.message_id,
+                              media=input_media(req.media,req.media_kind,field,entities))
+            else:
+                native=methods[req.media_kind]
+                field=req.media_kind
+                if req.media_kind not in ("video_note","sticker"):
+                    params["caption"]=req.media.caption
+                    if entities is not None:
+                        params["caption_entities"]=entities
             async with req.media.open_content() as stream:
-                value=await api.call_file(methods[req.media_kind],req.media_kind,req.media.filename,
+                value=await api.call_file(native,field,req.media.filename,
                     stream,req.media.content_ref.size,**params)
             row=verify_route(value,req,actor["bot_id"],business)
-            if req.media_kind not in row["media_kinds"] or req.media_kind not in row.get("media",{}):
-                raise TelyxError("bot_actor_media_unconfirmed")
-            if row.get("caption","")!=req.media.caption:
-                raise TelyxError("bot_actor_caption_unconfirmed")
-            verify_format(row,entities,keyboard,field="caption_entities")
-            return {**row,"source":req.media.content_ref.model_dump(),
-                    "basis":"native_bot_api_message_acknowledgement",
-                    "delivery_bytes_verified":False}
+            record_media_ack([row])
+            return {**verify_media(row,req.media,req.media_kind,entities,keyboard),
+                    "basis":"native_bot_api_message_acknowledgement"}
         if method in ("bot_actor_send","bot_actor_edit"):
             params={**self.send_arguments(req,business,keyboard),"text":req.text}
             if entities is not None:

@@ -41,15 +41,46 @@ class MultipartTests(unittest.IsolatedAsyncioTestCase):
                 conn.close.assert_called_once()
 
     async def test_unicode_filename_and_header_control_validation(self):
-        from telyx.bot_api import MultipartFile
+        from telyx.bot_api import MultipartFiles
         from telyx.config import TelyxError
         raw=b"fixture"
         name="résumé.txt"
         # The native upload body preserves a Unicode filename, and cannot
         # introduce a second multipart header from an untrusted filename.
-        body=MultipartFile({},"document",name,BytesIO(raw),len(raw))
+        body=MultipartFiles({},[("document",name,BytesIO(raw),len(raw))])
         encoded=b"".join(body)
         self.assertIn(name.encode("utf-8"),encoded)
         self.assertEqual(body.length,len(encoded))
         with self.assertRaisesRegex(TelyxError,"invalid_multipart_filename"):
-            MultipartFile({},"document","fixture\r\nX-Other: x",BytesIO(raw),len(raw))
+            MultipartFiles({},[("document","fixture\r\nX-Other: x",BytesIO(raw),len(raw))])
+
+
+    async def test_streamed_multi_file_multipart_and_json_attachment_mapping(self):
+        conn=MagicMock()
+        conn.getresponse.return_value.status=200
+        conn.getresponse.return_value.read.return_value=b'{"ok":true,"result":[]}'
+        files=[("file0","first.txt",BytesIO(b"a"*70000),70000),
+               ("file1","second.txt",BytesIO(b"second"),6)]
+        media=[{"type":"document","media":"attach://file0"},{"type":"document","media":"attach://file1"}]
+        def request(method,path,body,headers):
+            self.assertTrue(path.endswith("/test/sendMediaGroup"))
+            raw=b"".join(body)
+            self.assertEqual(len(raw),int(headers["Content-Length"]))
+            message=BytesParser(policy=policy.default).parsebytes(
+                b"Content-Type: "+headers["Content-Type"].encode()+b"\r\n\r\n"+raw)
+            parts={part.get_param("name",header="content-disposition"):part for part in message.iter_parts()}
+            self.assertEqual(json.loads(parts["media"].get_payload()),media)
+            self.assertEqual(parts["file0"].get_payload(decode=True),b"a"*70000)
+            self.assertEqual(parts["file1"].get_payload(decode=True),b"second")
+            self.assertEqual(parts["file0"].get_filename(),"first.txt")
+            self.assertEqual(parts["file1"].get_filename(),"second.txt")
+        conn.request.side_effect=request
+        with patch("telyx.bot_api.http.client.HTTPSConnection",return_value=conn):
+            self.assertEqual(await BotAPI("1:synthetic","test",10).call_files(
+                "sendMediaGroup",files,chat_id=101,media=media),[])
+        from telyx.bot_api import MultipartFiles
+        from telyx.config import TelyxError
+        with self.assertRaisesRegex(TelyxError,"duplicate_multipart_field"):
+            MultipartFiles({"media":"x"},[("media","a",BytesIO(b"a"),1)])
+        with self.assertRaisesRegex(TelyxError,"artifact_read_incomplete"):
+            b"".join(MultipartFiles({},[("file0","a",BytesIO(b"a"),2)]))

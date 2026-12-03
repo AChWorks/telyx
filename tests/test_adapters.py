@@ -153,6 +153,7 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                                   "telyx_bot_actor_business_read", "telyx_bot_actor_updates_peek",
                                   "telyx_bot_actor_updates_capture", "telyx_bot_actor_updates_ack",
                                   "telyx_bot_actor_send_payload", "telyx_bot_actor_send_media",
+                                  "telyx_bot_actor_send_album", "telyx_bot_actor_edit_media",
                                   "telyx_bot_actor_transfer", "telyx_bot_actor_caption_set", "telyx_bot_actor_keyboard_set",
                                   "telyx_bot_actor_poll_send", "telyx_bot_actor_poll_stop", "telyx_bot_actor_pin_set",
                                   "telyx_bot_actor_reaction_set", "telyx_bot_actor_chat_action", "telyx_bot_actor_business_message_read",

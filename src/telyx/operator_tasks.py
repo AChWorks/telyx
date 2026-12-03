@@ -158,6 +158,8 @@ BOT_ACTOR = (
     ("Send as bot / Business bot","bot_actor_send"),
     ("Send contact / location as bot","bot_actor_send_payload"),
     ("Send media as bot","bot_actor_send_media"),
+    ("Send media album as bot","bot_actor_send_album"),
+    ("Replace exact message media","bot_actor_edit_media"),
     ("Edit exact bot message","bot_actor_edit"),
     ("Delete exact bot message","bot_actor_delete"),
     ("Forward / copy bot messages","bot_actor_transfer"),

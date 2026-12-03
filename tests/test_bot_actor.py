@@ -40,6 +40,7 @@ class BotActorTests(LifecycleFixture):
         self.business_enabled=True
         self.native_id=30
         self.transfer_partial=False
+        self.album_fault=None
         original=self.provider.api
         def make_api(token,network,timeout):
             fallback=original(token,network,timeout)
@@ -186,7 +187,59 @@ class BotActorTests(LifecycleFixture):
                 if self.bad_reply:
                     row["chat"]["id"]=999
                 return row
-            return SimpleNamespace(call=call,call_file=call_file)
+            async def call_files(method,files,**params):
+                self.calls.append((method,copy.deepcopy(params)))
+                if method==self.reject:
+                    raise TelyxError("provider_rejected",provider_code=400)
+                items=params["media"] if method=="sendMediaGroup" else [params["media"]]
+                rows=[]
+                for item,(field,filename,stream,size) in zip(items,files):
+                    raw=stream.read()
+                    self.assertEqual(len(raw),size)
+                    self.assertEqual(item["media"],"attach://"+field)
+                    self.uploads.append((method,field,filename,raw,copy.deepcopy(params)))
+                    if method=="sendMediaGroup":
+                        self.native_id+=1
+                    mid=params.get("message_id",self.native_id)
+                    row={"message_id":mid,"chat":{"id":params["chat_id"],"type":"private"},
+                         "from":{"id":self.mid},"caption":item["caption"],
+                         item["type"]:{"file_id":"not-in-projection","file_unique_id":"fixture-"+str(mid),
+                                       "file_name":filename,"file_size":size}}
+                    if method=="sendMediaGroup":
+                        row["media_group_id"]="fixture-group"
+                    if item["type"]=="photo":
+                        row["photo"]=[row["photo"]]
+                    if "caption_entities" in item:
+                        row["caption_entities"]=item["caption_entities"]
+                    if "business_connection_id" in params:
+                        row.update(business_connection_id=params["business_connection_id"],
+                                   sender_business_bot={"id":self.mid},**{"from":{"id":self.business_owner}})
+                    if "message_thread_id" in params:
+                        row["message_thread_id"]=params["message_thread_id"]
+                    if "reply_parameters" in params:
+                        row["reply_to_message"]={"message_id":params["reply_parameters"]["message_id"],"chat":row["chat"]}
+                    if "reply_markup" in params:
+                        row["reply_markup"]=params["reply_markup"]
+                    self.messages[(params["chat_id"],mid)]=copy.deepcopy(row)
+                    rows.append(row)
+                if method=="editMessageMedia":
+                    return rows[0]
+                if self.album_fault=="partial":
+                    return rows[:1]
+                if self.album_fault=="wrong_group":
+                    rows[1]["media_group_id"]="other-group"
+                if self.album_fault=="wrong_route":
+                    rows[1]["chat"]["id"]=999
+                if self.album_fault=="duplicate":
+                    rows[1]["message_id"]=rows[0]["message_id"]
+                if self.album_fault=="wrong_caption":
+                    rows[1]["caption"]="unexpected"
+                return rows
+            async def upload(method,field,filename,stream,size,**params):
+                if method=="editMessageMedia":
+                    return await call_files(method,[(field,filename,stream,size)],**params)
+                return await call_file(method,field,filename,stream,size,**params)
+            return SimpleNamespace(call=call,call_file=upload,call_files=call_files)
         self.core.lifecycle.api=make_api
 
     async def good(self,method,op=None,**params):
@@ -598,6 +651,118 @@ class BotActorTests(LifecycleFixture):
         self.assertEqual(bad["outcome"],"outcome_unknown")
         self.assertEqual(await self.call("bot_actor_send_media","bad-doc",**args),bad)
         self.assertEqual(len(self.uploads),2)
+
+    async def test_native_media_album_edit_and_exact_replay(self):
+        raw=b"first album fixture"
+        ref={"sha256":hashlib.sha256(raw).hexdigest(),"size":len(raw)}
+        await self.good("artifact_put",artifact=ref,offset=0,content_base64=base64.b64encode(raw).decode())
+        files=[{"media_kind":"document","filename":"one.txt","artifact":ref,"caption":"One",
+                "entities":[{"kind":"MessageEntityBold","offset":0,"length":3}]},
+               {"media_kind":"document","filename":"two.txt","content_base64":"dHdv","caption":"Two"}]
+        args={"chat_id":101,"files":files,"business_connection_id":"biz","topic_id":7,"reply_to":9,
+              "silent":True,"protect_content":False}
+        r=await self.call("bot_actor_send_album","album",**args)
+        self.assertTrue(r["ok"],r)
+        result=r["result"]
+        self.assertTrue(result["complete"])
+        self.assertEqual(result["media_group_id"],"fixture-group")
+        self.assertEqual([row["caption"] for row in result["messages"]],["One","Two"])
+        self.assertEqual(result["messages"][0]["source"],ref)
+        self.assertFalse(result["delivery_bytes_verified"])
+        self.assertEqual(result["affected_peer_ids"],[101,405])
+        self.assertEqual(r["progress"]["stage"],"native_bot_media_ack")
+        self.assertEqual([row["message_id"] for row in r["progress"]["messages"]],result["message_ids"])
+        self.assertEqual(await self.call("bot_actor_send_album","album",**args),r)
+        self.assertEqual(self.count("sendMediaGroup"),1)
+        self.assertEqual([u[3] for u in self.uploads],[raw,b"two"])
+        params=self.uploads[0][4]
+        self.assertEqual(params["media"][0]["caption_entities"],[{"type":"bold","offset":0,"length":3}])
+        self.assertEqual(params["message_thread_id"],7)
+        self.assertEqual(params["reply_parameters"]["message_id"],9)
+        self.assertTrue(params["disable_notification"])
+        self.assertFalse(params["protect_content"])
+        self.assertNotIn("not-in-projection",json.dumps(r))
+        mid=result["message_ids"][0]
+        edit={"chat_id":101,"message_id":mid,"business_connection_id":"biz",
+              "media_kind":"document","media":{"filename":"new.txt","content_base64":"bmV3","caption":"New"},
+              "inline_keyboard":[[{"text":"OK","callback_data":"fixture"}]]}
+        r=await self.call("bot_actor_edit_media","edit",**edit)
+        self.assertTrue(r["ok"],r)
+        self.assertEqual(r["result"]["message_id"],mid)
+        self.assertEqual(r["result"]["caption"],"New")
+        self.assertEqual(await self.call("bot_actor_edit_media","edit",**edit),r)
+        self.assertEqual(self.count("editMessageMedia"),1)
+        self.assertEqual(self.uploads[-1][3],b"new")
+        # A confirmed album is a legitimate source for exactly one Business
+        # message, not authority to delete an arbitrary message in the connection.
+        await self.good("bot_actor_business_message_delete","album-delete",
+                        chat_id=101,message_id=result["message_ids"][1],business_connection_id="biz",
+                        source_operation_id="album")
+        r=await self.call("bot_actor_business_message_delete","wrong-album-delete",
+                         chat_id=101,message_id=999,business_connection_id="biz",source_operation_id="album")
+        self.assertEqual(r["error"]["kind"],"bot_actor_business_message_unconfirmed")
+        self.assertEqual(self.count("deleteBusinessMessages"),1)
+
+    async def test_media_album_partial_scope_group_content_failure_retains_only_verified_ids(self):
+        files=[{"media_kind":"photo","filename":"a.png","content_base64":"YQ==","caption":"A"},
+               {"media_kind":"video","filename":"b.mp4","content_base64":"Yg==","caption":"B"}]
+        for fault,kind,count in (("partial","bot_actor_album_count_unconfirmed",1),
+                                  ("wrong_group","bot_actor_album_group_unconfirmed",2),
+                                  ("wrong_route","bot_actor_message_scope_mismatch",1),
+                                  ("duplicate","bot_actor_album_identity_unconfirmed",1),
+                                  ("wrong_caption","bot_actor_caption_unconfirmed",2)):
+            self.album_fault=fault
+            args={"chat_id":101,"files":files}
+            r=await self.call("bot_actor_send_album",fault,**args)
+            self.assertEqual(r["outcome"],"outcome_unknown",r)
+            self.assertEqual(r["error"]["kind"],kind)
+            self.assertEqual(len(r["progress"]["messages"]),count)
+            self.assertTrue(all(row["chat_id"]==101 for row in r["progress"]["messages"]))
+            self.assertEqual(await self.call("bot_actor_send_album",fault,**args),r)
+        self.assertEqual(self.count("sendMediaGroup"),5)
+
+    async def test_media_album_preflight_authority_and_dynamic_file_reference(self):
+        raw=b"staged"
+        ref={"sha256":hashlib.sha256(raw).hexdigest(),"size":len(raw)}
+        await self.good("artifact_put",artifact=ref,offset=0,content_base64=base64.b64encode(raw).decode())
+        a={"filename":"a","media_kind":"document","artifact":ref}
+        b={"filename":"b","media_kind":"document","content_base64":"Yg=="}
+        for i,files in enumerate(([a],[a,b]*6,[a,{**b,"media_kind":"photo"}],
+                                  [a,{**b,"filename":"bad\r\nheader"}],
+                                  [a,{**b,"artifact":ref}])):
+            r=await self.call("bot_actor_send_album","invalid-"+str(i),chat_id=101,files=files)
+            self.assertEqual(r["error"]["kind"],"invalid_request",r)
+        self.assertEqual(self.count("sendMediaGroup"),0)
+        await self.good("bot_actor_identity")
+        self.account.ai_access=AccountAccess(mode="custom_access",methods=["bot_actor_send_album"],peer_ids=[self.mid,101])
+        r=await self.call("bot_actor_send_album","denied",chat_id=405,files=[a,b])
+        self.assertEqual(r["error"]["kind"],"authority_peer_denied")
+        self.assertEqual(self.count("sendMediaGroup"),0)
+        self.account.ai_access=AccountAccess(mode="full_management")
+        invalid={"run_id":"invalid-album-mixed-known","steps":[
+            {"id":"first","action":"bot_actor_send","scope":SCOPE,"args":{"chat_id":101,"text":"fixture"}},
+            {"id":"album","action":"bot_actor_send_album","scope":SCOPE,
+             "args":{"chat_id":101,"files":[a,{**b,"media_kind":"photo",
+                "caption":{"$ref":"first","path":["result","text"]}}]}}
+        ]}
+        result=await self.core.dispatch("scenario_run",invalid)
+        self.assertFalse(result["ok"],result)
+        self.assertEqual(self.count("sendMessage"),0)
+        self.assertEqual(self.count("sendMediaGroup"),0)
+        plan={"run_id":"native-album-edit","steps":[
+            {"id":"fixture","action":"fixture","args":{"value":ref}},
+            {"id":"album","action":"bot_actor_send_album","scope":SCOPE,
+             "args":{"chat_id":101,"files":[{**a,"artifact":{"$ref":"fixture","path":["result"]}},b]}},
+            {"id":"edit","action":"bot_actor_edit_media","scope":SCOPE,
+             "args":{"chat_id":101,"message_id":{"$ref":"album","path":["result","message_ids",0]},
+                     "media_kind":"document","media":{"filename":"new","artifact":{"$ref":"fixture","path":["result"]}}}}
+        ]}
+        r=await self.core.dispatch("scenario_run",plan)
+        self.assertTrue(r["ok"],r)
+        self.assertEqual(r["status"],"passed",r)
+        self.assertEqual(await self.core.dispatch("scenario_run",plan),r)
+        self.assertEqual(self.count("sendMediaGroup"),1)
+        self.assertEqual(self.count("editMessageMedia"),1)
 
     async def test_actor_artifact_and_scenario_capture_ack(self):
         raw=b"actor staged media"

@@ -1604,20 +1604,55 @@ class BotActorPayload(BotOperation,BotActorRoute):
     inline_keyboard: list[list[BotInlineButton]] | None = None
 
 
-class BotActorMedia(BotOperation,BotActorRoute):
+def validate_bot_media(media,kind):
+    if media.expected_kind not in (None,kind):
+        raise ValueError("media kind contradicts the requested native method")
+    if kind in ("video_note","sticker") and (media.caption or media.entities):
+        raise ValueError("native sticker and video note do not support captions")
+    if any(ord(char)<32 or ord(char)==127 for char in media.filename):
+        raise ValueError("invalid control character in multipart filename")
+
+
+class BotActorMediaFields(StrictModel):
     media: MediaItem
     media_kind: Literal["document","photo","audio","video","animation","voice","video_note","sticker"]
-    reply_to: int | None = Field(default=None,gt=0)
     inline_keyboard: list[list[BotInlineButton]] | None = None
 
     @model_validator(mode="after")
     def native_media_fields(self):
-        if self.media.expected_kind not in (None,self.media_kind):
-            raise ValueError("media kind contradicts the requested native method")
-        if self.media_kind in ("video_note","sticker") and (self.media.caption or self.media.entities):
-            raise ValueError("native sticker and video note do not support captions")
-        if any(ord(char)<32 or ord(char)==127 for char in self.media.filename):
-            raise ValueError("invalid control character in multipart filename")
+        validate_bot_media(self.media,self.media_kind)
+        return self
+
+
+class BotActorMedia(BotOperation,BotActorRoute,BotActorMediaFields):
+    reply_to: int | None = Field(default=None,gt=0)
+
+
+class BotActorAlbumItem(MediaItem):
+    media_kind: Literal["document","photo","audio","video"]
+
+    @model_validator(mode="after")
+    def native_kind(self):
+        validate_bot_media(self,self.media_kind)
+        return self
+
+
+def validate_bot_album_kinds(kinds):
+    kinds=set(kinds)
+    if len(kinds)>1 and not kinds<={"photo","video"}:
+        raise ValueError("native audio and document albums must each use a single media kind")
+
+
+class BotActorAlbum(BotOperation,BotActorRoute):
+    files: list[BotActorAlbumItem] = Field(min_length=2,max_length=10,
+        description="One native Bot API media group (2-10 items).")
+    reply_to: int | None = Field(default=None,gt=0)
+    silent: bool | None = None
+    protect_content: bool | None = None
+
+    @model_validator(mode="after")
+    def native_album(self):
+        validate_bot_album_kinds(item.media_kind for item in self.files)
         return self
 
 
@@ -1643,6 +1678,10 @@ class BotActorAnswerCallback(BotOperation,BotActorChat):
 class BotActorMessage(BotOperation,BotActorChat):
     message_id: int = Field(gt=0)
     business_connection_id: str | None = Field(default=None,min_length=1)
+
+
+class BotActorEditMedia(BotActorMessage,BotActorMediaFields):
+    media_kind: Literal["document","photo","audio","video","animation"]
 
 
 class BotActorTransfer(BotOperation,BotActorChat):
@@ -2597,6 +2636,8 @@ CORE_METHODS = {
     "bot_actor_updates_ack": MethodContract(BotActorUpdatesAck, "Explicitly acknowledge the exact currently pending captured prefix; never acknowledge unseen or unauthorized updates.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
     "bot_actor_send_payload": MethodContract(BotActorPayload, "Send a native contact/location as the bot or Business actor with scoped acknowledgement.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
     "bot_actor_send_media": MethodContract(BotActorMedia, "Send an explicit native media kind from a scoped artifact or inline bytes as the bot or Business actor.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
+    "bot_actor_send_album": MethodContract(BotActorAlbum, "Send one native media group from explicit scoped files, preserving per-item captions and group identity.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
+    "bot_actor_edit_media": MethodContract(BotActorEditMedia, "Replace media and caption on an exact bot or Business message using an explicit scoped file and native acknowledgement.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
     "bot_actor_send": MethodContract(BotActorSend, "Send formatted text or inline keyboard as the configured bot or explicit Business connection; verify native acknowledgement.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
     "bot_actor_edit": MethodContract(BotActorEdit, "Edit the exact bot/Business chat message; verify native acknowledgement.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
     "bot_actor_delete": MethodContract(BotActorDelete, "Delete an explicitly selected message using native Bot API rights and acknowledgement.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),

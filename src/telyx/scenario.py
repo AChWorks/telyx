@@ -401,24 +401,24 @@ def native_payload_literals(value, key):
     return {field:reference_placeholder(item, defaults.get(field)) for field,item in value.items()}
 
 
-def validate_media_items(value,*,minimum=2):
-    if not isinstance(value, list) or len(value) < minimum:
+def validate_media_items(value,*,minimum=2,model=MediaItem,maximum=None):
+    if not isinstance(value,list) or len(value)<minimum or (maximum is not None and len(value)>maximum):
         raise TelyxError("invalid_request")
-    required = {key for key, field in MediaItem.model_fields.items() if field.is_required()}
+    required = {key for key, field in model.model_fields.items() if field.is_required()}
     for item in value:
         if isinstance(item, dict) and "$ref" in item:
             continue
-        if not isinstance(item, dict) or not required <= item.keys() or item.keys() - MediaItem.model_fields.keys():
+        if not isinstance(item, dict) or not required <= item.keys() or item.keys() - model.model_fields.keys():
             raise TelyxError("invalid_request")
         media_source_literals(item)
         if is_reference_free(item):
-            MediaItem.model_validate(item)
+            model.model_validate(item)
             continue
         validate_media_spans(item)
         for key, value in item.items():
             if isinstance(value, dict) and "$ref" in value:
                 continue
-            field = MediaItem.model_fields[key]
+            field = model.model_fields[key]
             literal = entity_literals(value) if key == "entities" else artifact_literals(value) if key == "artifact" else value
             TypeAdapter(field.rebuild_annotation()).validate_python(literal,strict=True)
             if key == "content_base64" and value is not None:
@@ -545,7 +545,13 @@ def validate_literals(step, run_id):
             if step.action == "send_album" and key == "files":
                 validate_media_items(value)
                 continue
-            if step.action=="bot_actor_send_media" and key=="media":
+            if step.action=="bot_actor_send_album" and key=="files":
+                from .models import BotActorAlbumItem,validate_bot_album_kinds
+                validate_media_items(value,model=BotActorAlbumItem,maximum=10)
+                validate_bot_album_kinds(item["media_kind"] for item in value
+                    if isinstance(item,dict) and isinstance(item.get("media_kind"),str))
+                continue
+            if step.action in ("bot_actor_send_media","bot_actor_edit_media") and key=="media":
                 validate_media_items([value],minimum=1)
                 continue
             field = model.model_fields[key]
