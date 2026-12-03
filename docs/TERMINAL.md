@@ -371,9 +371,10 @@ service, Select active target and MCP Tunnel Management.
   the peer can be selected as a local association. **Inspect account
   operation** recovers the original account-scoped operation ID without
   requiring a target. Profile, contact, group/channel creation and
-  configuration, participant/admin management, invite administration and
-  request decision contracts are available through CLI/API/MCP and the
-  guided scenario builder. Explicit private invite link retrieval is a
+  configuration, topic lifecycle, participant/admin management, invite
+  administration, automatic multi-account reference joins and request
+  decision contracts are available through CLI/API/MCP and the guided
+  scenario builder. Explicit private invite link retrieval is a
   direct method, not a retained scenario result. Dedicated direct-management
   menus, specialized memberships and remaining chat settings are tracked in
   Issue #22; this package does not claim those menus are implemented.

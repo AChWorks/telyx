@@ -155,6 +155,7 @@ JSON request/result. CLI and API operations:
 | contacts_list | network/account; verified contact snapshot with explicit completeness |
 | contact_add, contact_remove | network/account, operation_id, exact positive marked_id; add/rename requires first_name, optional last_name, without phone import |
 | invite_inspect, invite_join | network/account, invite_hash (private hash or Telegram invite link); join additionally requires operation_id |
+| invite_join_reference | network/account, operation_id, source_account, source_target, invite_ref and optional admin_id; use exact native invitation from an authorized chat on the same network without handling the private link manually |
 | account_operation, account_operation_list | network/account; original operation_id or optional outcome/action/time/offset/limit filters |
 | peer_history | network/account, exact marked_id, optional limit and before_id; read without registering a target |
 | target_list | explicit network/account; configured target metadata and dedicated provisioning grant |
@@ -169,7 +170,13 @@ JSON request/result. CLI and API operations:
 | membership_join, membership_leave | operation_id; ordinary verified channel/supergroup join or channel/group leave; durable result and actual readback |
 | chat_create | network/account, operation_id, kind (basic_group/supergroup/broadcast/forum), title; about for non-basic creation, explicit initial_member_ids for basic groups |
 | chat_inspect | exact native group/channel metadata and creator/forum evidence |
-| chat_configure | operation_id, field (title/about), value; verify one setter |
+| chat_configure | operation_id, field, typed value; see native chat settings below |
+| topic_list | optional query, offset and limit; native topic pagination |
+| topic_read | exact topic_id; active/deleted state scoped to the selected peer |
+| topic_create | operation_id, title, optional icon_color/icon_emoji_id; verified native topic ID |
+| topic_edit | operation_id, topic_id; explicit title/icon_emoji_id/closed/hidden patch |
+| topic_pin | operation_id, topic_id, pinned boolean |
+| topic_delete | operation_id, topic_id; explicitly delete topic and history, verified deleted state |
 | invite_admin_list | optional admin_id (default self), revoked, offset, limit; verified metadata and digest references |
 | invite_admin_link | invite_ref, optional admin_id/revoked; explicitly return the matching private link without operation or scenario evidence |
 | invite_admin_create | operation_id; optional title/request_needed/usage_limit/expires_at (timezone-aware timestamp or never) |
@@ -323,7 +330,30 @@ creation service update and creator/full-chat readback, reports missing
 initial invitees separately, and retains the new marked identity if later
 readback fails. It does not assume a title uniquely identifies a chat.
 Use peer_associate on the verified marked ID before scoped operations.
-Title/description configuration verifies one native field at a time.
+Chat configuration accepts typed native fields:
+- Text: title, about, username (empty username removes the primary username).
+- Booleans: no_forwards, join_to_send, join_request, hidden_prehistory,
+  participants_hidden.
+- Seconds: slowmode_seconds and ttl_period (zero disables).
+- Boolean patches: signatures (enabled/profiles), forum (enabled/tabs),
+  default_restrictions (native ChatBannedRights flags, true restricts).
+  Omitted flags are preserved; native dependent flags follow their parent.
+The applicable peer and actual provider permissions determine availability;
+the tool does not invent allowable slow-mode/TTL choices or membership-size
+thresholds. Each setting verifies actual readback.
+
+Forum topic operations work with native group forums and supported private
+bot forums. Use topic_list and topic_read, then topic_create, topic_edit,
+topic_pin or topic_delete. The provider's random ID mapping correlates
+creation to the exact topic; readback verifies the requested peer and fields.
+The provider's documented standalone close/reopen request is handled
+automatically inside a single durable topic_edit with per-phase evidence.
+Only the native General topic supports hidden/unhidden. Topic deletion
+can require multiple provider batches; progress and final deleted state are
+recorded. Uncertain operations retain their original identity and are not
+blindly repeated. Topic count, pin entitlement and emoji availability are
+determined by Telegram, not fixed local quotas. Explicit topic message
+routing, additional topic features and live qualification remain tracked.
 
 Invite administration uses the selected chat and own or explicitly selected
 administrator. List, create, edit and revoke return metadata and SHA-256
@@ -336,9 +366,21 @@ reference after verification. Pagination sizes are transport windows, not
 total result caps. A paid subscription invite can be observed; these
 operations do not purchase subscriptions.
 
-Specialized Community/monoforum membership, forum topic workflows, remaining
-chat settings and invite importer history/cleanup are still tracked in
-Issue #22.
+For a multi-account join, pass the returned invite_ref, source_account
+and source_target directly to invite_join_reference on the joining account.
+The Core resolves the exact private link in memory and uses the same
+native invite import/readback path. Full Management needs no extra
+confirmation; Custom Access uses the existing source link-read and
+destination action/peer grants. Verified source identity can establish
+the exact allowed destination even when a normal invite preview omits
+its peer ID. Both accounts must be on the selected network. Pending,
+paid and uncertain outcomes remain distinct; no payment is performed.
+Neither the link nor its hash text is retained in scenario or operation
+evidence (the digest is retained).
+
+Specialized Community/monoforum membership, topic message routing and
+remaining chat settings, conversion, invite importer history/cleanup are
+still tracked in Issue #22.
 
 In the trusted local Terminal account editor, choose Full Management,
 Custom Access, Read Only, or restore the existing registered-peer mode.

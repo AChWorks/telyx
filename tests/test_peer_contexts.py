@@ -106,6 +106,26 @@ class ContextTests(unittest.IsolatedAsyncioTestCase):
         self.client.get_entity.return_value = CHANNEL
         self.assertEqual((await self.call("group","identity"))["error"]["kind"],"peer_identity_mismatch")
 
+    async def test_stable_nonbot_id_precedes_mutable_username_and_fallback_is_verified(self):
+        config=self.core.accounts["alice"].targets["channel"]
+        config.username="old_fixture_name"
+        # The former username may now belong to an unrelated channel.
+        original=self.client.get_entity.side_effect
+        self.client.get_entity.side_effect=lambda key: OTHER_CHANNEL if key==config.username else original(key)
+        result=await self.call("channel","identity")
+        self.assertEqual(result["result"]["peer_id"],peer_id(CHANNEL))
+        self.client.get_entity.assert_awaited_with(peer_id(CHANNEL))
+        self.session.targets.pop("channel")
+        def fallback(key):
+            if key==peer_id(CHANNEL):
+                raise ValueError("input peer not cached")
+            return CHANNEL if key==config.username else original(key)
+        self.client.get_entity.side_effect=fallback
+        self.assertTrue((await self.call("channel","identity"))["ok"])
+        self.session.targets.pop("channel")
+        self.client.get_entity.side_effect=lambda key: OTHER_CHANNEL if key==config.username else fallback(key)
+        self.assertEqual((await self.call("channel","identity"))["error"]["kind"],"peer_identity_mismatch")
+
     async def test_channel_send_ownership_proof_and_revoke_semantics(self):
         post = native_message(CHANNEL,sender=types.PeerChannel(CHANNEL.id))
         self.client.send_message.return_value = post

@@ -6,12 +6,12 @@
 """Native group/channel creation and individually verified settings."""
 from dataclasses import asdict
 
-from telethon import functions, types, utils
+from telethon import errors, functions, types, utils
 
 from .bot_api import redact_json
 from .config import TelyxError
 from .native_membership import channel_reference, read_membership, basic_snapshot
-from .native_participants import subject_reference
+from .native_participants import subject_reference, banned_fields
 from .peers import describe_peer, peer_id
 
 CHAT_KINDS = frozenset({"basic_group","supergroup","broadcast","gigagroup"})
@@ -58,6 +58,17 @@ async def read_chat(client, entity, actor, check, *, project=True):
              "participants_count":getattr(native,"participants_count",
                                            getattr(actual,"participants_count",None)),
              "basis":"native_full_chat"}
+    value.update(no_forwards=bool(actual.noforwards),
+                 ttl_period=native.ttl_period or 0,
+                 default_restrictions={name:bool(getattr(actual.default_banned_rights,name,None))
+                                       for name in banned_fields()})
+    if channel is not None:
+        value.update(join_to_send=bool(actual.join_to_send),join_request=bool(actual.join_request),
+                     hidden_prehistory=bool(native.hidden_prehistory),
+                     participants_hidden=bool(native.participants_hidden),
+                     slowmode_seconds=native.slowmode_seconds or 0,
+                     forum_tabs=bool(actual.forum_tabs),
+                     signatures={"enabled":bool(actual.signatures),"profiles":bool(actual.signature_profiles)})
     return redact_json(value) if project else value
 
 
@@ -66,22 +77,76 @@ async def change_chat(client, entity, actor, req, check, authorize):
     peer, input_peer, channel = chat_context(entity,actor)
     before = await read_chat(client,entity,actor,check,project=False)
     authorize()
-    field, value = req.field, req.value
-    if field == "title":
-        native = (functions.channels.EditTitleRequest(channel,value) if channel is not None
-                  else functions.messages.EditChatTitleRequest(entity.id,value))
+    field,value=req.field,req.value
+    expected=value
+    channel_methods={
+        "username":functions.channels.UpdateUsernameRequest,
+        "join_to_send":functions.channels.ToggleJoinToSendRequest,
+        "join_request":functions.channels.ToggleJoinRequestRequest,
+        "hidden_prehistory":functions.channels.TogglePreHistoryHiddenRequest,
+        "participants_hidden":functions.channels.ToggleParticipantsHiddenRequest,
+        "slowmode_seconds":functions.channels.ToggleSlowModeRequest,
+    }
+    if field in channel_methods or field in ("signatures","forum"):
+        if channel is None:
+            raise TelyxError("chat_setting_not_supported_for_peer",field=field)
+    observed=before.get(field)
+    if field=="title":
+        native=(functions.channels.EditTitleRequest(channel,value) if channel is not None
+                else functions.messages.EditChatTitleRequest(entity.id,value))
+    elif field=="about":
+        native=functions.messages.EditChatAboutRequest(input_peer,value)
+    elif field=="no_forwards":
+        native=functions.messages.ToggleNoForwardsRequest(input_peer,value)
+    elif field=="ttl_period":
+        native=functions.messages.SetHistoryTTLRequest(input_peer,value)
+    elif field=="default_restrictions":
+        expected={**before[field],**value}
+        native=functions.messages.EditChatDefaultBannedRightsRequest(
+            input_peer,types.ChatBannedRights(None,**expected))
+    elif field=="signatures":
+        expected={**before[field],**value}
+        # The native profiles flag depends on signatures being enabled.
+        # Preserve omitted fields except the provider's dependent flag.
+        if value.get("enabled") is False and "profiles" not in value:
+            expected["profiles"]=False
+        if value.get("profiles") is True and "enabled" not in value:
+            expected["enabled"]=True
+        native=functions.channels.ToggleSignaturesRequest(
+            channel,signatures_enabled=expected["enabled"],profiles_enabled=expected["profiles"])
+    elif field=="forum":
+        observed={"enabled":before["forum"],"tabs":before["forum_tabs"]}
+        expected={**observed,**value}
+        if value.get("enabled") is False and "tabs" not in value:
+            expected["tabs"]=False
+        if value.get("tabs") is True and "enabled" not in value:
+            expected["enabled"]=True
+        native=functions.channels.ToggleForumRequest(channel,expected["enabled"],expected["tabs"])
     else:
-        native = functions.messages.EditChatAboutRequest(input_peer,value)
-    if before[field] == value:
+        native=channel_methods[field](channel,value)
+        if field=="username":
+            observed=observed or ""
+    if observed==expected:
         return redact_json({**before,"transition":"already_in_requested_state"})
-    await client(native)
+    try:
+        await client(native)
+    except errors.ChatNotModifiedError:
+        # Provider no-change is not proof until actual readback.
+        pass
     try:
         check()
-        after = await read_chat(client,entity,actor,check,project=False)
+        after=await read_chat(client,entity,actor,check,project=False)
     except Exception as exc:
         raise TelyxError("chat_readback_unavailable",error_type=type(exc).__name__) from None
-    if after[field] != value:
-        raise TelyxError("chat_effect_unconfirmed")
+    actual=after.get(field)
+    if field=="username":
+        actual=actual or ""
+        expected=expected.casefold()
+        actual=actual.casefold()
+    elif field=="forum":
+        actual={"enabled":after["forum"],"tabs":after["forum_tabs"]}
+    if actual!=expected:
+        raise TelyxError("chat_effect_unconfirmed",field=field)
     return redact_json({**after,"transition":"requested_state_verified"})
 
 

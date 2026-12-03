@@ -12,7 +12,7 @@ It is not a sandbox against arbitrary code running as the state owner.
 from contextvars import ContextVar
 
 from .config import TelyxError
-from .models import CORE_METHODS, PARTICIPANT_MUTATIONS, CHAT_MUTATIONS
+from .models import CORE_METHODS, PARTICIPANT_MUTATIONS, CHAT_MUTATIONS, Scope
 from .store import binding_scope
 
 caller = ContextVar("telyx_caller", default="delegated")
@@ -110,10 +110,21 @@ class EffectiveAuthority:
             self.check(req, action)
         result = result if isinstance(result, dict) else {}
         intent = intent or {}
-        if action in ("invite_inspect", "invite_join"):
+        if action in ("invite_inspect", "invite_join","invite_join_reference"):
             peer = result.get("peer") or {}
             selected = peer.get("marked_id", intent.get("marked_id"))
             self.check_peer_result(req, method, selected)
+        if action=="invite_join_reference":
+            source=Scope(network=req.network,account=intent["source_account"],
+                         target=intent["source_target"])
+            source_method="invite_admin_link" if method=="invite_join_reference" else method
+            self.check(source,source_method)
+            if intent.get("admin_id") is not None:
+                self.check(source,source_method,marked_id=intent["admin_id"])
+            _,key=self.core.select(source)
+            self.core.guard_evidence(source)
+            if self.core.journal.recorded_identity(key,verified=True)!=intent["source_identity"]:
+                raise TelyxError("identity_configuration_changed")
         if action and action.startswith("invite_admin_"):
             selected=result.get("selected_admin_id",intent.get("admin_id"))
             if selected is not None:

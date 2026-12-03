@@ -735,6 +735,15 @@ class ScenarioRunner:
                             self.core.authority.check(step.scope,step.action,marked_id=step.args["participant_id"])
                         if step.action.startswith("invite_admin_") and type(step.args.get("admin_id")) is int:
                             self.core.authority.check(step.scope,step.action,marked_id=step.args["admin_id"])
+                    if step.action=="invite_join_reference" and all(
+                            isinstance(step.args.get(name),str) for name in ("source_account","source_target")):
+                        source=Scope(network=step.scope.network,account=step.args["source_account"],
+                                     target=step.args["source_target"])
+                        source_method="scenario_run" if replay or step.id in completed else "invite_admin_link"
+                        self.core.authority.check(source,source_method)
+                        if type(step.args.get("admin_id")) is int:
+                            self.core.authority.check(source,source_method,marked_id=step.args["admin_id"])
+                        self.core.select(source)
                     if step.action == "forward_messages" and isinstance(step.args.get("source_target"), str):
                         source = Scope(network=step.scope.network, account=step.scope.account,
                                        target=step.args["source_target"])

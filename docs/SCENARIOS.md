@@ -30,6 +30,7 @@ Supported actions:
 | account_profile, account_profile_update | Read own native profile or patch explicit first_name/last_name/about fields (account scope). |
 | contacts_list, contact_add, contact_remove | Account scope; contact snapshot, exact marked_id and explicit names for add/rename, or exact marked_id for remove. |
 | invite_inspect, invite_join | Account scope, private invite_hash; inspection or durable join with verified/pending/unknown outcome. |
+| invite_join_reference | Joining account scope, source_account/source_target and invite_ref from an earlier invite administration result; optional admin_id. Core resolves the private link automatically, preserving the same-network source/destination grants and durable outcome. |
 | peer_history | Account scope, exact marked_id, optional limit/before_id; no target registration. |
 | peer_discover | Account scope, optional query, folder, limit and after; native visible dialog identities. |
 | peer_resolve | Account scope, exact marked_id or public username; verify one peer. |
@@ -40,7 +41,9 @@ Supported actions:
 | membership_read | Read actual group/channel membership and role of the selected account. |
 | membership_join, membership_leave | Native ordinary membership change on a peer scope; runner derives its durable operation ID and preserves actual outcome. |
 | chat_create | Account scope, kind/title, optional about and explicit initial_member_ids; verified creation and marked_id for a later peer association. |
-| chat_inspect, chat_configure | Peer scope; actual metadata or a verified title/about change. |
+| chat_inspect, chat_configure | Peer scope; actual metadata or a typed native setting change; see [runtime fields](RUNTIME.md#configured-authority-development-candidate). |
+| topic_list, topic_read | Peer scope; native topic pages or one topic_id. |
+| topic_create, topic_edit, topic_pin, topic_delete | Peer scope; verified creation returns topic_id for later references; edit/pin/delete use exact ID and explicit typed fields. |
 | invite_admin_list, invite_admin_create, invite_admin_edit, invite_admin_revoke | Peer scope, native invite metadata and digest references; explicit settings and selected admin where applicable. Link retrieval is direct, not scenario evidence. |
 | participant_request_list, participant_request_decide | Peer scope, offset/limit or exact participant_id and approve; verified pending requests and decision outcome. |
 | participant_invite, participant_remove, participant_restrictions_set | Peer scope; exact participant_id, native invitation/removal or explicit rights/expiry patch. |
@@ -76,7 +79,10 @@ and returns its JSON value without evaluating any embedded references.
 Use it for test inputs and expected values, not credential material or
 binary artifact storage. Private invitation arguments belong in the explicit
 invite_hash input. Guided review hides that input; an exact locally saved
-plan is private credential-bearing material and must be protected. A pending
+plan using a raw private invite is private credential-bearing material.
+For an invite created by an authorized account, prefer a direct reference
+to the invite_ref returned by invite_admin_create or invite_admin_list;
+the joining step can use invite_join_reference without the raw link. A pending
 join request must be asserted as pending_approval, not as membership. Known fixture references are checked before
 external steps when their arguments are resolvable. Aliases resolve into the
 same scoped action contract and plan fingerprint. The definition is checked

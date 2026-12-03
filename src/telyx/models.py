@@ -220,14 +220,65 @@ class Operation(Scope, AccountOperation):
 
 
 class ChatConfigure(Operation):
-    field: Literal["title","about"]
-    value: str
+    field: Literal["title","about","username","no_forwards","join_to_send",
+                   "join_request","hidden_prehistory","participants_hidden",
+                   "slowmode_seconds","ttl_period","signatures","forum","default_restrictions"]
+    value: str | bool | int | dict[str,bool]
 
     @model_validator(mode="after")
     def native_value(self):
-        if self.field=="title" and not self.value:
-            raise ValueError("title is required")
+        field,value=self.field,self.value
+        if field in ("title","about","username"):
+            if type(value) is not str or (field=="title" and not value):
+                raise ValueError("provide a text value; title cannot be empty")
+        elif field in ("slowmode_seconds","ttl_period"):
+            if type(value) is not int or value<0:
+                raise ValueError("provide nonnegative seconds; zero disables")
+        elif field in ("signatures","forum","default_restrictions"):
+            keys={"signatures":{"enabled","profiles"},"forum":{"enabled","tabs"},
+                  "default_restrictions":set(banned_fields())}[field]
+            if not isinstance(value,dict) or not value or set(value)-keys:
+                raise ValueError("provide an explicit patch of supported native fields")
+        elif type(value) is not bool:
+            raise ValueError("provide a boolean")
         return self
+
+
+class TopicList(Scope):
+    query: str | None = None
+    offset: int = Field(default=0,ge=0)
+    limit: int = Field(default=50,gt=0)
+
+
+class TopicRead(Scope):
+    topic_id: int = Field(gt=0)
+
+
+class TopicCreate(Operation):
+    title: str = Field(min_length=1)
+    icon_color: int | None = None
+    icon_emoji_id: int | None = Field(default=None,ge=0)
+
+
+class TopicOperation(Operation):
+    topic_id: int = Field(gt=0)
+
+
+class TopicEdit(TopicOperation):
+    title: str | None = Field(default=None,min_length=1)
+    icon_emoji_id: int | None = Field(default=None,ge=0)
+    closed: bool | None = None
+    hidden: bool | None = None
+
+    @model_validator(mode="after")
+    def explicit_patch(self):
+        if all(getattr(self,name) is None for name in ("title","icon_emoji_id","closed","hidden")):
+            raise ValueError("provide at least one topic field")
+        return self
+
+
+class TopicPin(TopicOperation):
+    pinned: bool
 
 
 class InviteAdminSettings(StrictModel):
@@ -254,6 +305,13 @@ class InviteAdminList(InviteAdminSelection):
 
 class InviteAdminReference(InviteAdminSelection):
     invite_ref: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
+class InviteJoinReference(AccountOperation):
+    source_account: str = Field(min_length=1)
+    source_target: str = Field(min_length=1)
+    invite_ref: str = Field(pattern=r"^[a-f0-9]{64}$")
+    admin_id: int | None = Field(default=None,gt=0)
 
 
 class InviteAdminCreate(Operation, InviteAdminSettings):
@@ -681,6 +739,7 @@ CORE_METHODS = {
     "contact_add": MethodContract(ContactAdd, "Add or rename one exact native user contact with explicit names, without importing a phone number or sharing phone visibility; verify readback.", "account_mutation", scenario=True, account_wide=True),
     "contact_remove": MethodContract(ContactOperation, "Remove one exact contact from the selected account's contacts; no chat or remote account deletion; verify readback.", "account_mutation", scenario=True, account_wide=True),
     "invite_inspect": MethodContract(InviteInspect, "Inspect a private Telegram invitation without joining or exposing the private invite reference.", scenario=True, account_wide=True),
+    "invite_join_reference": MethodContract(InviteJoinReference, "Join using an exact private invite reference from another authorized account or chat on the same network; no raw link in scenario evidence.", "account_mutation", scenario=True, account_wide=True),
     "invite_join": MethodContract(InviteJoin, "Import an explicit private invitation, distinguish already joined, joined, pending approval and unknown effects; no purchase.", "account_mutation", scenario=True, account_wide=True),
     "account_operation": MethodContract(AccountOperation, "Inspect durable account-scoped operation evidence by original operation ID; no remote request.", account_wide=True),
     "account_operation_list": MethodContract(AccountOperationList, "List retained account-scoped operation summaries without Telegram access.", account_wide=True),
@@ -701,7 +760,13 @@ CORE_METHODS = {
     "identity": MethodContract(Scope, "Connect/reuse the selected session and verify the actual user and configured bot/group/channel identity.", scenario=True),
     "membership_read": MethodContract(Scope, "Read actual selected-account membership and role in a configured group or channel; unknown is not absence.", scenario=True),
     "chat_inspect": MethodContract(Scope, "Read verified native group/channel title, description, forum and creator state without exposing invite links or access hashes.", scenario=True, account_wide=True),
-    "chat_configure": MethodContract(ChatConfigure, "Change one native group/channel title or description, preserving other settings; verify readback.", "membership_mutation", scenario=True, account_wide=True),
+    "chat_configure": MethodContract(ChatConfigure, "Set explicit native group/channel settings (title, about, username, protection, join/history settings, slow mode, TTL, forum, signatures or default rights patch); verify readback.", "membership_mutation", scenario=True, account_wide=True),
+    "topic_list": MethodContract(TopicList, "List exact native forum topics using provider pagination and optional search.", scenario=True, account_wide=True),
+    "topic_read": MethodContract(TopicRead, "Read one native topic under the selected peer, including explicit deleted state.", scenario=True, account_wide=True),
+    "topic_create": MethodContract(TopicCreate, "Create a forum topic and correlate its native random ID and verified topic identity.", "membership_mutation", scenario=True, account_wide=True),
+    "topic_edit": MethodContract(TopicEdit, "Patch exact native topic title, icon, closed or hidden state; verify readback.", "membership_mutation", scenario=True, account_wide=True),
+    "topic_pin": MethodContract(TopicPin, "Pin or unpin one exact forum topic; verify readback.", "membership_mutation", scenario=True, account_wide=True),
+    "topic_delete": MethodContract(TopicOperation, "Delete one exact forum topic and its history; verify native deleted state.", "membership_mutation", scenario=True, account_wide=True),
     "invite_admin_list": MethodContract(InviteAdminList, "List scoped native invite metadata and stable digest references for own or selected administrator; no private links.", scenario=True, account_wide=True),
     "invite_admin_link": MethodContract(InviteAdminReference, "Explicitly retrieve one verified private invite link by digest reference; not retained as scenario or operation evidence.", account_wide=True),
     "invite_admin_create": MethodContract(InviteAdminCreate, "Create one ordinary private invite with explicit optional expiry, usage, approval and title; verify native metadata without retaining the link.", "membership_mutation", scenario=True, account_wide=True),
@@ -751,8 +816,8 @@ PARTICIPANT_MUTATIONS = frozenset(name for name in MEMBERSHIP_MUTATIONS
                                   if "participant_id" in CORE_METHODS[name].model.model_fields)
 PARTICIPANT_ACTIONS = PARTICIPANT_MUTATIONS | {"participant_read","participant_list","participant_request_list"}
 CHAT_MUTATIONS = frozenset({"chat_configure"}) | frozenset(
-    name for name in MEMBERSHIP_MUTATIONS if name.startswith("invite_admin_"))
-CHAT_ACTIONS = CHAT_MUTATIONS | {"chat_inspect","invite_admin_list","invite_admin_link"}
+    name for name in MEMBERSHIP_MUTATIONS if name.startswith(("invite_admin_","topic_")))
+CHAT_ACTIONS = CHAT_MUTATIONS | {"chat_inspect","invite_admin_list","invite_admin_link","topic_list","topic_read"}
 MUTATIONS = LIFECYCLE_MUTATIONS | MESSAGE_MUTATIONS | MEMBERSHIP_MUTATIONS | ACCOUNT_MUTATIONS
 
 REGISTRY_OPERATIONS = frozenset({"target_prepare", "target_update", "target_remove"})

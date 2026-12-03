@@ -299,7 +299,7 @@ async def read_invite(client, invite_hash, actor_id):
     return InviteInspection(None, "unknown", None, None)
 
 
-async def join_invite(client, invite_hash, actor_id, before, check_context, check_authority):
+async def join_invite(client, invite_hash, actor_id, before, check_context, check_authority, *, expected_peer=None):
     """Import the exact invite and verify fresh provider evidence.
 
     Never guess the destination from arbitrary Updates.chats (which can
@@ -307,7 +307,10 @@ async def join_invite(client, invite_hash, actor_id, before, check_context, chec
     callbacks preserve current actor and effective grant at submission.
     """
     check_context()
-    check_authority(before.peer.marked_id if before.peer else None)
+    observed=before.peer.marked_id if before.peer else None
+    if expected_peer is not None and observed is not None and observed!=expected_peer:
+        raise TelyxError("invite_identity_changed")
+    check_authority(expected_peer if expected_peer is not None else observed)
     if before.state == "already_joined":
         return {**asdict(before), "transition": "already_in_requested_state", "is_member": True}
     try:
@@ -325,6 +328,7 @@ async def join_invite(client, invite_hash, actor_id, before, check_context, chec
     except Exception as exc:
         raise TelyxError("invite_readback_unavailable", error_type=type(exc).__name__) from None
     if (after.state != "already_joined" or after.peer is None
-            or (before.peer is not None and before.peer.marked_id != after.peer.marked_id)):
+            or (before.peer is not None and before.peer.marked_id != after.peer.marked_id)
+            or (expected_peer is not None and expected_peer!=after.peer.marked_id)):
         raise TelyxError("invite_effect_unconfirmed")
     return {**asdict(after), "transition": "requested_state_verified", "is_member": True}

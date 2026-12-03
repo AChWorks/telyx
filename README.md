@@ -44,8 +44,9 @@ account grant and the same Core as the terminal. See
 candidate extends native peer discovery and stable association, ordinary
 channel/group membership workflows, private invitation inspection and join,
 account profile and known-user contact management, native group/channel/forum
-creation and title/description settings, participant/administrator rights,
-join-request decisions and private invite administration, native Forward/Copy,
+creation, extended chat settings and topic lifecycle, participant/administrator
+rights, join-request decisions, private invite administration and automatic
+cross-account invite-reference joins, native Forward/Copy,
 configurable AI access and
 verified resource references in scenarios. See the
 [terminal guide](docs/TERMINAL.md#use-the-menu) and

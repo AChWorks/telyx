@@ -27,6 +27,7 @@ from .native_membership import read_membership, read_invite, membership_request,
 from .native_account import read_profile, update_profile, read_contacts, contact_reference, change_contact
 from .native_participants import read_participant, list_participants, subject_reference, change_admin, change_participant
 from .native_chats import read_chat, change_chat, prepare_creation
+from .native_topics import list_topics, read_topic, change_topic
 from .native_invites import pending_requests, decide_request, exported_invites, change_exported_invite
 from .message_content import (native_entities, projected_entities, redact_projected_links,
                               reply_context, verify_text, verify_content)
@@ -295,7 +296,10 @@ def provider_error(exc, *, membership_effect=False, profile_effect=False, contac
                        errors.ChatTitleEmptyError, errors.UsersTooFewError,
                        errors.UserRestrictedError, errors.BannedRightsInvalidError,
                        errors.ParticipantIdInvalidError, errors.UserNotMutualContactError,
-                       errors.UserChannelsTooMuchError, errors.HideRequesterMissingError)
+                       errors.UserChannelsTooMuchError, errors.HideRequesterMissingError,
+                       errors.ChannelForumMissingError, errors.PremiumAccountRequiredError,
+                       errors.UsernameInvalidError, errors.UsernameOccupiedError,
+                       errors.ChatDiscussionUnallowedError, errors.TtlPeriodInvalidError)
     if profile_effect:
         definitive += (errors.FirstNameInvalidError, errors.AboutTooLongError)
     if contact_effect:
@@ -525,7 +529,16 @@ class TelegramAccount:
                     self.invalidate(("target", target))
                     raise TelyxError("bot_username_mismatch")
             else:
-                entity = await self.client.get_entity(config.username or config.peer_id)
+                # Non-bot associations have a required stable marked ID.
+                # A mutable optional username is a lookup hint, not identity.
+                # Keep it as a fallback when this session has not cached an
+                # input peer for the stable ID.
+                try:
+                    entity = await self.client.get_entity(config.peer_id)
+                except ValueError:
+                    if config.username is None:
+                        raise
+                    entity = await self.client.get_entity(config.username)
                 if not matches_context(config,entity,self.user_id):
                     self.invalidate(("target", target))
                     raise TelyxError("peer_identity_mismatch")
@@ -638,6 +651,20 @@ class TelegramAccount:
         client, entity, actor, check = await self.participant_context(req.target)
         return await read_chat(client,entity,actor,check)
 
+    async def topic_read(self,req):
+        client,entity,actor,check=await self.participant_context(req.target)
+        return redact_json(await read_topic(client,entity,actor,req.topic_id,check))
+
+    async def topic_list(self,req):
+        client,entity,actor,check=await self.participant_context(req.target)
+        return await list_topics(client,entity,actor,req,check)
+
+    async def prepare_topic(self,method,req,authorize,*,progress):
+        client,entity,actor,check=await self.participant_context(req.target)
+        async def invoke():
+            return await change_topic(client,entity,actor,req,method,check,authorize,progress)
+        return invoke
+
     async def prepare_chat_configure(self, req, authorize):
         client, entity, actor, check = await self.participant_context(req.target)
         async def invoke():
@@ -713,29 +740,35 @@ class TelegramAccount:
                                             lambda:check_authority(req.marked_id))
             return invoke, {"action":method,"marked_id":req.marked_id}
         if method == "invite_join":
-            before = await read_invite(client, req.invite_hash, actor)
-            check()
-            marked = before.peer.marked_id if before.peer else None
-            check_authority(marked)
-            if before.subscription_required:
-                raise TelyxError("invite_subscription_required")
-            async def invoke():
-                # Refresh within the shared resource lock, so concurrent
-                # requests for the same invite do not replay a completed join.
-                check()
-                fresh = await read_invite(client, req.invite_hash, actor)
-                check()
-                if before.peer is not None and (fresh.peer is None or
-                        fresh.peer.marked_id != before.peer.marked_id):
-                    raise TelyxError("invite_identity_changed")
-                if fresh.subscription_required:
-                    raise TelyxError("invite_subscription_required")
-                return await join_invite(client, req.invite_hash, actor, fresh, check,
-                                         check_authority)
-            return invoke, {"action":method,
-                            "invite_sha256":hashlib.sha256(req.invite_hash.encode()).hexdigest(),
-                            "marked_id":marked}
+            return await self.prepare_invite_join(req.invite_hash,check_authority)
         raise TelyxError("unknown_account_action")
+
+    async def prepare_invite_join(self, invite_hash, authorize, *, expected_peer=None):
+        client,actor,check=await self.account_context()
+        before=await read_invite(client,invite_hash,actor)
+        check()
+        observed=before.peer.marked_id if before.peer else None
+        if expected_peer is not None and observed is not None and observed!=expected_peer:
+            raise TelyxError("invite_identity_changed")
+        marked=expected_peer if expected_peer is not None else observed
+        authorize(marked)
+        if before.subscription_required:
+            raise TelyxError("invite_subscription_required")
+
+        async def invoke():
+            check()
+            fresh=await read_invite(client,invite_hash,actor)
+            check()
+            if before.peer is not None and (fresh.peer is None or
+                    fresh.peer.marked_id!=before.peer.marked_id):
+                raise TelyxError("invite_identity_changed")
+            if fresh.subscription_required:
+                raise TelyxError("invite_subscription_required")
+            return await join_invite(client,invite_hash,actor,fresh,check,authorize,
+                                     expected_peer=expected_peer)
+        return invoke,{"action":"invite_join",
+                       "invite_sha256":hashlib.sha256(invite_hash.encode()).hexdigest(),
+                       "marked_id":marked}
 
     async def read_peer_history(self, marked_id, limit, before_id):
         client, actor, check = await self.account_context()

@@ -20,7 +20,7 @@ from pydantic import ValidationError
 
 from .config import (FileLease, TelyxError, load_accounts, load_backend_hooks,
                      load_config, state_directory, private_stat)
-from .models import REQUESTS, LIFECYCLE_MUTATIONS, MUTATIONS, ACCOUNT_MUTATIONS, MEMBERSHIP_MUTATIONS, PARTICIPANT_MUTATIONS, CHAT_MUTATIONS, Scope, AccountAccessChange, validation_issues
+from .models import REQUESTS, LIFECYCLE_MUTATIONS, MUTATIONS, ACCOUNT_MUTATIONS, MEMBERSHIP_MUTATIONS, PARTICIPANT_MUTATIONS, CHAT_MUTATIONS, Scope, AccountAccessChange, InviteAdminReference, normalize_invite, validation_issues
 from .bot_api import redact
 from .diagnostic import exception_details, failure_log
 from .artifacts import ArtifactStore, ArtifactRef, disk_io
@@ -85,6 +85,7 @@ def operation_intent(method, req):
     if method in CHAT_MUTATIONS:
         return {"action":method,"admin_id":getattr(req,"admin_id",None),
                 "invite_ref":getattr(req,"invite_ref",None),
+                "topic_id":getattr(req,"topic_id",None),
                 "parameters_sha256":digest(req.model_dump(exclude={"operation_id"}))}
     if method == "participant_admin_set":
         return {"action":method,"participant_id":req.participant_id,"is_admin":req.is_admin,
@@ -313,6 +314,9 @@ class Core:
             keys.add(encode([payload[k] for k in ("network", "account", "target")]))
             if method == "forward_messages" and isinstance(payload.get("source_target"), str):
                 keys.add(encode([payload["network"], payload["account"], payload["source_target"]]))
+        if (method=="invite_join_reference" and isinstance(payload,dict)
+                and all(isinstance(payload.get(k),str) for k in ("network","source_account","source_target"))):
+            keys.add(encode([payload["network"],payload["source_account"],payload["source_target"]]))
         for key in keys:
             self.hold_scope(key)
         try:
@@ -554,8 +558,8 @@ class Core:
                 self.authority.check(req,method)
                 self.authority.check_related_evidence(req,method,method,result)
                 return {"ok":True,"result":result}
-            if method == "chat_inspect":
-                result=await session.chat_inspect(req)
+            if method in ("chat_inspect","topic_read","topic_list"):
+                result=await getattr(session,method)(req)
                 self.guard_evidence(req)
                 self.authority.check(req,method)
                 return {"ok":True,"result":result}
@@ -754,19 +758,53 @@ class Core:
         source_key = None
         account_only = method in ACCOUNT_MUTATIONS
         guard = self.guard_account if account_only else self.guard_evidence
+        source_method=method
+        source_session=None
         if method == "forward_messages":
             source_scope = Scope(network=req.network, account=req.account, target=req.source_target)
             _, source_key = self.select(source_scope)
+        elif method=="invite_join_reference":
+            source_scope=InviteAdminReference(network=req.network,account=req.source_account,
+                target=req.source_target,invite_ref=req.invite_ref,admin_id=req.admin_id)
+            source_method="invite_admin_link"
+            self.authority.check(source_scope,source_method)
+            if req.admin_id is not None:
+                self.authority.check(source_scope,source_method,marked_id=req.admin_id)
+            source_session,source_key=self.select(source_scope)
         try:
             if account_only:
                 def check_account_authority(marked_id):
                     guard(req)
-                    if method in ("invite_join","chat_create"):
+                    if method in ("invite_join","invite_join_reference","chat_create"):
                         self.authority.check_peer_result(req, method, marked_id)
                     else:
                         self.authority.check(req, method, marked_id=marked_id)
-                invoke, intent = await session.prepare_account(method, req, check_account_authority,
-                    progress=lambda value:self.journal.progress(req.operation_id,value))
+                    if method=="invite_join_reference":
+                        self.select(source_scope)
+                        self.guard_evidence(source_scope)
+                        self.authority.check(source_scope,source_method)
+                        if req.admin_id is not None:
+                            self.authority.check(source_scope,source_method,marked_id=req.admin_id)
+                        if self.journal.recorded_identity(source_key,verified=True)!=source_identity:
+                            raise TelyxError("identity_configuration_changed")
+                if method=="invite_join_reference":
+                    link=await source_session.invite_admin_read(source_method,source_scope)
+                    self.guard_evidence(source_scope)
+                    source_identity=self.journal.recorded_identity(source_key,verified=True)
+                    marked_id=identity_peer(source_identity)
+                    check_account_authority(marked_id)
+                    invite_hash=normalize_invite(link["link"])
+                    if (link.get("invite_ref")!=req.invite_ref
+                            or hashlib.sha256(invite_hash.encode()).hexdigest()!=req.invite_ref):
+                        raise TelyxError("exported_invite_identity_unconfirmed")
+                    invoke,intent=await session.prepare_invite_join(invite_hash,check_account_authority,
+                                                                  expected_peer=marked_id)
+                    intent.update(action=method,source_account=req.source_account,
+                                  source_target=req.source_target,source_identity=source_identity,
+                                  admin_id=req.admin_id)
+                else:
+                    invoke, intent = await session.prepare_account(method, req, check_account_authority,
+                        progress=lambda value:self.journal.progress(req.operation_id,value))
             elif method in CHAT_MUTATIONS:
                 def authorize_chat():
                     guard(req)
@@ -775,6 +813,9 @@ class Core:
                         self.authority.check(req,method,marked_id=req.admin_id)
                 if method=="chat_configure":
                     invoke = await session.prepare_chat_configure(req,authorize_chat)
+                elif method.startswith("topic_"):
+                    invoke = await session.prepare_topic(method,req,authorize_chat,
+                        progress=lambda value:self.journal.progress(req.operation_id,value))
                 else:
                     invoke = await session.prepare_invite_admin(method,req,authorize_chat,
                         progress=lambda value:self.journal.progress(req.operation_id,value))
@@ -827,7 +868,7 @@ class Core:
             raise TelyxError("core_stopping")
         self.authority.check(req, method)
         if source_scope is not None:
-            self.authority.check(source_scope, method)
+            self.authority.check(source_scope, source_method)
         guard(req)
         if account_only:
             check_account_authority(intent.get("marked_id"))
@@ -843,7 +884,7 @@ class Core:
             # Serialize related account/peer transitions by verified native identity.
             identity = self.journal.recorded_identity(scope, verified=True, account_only=account_only)
             resource = (intent.get("marked_id") or ("invite", intent["invite_sha256"])
-                        if method == "invite_join" else
+                        if method in ("invite_join","invite_join_reference") else
                         ("contact",req.marked_id) if method in ("contact_add","contact_remove") else
                         "chat_create" if method=="chat_create" else
                         "profile" if account_only else
@@ -883,7 +924,7 @@ class Core:
             response["error"] = {"stage": "operation_effect", **exc.details}
         except Exception as exc:
             error = {"stage": "operation_effect", **provider_error(
-                exc, membership_effect=method in MEMBERSHIP_MUTATIONS or method in ("invite_join","chat_create"),
+                exc, membership_effect=method in MEMBERSHIP_MUTATIONS or method in ("invite_join","invite_join_reference","chat_create"),
                 profile_effect=method == "account_profile_update",
                 contact_effect=method in ("contact_add","contact_remove"))}
             # A rejected later BotFather/album group says nothing conclusive
