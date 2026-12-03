@@ -29,7 +29,14 @@ Supported actions:
 | account_identity | Verify the selected enrolled account (account scope). |
 | account_profile, account_profile_update | Read own native profile or patch explicit first_name/last_name/about fields (account scope). |
 | folder_list, folder_set, folder_delete, folder_order, folder_tags_set | Account scope; native filters and explicit field/peer-list patches, ID, order or tag state. |
+| folder_invites_list, folder_invite_inspect | Account scope; folder_id inventory or private invite_slug inspection; digest references and native peer identities, not links. |
+| folder_invite_export, folder_invite_edit, folder_invite_delete | Account scope; folder_id, explicit peer_ids/title for export, digest reference for edit/revoke; native migration evidence if export converts a basic group. |
+| folder_invite_join | Account scope, private invite_slug and explicit peer_ids; verified imported folder and selected memberships. |
+| folder_invite_join_reference | Joining account scope, source_account, source_folder_id, invite_ref and explicit peer_ids; resolve the private shared-folder link in Core from a same-network authorized account (e.g. reference export's result.invite.invite_ref). |
+| folder_updates_read, folder_updates_join, folder_updates_hide | Account scope, folder_id and explicit peer_ids for join; native pending additions, selected membership or dismiss. |
+| folder_leave_suggestions, folder_leave | Account scope, folder_id, explicit peer_ids for leave; empty keeps memberships while removing folder. |
 | contacts_list, contact_add, contact_remove | Account scope; contact snapshot, exact marked_id and explicit names for add/rename, or exact marked_id for remove. |
+| block_list, block_read, block_set | Account scope; kind main/stories, native paging or exact marked_id and explicit blocked state; verify native blocklist without changing chat moderation. |
 | invite_inspect, invite_join | Account scope, private invite_hash; inspection or durable join with verified/pending/unknown outcome. |
 | invite_join_reference | Joining account scope, source_account/source_target and invite_ref from an earlier invite administration result; optional admin_id. Core resolves the private link automatically, preserving the same-network source/destination grants and durable outcome. |
 | peer_history | Account scope, exact marked_id, optional limit/before_id; no target registration. |

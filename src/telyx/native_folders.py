@@ -119,7 +119,7 @@ async def resolve_inputs(client,ids,actor,check,authorize):
     return result
 
 
-async def change_folder(client,actor,req,method,check,authorize):
+async def change_folder(client,actor,req,method,check,authorize,progress=None):
     entries,tags=await folder_snapshot(client,actor,check)
     authorize(None)
     affected=set()
@@ -206,6 +206,9 @@ async def change_folder(client,actor,req,method,check,authorize):
         authorize(None)
         for marked in affected:
             authorize(marked)
+        if progress is not None:
+            progress({"stage":"folder_effect_intent","affected_peer_ids":sorted(affected)})
+        check()
         await client(native)
         try:
             check()

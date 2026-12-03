@@ -126,6 +126,19 @@ class EffectiveAuthority:
             self.core.guard_evidence(source)
             if self.core.journal.recorded_identity(key,verified=True)!=intent["source_identity"]:
                 raise TelyxError("identity_configuration_changed")
+        if action=="folder_invite_join_reference":
+            from .models import AccountScope
+            source=AccountScope(network=req.network,account=intent["source_account"])
+            source_method="folder_invite_link" if method=="folder_invite_join_reference" else method
+            self.check(source,source_method)
+            for mid in intent["source_peer_ids"]:
+                self.check(source,source_method,marked_id=mid)
+            self.core.select_account(source)
+            self.core.guard_account(source)
+            from .store import encode
+            key=encode([source.network,source.account,None])
+            if self.core.journal.recorded_identity(key,verified=True,account_only=True)!=intent["source_identity"]:
+                raise TelyxError("identity_configuration_changed")
         if action and action.startswith("invite_admin_"):
             selected=result.get("selected_admin_id",intent.get("admin_id"))
             if selected is not None:
@@ -135,6 +148,18 @@ class EffectiveAuthority:
                                set((progress or {}).get("affected_peer_ids",[]))):
                 self.check(req,method,marked_id=identifier)
         if action and action.startswith("folder_"):
+            # A verified migration reference is evidence of the selected
+            # source's native effect, not an implicit grant to its new ID.
+            migrated={row["destination_marked_id"]:row["source_marked_id"]
+                      for row in result.get("migrations",[])}
+            invites=list(result.get("invites",[]))
+            if isinstance(result.get("invite"),dict):
+                invites.append(result["invite"])
+            for invite in invites:
+                for identifier in invite.get("peer_ids",[]):
+                    self.check(req,method,marked_id=migrated.get(identifier,identifier))
+            for identifier in result.get("peer_ids",[]):
+                self.check(req,method,marked_id=identifier)
             for folder in result.get("folders",[]):
                 for field in PEER_LISTS:
                     for identifier in folder.get(field,[]):
@@ -159,7 +184,7 @@ class EffectiveAuthority:
             self.check_peer_result(req,method,result.get("marked_id"))
             for member in result.get("initial_members",[]):
                 self.check(req,method,marked_id=member["participant_id"])
-        if action in ("contact_add","contact_remove") and type(intent.get("marked_id")) is int:
+        if action in ("contact_add","contact_remove","block_set") and type(intent.get("marked_id")) is int:
             self.check(req,method,marked_id=intent["marked_id"])
         for marked_id in ([result["marked_id"]] if type(result.get("marked_id")) is int else []):
             self.check(req, method, marked_id=marked_id)

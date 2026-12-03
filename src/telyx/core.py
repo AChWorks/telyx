@@ -20,7 +20,7 @@ from pydantic import ValidationError
 
 from .config import (FileLease, TelyxError, load_accounts, load_backend_hooks,
                      load_config, state_directory, private_stat)
-from .models import REQUESTS, LIFECYCLE_MUTATIONS, MUTATIONS, ACCOUNT_MUTATIONS, MEMBERSHIP_MUTATIONS, PARTICIPANT_MUTATIONS, CHAT_MUTATIONS, Scope, AccountAccessChange, InviteAdminReference, normalize_invite, validation_issues
+from .models import REQUESTS, LIFECYCLE_MUTATIONS, MUTATIONS, ACCOUNT_MUTATIONS, MEMBERSHIP_MUTATIONS, PARTICIPANT_MUTATIONS, CHAT_MUTATIONS, Scope, AccountAccessChange, InviteAdminReference, FolderInviteReference, FolderInviteJoin, normalize_folder_invite, normalize_invite, validation_issues
 from .bot_api import redact
 from .native_folders import visible_folders, PEER_LISTS
 from .diagnostic import exception_details, failure_log
@@ -339,6 +339,9 @@ class Core:
         if (method=="invite_join_reference" and isinstance(payload,dict)
                 and all(isinstance(payload.get(k),str) for k in ("network","source_account","source_target"))):
             keys.add(encode([payload["network"],payload["source_account"],payload["source_target"]]))
+        if (method=="folder_invite_join_reference" and isinstance(payload,dict)
+                and all(isinstance(payload.get(k),str) for k in ("network","source_account"))):
+            keys.add(encode([payload["network"],payload["source_account"],None]))
         for key in keys:
             self.hold_scope(key)
         try:
@@ -421,6 +424,8 @@ class Core:
                 stage = "account_identity"
                 return {"ok": True, "result": await session.account_identity()}
             if method in ("account_profile", "contacts_list", "folder_list", "community_list", "invite_inspect", "peer_history",
+                          "folder_invites_list","folder_invite_link","folder_invite_inspect",
+                          "folder_updates_read","folder_leave_suggestions","block_list","block_read",
                           "account_operation", "account_operation_list") or method in ACCOUNT_MUTATIONS:
                 session = self.select_account(req)
                 stage = method
@@ -438,7 +443,7 @@ class Core:
                     def visible(intent, response):
                         try:
                             self.authority.check_related_evidence(req, method, intent.get("action"),
-                                                                  response.get("result"), intent)
+                                                                  response.get("result"), intent,response.get("progress"))
                             return True
                         except TelyxError:
                             return False
@@ -447,6 +452,35 @@ class Core:
                 if method=="folder_list":
                     result=await session.folder_list()
                     visible_folders(result,lambda mid:self.authority.check(req,method,marked_id=mid))
+                elif method in ("folder_invites_list","folder_invite_link","folder_invite_inspect",
+                                 "folder_updates_read","folder_leave_suggestions"):
+                    def authorize_related(mid):
+                        self.guard_account(req)
+                        self.authority.check(req,method,marked_id=mid)
+                    # Account context is verified by the adapter before
+                    # related-identity checks are used to project results.
+                    result=await session.folder_shared_read(method,req,authorize_related)
+                    if "peers" in result:
+                        visible=self.authority.filter_rows(req,method,result["peers"],"marked_id")
+                        if len(visible)!=len(result["peers"]):
+                            result["peer_selection_partial"]=True
+                        result["peers"]=visible
+                    if method=="folder_invites_list":
+                        for invite in result["invites"]:
+                            visible=self.authority.filter_rows(req,method,
+                                [{"marked_id":mid} for mid in invite["peer_ids"]],"marked_id")
+                            if len(visible)!=len(invite["peer_ids"]):
+                                invite["peer_selection_partial"]=True
+                            invite["peer_ids"]=[row["marked_id"] for row in visible]
+                elif method in ("block_list","block_read"):
+                    if method=="block_read":
+                        self.authority.check(req,method,marked_id=req.marked_id)
+                    result=await session.blocklist_read(method,req)
+                    if method=="block_list":
+                        visible=self.authority.filter_rows(req,method,result["peers"],"marked_id")
+                        if len(visible)!=len(result["peers"]):
+                            result["peer_selection_partial"]=True
+                        result["peers"]=visible
                 elif method == "account_profile":
                     result = await session.account_profile()
                 elif method == "community_list":
@@ -787,7 +821,7 @@ class Core:
             if self.journal.recorded_identity(scope, verified=True, account_only=True) != record.get("identity"):
                 raise TelyxError("identity_configuration_changed")
             self.authority.check_related_evidence(req, access_method, intent.get("action"),
-                                                  record.get("result"), intent)
+                                                  record.get("result"), intent,record.get("progress"))
             return self.settle_operation_record(op_id, record)
         self.guard_evidence(req)
         if intent.get("action") in PARTICIPANT_MUTATIONS | CHAT_MUTATIONS:
@@ -860,6 +894,13 @@ class Core:
             if req.admin_id is not None:
                 self.authority.check(source_scope,source_method,marked_id=req.admin_id)
             source_session,source_key=self.select(source_scope)
+        elif method=="folder_invite_join_reference":
+            source_scope=FolderInviteReference(network=req.network,account=req.source_account,
+                folder_id=req.source_folder_id,invite_ref=req.invite_ref)
+            source_method="folder_invite_link"
+            self.authority.check(source_scope,source_method)
+            source_session=self.select_account(source_scope)
+            source_key=encode([req.network,req.source_account,None])
         try:
             if method in ("send_media","send_album"):
                 items=[req] if method=="send_media" else req.files
@@ -882,6 +923,14 @@ class Core:
                             self.authority.check(source_scope,source_method,marked_id=req.admin_id)
                         if self.journal.recorded_identity(source_key,verified=True)!=source_identity:
                             raise TelyxError("identity_configuration_changed")
+                    elif method=="folder_invite_join_reference":
+                        self.select_account(source_scope)
+                        self.guard_account(source_scope)
+                        self.authority.check(source_scope,source_method)
+                        for mid in source_peer_ids:
+                            self.authority.check(source_scope,source_method,marked_id=mid)
+                        if self.journal.recorded_identity(source_key,verified=True,account_only=True)!=source_identity:
+                            raise TelyxError("identity_configuration_changed")
                 if method=="invite_join_reference":
                     link=await source_session.invite_admin_read(source_method,source_scope)
                     self.guard_evidence(source_scope)
@@ -897,6 +946,27 @@ class Core:
                     intent.update(action=method,source_account=req.source_account,
                                   source_target=req.source_target,source_identity=source_identity,
                                   admin_id=req.admin_id)
+                elif method=="folder_invite_join_reference":
+                    def authorize_source(mid):
+                        self.guard_account(source_scope)
+                        self.authority.check(source_scope,source_method,marked_id=mid)
+                    link=await source_session.folder_shared_read(source_method,source_scope,authorize_source)
+                    self.guard_account(source_scope)
+                    source_identity=self.journal.recorded_identity(source_key,verified=True,account_only=True)
+                    source_peer_ids=link["peer_ids"]
+                    slug=normalize_folder_invite(link["link"])
+                    if (link.get("folder_id")!=req.source_folder_id or link.get("invite_ref")!=req.invite_ref
+                            or hashlib.sha256(slug.encode()).hexdigest()!=req.invite_ref):
+                        raise TelyxError("shared_folder_invite_identity_mismatch")
+                    if not set(req.peer_ids)<=set(source_peer_ids):
+                        raise TelyxError("shared_folder_peer_not_in_invite")
+                    resolved=FolderInviteJoin(network=req.network,account=req.account,
+                        operation_id=req.operation_id,invite_slug=slug,peer_ids=req.peer_ids)
+                    invoke,intent=await session.prepare_account("folder_invite_join",resolved,
+                        check_account_authority,progress=lambda value:self.journal.progress(req.operation_id,value))
+                    intent.update(action=method,source_account=req.source_account,
+                                  source_folder_id=req.source_folder_id,source_identity=source_identity,
+                                  source_peer_ids=source_peer_ids)
                 else:
                     invoke, intent = await session.prepare_account(method, req, check_account_authority,
                         progress=lambda value:self.journal.progress(req.operation_id,value))
@@ -997,6 +1067,7 @@ class Core:
             resource = (intent.get("marked_id") or ("invite", intent["invite_sha256"])
                         if method in ("invite_join","invite_join_reference") else
                         ("contact",req.marked_id) if method in ("contact_add","contact_remove") else
+                        ("blocklist",req.kind) if method=="block_set" else
                         "chat_create" if method=="chat_create" else
                         "folders" if method.startswith("folder_") else
                         "profile" if account_only else
@@ -1041,7 +1112,7 @@ class Core:
                 exc, membership_effect=method in MEMBERSHIP_MUTATIONS or method.startswith("folder_") or
                 method in ("invite_join","invite_join_reference","chat_create"),
                 profile_effect=method == "account_profile_update",
-                contact_effect=method in ("contact_add","contact_remove"))}
+                contact_effect=method in ("contact_add","contact_remove","block_set"))}
             # A rejected later BotFather/album group says nothing conclusive
             # about earlier accepted effects in the same logical operation.
             response.update(outcome="outcome_unknown" if method in LIFECYCLE_MUTATIONS or method == "send_album"

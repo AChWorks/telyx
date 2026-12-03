@@ -157,6 +157,20 @@ JSON request/result. CLI and API operations:
 | folder_delete | network/account, operation_id, folder_id; delete filter only, not chats |
 | folder_order | network/account, operation_id, ordered folder_ids, including provider default ID 0 when present |
 | folder_tags_set | network/account, operation_id, enabled |
+| folder_invites_list | network/account, folder_id; native exported invitation metadata and digest references |
+| folder_invite_link | network/account, folder_id, invite_ref; explicit private-link retrieval, direct only |
+| folder_invite_inspect | network/account, invite_slug (native slug or Telegram addlist link); available/already imported peers |
+| folder_invite_export | network/account, operation_id, folder_id, title (optional), peer_ids; native export may migrate selected basic groups |
+| folder_invite_edit, folder_invite_delete | network/account, operation_id, folder_id, invite_ref; edit explicit title and/or peer_ids, or revoke exact link |
+| folder_invite_join | network/account, operation_id, invite_slug, explicit peer_ids; import folder and selected memberships |
+| folder_invite_join_reference | network/account, operation_id, source_account, source_folder_id, invite_ref, explicit peer_ids; same-network import using an authorized source invite |
+| folder_updates_read | network/account, folder_id; native pending additions |
+| folder_updates_join, folder_updates_hide | network/account, operation_id, folder_id; join explicit peer_ids or dismiss pending additions without joining |
+| folder_leave_suggestions | network/account, folder_id; native suggested peers to leave, no effect |
+| folder_leave | network/account, operation_id, folder_id, explicit peer_ids; delete imported folder and leave only specified peers (empty keeps memberships) |
+| block_list | network/account, kind (main/stories), optional offset/limit; native blocklist page and completeness |
+| block_read | network/account, kind (main/stories), exact marked_id; actual selected-peer block state |
+| block_set | network/account, operation_id, kind (main/stories), exact marked_id, blocked boolean; verified single-peer block/unblock |
 | contacts_list | network/account; verified contact snapshot with explicit completeness |
 | contact_add, contact_remove | network/account, operation_id, exact positive marked_id; add/rename requires first_name, optional last_name, without phone import |
 | invite_inspect, invite_join | network/account, invite_hash (private hash or Telegram invite link); join additionally requires operation_id |
@@ -338,8 +352,14 @@ operation can be inspected by `account_operation` without a target alias.
 Account-scoped profile patches preserve omitted fields (an explicit empty
 string is distinct from omission). Contact add/rename and remove use exact
 native user identity; they do not import phone numbers or change phone
-visibility. Contact absence requires a complete native snapshot. Read-only
-clients can use `peer_history` with an authorized marked ID without creating
+visibility. Contact absence requires a complete native snapshot.
+The main and Stories blocklists are distinct native resources. Use block_list
+with next_offset for provider paging, block_read for one exact marked peer,
+and block_set for an explicit block/unblock in one list. A partial, repeated
+or inconsistent inventory cannot establish absence. These operations use
+existing account/peer grants and do not change group moderation rights,
+contact membership or the other blocklist. No total-list quota is imposed.
+Read-only clients can use `peer_history` with an authorized marked ID without creating
 a local association. These reads do not establish a live observation target.
 
 Participant read/list uses native role and rights evidence. For channels
@@ -471,6 +491,31 @@ peers; a partial projection is indicated. Folder deletion removes
 configuration only; it does not delete chats or leave them. Provider
 entitlements and quota errors determine actual availability of folder
 tags, colors and filter settings; no guessed local count cap.
+
+Shared folders support native invitation export, inventory, explicit title/peer
+patch and revoke; normalized invite slugs are represented by SHA-256 references
+in results and durable intent, not raw private links. Use folder_invite_link
+only for explicit direct retrieval; it is not a Scenario action. Telegram may
+convert a selected basic group to a supergroup during export. The original
+basic-chat ID and reciprocal migration pointer are verified; the new marked
+ID is reported without implicitly rebinding local associations or changing
+grants. Provider limits, eligible peers and entitlement determine availability.
+folder_invite_inspect distinguishes a new invitation from an already-imported
+folder. folder_invite_join imports only the explicit selected peers and verifies
+native folder identity, inclusion and actual membership. To automate two-account
+setup without copying the private link, use folder_invite_join_reference with
+the same-network source_account, source_folder_id, invite_ref and selected
+peer_ids. Source identity and grant are checked as well as destination identity
+and grant; the private link stays transient in the Core. Import, pending additions
+and leave retain their exact related peer evidence for replay and recovery.
+folder_updates_read/join/hide expose native pending additions without background
+polling. folder_leave_suggestions is informational; folder_leave requires an
+explicit peer list, verifies removal and selected membership changes, and does
+not request leaving any omitted peers. An empty list removes only the folder.
+Uncertain effects are not blindly repeated. Directly supplied private invitation
+inputs in Scenario plans follow the existing private local plan storage;
+the reference-based workflow avoids retaining the private slug in the plan.
+Actual authenticated provider qualification remains separate.
 
 Invite administration uses the selected chat and own or explicitly selected
 administrator. List, create, edit and revoke return metadata and SHA-256

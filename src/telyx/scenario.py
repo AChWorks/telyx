@@ -724,10 +724,10 @@ class ScenarioRunner:
                         self.core.authority.check(step.scope, step.action)
                         # Known account peer selectors can be authorized now,
                         # before any earlier step causes an effect.
-                        if step.action in ("peer_associate", "peer_resolve", "peer_history","contact_add","contact_remove") and type(step.args.get("marked_id")) is int:
+                        if step.action in ("peer_associate", "peer_resolve", "peer_history","contact_add","contact_remove","block_read","block_set") and type(step.args.get("marked_id")) is int:
                             self.core.authority.check(step.scope, step.action, marked_id=step.args["marked_id"])
-                        if step.action=="folder_set":
-                            for field in ("pinned_peer_ids","include_peer_ids","exclude_peer_ids"):
+                        if step.action=="folder_set" or step.action.startswith("folder_"):
+                            for field in ("pinned_peer_ids","include_peer_ids","exclude_peer_ids","peer_ids"):
                                 for identifier in step.args.get(field,[]) if isinstance(step.args.get(field),list) else []:
                                     if type(identifier) is int:
                                         self.core.authority.check(step.scope,step.action,marked_id=identifier)
@@ -759,6 +759,11 @@ class ScenarioRunner:
                         if type(step.args.get("admin_id")) is int:
                             self.core.authority.check(source,source_method,marked_id=step.args["admin_id"])
                         self.core.select(source)
+                    if step.action=="folder_invite_join_reference" and isinstance(step.args.get("source_account"),str):
+                        source=AccountScope(network=step.scope.network,account=step.args["source_account"])
+                        source_method="scenario_run" if replay or step.id in completed else "folder_invite_link"
+                        self.core.authority.check(source,source_method)
+                        self.core.select_account(source)
                     if step.action == "forward_messages" and isinstance(step.args.get("source_target"), str):
                         source = Scope(network=step.scope.network, account=step.scope.account,
                                        target=step.args["source_target"])
@@ -801,6 +806,9 @@ class ScenarioRunner:
         keys.update(encode([step.scope.network, step.scope.account, step.args["source_target"]])
                     for step in plan.steps if step.action == "forward_messages"
                     and isinstance(step.args.get("source_target"), str))
+        keys.update(encode([step.scope.network,step.args["source_account"],None])
+                    for step in plan.steps if step.action=="folder_invite_join_reference"
+                    and isinstance(step.args.get("source_account"),str))
         for key in keys:
             self.core.hold_scope(key)
         task = asyncio.create_task(self.execute(plan))

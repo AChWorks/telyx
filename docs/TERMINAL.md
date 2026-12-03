@@ -374,7 +374,9 @@ service, Select active target and MCP Tunnel Management.
   settings/reactions/discussion links, Community management, channel direct-message
   configuration and monoforum user-thread reads, topic lifecycle/account state
   and scoped text/payload/media/album/history/forward,
-  dialog/folder/notification/draft management, participant/admin management, invite
+  dialog/folder/notification/draft management, native shared-folder invitations
+  and reference-based imports, selected folder updates/leave, main/Stories
+  blocklist management, participant/admin management, invite
   administration/importer history/revoked-link cleanup, automatic multi-account reference joins and request
   decision contracts are available through CLI/API/MCP and the guided
   scenario builder. Explicit private invite link retrieval is a

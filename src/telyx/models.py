@@ -277,6 +277,132 @@ class FolderTags(AccountOperation):
     enabled: bool
 
 
+def normalize_folder_invite(value):
+    value=value.strip()
+    if re.match(r"^(?:t\.me|telegram\.me|telegram\.dog)/",value,re.IGNORECASE):
+        value="https://"+value
+    if "://" in value:
+        url=urlsplit(value)
+        if url.scheme=="tg" and url.netloc=="addlist" and not url.path and not url.fragment:
+            query=parse_qs(url.query,keep_blank_values=True)
+            values=query.get("slug",[])
+            value=values[0] if set(query)=={"slug"} and len(values)==1 else ""
+        elif (url.scheme in ("http","https") and url.netloc.casefold() in
+              ("t.me","telegram.me","telegram.dog") and not url.query and not url.fragment
+              and url.path.startswith("/addlist/")):
+            value=url.path.removeprefix("/addlist/").strip("/")
+        else:
+            value=""
+    if not re.fullmatch(r"[A-Za-z0-9_-]+",value):
+        raise ValueError("provide a native shared-folder invite slug or link")
+    return value
+
+
+def validate_folder_peers(ids):
+    from .peers import peer_namespace
+    if ids is not None:
+        if len(set(ids))!=len(ids):
+            raise ValueError("provide distinct marked peer IDs")
+        for mid in ids:
+            try:
+                if peer_namespace(mid)=="user":
+                    raise ValueError("shared folders accept group/channel peers")
+            except TelyxError:
+                raise ValueError("provide valid marked peer IDs") from None
+    return ids
+
+
+class FolderSelection(AccountScope):
+    folder_id: int = Field(gt=0)
+
+
+class FolderInviteInspect(AccountScope):
+    invite_slug: str = Field(min_length=1,repr=False,json_schema_extra={"writeOnly":True})
+
+    @field_validator("invite_slug")
+    @classmethod
+    def normalize_slug(cls,value):
+        return normalize_folder_invite(value)
+
+
+class FolderInviteJoin(FolderInviteInspect,AccountOperation):
+    peer_ids: list[int] = Field(min_length=1)
+
+    _native_peers=field_validator("peer_ids")(validate_folder_peers)
+
+
+class FolderInviteJoinReference(AccountOperation):
+    source_account: str = Field(min_length=1)
+    source_folder_id: int = Field(gt=0)
+    invite_ref: str = Field(pattern=r"^[a-f0-9]{64}$")
+    peer_ids: list[int] = Field(min_length=1)
+
+    _native_peers=field_validator("peer_ids")(validate_folder_peers)
+
+
+class FolderInviteReference(FolderSelection):
+    invite_ref: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
+class FolderInviteExport(FolderOperation):
+    title: str = ""
+    peer_ids: list[int] = Field(min_length=1)
+
+    _native_peers=field_validator("peer_ids")(validate_folder_peers)
+
+
+class FolderInviteEdit(FolderInviteReference,AccountOperation):
+    title: str | None = None
+    peer_ids: list[int] | None = None
+
+    _native_peers=field_validator("peer_ids")(validate_folder_peers)
+
+    @model_validator(mode="after")
+    def explicit_patch(self):
+        if self.title is None and self.peer_ids is None:
+            raise ValueError("provide a title or peer selection")
+        return self
+
+
+class FolderInviteDelete(FolderInviteReference,AccountOperation):
+    pass
+
+
+class FolderLeave(FolderOperation):
+    peer_ids: list[int]
+
+    _native_peers=field_validator("peer_ids")(validate_folder_peers)
+
+
+class FolderUpdatesJoin(FolderLeave):
+    peer_ids: list[int] = Field(min_length=1)
+
+
+class BlockList(AccountScope):
+    kind: Literal["main","stories"] = "main"
+    offset: int = Field(default=0,ge=0)
+    limit: int = Field(default=50,gt=0)
+
+
+class BlockRead(AccountScope):
+    marked_id: int
+    kind: Literal["main","stories"] = "main"
+
+    @field_validator("marked_id")
+    @classmethod
+    def native_identity(cls,value):
+        from .peers import peer_namespace
+        try:
+            peer_namespace(value)
+        except TelyxError:
+            raise ValueError("provide a valid marked peer ID") from None
+        return value
+
+
+class BlockSet(BlockRead,AccountOperation):
+    blocked: bool
+
+
 def validate_notification_patch(values):
     if not isinstance(values,dict) or not values or set(values)-{
             "show_previews","silent","mute_until","stories_muted","stories_hide_sender"}:
@@ -1050,6 +1176,22 @@ CORE_METHODS = {
     "folder_delete": MethodContract(FolderOperation, "Delete one explicit account-local dialog filter, not its chats or membership.", "account_mutation", scenario=True, account_wide=True),
     "folder_order": MethodContract(FolderOrder, "Set explicit native folder order; provider determines eligible IDs.", "account_mutation", scenario=True, account_wide=True),
     "folder_tags_set": MethodContract(FolderTags, "Enable or disable native folder tags; verify account state.", "account_mutation", scenario=True, account_wide=True),
+    "folder_invites_list": MethodContract(FolderSelection, "List exported shared-folder invitation metadata and stable digest references, not private links.", scenario=True, account_wide=True),
+    "folder_invite_link": MethodContract(FolderInviteReference, "Return one explicitly selected private shared-folder invite link; direct only, no retained scenario result.", account_wide=True),
+    "folder_invite_inspect": MethodContract(FolderInviteInspect, "Inspect a native shared-folder invite, including existing imported folder and missing/available peers; do not join.", scenario=True, account_wide=True),
+    "folder_invite_export": MethodContract(FolderInviteExport, "Export selected folder peers; Telegram may convert selected basic groups to supergroups. Verify the new invite and migration identity; return a digest reference.", "account_mutation", scenario=True, account_wide=True),
+    "folder_invite_edit": MethodContract(FolderInviteEdit, "Patch exact exported shared-folder invite title and/or peers; verify readback.", "account_mutation", scenario=True, account_wide=True),
+    "folder_invite_delete": MethodContract(FolderInviteDelete, "Revoke one exact exported shared-folder link, without leaving chats.", "account_mutation", scenario=True, account_wide=True),
+    "folder_invite_join": MethodContract(FolderInviteJoin, "Import an explicit shared-folder invite and only the selected peers; verify native folder identity and membership.", "account_mutation", scenario=True, account_wide=True),
+    "folder_invite_join_reference": MethodContract(FolderInviteJoinReference, "Import an exact shared-folder invite from an authorized same-network account by digest reference and explicit peers; no private link in scenario or operation evidence.", "account_mutation", scenario=True, account_wide=True),
+    "folder_updates_read": MethodContract(FolderSelection, "Read native missing peers recently added to an imported shared folder.", scenario=True, account_wide=True),
+    "folder_updates_join": MethodContract(FolderUpdatesJoin, "Join selected missing peers in an imported shared folder; verify membership and folder readback.", "account_mutation", scenario=True, account_wide=True),
+    "folder_updates_hide": MethodContract(FolderOperation, "Dismiss pending shared-folder additions without joining them; verify actual pending inventory.", "account_mutation", scenario=True, account_wide=True),
+    "folder_leave_suggestions": MethodContract(FolderSelection, "Read native suggestions for which peers to leave when removing an imported shared folder; no effect.", scenario=True, account_wide=True),
+    "folder_leave": MethodContract(FolderLeave, "Remove an imported shared folder; leave only explicit peer_ids (empty keeps membership), verify removal and membership.", "account_mutation", scenario=True, account_wide=True),
+    "block_list": MethodContract(BlockList, "List native main or Stories blocklist with actual pagination and permitted peer identities.", scenario=True, account_wide=True),
+    "block_read": MethodContract(BlockRead, "Read one exact peer's membership in the selected account's main or Stories blocklist; unknown is not absence.", scenario=True, account_wide=True),
+    "block_set": MethodContract(BlockSet, "Block or unblock one explicit peer in the selected main or Stories blocklist; verify actual readback.", "account_mutation", scenario=True, account_wide=True),
     "account_profile": MethodContract(AccountScope, "Read the selected account's verified native profile and entitlement flags; no phone or credentials.", scenario=True, account_wide=True),
     "account_profile_update": MethodContract(ProfileUpdate, "Change explicitly supplied own name or bio fields; verify native readback and retain durable operation identity.", "account_mutation", scenario=True, account_wide=True),
     "contacts_list": MethodContract(AccountScope, "Read native contacts of the selected account, filtered by its effective grant; no phone or access hash.", scenario=True, account_wide=True),

@@ -240,12 +240,12 @@ async def change_reactions(client,entity,actor,req,check,authorize):
     return {"marked_id":peer.marked_id,"reactions":observed,"transition":"requested_state_verified"}
 
 
-async def exact_basic_chat(client,source,check):
-    response=await client(functions.messages.GetChatsRequest([source.id]))
+async def exact_basic_chat(client,chat_id,check):
+    response=await client(functions.messages.GetChatsRequest([chat_id]))
     check()
     if not isinstance(response,(types.messages.Chats,types.messages.ChatsSlice)):
         raise TelyxError("chat_conversion_source_unavailable")
-    matches=[row for row in response.chats if isinstance(row,types.Chat) and row.id==source.id]
+    matches=[row for row in response.chats if isinstance(row,types.Chat) and row.id==chat_id]
     if len(matches)!=1:
         raise TelyxError("chat_conversion_source_unavailable")
     return matches[0]
@@ -281,7 +281,7 @@ async def convert_chat(client,entity,actor,req,check,authorize,progress):
     if req.kind=="supergroup":
         if peer.kind!="basic_group" or peer.representation!="full":
             raise TelyxError("chat_conversion_source_kind_mismatch")
-        source=await exact_basic_chat(client,entity,check)
+        source=await exact_basic_chat(client,entity.id,check)
         if source.migrated_to is not None:
             return {**await migrated_destination(client,source,actor,check),
                     "transition":"already_in_requested_state"}
@@ -292,7 +292,7 @@ async def convert_chat(client,entity,actor,req,check,authorize,progress):
         await client(functions.messages.MigrateChatRequest(source.id))
         try:
             check()
-            after=await exact_basic_chat(client,entity,check)
+            after=await exact_basic_chat(client,entity.id,check)
             if not isinstance(after.migrated_to,types.InputChannel):
                 raise TelyxError("chat_migration_identity_unconfirmed")
             progress({"stage":"chat_migration_source_pointer","source_marked_id":peer.marked_id,
@@ -330,7 +330,7 @@ def linked_channel_id(raw):
 async def read_chat_links(client,entity,actor,check):
     identity=describe_peer(entity,actor_id=actor)
     if identity.kind=="basic_group":
-        actual=await exact_basic_chat(client,entity,check)
+        actual=await exact_basic_chat(client,entity.id,check)
         links=[] if actual.migrated_to is None else [
             {"relation":"migrated_to","marked_id":peer_id(actual.migrated_to)}]
         return {"marked_id":identity.marked_id,"peers":links,"basis":"native_chat_links"}

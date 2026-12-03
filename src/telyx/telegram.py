@@ -36,6 +36,8 @@ from .native_communities import (list_communities,read_community,link_requests a
 from .native_dialogs import read_dialog, change_dialog
 from .native_monoforum import change_direct_messages, read_direct_messages, list_threads, read_thread, history_thread, read_thread_history
 from .native_folders import list_folders, change_folder, PEER_LISTS
+from .native_shared_folders import read_shared_folder, change_shared_folder, SHARED_READS, SHARED_MUTATIONS, digest_slug
+from .native_blocklist import blocked_snapshot, read_block, change_block
 from .native_invites import (pending_requests, decide_request, exported_invites, change_exported_invite,
                              invite_owners,invite_importers)
 from .message_content import (native_entities, projected_entities, redact_projected_links,
@@ -919,6 +921,16 @@ class TelegramAccount:
         client,actor,check=await self.account_context()
         return await list_folders(client,actor,check)
 
+    async def folder_shared_read(self,method,req,authorize):
+        client,actor,check=await self.account_context()
+        return await read_shared_folder(client,actor,req,method,check,authorize)
+
+    async def blocklist_read(self,method,req):
+        client,actor,check=await self.account_context()
+        if method=="block_list":
+            return await blocked_snapshot(client,actor,req.kind,check,offset=req.offset,limit=req.limit)
+        return await read_block(client,actor,req,check)
+
     async def community_list(self):
         client,actor,check=await self.account_context()
         return await list_communities(client,actor,check)
@@ -939,12 +951,29 @@ class TelegramAccount:
 
     async def prepare_account(self, method, req, check_authority, *, progress=None):
         client, actor, check = await self.account_context()
+        if method in SHARED_MUTATIONS:
+            ids=list(getattr(req,"peer_ids",None) or [])
+            for mid in ids:
+                check_authority(mid)
+            async def invoke():
+                return await change_shared_folder(client,actor,req,method,check,check_authority,progress)
+            intent={"action":method,"folder_id":getattr(req,"folder_id",None),"affected_peer_ids":ids}
+            if method=="folder_invite_join":
+                intent["invite_ref"]=digest_slug(req.invite_slug)
+            elif getattr(req,"invite_ref",None) is not None:
+                intent["invite_ref"]=req.invite_ref
+            return invoke,intent
+        if method=="block_set":
+            check_authority(req.marked_id)
+            async def invoke():
+                return await change_block(client,actor,req,check,check_authority)
+            return invoke,{"action":method,"marked_id":req.marked_id,"kind":req.kind,"blocked":req.blocked}
         if method.startswith("folder_"):
             ids=sorted({mid for field in PEER_LISTS for mid in (getattr(req,field,None) or [])})
             for mid in ids:
                 check_authority(mid)
             async def invoke():
-                return await change_folder(client,actor,req,method,check,check_authority)
+                return await change_folder(client,actor,req,method,check,check_authority,progress)
             return invoke,{"action":method,"folder_id":getattr(req,"folder_id",None),
                            "affected_peer_ids":ids}
         if method == "chat_create":

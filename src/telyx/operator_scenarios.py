@@ -145,6 +145,8 @@ def display_plan(plan):
     for step in value.get("steps",[]):
         if step.get("action") in ("invite_inspect","invite_join") and "invite_hash" in step.get("args",{}):
             step["args"]["invite_hash"] = "[private invitation input]"
+        if step.get("action") in ("folder_invite_inspect","folder_invite_join") and "invite_slug" in step.get("args",{}):
+            step["args"]["invite_slug"] = "[private invitation input]"
     return redact_json(value)
 
 

@@ -129,6 +129,19 @@ class FolderManagementTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue((await self.call("folder_list"))["ok"])
         self.assertEqual(sum(isinstance(x,functions.messages.UpdateDialogFilterRequest) for x in calls),1)
 
+    async def test_uncertain_removed_peer_remains_in_authority_evidence(self):
+        state,calls=self.fixture("lost_readback")
+        r=await self.call("folder_set",folder_id=2,operation_id="uncertain-remove",
+                          include_peer_ids=[HUMAN_ID])
+        self.assertEqual(r["outcome"],"outcome_unknown",r)
+        self.assertEqual(r["progress"]["affected_peer_ids"],sorted([HUMAN_ID,CHANNEL_ID]))
+        self.core.accounts["alice"].ai_access=AccountAccess(mode="custom_access",
+            methods=["account_operation","account_operation_list"],peer_ids=[HUMAN_ID])
+        r=await self.call("account_operation",operation_id="uncertain-remove")
+        self.assertEqual(r["error"]["kind"],"authority_peer_denied")
+        self.assertEqual((await self.call("account_operation_list"))["result"]["operations"],[])
+        self.assertEqual(sum(isinstance(x,functions.messages.UpdateDialogFilterRequest) for x in calls),1)
+
     async def test_folder_scenario(self):
         _,calls=self.fixture()
         plan={"run_id":"folder-scenario","steps":[
