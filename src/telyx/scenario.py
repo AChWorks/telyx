@@ -152,6 +152,10 @@ def resolve(value, results):
     return value
 
 
+def plan_fingerprint(plan):
+    return digest([step.model_dump(mode="json") for step in plan.steps])
+
+
 def operation_id(run_id, step_id):
     return "scenario:" + digest([run_id, step_id])
 
@@ -443,7 +447,7 @@ class ScenarioStore:
             "SELECT fingerprint,created_at,status,error FROM scenario_runs WHERE id=?", (run_id,)).fetchone()
 
     def check_plan(self, plan):
-        fingerprint = digest([step.model_dump(mode="json") for step in plan.steps])
+        fingerprint = plan_fingerprint(plan)
         row = self.run(plan.run_id)
         if row is not None and row[0] != fingerprint:
             raise TelyxError("scenario_identity_conflict")
@@ -635,10 +639,18 @@ class ScenarioRunner:
         # Bind all unfinished source selections before executing any effect.
         self.store.reserve(plan, bindings, checked=checked)
         self.store.running(plan.run_id)
+        keys = {encode([step.scope.network, step.scope.account, step.scope.target])
+                for step in plan.steps if step.scope is not None}
+        for key in keys:
+            self.core.hold_scope(key)
         task = asyncio.create_task(self.execute(plan))
         self.tasks[plan.run_id] = task
-        task.add_done_callback(lambda done: self.tasks.pop(plan.run_id, None)
-                               if self.tasks.get(plan.run_id) is done else None)
+        def finished(done):
+            if self.tasks.get(plan.run_id) is done:
+                self.tasks.pop(plan.run_id, None)
+            for key in keys:
+                self.core.release_scope(key)
+        task.add_done_callback(finished)
         return await asyncio.shield(task)
 
     async def execute(self, plan):

@@ -754,7 +754,7 @@ class TunnelTests(unittest.TestCase):
                 with patch.object(reopened, "ctl", side_effect=ctl), \
                      patch.object(reopened, "service_state", side_effect=observe):
                     if stage == "settings":
-                        t, out = scripted("8\n2\n1\n\n0\n0\n")
+                        t, out = scripted("9\n2\n1\n\n0\n0\n")
                         op = Operator(m.state, t, invoke=Mock(side_effect=AssertionError("no Core calls")),
                                       tunnel_manager=reopened)
                         self.assertEqual(op.run(), 0)
@@ -850,7 +850,7 @@ class TunnelTests(unittest.TestCase):
 
     def test_operator_install_skip_and_menu_status_do_not_provision(self):
         m = self.manager
-        t, out = scripted("2\n8\n1\n\n0\n0\n")
+        t, out = scripted("2\n9\n1\n\n0\n0\n")
         op = Operator(self.state, t, invoke=Mock(side_effect=AssertionError("no Core calls")),
                       tunnel_manager=m)
         self.assertEqual(op.run(offer_tunnel=True), 0)

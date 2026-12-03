@@ -11,6 +11,7 @@ outbound step is journaled first; unknown outcomes are never auto-replayed.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import re
 from pathlib import Path
@@ -391,6 +392,21 @@ class Lifecycle:
             raise TelyxError("bot_identity_already_bound")
         if not absent(path):
             raise TelyxError("private_token_already_exists")
+        if target.provision_id is not None:
+            self.core.registry.assert_current()
+            self.check_prior_creation(req, path)
+
+    def check_prior_creation(self, req, path):
+        # A new ID must not repeat an uncertain creation for the same intent.
+        scope = self.core.select(req)[1]
+        rows = self.core.journal.db.execute(
+            "SELECT id,intent FROM operations WHERE scope=? AND outcome IN ('pending','outcome_unknown')",
+            (scope,)).fetchall()
+        for op_id, raw in rows:
+            intent = json.loads(raw) if raw else {}
+            if (op_id != req.operation_id and intent.get("action") == "bot_create"
+                    and intent.get("credential", {}).get("destination") == str(path)):
+                raise TelyxError("creation_requires_reconciliation", operation_id=op_id)
 
     async def prepare(self, method, req, session):
         target = self.target(req)
@@ -485,6 +501,8 @@ class Lifecycle:
                     os.link(stage, path, follow_symlinks=False)
                     stage.unlink()
                 sync_directory(path.parent)
+                if method == "bot_create" and target.provision_id is not None:
+                    self.core.registry.promote(req, fresh["bot_id"])
                 return {**fresh, "token_retained": True, "credential_basis": "historical"}
         return invoke, intent
 

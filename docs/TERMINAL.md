@@ -290,9 +290,9 @@ none of those commands.
 The header shows installed version, source project, core availability,
 selected network/account/target and local transport state. A connected
 transport is not proof that an account or target was just verified.
-The main menu provides Accounts & sessions, Bot targets & lifecycle,
-Interactive chat, Run scenario, Diagnostics, Core service, Select
-active target and MCP Tunnel Management.
+The main menu provides Accounts & sessions, Targets & bot lifecycle,
+Interactive chat, Scenarios, Evidence & retention, Diagnostics, Core
+service, Select active target and MCP Tunnel Management.
 
 - Choose numbered actions; 0 returns to the previous menu or exits at the
   main menu. Long lists and short terminals support n/p paging. Invalid
@@ -342,7 +342,22 @@ active target and MCP Tunnel Management.
   session file, credentials, backend evidence and journal remain intact.
   Adopt the retained session again if needed; use the original alias only
   for the same identity. Existing ownership and atomic registry checks apply.
-- **Bot targets & lifecycle > Inspect bot / Configure bot setting**
+  **API applications** lists saved/imported applications and their account
+  references, supports new applications, replacement/reassignment, rename,
+  and removal of unused managed applications. Existing referenced
+  credentials are preserved. **Edit account / provisioning authority**
+  changes the selected account's API application, verifies a replacement
+  authorized session before publishing it, and grants/revokes dedicated
+  AI-assisted bot provisioning. See [lifecycle](LIFECYCLE.md#ai-assisted-dedicated-target-provisioning).
+- **Targets & bot lifecycle > Manage target registrations** adds existing
+  bots or explicit group/channel peers, edits selectors, and removes local
+  registrations. Group/channel registration and changed selectors are
+  verified before publication. Local removal preserves remote peers,
+  credentials and journal evidence; remote bot deletion remains separate.
+  Prepared bot targets can be created and corrected through the live Core;
+  retained creation/rotation credentials can be reconciled using the
+  original operation ID.
+- **Targets & bot lifecycle > Inspect bot / Configure bot setting**
   provides guided forms for the supported typed settings: names and
   descriptions (language selection), commands (audience and language),
   Menu Button & Mini App (default or selected account), native features,
@@ -373,24 +388,40 @@ active target and MCP Tunnel Management.
   configuration checks. If a new credential is saved but its registry update
   fails, its private path is retained in the diagnostic; check the current
   target before reusing it through the advanced file option. Media, public
-  certificates, existing sessions, advanced registry imports and scenario
-  plans still take real file inputs.
+  certificates, existing sessions, advanced registry imports and imported
+  scenario plans still take real file inputs.
 - Chat history displays message IDs, text, media summaries and keyboard
-  labels. Select a callback from the current returned message, send
-  text/slash commands verbatim, reply to an exact message, edit/delete
-  an exact outgoing message with the native revoke choice, send an
-  explicit local attachment, inspect an attachment digest, read events
-  or wait for an exact match. The menu reuses the same scoped Core and
+  labels. Select a current observed inline callback or ordinary reply-keyboard
+  button, or explicitly enter contact/location test data for a supported
+  request button. Client-only buttons (for example URL and Mini App) display
+  their metadata rather than pretending to invoke a client. Send
+  text/slash commands verbatim, reply, edit/delete an exact outgoing message,
+  construct native UTF-16 formatting spans, send media/album/voice/video
+  notes, inspect an attachment digest, read events or wait with exact
+  fields or a typed predicate. The menu reuses the same scoped Core and
   journal. Local media, photos and public certificates use the existing
   chunked artifact store; no new file-size quota or Telegram owner.
 - Token rotation/deletion retains the existing exact-target confirmation
   and lifecycle checks. All new settings and chat forms use the same
   mutation/recovery path, not a second network client.
-- Scenario execution reads an explicitly selected JSON plan and keeps
-  its run ID. Results and diagnostic details remain available; failures
-  explain the stage and operation/run ID. For unknown or interrupted
-  effects, inspect the original operation/run and history; the menu
-  never automatically repeats a mutation.
+- **Scenarios** builds reusable typed plans with explicit scopes, native
+  action arguments, assertions and prior-step result references. Save, edit,
+  inspect and run definitions, browse recorded runs and recover the
+  exact retained run plan. JSON import remains available. Private authored
+  definitions and original run inputs are kept separately from Core
+  results; they contain no credential values. A new intent receives a new
+  run ID; an interrupted intent keeps the original ID.
+- **Evidence & retention** searches scoped events and operations, browses
+  scenario runs, downloads and manages private artifacts, and exports
+  JSON or digest-verified attachment bytes into the private exports
+  directory. Edit the existing retention policy and preview eligible
+  maintenance before explicitly applying it. The confirmed preview must
+  still match the eligible set. Existing managed service state is restored.
+  Reusable definitions, original run inputs and explicit exports are
+  operator-managed files, not automatically deleted by journal retention.
+  Failures explain the stage and operation/run ID. For unknown or
+  interrupted effects, inspect the original operation/run and history;
+  the menu never automatically repeats a mutation.
 
 ### Recovery after interruption or disconnect
 
@@ -401,7 +432,7 @@ state directory:
 
 - **Diagnostics > Inspect operation** (also available in Interactive chat)
   offers saved operation IDs and their exact network/account/target scope.
-- **Run scenario > Inspect saved run** offers saved run IDs. Status lookup
+- **Scenarios > Inspect saved run** offers saved run IDs. Status lookup
   uses the original run and does not execute the plan again.
 - **Accounts & sessions > Add account > [network] > Adopt existing
   authorized session** shows retained session paths for the selected network. Verify the intended authorization before adoption; do not request

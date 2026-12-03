@@ -305,7 +305,7 @@ class CredentialTests(unittest.TestCase):
         token = b"12345:synthetic-hidden-token"
         secret = b"synthetic_hidden_webhook"
         transcript = self.cli_pty("interactive", [
-            (b"Bot targets & lifecycle", b"2\n9\n1\n1\n1\n"),
+            (b"Targets & bot lifecycle", b"2\n9\n1\n1\n1\n"),
             (b"Bot Token (hidden) (Enter to cancel): ", token + b"\n"),
             (b"Change local bot token reference only", b"1\n8\n5\n1\n"),
             (b"Webhook Secret (hidden) (Enter to cancel): ", secret + b"\n"),

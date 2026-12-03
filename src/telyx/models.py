@@ -303,6 +303,23 @@ class Click(Operation):
         return self
 
 
+class TargetPrepare(Operation):
+    username: str = Field(min_length=1)
+
+
+class TargetUpdate(Operation):
+    provision_id: str = Field(min_length=1)
+    username: str = Field(min_length=1)
+
+
+class TargetRemove(Operation):
+    provision_id: str = Field(min_length=1)
+
+
+class TargetReconcile(Operation):
+    timeout_seconds: float = Field(default=30.0, gt=0, allow_inf_nan=False)
+
+
 class BotOperation(Operation):
     timeout_seconds: float = Field(default=30.0, gt=0, allow_inf_nan=False)
 
@@ -366,6 +383,11 @@ class MethodContract:
 CORE_METHODS = {
     "capabilities": MethodContract(Capabilities, "Discover local runtime identity and supported method contracts; optional selected scope or schema, no Telegram call."),
     "account_identity": MethodContract(AccountScope, "Connect/reuse and verify the selected enrolled account without a bot target."),
+    "target_list": MethodContract(AccountScope, "List configured target identities and dedicated provisioning grant; no credential paths or contents."),
+    "target_prepare": MethodContract(TargetPrepare, "Prepare a new dedicated bot intent under an operator-granted account; allocate private token storage automatically. Use a stable operation ID.", "local_write"),
+    "target_update": MethodContract(TargetUpdate, "Correct a prepared dedicated bot username before any creation effect; use the exact provision ID and a stable operation ID.", "local_write"),
+    "target_remove": MethodContract(TargetRemove, "Remove only the exact AI-provisioned local target registration; preserve remote bot, credentials and evidence. Use a stable operation ID.", "local_write"),
+    "target_reconcile": MethodContract(TargetReconcile, "Verify and reconcile retained creation or rotation credentials for the original bot_create/bot_rotate operation without repeating BotFather.", "local_write"),
     "bot_inspect": MethodContract(BotInspect, "Verify the dedicated bot identity and read legacy or selected native settings.", token_reference=True),
     "bot_create": MethodContract(BotCreate, "Create the explicitly configured dedicated bot via BotFather; retain its token privately.", "bot_mutation", token_reference=True),
     "bot_configure": MethodContract(BotConfigure, "Change one typed dedicated-bot setting and verify actual readback; webhook effects are explicit.", "bot_mutation", token_reference=True),
@@ -400,3 +422,6 @@ REQUESTS = {name: spec.model for name, spec in CORE_METHODS.items()}
 MESSAGE_MUTATIONS = frozenset(name for name, spec in CORE_METHODS.items() if spec.effect == "message_mutation")
 LIFECYCLE_MUTATIONS = frozenset(name for name, spec in CORE_METHODS.items() if spec.effect == "bot_mutation")
 MUTATIONS = LIFECYCLE_MUTATIONS | MESSAGE_MUTATIONS
+
+REGISTRY_OPERATIONS = frozenset({"target_prepare", "target_update", "target_remove"})
+DURABLE_OPERATIONS = MUTATIONS | REGISTRY_OPERATIONS

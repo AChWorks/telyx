@@ -24,7 +24,7 @@ from starlette.routing import Route
 from .config import TelyxError, state_directory
 from .core import Core
 from .diagnostic import exception_details
-from .models import MUTATIONS, CORE_METHODS
+from .models import DURABLE_OPERATIONS, CORE_METHODS
 
 API_SOCKET = "api.sock"
 MCP_SOCKET = "mcp.sock"
@@ -158,13 +158,16 @@ def verify_response(method, payload, status, value):
     if ("error" in value and (not isinstance(error, dict) or not isinstance(error.get("kind"), str))
             or not value["ok"] and not any(key in value for key in ("error", "outcome", "status"))):
         raise ResponseMismatch("invalid_envelope")
-    if method in MUTATIONS or method == "operation":
+    if method in DURABLE_OPERATIONS or method == "operation":
         recorded = value["ok"] or "outcome" in value or "operation_id" in value
         if recorded:
             if value.get("operation_id") != payload.get("operation_id") or not isinstance(value.get("operation_id"), str):
                 raise ResponseMismatch("operation_id_mismatch")
             if value["ok"] != (value.get("outcome") == "confirmed"):
                 raise ResponseMismatch("operation_outcome_mismatch")
+    if method == "target_reconcile" and (value["ok"] or "operation_id" in value):
+        if value.get("operation_id") != payload.get("operation_id") or not isinstance(value.get("operation_id"), str):
+            raise ResponseMismatch("operation_id_mismatch")
     if method in ("scenario_run", "scenario_status"):
         recorded = value["ok"] or "status" in value or "run_id" in value
         if recorded:
@@ -182,7 +185,7 @@ async def request(state, method, payload=None):
     payload = payload if payload is not None else {}
     fields = payload if isinstance(payload, dict) else {}
     # No retries across transport uncertainty. Mutations must retain their operation ID.
-    unknown = method in MUTATIONS
+    unknown = method in DURABLE_OPERATIONS
     phase = "request"
     status = None
     try:
@@ -212,8 +215,10 @@ async def request(state, method, payload=None):
         value = {"ok": False, "error": error}
         if unknown:
             value.update(outcome="outcome_unknown", operation_id=fields.get("operation_id"))
-        if method in CORE_METHODS and CORE_METHODS[method].effect == "local_write":
+        if not unknown and method in CORE_METHODS and CORE_METHODS[method].effect == "local_write":
             value.update(outcome="local_effect_unknown")
+            if method == "target_reconcile":
+                value["operation_id"] = fields.get("operation_id")
         if method == "scenario_run":
             value.update(status="outcome_unknown", run_id=fields.get("run_id"))
         return value

@@ -306,7 +306,7 @@ class TerminationRecoveryTests(unittest.IsolatedAsyncioTestCase):
                         self.assertIsNone(proc.returncode)
                         await asyncio.sleep(.02)
                 if kind == "operation":
-                    inputs = "7\n1\n1\n3\n2\nsynthetic-payload\n"
+                    inputs = "8\n1\n1\n3\n2\nsynthetic-payload\n"
                 else:
                     plan = state / "plan.json"
                     plan.write_text(json.dumps({"run_id": "retained-run", "steps": [
@@ -341,7 +341,7 @@ class TerminationRecoveryTests(unittest.IsolatedAsyncioTestCase):
                 # resolve the exact saved locator through read-only lookup.
                 reopened = await asyncio.create_subprocess_exec(*args, stdin=asyncio.subprocess.PIPE,
                            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=env)
-                inp = b"5\n3\n1\n\n0\n" if kind == "operation" else b"4\n2\n1\n\n0\n"
+                inp = b"6\n3\n1\n\n0\n" if kind == "operation" else b"4\n2\n1\n\n0\n"
                 stdout, stderr = await asyncio.wait_for(reopened.communicate(inp), 10)
                 self.assertEqual(reopened.returncode, 0, stderr.decode(errors="replace"))
                 self.assertIn(b"Completed successfully.", stdout)

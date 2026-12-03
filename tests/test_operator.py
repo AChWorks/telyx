@@ -150,7 +150,7 @@ class OperatorTests(unittest.TestCase):
     def test_adoption_invalid_input_recovers_and_target_saved_offline(self):
         t, out = scripted(
             "bad\n1\n1\n9\n1\n2\nalice\n2\nmissing.json\napi.json\napi.json\nalice.session\n"
-            "0\n2\n1\n1\nprobe\nsynthetic_bot\n1\n0\n7\n1\n1\n0\n")
+            "0\n2\n1\n1\nprobe\nsynthetic_bot\n1\n0\n8\n1\n1\n0\n")
         invoke = Mock(side_effect=AssertionError("Unexpected network or API invocation"))
         op = Operator(self.state, t, invoke=invoke)
         self.assertEqual(op.run(), 0)
@@ -266,7 +266,7 @@ class OperatorTests(unittest.TestCase):
             if method == "click":
                 return {"ok": True, "outcome": "confirmed", "operation_id": payload["operation_id"]}
             raise AssertionError(method)
-        t, out = scripted("7\n1\n1\n3\n2\n  /start  \n\n3\nnot-a-number\n0\n2\n9\n1\n\n0\n0\n")
+        t, out = scripted("8\n1\n1\n3\n2\n  /start  \n\n3\nnot-a-number\n0\n2\n9\n1\n\n0\n0\n")
         op = Operator(self.state, t, invoke=invoke)
         self.assertEqual(op.run(), 0)
         sends = [p for m,p in seen if m == "send"]
@@ -298,7 +298,7 @@ class OperatorTests(unittest.TestCase):
         plan.write_text(json.dumps({"run_id": "offline", "steps": [
             {"id": "check", "action": "assert", "args": {"actual": True, "equals": True}}
         ]}))
-        t, out = scripted(f"6\n1\n4\n1\n{plan}\n\n0\n")
+        t, out = scripted(f"7\n1\n4\n1\n{plan}\n\n0\n")
         op = Operator(self.state, t)
         self.assertEqual(op.run(), 0)
         self.assertIn("Private core started", out.getvalue())

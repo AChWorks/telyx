@@ -369,11 +369,12 @@ class Journal:
                  identity, intent, stamp))
         return True, {**pending, **self._metadata(identity, intent, stamp)}
 
-    def progress(self, op_id, stage):
+    def progress(self, op_id, stage, *, reconciliation=False):
         """Persist the next lifecycle effect or local milestone, without secrets."""
         with self.db:
-            row = self.db.execute("SELECT response FROM operations WHERE id=? AND outcome='pending'",
-                                  (op_id,)).fetchone()
+            row = self.db.execute(
+                "SELECT response FROM operations WHERE id=? AND (outcome='pending' OR (? AND outcome IN ('confirmed','outcome_unknown')))",
+                (op_id, reconciliation)).fetchone()
             if row is None:
                 raise TelyxError("operation_record_missing")
             value = json.loads(row[0])

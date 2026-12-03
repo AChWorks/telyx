@@ -148,6 +148,9 @@ JSON request/result. CLI and API operations:
 | Method | Additional arguments (all scoped calls require network/account/target) |
 | --- | --- |
 | capabilities | optional scope object, method name, include_schema (default false), provider_types category; installed runtime, typed contracts and SDK discovery without a Telegram request |
+| target_list | explicit network/account; configured target metadata and dedicated provisioning grant |
+| target_prepare, target_update, target_remove | live dedicated target registration transactions with stable operation IDs; see [lifecycle](LIFECYCLE.md#ai-assisted-dedicated-target-provisioning) |
+| target_reconcile | original creation/rotation operation ID; verify retained credentials without repeating a provider mutation |
 | identity | none; connects/reuses the session and resolves the selected peer |
 | history | optional positive limit, before_id |
 | checkpoint | none; resolve the target and return the current scoped event cursor |

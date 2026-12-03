@@ -14,7 +14,7 @@ from .config import FileLease, RetentionConfig, TelyxError, load_config, private
 from .models import MESSAGE_MUTATIONS
 from .peers import identity_peer
 from .scenario import operation_id
-from .store import encode
+from .store import encode, digest
 from .recovery import Recovery
 
 
@@ -179,7 +179,7 @@ def preserve_ownership(db, row):
                    (scope, raw_identity, message_id))
 
 
-def cleanup(state, *, apply=False, stamp=None):
+def cleanup(state, *, apply=False, stamp=None, expected_preview=None):
     """Local operator only; never start a Telegram session or touch credentials."""
     stamp = stamp or datetime.now(timezone.utc)
     lease = FileLease(state / "core.lock", create=True)
@@ -222,8 +222,14 @@ def cleanup(state, *, apply=False, stamp=None):
                   "unresolved_scenarios": unresolved, "artifact_cleanup_held": hold,
                   "replay_generation_will_change": bool(expired_ops or runs),
                   "policy": policy.model_dump(), "applied": apply}
+        report["preview_id"] = digest([
+            policy.model_dump(), sorted(expired_ops), sorted(runs), sorted(floors),
+            sorted(peers), sorted((str(path), size) for _, path, size in artifacts),
+            sorted(str(path) for path in locators), event_count, unresolved, hold])
         if not apply:
             return {"ok": True, "result": report}
+        if expected_preview is not None and report["preview_id"] != expected_preview:
+            raise TelyxError("retention_preview_changed")
         removed_locators = 0
         # Retire only locators with exact settled evidence, while that evidence
         # still exists. A failed unlink remains eligible on the next attempt;

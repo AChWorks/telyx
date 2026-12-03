@@ -11,6 +11,7 @@ import base64
 import hashlib
 import os
 import sqlite3
+from collections import Counter
 from pathlib import Path
 
 from pydantic import ValidationError
@@ -29,6 +30,7 @@ from .scenario import ScenarioRunner, ScenarioRun, ScenarioStatus, ScenarioList
 from .observations import Observations
 from .surface import describe_methods, runtime_identity
 from .lifecycle import ConfigurationRejected, Lifecycle, username_key
+from .registry import TargetRegistry, REGISTRY_METHODS
 
 
 def binding_config(account, kind, session_file):
@@ -128,6 +130,7 @@ class Core:
         self.sessions = {}
         self.session_files = {}
         self.mutations = {}
+        self.scope_activity = Counter()
         self.unfinalized = {}
         self.accepting = True
         self._close_lock = asyncio.Lock()
@@ -180,6 +183,7 @@ class Core:
             self.observations = Observations(self)
             self.scenarios = ScenarioRunner(self)
             self.lifecycle = Lifecycle(self)
+            self.registry = TargetRegistry(self, config)
         except BaseException:
             if self.journal is not None:
                 self.journal.close()
@@ -189,7 +193,8 @@ class Core:
 
     def status(self):
         return {"ok": True, "accounts": {
-            name: {"network": account.network, "targets": list(account.targets)}
+            name: {"network": account.network, "targets": list(account.targets),
+                   **({"allow_provisioning": True} if account.allow_provisioning else {})}
             for name, account in self.accounts.items()}}
 
     def select_account(self, req):
@@ -209,6 +214,31 @@ class Core:
         info = private_stat(self.accounts[alias].session)
         if (info.st_dev, info.st_ino) != self.session_files[alias]:
             raise TelyxError("identity_configuration_changed")
+
+    def guard_account(self, req):
+        account = self.accounts[req.account]
+        self.check_session_file(req.account)
+        row = self.journal.binding(binding_scope(req.network, req.account, "user"))
+        if row is not None:
+            remote_id, config_key, invalid = row
+            if invalid or (account.user_id is not None and account.user_id != remote_id):
+                raise TelyxError("identity_verification_required")
+            if config_key is not None and config_key != binding_config(account, "user", self.session_files[req.account]):
+                raise TelyxError("identity_configuration_changed")
+
+    def hold_scope(self, key):
+        self.scope_activity[key] += 1
+
+    def release_scope(self, key):
+        self.scope_activity[key] -= 1
+        if self.scope_activity[key] <= 0:
+            self.scope_activity.pop(key, None)
+
+    def require_idle_target(self, key):
+        # One reference belongs to the current registry request. Shielded
+        # mutation/scenario owners hold their own reference until completion.
+        if self.scope_activity[key] > 1:
+            raise TelyxError("target_busy")
 
     def guard_evidence(self, req):
         # This is a local association check, not a live identity assertion.
@@ -235,6 +265,17 @@ class Core:
         return ArtifactStore(self.state, key)
 
     async def dispatch(self, method, payload, *, scenario_run_id=None):
+        key = None
+        if isinstance(payload, dict) and all(isinstance(payload.get(k), str) for k in ("network", "account", "target")):
+            key = encode([payload[k] for k in ("network", "account", "target")])
+            self.hold_scope(key)
+        try:
+            return await self._dispatch(method, payload, scenario_run_id=scenario_run_id)
+        finally:
+            if key is not None:
+                self.release_scope(key)
+
+    async def _dispatch(self, method, payload, *, scenario_run_id=None):
         model = None
         stage = "validation"
         fields = payload if isinstance(payload, dict) else {}
@@ -278,9 +319,29 @@ class Core:
                 session = self.select_account(req)
                 stage = "account_identity"
                 return {"ok": True, "result": await session.account_identity()}
+            if method in REGISTRY_METHODS:
+                session = self.select_account(req)
+                if method == "target_list":
+                    return self.registry.list(req)
+                scope = encode([req.network, req.account, req.target])
+                if method == "target_reconcile":
+                    self.select(req)
+                    return await self.registry.reconcile(req, session, scope)
+                return await self.registry.change(method, req, session, scope)
+            if method == "operation":
+                self.select_account(req)
+                scope = encode([req.network, req.account, req.target])
+                record = self.registry.prior(req, scope)
+                if record is not None:
+                    return self.registry.local_result(req, scope, record)
             session, scope = self.select(req)
             stage = method
             target = self.accounts[req.account].targets[req.target]
+            if target.provision_id and not target.bot_id and method not in (
+                    "bot_create", "operation", "operation_list", "diagnostics"):
+                raise TelyxError("target_provisioning_pending")
+            if target.provision_id and method == "bot_create" and not self.accounts[req.account].allow_provisioning:
+                raise TelyxError("provisioning_not_authorized")
             if (method == "bot_inspect" or method in LIFECYCLE_MUTATIONS) and target.kind != "bot":
                 raise TelyxError("bot_target_required")
             if method == "checkpoint":
@@ -479,9 +540,13 @@ class Core:
                                              equivalent_fingerprint=equivalent)
         if not created:
             return self.operation_result(req, scope, fingerprint, equivalent_fingerprint=equivalent)
+        self.hold_scope(scope)
         task = asyncio.create_task(self._run_mutation(req.operation_id, record, invoke, method))
         self.mutations[req.operation_id] = task
-        task.add_done_callback(lambda _: self.mutations.pop(req.operation_id, None))
+        def done(_):
+            self.mutations.pop(req.operation_id, None)
+            self.release_scope(scope)
+        task.add_done_callback(done)
         return await asyncio.shield(task)
 
     async def _run_mutation(self, op_id, record, invoke, method):

@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import base64
 from collections import Counter
+from contextlib import contextmanager
 import stat
 from importlib.metadata import version
 import json
@@ -51,7 +52,21 @@ ERRORS = {
     "user_identity_mismatch": "The connected user does not match the configured identity. Verify the account; do not reuse its alias for another user.",
     "identity_verification_required": "The stored identity needs verification. Check the selected account and target, then verify identity.",
     "identity_configuration_changed": "The stored identity association differs from the current configuration. Verify the intended account and target.",
-    "unknown_target": "This target is not configured for the selected account. Select or configure a bot target.",
+    "provisioning_not_authorized": "This account has no dedicated bot provisioning grant. The local operator can change the grant in Accounts & sessions.",
+    "target_provisioning_pending": "This target is a preparation intent, not a verified bot. Complete bot creation or reconcile the original creation operation.",
+    "target_registration_changed": "The selected registration has changed. Refresh target details before removing it.",
+    "target_busy": "An operation or scenario is still using this target. Inspect its result, then retry the local change.",
+    "target_has_backend_hooks": "This target has operator-configured backend hooks. Use local target management to review and remove the registration and its hooks.",
+    "creation_requires_reconciliation": "A previous creation is uncertain. Inspect its operation ID and reconcile retained credentials instead of creating again.",
+    "credential_operation_required": "Use the original bot_create or bot_rotate operation ID to reconcile its private credentials.",
+    "registration_verification_failed": "The proposed registration could not be verified. The previous registry was preserved. Review provider diagnostics.",
+    "scenario_sensitive_input": "Scenario definitions must not store credentials. Remove the token or private credential value; use the native private reference workflow.",
+    "scenario_plan_changed": "Another terminal changed this plan. Reopen the current definition before editing or removing it.",
+    "creation_credential_unavailable": "No private token from the original creation is available. Inspect the original operation and the provider dialog locally.",
+    "retention_preview_changed": "Eligible evidence or retention policy changed after the preview. Preview again before applying cleanup.",
+    "registry_commit_unconfirmed": "The registry change could not be confirmed. Inspect the original operation and current target list before a new intent.",
+    "invalid_bot_username": "Enter the intended bot username using letters, digits and underscores.",
+    "unknown_target": "This target is not configured for the selected account. Select or configure a target.",
     "button_identity_changed": "The button no longer matches the observed message or identity. Refresh chat history and choose the current button.",
     "button_not_found": "The button is no longer present. Refresh history before selecting another button.",
     "callback_button_required": "This button is not an ordinary inline callback. The current runtime cannot invoke it.",
@@ -63,7 +78,7 @@ ERRORS = {
     "invalid_request": "The supplied fields are invalid. Review the field details and correct the input.",
     "assertion_failed": "The observed value did not match the expected value.",
     "journal_write_failed": "The operation may have completed, but its journal could not be finalized. Reconcile the original ID; do not repeat the action.",
-    "private_token_file_required": "Use Private bot token reference in Bot targets & lifecycle to enter a token or prepare automatic token storage.",
+    "private_token_file_required": "Use Private bot token reference in Targets & bot lifecycle to enter a token or prepare automatic token storage.",
     "private_token_unavailable": "The configured bot token file is unavailable. Check the private path.",
     "provider_rejected": "Telegram rejected this request. Review the provider error and any retry-after value.",
     "core_stopping": "The core is shutting down. Reconnect after it is ready.",
@@ -339,9 +354,9 @@ class Operator:
         alias, account = self.select_account()
         targets = list(account["targets"])
         if not targets:
-            self.notice = ("No bot targets for this account. Add a target in Bot targets & lifecycle.", "warning")
+            self.notice = ("No targets for this account. Add a target in Targets & bot lifecycle.", "warning")
             raise Back()
-        target = targets[self.terminal.choice(targets, prompt="Select a bot target")]
+        target = targets[self.terminal.choice(targets, prompt="Select a target")]
         self.scope = {"network": account["network"], "account": alias, "target": target}
         return self.scope
 
@@ -411,6 +426,7 @@ class Operator:
             raise Back() from None
         if self.report(result) and self.resolved({"kind": "operation", **self.last_operation}, result):
             self.recovery.forget(path)
+        return result
 
     def stop_owned(self):
         if self.owned is None:
@@ -474,7 +490,9 @@ class Operator:
             time.sleep(.05)
         self.notice = ("Core startup is still unconfirmed. Check Core service; no second owner was started.", "warning")
 
-    def edit_registry(self, mutate, *, start_after=True, baseline=None):
+    @contextmanager
+    def offline_owner(self, *, start_after=True):
+        """Temporarily pause only the owner this terminal can manage."""
         self.snapshot()
         restart = self.owned is not None and self.owned.poll() is None
         self.tunnel.require_no_pending()
@@ -482,35 +500,25 @@ class Operator:
         managed_restart = managed and self.tunnel.core_owned()
         if self.running and not (restart or managed_restart):
             raise TelyxError("session_owner_active")
-        data, expected = self.read_registry() if baseline is None else baseline
-        mutate(data)
         previous = None
         resumed = None
         update = None
         if managed:
             update = self.tunnel.verified_update()
             if managed_restart or self.tunnel.active(self.tunnel.core_unit):
-                # Capture intent before either stop: a failure stopping the
-                # core may otherwise leave its previously running tunnel down.
                 previous = (self.tunnel.active(self.tunnel.core_unit),
                             self.tunnel.active(self.tunnel.tunnel_unit))
         if restart:
-            self.terminal.line("Applying registry: gracefully restarting the core started by this menu.", "muted")
+            self.terminal.line("Pausing the core started by this menu.", "muted")
             self.stop_owned()
         try:
             if previous is not None:
-                self.terminal.line("Applying registry: gracefully restarting the Telyx-managed services.", "muted")
+                self.terminal.line("Pausing the Telyx-managed services.", "muted")
                 self.tunnel.pause_core()
-            fd, name = tempfile.mkstemp(prefix=".operator-config-", dir=self.state)
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as stream:
-                    json.dump(data, stream, ensure_ascii=False)
-                configure(self.state, Path(name), expected_config=expected)
-            finally:
-                Path(name).unlink(missing_ok=True)
+            yield
         finally:
+            primary = sys.exception()
             if previous is not None and start_after:
-                primary = sys.exception()
                 try:
                     resumed = self.tunnel.resume_core(previous, updating=update is not None)
                     self.snapshot()
@@ -527,9 +535,23 @@ class Operator:
                 self.start_core()
                 self.snapshot()
         if (restart or managed_restart) and start_after and not self.running:
-            self.notice = ("Registry saved, but the core did not restart. Check Core service.", "warning")
+            self.notice = ("Local work completed, but the core did not restart. Check Core service.", "warning")
         elif resumed is not None and not resumed["ok"]:
-            self.notice = ("Registry saved, but tunnel restoration is incomplete. " + describe(resumed)[0], "warning")
+            self.notice = ("Local work completed, but tunnel restoration is incomplete. " + describe(resumed)[0], "warning")
+
+    def edit_registry(self, mutate, *, start_after=True, baseline=None, verify=None):
+        data, expected = self.read_registry() if baseline is None else baseline
+        mutate(data)
+        with self.offline_owner(start_after=start_after):
+            fd, name = tempfile.mkstemp(prefix=".operator-config-", dir=self.state)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                    json.dump(data, stream, ensure_ascii=False)
+                configure(self.state, Path(name), expected_config=expected, verify=verify)
+            finally:
+                Path(name).unlink(missing_ok=True)
+        if self.notice and self.notice[1] == "warning" and self.notice[0].startswith("Local work completed,"):
+            self.notice = (self.notice[0].replace("Local work completed,", "Registry saved,", 1), "warning")
         else:
             self.notice = ("Registry saved. Existing session and evidence files were preserved.", "success")
 
@@ -804,8 +826,9 @@ class Operator:
                 self.terminal.line(f"{name}  |  {account['network']}  |  {len(account['targets'])} targets")
             try:
                 action = self.terminal.choice(["Add account", "Verify account identity",
-                                               "Select active account and bot", "Apply private registry JSON",
-                                               "Remove account"],
+                                               "Select active account and target", "Apply private registry JSON (advanced)",
+                                               "Remove account", "Edit account / provisioning authority",
+                                               "API applications"],
                                               redraw=lambda: self.header("Accounts & sessions"))
             except Back:
                 return
@@ -818,6 +841,10 @@ class Operator:
                     self.select_target()
                 elif action == 4:
                     self.remove_account()
+                elif action in (5, 6):
+                    from .operator_management import ManagementMenu
+                    menu = ManagementMenu(self)
+                    (menu.account if action == 5 else menu.applications)()
                 else:
                     # Allow a complete, validated replacement to repair a
                     # malformed private registry; still compare exact bytes.
@@ -839,13 +866,14 @@ class Operator:
         settings = BotSettingsMenu(self)
         while True:
             self.snapshot()
-            self.header("Bot targets & lifecycle")
+            self.header("Targets & bot lifecycle")
             try:
                 action = t.choice(["Add bot target", "Select bot target", "Inspect bot",
                                    "Create dedicated bot", "Configure bot setting",
                                    "Rotate dedicated bot token", "Delete dedicated bot",
-                                   "Webhook Management", "Private bot token reference"],
-                                  redraw=lambda: self.header("Bot targets & lifecycle"))
+                                   "Webhook Management", "Private bot token reference",
+                                   "Manage target registrations"],
+                                  redraw=lambda: self.header("Targets & bot lifecycle"))
             except Back:
                 return
             try:
@@ -855,6 +883,10 @@ class Operator:
                 if action == 1:
                     self.select_target()
                     continue
+                if action == 9:
+                    from .operator_management import ManagementMenu
+                    ManagementMenu(self).targets()
+                    continue
                 if action in (7, 8):
                     self.scope = self.scope or self.select_target()
                     if action == 7:
@@ -862,13 +894,13 @@ class Operator:
                     else:
                         settings.reference("token_file")
                     continue
+                if action == 3:
+                    from .operator_management import ManagementMenu
+                    ManagementMenu(self).create_bot()
+                    continue
                 scope = self.scoped()
                 if action == 2:
                     settings.inspect()
-                elif action == 3:
-                    username = t.ask("Configured username for the new dedicated bot")
-                    name = t.ask("New bot display name")
-                    self.perform("bot_create", {"username": username, "name": name})
                 elif action == 4:
                     settings.configure()
                 else:
@@ -928,10 +960,12 @@ class Operator:
             if not self.scope:
                 return
             try:
-                action = t.choice(["Read chat history", "Send text / bot command", "Click inline callback",
+                action = t.choice(["Read chat history", "Send text / bot command", "Use observed button",
                                    "Read observed events", "Wait for matching event", "Inspect operation",
                                    "Send media file", "Inspect attachment digest", "Change active target",
-                                   "Reply to message", "Edit outgoing message", "Delete outgoing message"],
+                                   "Reply to message", "Edit outgoing message", "Delete outgoing message",
+                                   "Formatted text / reply / edit", "Native media / albums / notes",
+                                   "Contact / location test data"],
                                   redraw=lambda: self.header("Interactive chat"))
             except Back:
                 return
@@ -947,7 +981,7 @@ class Operator:
                     if action == 0:
                         lines = []
                         for message in messages:
-                            lines.append(f"#{message['message_id']}  {'You' if message.get('outgoing') else 'Bot'}")
+                            lines.append(f"#{message['message_id']}  {'You' if message.get('outgoing') else 'Peer'}")
                             lines.append(message.get("text", ""))
                             if message.get("media"):
                                 lines.append("Attachment: " + json.dumps(message["media"], ensure_ascii=False))
@@ -956,26 +990,16 @@ class Operator:
                             lines.append("")
                         t.show("Chat history (newest first)", lines)
                     else:
-                        callbacks = [(message, button) for message in messages for row in message.get("buttons", [])
-                                     for button in row if button.get("callback_key") and not message.get("outgoing")]
-                        if not callbacks:
-                            t.line("No usable inline callbacks in this history. Refresh or request more messages.", "warning")
-                            t.pause()
-                            continue
-                        message, button = callbacks[t.choice([f"#{m['message_id']}  {b['text']}" for m,b in callbacks])]
-                        self.perform("click", {"message_id": message["message_id"], "row": button["row"],
-                                              "column": button["column"], "callback_key": button["callback_key"]})
+                        from .operator_content import ContentMenu
+                        ContentMenu(self).buttons(messages)
                 elif action == 1:
                     self.perform("send", {"text": t.ask("Message (bot commands are sent verbatim)")})
                 elif action == 3:
                     after = t.ask("Read events after sequence number (0 for first)", integer)
                     self.report(self.call("events", {**scope, "after": after}))
                 elif action == 4:
-                    after = t.ask("Wait after event sequence number", integer)
-                    match = t.ask('Match JSON object, for example {"kind":"message"}', json_object)
-                    duration = t.ask("Maximum wait in seconds", seconds)
-                    self.report(self.call("wait_event", {**scope, "after": after, "match": match,
-                                                         "timeout_seconds": duration}))
+                    from .operator_content import ContentMenu
+                    ContentMenu(self).wait()
                 elif action == 5:
                     self.inspect_operation()
                 elif action == 6:
@@ -1003,6 +1027,10 @@ class Operator:
                         if t.choice(["Confirm deletion", "Cancel"],
                                     prompt=f"Delete message #{msg} {audience}? {selected}") == 0:
                             self.perform("delete_message", {"message_id": msg, "revoke": revoke})
+                elif action in (12,13,14):
+                    from .operator_content import ContentMenu
+                    menu = ContentMenu(self)
+                    (menu.text, menu.media, menu.payload)[action - 12]()
             except Back:
                 continue
             except KeyboardInterrupt:
@@ -1025,40 +1053,38 @@ class Operator:
         self.report(self.call("operation", {**scope, "operation_id": op}))
 
     def scenarios(self):
-        self.ready()
-        self.header("Run scenario")
-        action = self.terminal.choice(["Execute or recover plan from JSON file", "Inspect saved run"])
+        from .operator_scenarios import ScenarioMenu
+        menu = ScenarioMenu(self)
+        self.header("Scenarios")
+        t = self.terminal
+        action = t.choice(["Execute or recover plan from JSON file", "Inspect saved run",
+                           "Build reusable scenario", "Saved scenario definitions",
+                           "Browse recorded runs", "Recover exact saved plan"])
         if action == 0:
-            path = Path(self.terminal.ask("Scenario JSON path")).expanduser()
+            self.ready()
+            path = Path(t.ask("Scenario JSON path")).expanduser()
             try:
                 if not path.is_file():
                     raise ValueError()
                 payload = json_object(path.read_text(encoding="utf-8"))
             except (OSError, ValueError, UnicodeError):
-                self.terminal.line("Could not read a valid scenario JSON object. Check the file.", "error")
-                self.terminal.pause()
+                t.line("Could not read a valid scenario JSON object. Check the file.", "error")
+                t.pause()
                 return
-            run_id = payload.get("run_id")
-            if not isinstance(run_id, str) or not run_id:
-                self.terminal.line("The plan needs a nonempty string run_id. Correct the JSON file.", "error")
-                self.terminal.pause()
-                return
-            path = self.recovery.remember("scenario", run_id=run_id)
-            self.terminal.line(f"Run ID: {run_id}", "muted")
-            try:
-                self.terminal.line("Running scenario. Ctrl+C stops waiting; inspect the same run ID before retrying.", "warning")
-                result = self.call("scenario_run", payload)
-                if self.report(result) and self.resolved({"kind": "scenario", "run_id": run_id}, result):
-                    self.recovery.forget(path)
-            except KeyboardInterrupt:
-                self.notice = ("Wait interrupted. Inspect the original run ID; do not repeat with a new ID.", "warning")
-                raise Back() from None
-        else:
+            menu.execute(payload)
+        elif action == 1:
+            self.ready()
             entry = self.choose_recovery("scenario")
             if entry is not None:
                 self.inspect_recovery(entry)
             else:
-                self.report(self.call("scenario_status", {"run_id": self.terminal.ask("Run ID")}))
+                self.report(self.call("scenario_status", {"run_id": t.ask("Run ID")}))
+        else:
+            (menu.author,menu.plans,menu.saved_runs,menu.recover)[action - 2]()
+
+    def evidence(self):
+        from .operator_evidence import EvidenceMenu
+        EvidenceMenu(self).menu()
 
     def service(self):
         self.snapshot()
@@ -1248,7 +1274,7 @@ class Operator:
             try:
                 entries = self.recovery_records()
                 if entries:
-                    self.notice = (f"{len(entries)} saved recovery reference(s). Inspect operations in Diagnostics, runs in Run scenario, or adopt sessions in Accounts & sessions.", "warning")
+                    self.notice = (f"{len(entries)} saved recovery reference(s). Inspect operations in Diagnostics, runs in Scenarios, or adopt sessions in Accounts & sessions.", "warning")
             except (OSError, TelyxError):
                 self.notice = ("Could not read private recovery references. Check operator-recovery permissions.", "warning")
             if offer_tunnel and (not self.tunnel.configured() or self.tunnel.recovery_required()):
@@ -1273,14 +1299,14 @@ class Operator:
                 self.snapshot()
                 self.header("Main menu")
                 try:
-                    action = t.choice(["Accounts & sessions", "Bot targets & lifecycle", "Interactive chat",
-                                       "Run scenario", "Diagnostics", "Core service", "Select active target",
-                                       "MCP Tunnel Management"],
+                    action = t.choice(["Accounts & sessions", "Targets & bot lifecycle", "Interactive chat",
+                                       "Scenarios", "Evidence & retention", "Diagnostics",
+                                       "Core service", "Select active target", "MCP Tunnel Management"],
                                       back="Exit", redraw=lambda: self.header("Main menu"))
                 except Back:
                     return 0
                 try:
-                    (self.accounts, self.bots, self.chat, self.scenarios, self.diagnostics,
+                    (self.accounts, self.bots, self.chat, self.scenarios, self.evidence, self.diagnostics,
                      self.service, self.select_target, self.tunnel_menu)[action]()
                 except Back:
                     continue

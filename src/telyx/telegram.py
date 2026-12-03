@@ -455,6 +455,8 @@ class TelegramAccount:
             if target in self.targets:
                 return self.client, self.targets[target]
             config = self.account.targets[target]
+            if config.provision_id and not config.bot_id:
+                raise TelyxError("target_provisioning_pending")
             if config.kind == "bot":
                 entity = await self.client.get_entity(config.username)
                 if not isinstance(entity, types.User) or not entity.bot:
