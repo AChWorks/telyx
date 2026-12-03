@@ -74,7 +74,7 @@ class NativeInteractionTests(unittest.IsolatedAsyncioTestCase):
                 return types.MessageMediaContact(value.phone_number,value.first_name,value.last_name,value.vcard,0)
             if isinstance(value,types.InputMediaGeoPoint):
                 point=value.geo_point
-                return types.MessageMediaGeo(types.GeoPoint(point.long,point.lat,0,accuracy_radius=point.accuracy_radius))
+                return types.MessageMediaGeo(types.GeoPoint(point.long,point.lat+float(state.get("location_adjustment",0)),0,accuracy_radius=point.accuracy_radius))
             raise AssertionError(type(value))
         async def native(req):
             calls.append(req)
@@ -148,6 +148,8 @@ class NativeInteractionTests(unittest.IsolatedAsyncioTestCase):
                 queued[mid]=msg
                 return updates(types.UpdateMessageID(mid,req.random_id),types.UpdateNewScheduledMessage(copy.deepcopy(msg)))
             elif isinstance(req,functions.messages.EditMessageRequest):
+                if state.get("schedule_not_modified"):
+                    raise errors.MessageNotModifiedError(req)
                 msg=queued[req.id]
                 msg.message=req.message
                 msg.date=req.schedule_date
@@ -343,6 +345,28 @@ class NativeInteractionTests(unittest.IsolatedAsyncioTestCase):
         next_item=await self.successful("scheduled_create_payload",operation_id="next",payload=contact,schedule_at=due)
         await self.successful("scheduled_cancel",operation_id="cancel-payload",scheduled_id=next_item["scheduled_id"])
         self.assertEqual(queued,{})
+
+    async def test_schedule_payload_provider_adjustment_and_explicit_edit_rejection(self):
+        _,queued,calls,state=self.fixture()
+        due=DUE.isoformat()
+        state["location_adjustment"]=0.25
+        payload={"kind":"location","latitude":0.0,"longitude":0.0}
+        result=await self.invoke("scheduled_create_payload",operation_id="adjusted",
+                                 schedule_at=due,payload=payload)
+        self.assertEqual(result["outcome"],"confirmed",result)
+        self.assertFalse(result["result"]["payload_verified"])
+        self.assertEqual(result["result"]["transition"],"provider_payload_fields_differ")
+        sid=result["result"]["scheduled_id"]
+        before=bytes(queued[sid].media)
+        state["schedule_not_modified"]=True
+        args={"operation_id":"not-modified","scheduled_id":sid,"schedule_at":due,
+              "payload":{"kind":"location","latitude":1.0,"longitude":1.0}}
+        result=await self.invoke("scheduled_edit_payload",**args)
+        self.assertEqual(result["outcome"],"provider_rejected",result)
+        self.assertEqual(result["error"]["provider_error"],"MessageNotModifiedError")
+        self.assertEqual(bytes(queued[sid].media),before)
+        self.assertEqual(await self.invoke("scheduled_edit_payload",**args),result)
+        self.assertEqual(sum(isinstance(c,functions.messages.EditMessageRequest) for c in calls),1)
 
     async def test_scheduled_media_readback_and_delivery_mismatch_remain_unknown(self):
         messages,queued,calls,state=self.fixture()

@@ -1370,7 +1370,11 @@ its network/account are the Quick Reply account, and source authority is
 rechecked for the operation and retained evidence. Inline files need no source
 scope. Template and scheduled caption edits preserve existing attachments.
 Scheduled delivery checks text/entities, native media identity or payload
-fidelity, and exact outgoing ID mapping. Native file identity and metadata
+fidelity, and exact outgoing ID mapping. A provider-adjusted location is
+reported as provider_payload_fields_differ with payload_verified=false, not
+an exact requested-state match. A definitive single-RPC edit rejection
+(such as MESSAGE_NOT_MODIFIED) is distinct from an uncertain effect.
+Native file identity and metadata
 are not proof that the original bytes survived provider processing; use an
 independent downloaded digest when byte fidelity matters. Album and further
 rich template/queue construction remain tracked in Issue #22. Suggested post approval confirms the proposal decision,

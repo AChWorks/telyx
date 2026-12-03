@@ -717,7 +717,10 @@ async def change_shortcut(client,actor,req,method,check,authorize,progress):
     try:
         response=await client(request)
     except errors.MessageNotModifiedError:
-        if not editing:
+        # A file replacement has no exact readback identity without its
+        # acknowledgement. Keep explicit provider rejection distinct from
+        # an uncertain submitted mutation. Text-only edits can read back.
+        if not editing or file:
             raise
         response=None
     try:

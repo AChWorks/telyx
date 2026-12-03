@@ -286,7 +286,8 @@ def provider_error(exc, *, membership_effect=False, profile_effect=False, contac
                        errors.BroadcastPublicVotersForbiddenError, errors.ScheduleBotNotAllowedError,
                        errors.ScheduleDateInvalidError, errors.ScheduleDateTooLateError,
                        errors.ScheduleStatusPrivateError, errors.ScheduleTooMuchError,
-                       errors.ChatAdminRequiredError, errors.PremiumAccountRequiredError, errors.SendAsPeerInvalidError)
+                       errors.ChatAdminRequiredError, errors.PremiumAccountRequiredError, errors.SendAsPeerInvalidError,
+                       errors.MessageNotModifiedError)
     if profile_effect:
         definitive += (errors.FirstNameInvalidError, errors.AboutTooLongError,
                        errors.UsernameInvalidError,errors.UsernameOccupiedError,

@@ -558,7 +558,8 @@ async def change_schedule(client, entity, peer, input_peer, subject, actor, req,
                 route.authorize(authorize)
             authorize()
             return {**schedule_projection(after,req,project),**(route.fields() if route is not None else {}),
-                    **verification,"transition":"requested_state_verified"}
+                    **verification,"transition":("provider_payload_fields_differ" if verification.get("payload_verified") is False
+                                                else "requested_state_verified")}
         matching = [u for u in updates if isinstance(u, types.UpdateDeleteScheduledMessages)
                     and peer_id(u.peer) == peer.marked_id and req.scheduled_id in u.messages]
         if len(matching) != 1:
