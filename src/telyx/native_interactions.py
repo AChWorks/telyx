@@ -337,8 +337,10 @@ async def scheduled_snapshot(client, peer, input_peer, req, check, project, *, s
                else functions.messages.GetScheduledMessagesRequest(input_peer, [selected]))
     response = await client(request)
     check()
-    if not isinstance(response, types.messages.Messages):
-        raise TelyxError("scheduled_snapshot_unavailable")
+    if not isinstance(response, MESSAGE_PAGES):
+        raise TelyxError("scheduled_snapshot_unavailable",response_type=type(response).__name__)
+    complete=(isinstance(response,types.messages.Messages) or
+              (not response.inexact and response.count==len(response.messages)))
     rows, seen = [], set()
     for message in response.messages:
         if isinstance(message, types.MessageEmpty):
@@ -356,17 +358,20 @@ async def scheduled_snapshot(client, peer, input_peer, req, check, project, *, s
                 raise TelyxError("scheduled_message_scope_mismatch")
             continue
         rows.append(message)
-    return rows
+    if selected is not None and not rows and not complete and not any(
+            isinstance(message,types.MessageEmpty) and message.id==selected for message in response.messages):
+        raise TelyxError("scheduled_snapshot_incomplete")
+    return rows,complete
 
 
 async def scheduled_read(client, peer, input_peer, req, check, project):
-    rows = await scheduled_snapshot(client, peer, input_peer, req, check, project)
+    rows,complete = await scheduled_snapshot(client, peer, input_peer, req, check, project)
     return {"messages": [schedule_projection(row, req, project) for row in rows],
-            "complete": True, "basis": "native_scheduled_queue", **selected_fields(req)}
+            "complete": complete, "basis": "native_scheduled_queue", **selected_fields(req)}
 
 
 async def scheduled_one(client, peer, input_peer, req, check, project, mid):
-    rows = await scheduled_snapshot(client, peer, input_peer, req, check, project, selected=mid)
+    rows,_ = await scheduled_snapshot(client, peer, input_peer, req, check, project, selected=mid)
     return rows[0] if rows else None
 
 

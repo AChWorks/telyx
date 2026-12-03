@@ -306,7 +306,7 @@ class TerminationRecoveryTests(unittest.IsolatedAsyncioTestCase):
                         self.assertIsNone(proc.returncode)
                         await asyncio.sleep(.02)
                 if kind == "operation":
-                    inputs = "8\n1\n1\n3\n2\nsynthetic-payload\n"
+                    inputs = "8\n1\n1\n3\n2\n1\nsynthetic-payload\n"
                 else:
                     plan = state / "plan.json"
                     plan.write_text(json.dumps({"run_id": "retained-run", "steps": [

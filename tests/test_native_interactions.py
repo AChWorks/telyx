@@ -73,10 +73,12 @@ class NativeInteractionTests(unittest.IsolatedAsyncioTestCase):
                 if len(selected)<len(messages) and not req.offset_id:
                     return types.messages.MessagesSlice(len(messages),selected,[],[],[])
                 return page(selected)
-            if isinstance(req,functions.messages.GetScheduledHistoryRequest):
-                return page(copy.deepcopy(list(queued.values())))
-            if isinstance(req,functions.messages.GetScheduledMessagesRequest):
-                return page([copy.deepcopy(queued[i]) if i in queued else types.MessageEmpty(i,PEER) for i in req.id])
+            if isinstance(req,(functions.messages.GetScheduledHistoryRequest,functions.messages.GetScheduledMessagesRequest)):
+                rows=(copy.deepcopy(list(queued.values())) if isinstance(req,functions.messages.GetScheduledHistoryRequest)
+                      else [copy.deepcopy(queued[i]) if i in queued else types.MessageEmpty(i,PEER) for i in req.id])
+                if state.get("scheduled_channel_page"):
+                    return types.messages.ChannelMessages(1,len(rows)+int(state.get("scheduled_partial",False)),rows,[],[],[])
+                return page(rows)
             if state["mode"]=="reject":
                 raise errors.ReactionInvalidError(None)
             if state["mode"]=="lost":
@@ -219,7 +221,8 @@ class NativeInteractionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(messages[mid].media.poll.closed)
 
     async def test_scheduled_queue_id_namespace_and_workflow(self):
-        messages,queued,calls,_=self.fixture()
+        messages,queued,calls,state=self.fixture()
+        state["scheduled_channel_page"]=True
         due=DUE.isoformat()
         created=await self.successful("scheduled_create",operation_id="create",text="future",schedule_at=due)
         sid=created["scheduled_id"]
@@ -228,6 +231,10 @@ class NativeInteractionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(sid,queued)
         listed=await self.successful("scheduled_list")
         self.assertEqual([m["scheduled_id"] for m in listed["messages"]],[sid])
+        self.assertTrue(listed["complete"])
+        state["scheduled_partial"]=True
+        self.assertFalse((await self.successful("scheduled_list"))["complete"])
+        state["scheduled_partial"]=False
         edited=await self.successful("scheduled_edit",operation_id="edit",scheduled_id=sid,text="changed",schedule_at=due)
         self.assertEqual(edited["text"],"changed")
         self.assertEqual(edited["scheduled_id"],sid)
