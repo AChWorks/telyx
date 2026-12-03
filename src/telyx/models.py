@@ -668,16 +668,23 @@ class AuthorizationSet(AccountOperation):
         return self
 
 
+def required_username(value):
+    result=account_username(value)
+    if not result:
+        raise ValueError("provide a username")
+    return result
+
+
+def username_order(value):
+    result=[account_username(name) for name in value]
+    if any(not name for name in result) or len({name.casefold() for name in result})!=len(result):
+        raise ValueError("provide distinct nonempty usernames")
+    return result
+
+
 class UsernameCheck(AccountScope):
     username: str = Field(min_length=1)
-
-    @field_validator("username")
-    @classmethod
-    def valid_name(cls,value):
-        result=account_username(value)
-        if not result:
-            raise ValueError("provide a username")
-        return result
+    _name=field_validator("username")(required_username)
 
 
 class UsernameSet(AccountOperation):
@@ -692,13 +699,7 @@ class UsernameToggle(UsernameCheck,AccountOperation):
 class UsernameOrder(AccountOperation):
     order: list[str]
 
-    @field_validator("order")
-    @classmethod
-    def valid_order(cls,value):
-        result=[account_username(name) for name in value]
-        if any(not name for name in result) or len({name.casefold() for name in result})!=len(result):
-            raise ValueError("provide distinct nonempty usernames")
-        return result
+    _order=field_validator("order")(username_order)
 
 
 class CloseFriendsSet(AccountOperation):
@@ -779,7 +780,7 @@ class ChatConfigure(Operation):
 
 class ChatUsernameCheck(Scope):
     username: str = Field(min_length=1)
-    _name=field_validator("username")(UsernameCheck.valid_name)
+    _name=field_validator("username")(required_username)
 
 
 class ChatUsernameToggle(ChatUsernameCheck,Operation):
@@ -788,7 +789,7 @@ class ChatUsernameToggle(ChatUsernameCheck,Operation):
 
 class ChatUsernameOrder(Operation):
     order: list[str]
-    _order=field_validator("order")(UsernameOrder.valid_order)
+    _order=field_validator("order")(username_order)
 
 
 class ChatPhotoHistory(Scope):

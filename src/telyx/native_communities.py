@@ -12,7 +12,7 @@ from telethon.tl.types import communities
 
 from .bot_api import redact_json
 from .config import TelyxError
-from .peers import describe_peer,peer_id
+from .peers import describe_peer,peer_id,peer_namespace
 from .native_chats import full_chat,exact_chat_record
 from .diagnostic import native_readback_error
 from .native_membership import Membership
@@ -63,18 +63,51 @@ async def community_snapshot(client,entity,actor,check):
     return actual,response.full_chat,links
 
 
-async def list_communities(client,actor,check):
+async def joined_community_entities(client,actor,check):
     response=await client(functions.communities.GetJoinedCommunitiesRequest())
     check()
     if not isinstance(response,(types.messages.Chats,types.messages.ChatsSlice)):
         raise TelyxError("community_joined_snapshot_unavailable")
     seen=set()
-    rows=[]
     for row in response.chats:
         identity=describe_peer(row,actor_id=actor)
         if identity.kind!="community" or identity.marked_id in seen:
             raise TelyxError("community_joined_identity_mismatch")
         seen.add(identity.marked_id)
+    count=response.count if isinstance(response,types.messages.ChatsSlice) else len(seen)
+    if type(count) is not int or count<len(seen):
+        raise TelyxError("community_joined_snapshot_unavailable")
+    return response.chats,count==len(seen)
+
+
+async def resolve_marked_entity(client,marked,actor,check):
+    # The generic SDK GetChannels RPC does not resolve some native
+    # Communities, even when the account owns one and the SDK has its
+    # reference. Consult the actual joined inventory only on that lookup
+    # failure; never infer a Community from its numeric ID or title.
+    try:
+        entity=await client.get_entity(marked)
+    except (ValueError,errors.BadRequestError) as exc:
+        if peer_namespace(marked)!="channel":
+            raise
+        if isinstance(exc,errors.BadRequestError) and not isinstance(
+                exc.request,functions.channels.GetChannelsRequest):
+            raise
+        rows,_=await joined_community_entities(client,actor,check)
+        entity=next((row for row in rows if peer_id(row)==marked),None)
+        if entity is None:
+            raise
+    check()
+    if peer_id(entity)!=marked:
+        raise TelyxError("peer_identity_mismatch")
+    return entity
+
+
+async def list_communities(client,actor,check):
+    entities,complete=await joined_community_entities(client,actor,check)
+    rows=[]
+    for row in entities:
+        identity=describe_peer(row,actor_id=actor)
         rows.append({**asdict(identity),"title":row.title,
                      "creator":bool(row.creator) if isinstance(row,types.Community) else None,
                      "collapsed":bool(row.collapsed_in_dialogs) if isinstance(row,types.Community) else None,
@@ -82,10 +115,7 @@ async def list_communities(client,actor,check):
                      "role":("not_member" if row.left else "creator" if row.creator else
                              "admin" if row.admin_rights is not None else "member")
                              if isinstance(row,types.Community) and not row.min else "unknown"})
-    count=response.count if isinstance(response,types.messages.ChatsSlice) else len(rows)
-    if type(count) is not int or count<len(rows):
-        raise TelyxError("community_joined_snapshot_unavailable")
-    return redact_json({"peers":rows,"complete":count==len(rows),"basis":"native_joined_communities"})
+    return redact_json({"peers":rows,"complete":complete,"basis":"native_joined_communities"})
 
 
 async def community_membership(client,entity,actor,check):
@@ -225,7 +255,7 @@ async def create_community(client,entity,actor,req,check,authorize,progress):
             if new_source.linked_community_id!=created.id:
                 raise TelyxError("community_creation_effect_unconfirmed")
         if prior is not None:
-            old=await client.get_entity(affected[0])
+            old=await resolve_marked_entity(client,affected[0],actor,check)
             check()
             if peer_id(old)!=affected[0]:
                 raise TelyxError("community_identity_mismatch")
@@ -512,7 +542,7 @@ async def change_community(client,entity,actor,req,method,check,authorize,progre
                 if not pending["complete"] or any(row["marked_id"]==mid for row in pending["peers"]):
                     raise TelyxError("community_request_decision_unconfirmed")
             if previous is not None and previous!=identity.marked_id:
-                old=await client.get_entity(previous)
+                old=await resolve_marked_entity(client,previous,actor,check)
                 check()
                 if peer_id(old)!=previous:
                     raise TelyxError("community_identity_mismatch")

@@ -169,6 +169,31 @@ class CommunityManagementTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(r["result"]["state"],"not_member")
         self.assertNotIn("access_hash",str(r))
 
+    async def test_joined_inventory_resolves_real_get_channels_failure(self):
+        alias,mid,old,rows,links,pending,joined,writes,calls,link=await self.fixture()
+        original=self.client.get_entity.side_effect
+        async def get_entity(selector):
+            if selector in (mid,old,peer_id(types.PeerChannel(9999))):
+                raise errors.BadRequestError(
+                    functions.channels.GetChannelsRequest([]),"CHANNEL_INVALID",400)
+            return await original(selector)
+        self.client.get_entity.side_effect=get_entity
+        session=self.core.sessions["alice"]
+        session.targets.clear()
+        result=await self.core.dispatch("peer_associate",{**ACCOUNT,"marked_id":mid})
+        self.assertTrue(result["ok"],result)
+        self.assertEqual(result["result"]["target"],alias)
+        self.assertFalse(result["result"]["created"])
+        result=await self.call(alias,"community_inspect")
+        self.assertTrue(result["ok"],result)
+        self.assertEqual(result["result"]["role"],"creator")
+        self.assertTrue(any(isinstance(req,functions.communities.GetJoinedCommunitiesRequest) for req in calls))
+        missing=await self.core.dispatch("peer_resolve",{**ACCOUNT,"marked_id":peer_id(types.PeerChannel(9999))})
+        self.assertFalse(missing["ok"],missing)
+        self.assertEqual(missing["error"]["provider_error"],"BadRequestError")
+        self.assertFalse(writes)
+        self.assertNotIn("access_hash",str(result))
+
     async def test_native_creation_and_scenario_association(self):
         _,_,_,rows,_,_,_,writes,_,_=await self.fixture()
         scope={**ACCOUNT,"target":"channel"}

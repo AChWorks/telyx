@@ -38,7 +38,7 @@ from .native_chat_media import read_chat_photo,change_chat_photo
 from .native_chats import read_chat_usernames,check_chat_username,change_chat_username
 from .native_communities import (list_communities,read_community,link_requests as community_requests,
                                  participant_chats as community_participant_chats,create_community,change_community,
-                                 community_membership)
+                                 community_membership,resolve_marked_entity)
 from .native_dialogs import read_dialog, change_dialog
 from .native_inline import query_results,prepare_result
 from .native_updates import normalize as normalize_update,SUPPORTED_UPDATES
@@ -572,8 +572,17 @@ class TelegramAccount:
                 # A mutable optional username is a lookup hint, not identity.
                 # Keep it as a fallback when this session has not cached an
                 # input peer for the stable ID.
+                client,actor=self.client,self.user_id
+                def check_context():
+                    if self.client is not client or self.user_id!=actor:
+                        raise TelyxError("account_identity_changed")
                 try:
-                    entity = await self.client.get_entity(config.peer_id)
+                    entity = (await resolve_marked_entity(client,config.peer_id,actor,check_context)
+                              if config.kind=="community" else await client.get_entity(config.peer_id))
+                except TelyxError as exc:
+                    if exc.details.get("kind")=="peer_identity_mismatch":
+                        self.invalidate(("target",target))
+                    raise
                 except ValueError:
                     if config.username is None:
                         raise
@@ -623,9 +632,10 @@ class TelegramAccount:
         client, actor = self.client, self.user_id
         if marked_id is not None:
             # Resolve in the selected account's native entity/session context.
-            entity = await client.get_entity(marked_id)
-            if peer_id(entity) != marked_id:
-                raise TelyxError("peer_identity_mismatch")
+            def check_context():
+                if self.client is not client or self.user_id!=actor:
+                    raise TelyxError("account_identity_changed")
+            entity=await resolve_marked_entity(client,marked_id,actor,check_context)
         else:
             response = await client(functions.contacts.ResolveUsernameRequest(username.lstrip("@")))
             if not isinstance(response, types.contacts.ResolvedPeer):

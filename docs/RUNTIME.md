@@ -525,7 +525,10 @@ peer grant must cover affected peers; uncertain effects retain their evidence.
 Community management uses native Community types, joined inventory, collapsed
 state, links, pending link requests and participant chat inventory. It does not
 pretend a Community is an ordinary group. Community creation is correlated to
-the returned native identity and initial linked peer. A pending peer-link
+the returned native identity and initial linked peer. If the generic SDK
+channel lookup fails for an exact marked ID, resolve against the account's
+verified native joined-Community inventory; never infer from numeric shape or
+title. A pending peer-link
 request is distinct from confirmed membership/linkage. Provider pagination
 continues without a fixed total cap; missing/repeated continuation evidence is
 explicitly partial. Related identities and retained evidence respect configured
