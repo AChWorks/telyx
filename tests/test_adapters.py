@@ -23,6 +23,7 @@ from telyx.mcp_adapter import make_mcp
 from telyx.config import TelyxError
 from telyx.core import Core
 from telyx.models import REQUESTS
+from telyx.surface import PUBLIC_METHODS
 from telyx.lifecycle import lifecycle_intent
 from telyx.store import binding_scope, digest, encode
 from telyx.scenario import ScenarioRun, ScenarioStatus, ScenarioList, ScenarioMatrix
@@ -484,7 +485,7 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(failed.structured_content["steps"][0]["response"]["error"]["kind"],
                                          "assertion_failed")
                         tools = await session.list_tools()
-                        self.assertEqual(len(tools.tools), len(REQUESTS) + 4)
+                        self.assertEqual(len(tools.tools), len(PUBLIC_METHODS))
                         for (method, payload), direct in zip(cases, expected):
                             with self.subTest(transport="MCP", method=method):
                                 result = await session.call_tool("telyx_" + method, payload)
