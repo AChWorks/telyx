@@ -1063,6 +1063,10 @@ class Operator:
                     self.perform("bot_rotate" if action=="rotate" else "bot_delete",{})
         def owned():
             menu.execute("account_owned_bots_list",self.account_scope(),label="Owned native bots")
+        def actor_operations():
+            from .operator_tasks import BOT_ACTOR
+            scope=self.scoped()
+            menu.group("Bot actor operations",scope,BOT_ACTOR)
         def registrations():
             self.snapshot()
             menu.group("Inventory",lambda:self.scope or {},(
@@ -1084,12 +1088,12 @@ class Operator:
                         ("Configure bot setting",lambda:selected_action("configure"))))
                 elif action==2:
                     menu.group("Integrations",lambda:self.scope or {},(("Webhook Management",lambda:selected_action("webhook")),
-                        ("Private bot token reference",lambda:selected_action("reference"))))
+                        ("Private bot token reference",lambda:selected_action("reference")),("Bot actor operations",actor_operations)))
                 else:
                     menu.group("Lifecycle",lambda:self.scope or {},(("Create dedicated bot",management.create_bot),
                         ("Rotate dedicated bot token",lambda:selected_action("rotate")),
                         ("Delete dedicated bot",lambda:selected_action("delete")),
-                        ("Manage prepared target / reconcile creation",management.targets)))
+                        ("Manage prepared target / reconcile creation",management.targets),("Create managed bot",lambda:management.create_bot(managed=True))))
             except Back:
                 continue
             except TelyxError as exc:

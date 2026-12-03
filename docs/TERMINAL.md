@@ -515,3 +515,15 @@ PTY termination tests with delayed local responses verify operation/run
 lookup after reopening without repeating the original effect.
 No synthetic account or local client test proves live Telegram enrollment,
 second-account behavior or actual ChatGPT connection.
+
+### Bot actor and Managed Bot tasks
+
+Use **Targets & bot lifecycle > Integrations > Bot actor operations** to
+verify an actor, inspect chat/member/Business state, observe pending updates
+without acknowledgement, send/edit/delete exact messages, answer observed
+callbacks or inspect/modify managed-bot access. The acting bot appears in the
+existing scope header; destination chat/message IDs are separate native
+arguments. **Lifecycle > Create managed bot** reuses the prepared-target
+workflow and selects a configured manager bot in the same account. Use
+existing operation recovery for an uncertain creation, not another create
+request. No credentials are displayed.

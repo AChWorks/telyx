@@ -16,7 +16,7 @@ from pydantic import ConfigDict, Field, JsonValue, TypeAdapter, ValidationError,
 from .config import StrictModel, TelyxError
 from .diagnostic import exception_details, failure_log
 from .bot_api import contains_token, redact_json
-from .models import INTERACTION_ACTIONS, AccountScope, Scope, REQUESTS, CORE_METHODS, DURABLE_OPERATIONS, PARTICIPANT_MUTATIONS, PARTICIPANT_ACTIONS, CHAT_ACTIONS, WaitArgs, MediaItem, decode_media_content, validation_issues
+from .models import BOT_ACTOR_METHODS, INTERACTION_ACTIONS, AccountScope, Scope, REQUESTS, CORE_METHODS, DURABLE_OPERATIONS, PARTICIPANT_MUTATIONS, PARTICIPANT_ACTIONS, CHAT_ACTIONS, WaitArgs, MediaItem, decode_media_content, validation_issues
 from .store import digest, encode, now
 from .backend import BackendAssertion, assert_backend, hook_for
 from .predicates import Assertion
@@ -637,7 +637,7 @@ class ScenarioRunner:
             if response.get("ok") is True and isinstance(response.get("result"),dict):
                 self.core.authority.check_event(scope,method,response["result"])
             return
-        if isinstance(scope,Scope) and action not in PARTICIPANT_ACTIONS | CHAT_ACTIONS | INTERACTION_ACTIONS:
+        if isinstance(scope,Scope) and action not in PARTICIPANT_ACTIONS | CHAT_ACTIONS | INTERACTION_ACTIONS | BOT_ACTOR_METHODS:
             return
         self.core.authority.check_related_evidence(scope, method, action, response.get("result"),
                                                   response.get("intent"),response.get("progress"))
@@ -757,6 +757,14 @@ class ScenarioRunner:
                                 for identifier in step.args.get(field,[]) if isinstance(step.args.get(field),list) else []:
                                     if type(identifier) is int:
                                         self.core.authority.check(step.scope,step.action,marked_id=identifier)
+                        if step.action in BOT_ACTOR_METHODS:
+                            for field in ("chat_id","user_id","managed_bot_id"):
+                                identifier=step.args.get(field)
+                                if type(identifier) is int:
+                                    self.core.authority.check(step.scope,step.action,marked_id=identifier)
+                            for identifier in step.args.get("added_user_ids",[]) if isinstance(step.args.get("added_user_ids"),list) else []:
+                                if type(identifier) is int:
+                                    self.core.authority.check(step.scope,step.action,marked_id=identifier)
                         if step.action=="close_friends_set":
                             for identifier in step.args.get("peer_ids",[]) if isinstance(step.args.get("peer_ids"),list) else []:
                                 if type(identifier) is int:

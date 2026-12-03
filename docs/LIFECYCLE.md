@@ -73,7 +73,7 @@ when the account has zero targets. Through the same CLI/API/MCP contracts:
 | --- | --- |
 | target_prepare | target alias, operation_id, intended username; creates a pending registration with private token storage or reattaches a retained creation intent |
 | target_update | target, operation_id, provision_id, corrected username; changes a prepared intent before an uncertain/confirmed creation effect |
-| bot_create | target, operation_id, username, name; creates the dedicated bot and verifies its retained token before enabling interaction |
+| bot_create | target, operation_id, username, name, optional manager_target; creates the dedicated bot and verifies its retained token before enabling interaction |
 | target_reconcile | target, original bot_create or bot_rotate operation_id, optional timeout_seconds; verifies retained credential state without repeating BotFather |
 | target_remove | target, operation_id, exact provision_id; removes only the managed local registration, retaining remote bot, credentials and evidence |
 
@@ -153,7 +153,7 @@ intended action.
 | account_identity | account/network only; verified user ID |
 | target_list | account/network only; target metadata and effective account authority, no credential paths |
 | bot_inspect | optional setting and its selectors; token getMe matched with the native user-client bot identity; without setting, returns the original name, description, short_description and default-scope commands |
-| bot_create | username matching the configured target, name; verified bot ID and username, token retained locally |
+| bot_create | username matching the configured target, name, optional manager_target; verified bot ID and username, token retained locally |
 | bot_configure | setting, typed value and applicable selectors; provider acknowledgement and actual readback |
 | bot_rotate | replacement token must resolve the same bot and old token must be rejected; new token replaces the old file atomically |
 | bot_delete | irreversible deletion of the exact confirmed dedicated bot; after provider acknowledgement and old-token rejection, remove the now-invalid token file |
@@ -219,11 +219,11 @@ or animated upload or removal. Telegram may transform image/video bytes;
 a changed current photo identity or confirmed removal is read back, not
 a hash match to the uploaded source bytes. An unchanged identity does
 not establish a successful change. Chat-specific selectors beyond the
-selected account and Managed Bots are not implemented here. Provider
+selected account remain separate from bot configuration. Provider
 mutations in new setting families require actual qualification on dedicated
 targets.
 
-Creation, rotation and deletion use the verified BotFather identity on the
+Ordinary creation, rotation and deletion use the verified BotFather identity on the
 selected network and the English command flow established by the earlier
 provider-feasibility experiments. Main Network retains the verified-account
 requirement. On the provider-confirmed Test Network, native fresh resolution
@@ -327,3 +327,24 @@ identity, the four original/default settings and matching results through CLI,
 local API, stdio and Streamable HTTP MCP. It does not create, configure,
 rotate or delete anything, and it does not print identity values or secrets.
 It is not a substitute for live qualification of the new mutation paths.
+
+### Native Managed Bots
+
+Prepare the dedicated child target using the existing registry flow, then use
+`bot_create` with its username, display name, and `manager_target` naming an
+existing verified manager bot in the same enrolled account. Omit the manager
+selector to retain ordinary BotFather creation. The selected manager must
+have the native management capability enabled. The user session checks the
+username and calls the native creation method; the manager retrieves the
+child credential with the non-rotating token getter. Verify actual owner
+inventory, the child's native manager relationship and its token identity
+before publishing the private credential and promoting the target. Reuse the
+existing operation and credential stage; no token is returned in API/MCP
+output. If the creation response or token retrieval was interrupted, use
+`target_reconcile` with the original operation ID. The native child and its
+manager must match the recorded intent before retrieving the token; do not
+send another creation request. A confirmed prior remote effect remains
+historical, and successful reconciliation is separately recorded. The
+existing owner-authorized BotFather rotation/deletion flow remains separate;
+manager-side token replacement and real client creation requests require
+further qualification. See [native Managed Bots](https://core.telegram.org/api/bots/managed-bots).

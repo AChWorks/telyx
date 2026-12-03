@@ -1385,9 +1385,107 @@ class BotOperation(Operation):
     timeout_seconds: float = Field(default=30.0, gt=0, allow_inf_nan=False)
 
 
+class BotActorRead(Scope):
+    timeout_seconds: float = Field(default=30.0, gt=0, allow_inf_nan=False)
+
+
+class BotActorChat(BotActorRead):
+    chat_id: int
+
+    @field_validator("chat_id")
+    @classmethod
+    def valid_chat(cls,value):
+        from .peers import peer_namespace
+        try:
+            peer_namespace(value)
+        except TelyxError:
+            raise ValueError("provide an exact native chat ID") from None
+        return value
+
+
+class BotActorMember(BotActorChat):
+    user_id: int = Field(gt=0)
+
+
+class BotActorBusiness(BotActorRead):
+    business_connection_id: str = Field(min_length=1)
+
+
+class BotActorUpdates(BotActorRead):
+    limit: int | None = Field(default=None,ge=1,le=100,
+        description="Native getUpdates page size; no queue acknowledgement or subscription change.")
+
+
+class BotActorRoute(BotActorChat):
+    business_connection_id: str | None = Field(default=None,min_length=1)
+    topic_id: int | None = Field(default=None,gt=0)
+
+
+class BotInlineButton(StrictModel):
+    text: str = Field(min_length=1)
+    callback_data: str | None = None
+    url: str | None = None
+
+    @model_validator(mode="after")
+    def action(self):
+        if (self.callback_data is None)==(self.url is None):
+            raise ValueError("select callback data or URL")
+        if self.callback_data is not None and not 1<=len(self.callback_data.encode("utf-8"))<=64:
+            raise ValueError("native callback data must be 1-64 UTF-8 bytes")
+        return self
+
+
+class BotActorSend(BotOperation,BotActorRoute,TextContent):
+    reply_to: int | None = Field(default=None,gt=0)
+    inline_keyboard: list[list[BotInlineButton]] | None = None
+
+
+class BotActorEdit(BotOperation,BotActorChat,TextContent):
+    message_id: int = Field(gt=0)
+    business_connection_id: str | None = Field(default=None,min_length=1)
+    inline_keyboard: list[list[BotInlineButton]] | None = None
+
+
+class BotActorDelete(BotOperation,BotActorChat):
+    message_id: int = Field(gt=0)
+
+
+class BotActorAnswerCallback(BotOperation,BotActorChat):
+    callback_query_id: str = Field(min_length=1)
+    message_id: int = Field(gt=0)
+    text: str | None = None
+    show_alert: bool = False
+
+
+class ManagedBotAccessRead(BotActorRead):
+    managed_bot_id: int = Field(gt=0)
+
+
+class ManagedBotAccessSet(BotOperation,ManagedBotAccessRead):
+    is_access_restricted: bool
+    added_user_ids: list[Annotated[int,Field(gt=0)]] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def recipient_selection(self):
+        if len(self.added_user_ids)!=len(set(self.added_user_ids)):
+            raise ValueError("select distinct native user IDs")
+        if not self.is_access_restricted and self.added_user_ids:
+            raise ValueError("additional users apply only to a restricted native bot")
+        return self
+
+
 class BotCreate(BotOperation):
     username: str = Field(min_length=1)
     name: str = Field(min_length=1)
+    manager_target: str | None = Field(default=None,min_length=1,
+        description="Configured manager bot in the same account; omit for BotFather creation.")
+
+    @model_serializer(mode="wrap")
+    def legacy_shape(self, handler):
+        result = handler(self)
+        if result.get("manager_target") is None:
+            result.pop("manager_target", None)
+        return result
 
 
 class BotInspect(Scope, SettingSelectors):
@@ -1987,8 +2085,19 @@ CORE_METHODS = {
     "target_update": MethodContract(TargetUpdate, "Correct a prepared dedicated bot username before any creation effect; use the exact provision ID and a stable operation ID.", "local_write", account_wide=True),
     "target_remove": MethodContract(TargetRemove, "Remove only the exact AI-provisioned local target registration; preserve remote bot, credentials and evidence. Use a stable operation ID.", "local_write", account_wide=True),
     "target_reconcile": MethodContract(TargetReconcile, "Verify and reconcile retained creation or rotation credentials for the original bot_create/bot_rotate operation without repeating BotFather.", "local_write"),
+    "bot_actor_identity": MethodContract(BotActorRead, "Verify the configured Bot API actor, separate from the enrolled user.", scenario=True, token_reference=True, account_wide=True),
+    "bot_actor_chat_read": MethodContract(BotActorChat, "Read the exact chat through the configured Bot API actor.", scenario=True, token_reference=True, account_wide=True),
+    "bot_actor_member_read": MethodContract(BotActorMember, "Read exact chat membership and native rights through the Bot API actor.", scenario=True, token_reference=True, account_wide=True),
+    "bot_actor_business_read": MethodContract(BotActorBusiness, "Read exact native Business connection owner, rights and status through its bot.", scenario=True, token_reference=True, account_wide=True),
+    "bot_actor_updates_peek": MethodContract(BotActorUpdates, "Observe one native unconfirmed update page without acknowledging, modifying subscriptions or deleting a webhook. For explicit testing, not a queue consumer.", scenario=True, token_reference=True, account_wide=True),
+    "bot_actor_send": MethodContract(BotActorSend, "Send formatted text or inline keyboard as the configured bot or explicit Business connection; verify native acknowledgement.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
+    "bot_actor_edit": MethodContract(BotActorEdit, "Edit the exact bot/Business chat message; verify native acknowledgement.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
+    "bot_actor_delete": MethodContract(BotActorDelete, "Delete an explicitly selected message using native Bot API rights and acknowledgement.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
+    "bot_actor_answer_callback": MethodContract(BotActorAnswerCallback, "Answer an observed native callback in the exact chat/message; verify its identity before effect.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
+    "managed_bot_access_read": MethodContract(ManagedBotAccessRead, "Read the exact managed bot's native access settings through its manager bot.", scenario=True, token_reference=True, account_wide=True),
+    "managed_bot_access_set": MethodContract(ManagedBotAccessSet, "Explicitly replace the selected managed bot's native access settings; verify actual readback.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
     "bot_inspect": MethodContract(BotInspect, "Verify the dedicated bot identity and read legacy or selected native settings.", token_reference=True),
-    "bot_create": MethodContract(BotCreate, "Create the explicitly configured dedicated bot via BotFather; retain its token privately.", "bot_mutation", token_reference=True),
+    "bot_create": MethodContract(BotCreate, "Create the configured dedicated bot via BotFather or native Managed Bots; retain its token privately.", "bot_mutation", token_reference=True),
     "bot_configure": MethodContract(BotConfigure, "Change one typed dedicated-bot setting and verify actual readback; webhook effects are explicit.", "bot_mutation", token_reference=True),
     "bot_rotate": MethodContract(BotOperation, "Rotate an authorized dedicated bot token, verify the same bot and old-token rejection.", "bot_mutation", token_reference=True),
     "bot_delete": MethodContract(BotOperation, "Irreversibly delete only the explicitly authorized dedicated bot after exact target confirmation.", "bot_mutation", token_reference=True),
@@ -2086,6 +2195,8 @@ CORE_METHODS = {
 REQUESTS = {name: spec.model for name, spec in CORE_METHODS.items()}
 MESSAGE_MUTATIONS = frozenset(name for name, spec in CORE_METHODS.items() if spec.effect == "message_mutation")
 LIFECYCLE_MUTATIONS = frozenset(name for name, spec in CORE_METHODS.items() if spec.effect == "bot_mutation")
+BOT_ACTOR_METHODS = frozenset(name for name in CORE_METHODS if name.startswith(("bot_actor_","managed_bot_access_")))
+BOT_ACTOR_MUTATIONS = BOT_ACTOR_METHODS & LIFECYCLE_MUTATIONS
 MEMBERSHIP_MUTATIONS = frozenset(name for name, spec in CORE_METHODS.items() if spec.effect == "membership_mutation")
 ACCOUNT_MUTATIONS = frozenset(name for name, spec in CORE_METHODS.items() if spec.effect == "account_mutation")
 PARTICIPANT_MUTATIONS = frozenset(name for name in MEMBERSHIP_MUTATIONS

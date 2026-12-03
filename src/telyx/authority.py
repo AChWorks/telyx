@@ -152,6 +152,7 @@ class EffectiveAuthority:
             self.check(req, action)
         result = result if isinstance(result, dict) else {}
         intent = intent or {}
+        progress = progress if isinstance(progress,dict) else {}
         if action in ("invite_inspect", "invite_join","invite_join_reference"):
             peer = result.get("peer") or {}
             selected = peer.get("marked_id", intent.get("marked_id"))
@@ -189,6 +190,11 @@ class EffectiveAuthority:
             for identifier in (set(intent.get("affected_peer_ids",[]))|set(result.get("affected_peer_ids",[]))|
                                set((progress or {}).get("affected_peer_ids",[]))):
                 self.check(req,method,marked_id=identifier)
+        if action and action.startswith(("bot_actor_","managed_bot_access_")):
+            for mid in set(intent.get("affected_peer_ids",[]))|set(result.get("affected_peer_ids",[]))|set((progress or {}).get("affected_peer_ids",[])):
+                self.check(req,method,marked_id=mid)
+        if action=="bot_create" and intent.get("manager_bot_id") is not None:
+            self.check(req,method,marked_id=intent["manager_bot_id"])
         if action=="business_peer_read":
             for mid in (result.get("peer_id"),result.get("bot_id")):
                 if mid is not None:

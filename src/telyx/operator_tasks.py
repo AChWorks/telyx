@@ -9,7 +9,7 @@ from pydantic import ValidationError
 
 from .config import TelyxError
 from .diagnostic import validation_issues
-from .models import CORE_METHODS, DURABLE_OPERATIONS, Scope
+from .models import BOT_ACTOR_METHODS, CORE_METHODS, DURABLE_OPERATIONS, Scope
 from .operator_values import GuidedValues
 from .terminal import Back
 
@@ -122,7 +122,23 @@ THREAD_DIALOG = (
 
 # Explicit effect descriptions for consequential operations; ordinary guided
 # mutations have one submit step, not a new delegated-API approval boundary.
+BOT_ACTOR = (
+    ("Verify acting bot","bot_actor_identity"),
+    ("Read destination chat","bot_actor_chat_read"),
+    ("Read chat member rights","bot_actor_member_read"),
+    ("Read pending updates (no acknowledgement)","bot_actor_updates_peek"),
+    ("Send as bot / Business bot","bot_actor_send"),
+    ("Edit exact bot message","bot_actor_edit"),
+    ("Delete exact bot message","bot_actor_delete"),
+    ("Answer observed callback","bot_actor_answer_callback"),
+    ("Read Business connection","bot_actor_business_read"),
+    ("Read managed bot access","managed_bot_access_read"),
+    ("Set managed bot access","managed_bot_access_set"),
+)
+
 CONSEQUENCES = {
+    "bot_actor_delete":"Delete the selected native Bot API message in the specified chat.",
+    "managed_bot_access_set":"Replace the managed bot access settings with the explicitly selected values.",
     "account_authorization_revoke":"Revoke the selected remote authorization.",
     "chat_convert":"Convert the selected chat; Telegram may not support reversal.",
     "topic_delete":"Delete this exact topic and its history.",
@@ -190,7 +206,9 @@ class TaskMenu:
         self.heading(label or method.replace("_"," ").capitalize(),scope)
         schema=model.model_json_schema()
         names=[key for key in schema["properties"] if key not in ("network","account","target","operation_id")]
-        context=op.topic_arguments(scope) if "target" in scope else {}
+        context=op.topic_arguments(scope) if "target" in scope and method not in BOT_ACTOR_METHODS else {}
+        if method in BOT_ACTOR_METHODS:
+            t.line("The selected target is the acting bot. Chat and message IDs belong to the Bot API actor.", "muted")
         if context and not set(context)&set(names):
             t.line("This operation applies to the entire selected peer, not just the active conversation.","muted")
         seed=dict(initial or {})

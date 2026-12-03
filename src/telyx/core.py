@@ -22,6 +22,8 @@ from .config import (FileLease, TelyxError, load_accounts, load_backend_hooks,
                      load_config, state_directory, private_stat)
 from .models import INTERACTION_READS, INTERACTION_MUTATIONS, INTERACTION_ACTIONS, REQUESTS, LIFECYCLE_MUTATIONS, MUTATIONS, ACCOUNT_MUTATIONS, MEMBERSHIP_MUTATIONS, PARTICIPANT_MUTATIONS, CHAT_MUTATIONS, Scope, AccountScope, AccountAccessChange, InviteAdminReference, FolderInviteReference, FolderInviteJoin, normalize_folder_invite, normalize_invite, validation_issues
 from .bot_api import redact
+from .bot_actor import BotActor
+from .models import BOT_ACTOR_METHODS, BOT_ACTOR_MUTATIONS
 from .native_folders import visible_folders, PEER_LISTS
 from .native_account_settings import SETTINGS_READS
 from .diagnostic import exception_details, failure_log
@@ -255,6 +257,7 @@ class Core:
             self.observations = Observations(self)
             self.scenarios = ScenarioRunner(self)
             self.lifecycle = Lifecycle(self)
+            self.bot_actor = BotActor(self.lifecycle)
             self.registry = TargetRegistry(self, config)
             self.authority = EffectiveAuthority(self)
         except BaseException:
@@ -375,6 +378,8 @@ class Core:
         keys = set()
         if isinstance(payload, dict) and all(isinstance(payload.get(k), str) for k in ("network", "account", "target")):
             keys.add(encode([payload[k] for k in ("network", "account", "target")]))
+            if method=="bot_create" and isinstance(payload.get("manager_target"),str):
+                keys.add(encode([payload["network"],payload["account"],payload["manager_target"]]))
             if method == "forward_messages" and isinstance(payload.get("source_target"), str):
                 keys.add(encode([payload["network"], payload["account"], payload["source_target"]]))
         if (method=="invite_join_reference" and isinstance(payload,dict)
@@ -698,7 +703,7 @@ class Core:
             if target.provision_id and not target.bot_id and method not in (
                     "bot_create", "operation", "operation_list", "diagnostics"):
                 raise TelyxError("target_provisioning_pending")
-            if (method == "bot_inspect" or method in LIFECYCLE_MUTATIONS) and target.kind != "bot":
+            if (method == "bot_inspect" or method in LIFECYCLE_MUTATIONS or method in BOT_ACTOR_METHODS) and target.kind != "bot":
                 raise TelyxError("bot_target_required")
             if method == "observation_recover":
                 return await self.observations.recover(req,method)
@@ -902,6 +907,8 @@ class Core:
                     self.journal.require_new_id(req.operation_id)
                     raise TelyxError("unknown_operation")
                 return result
+            if method in BOT_ACTOR_METHODS-BOT_ACTOR_MUTATIONS:
+                return {"ok":True,"result":await self.bot_actor.read(method,req,session)}
             if method == "bot_inspect":
                 return {"ok": True, "result": await self.lifecycle.inspect(req, session)}
             if method in MUTATIONS:
@@ -961,7 +968,7 @@ class Core:
                                                   record.get("result"), intent,record.get("progress"))
             return self.settle_operation_record(op_id, record)
         self.guard_evidence(req)
-        if intent.get("action") in PARTICIPANT_MUTATIONS | CHAT_MUTATIONS | INTERACTION_MUTATIONS or any(
+        if intent.get("manager_bot_id") is not None or intent.get("action") in PARTICIPANT_MUTATIONS | CHAT_MUTATIONS | INTERACTION_MUTATIONS | BOT_ACTOR_MUTATIONS or any(
                 k in value for k in ("thread_peer_id","source_thread_peer_id","send_as_id")
                 for value in (intent,record.get("result") or {},record.get("progress") or {})):
             self.authority.check_related_evidence(req,access_method,intent["action"],
@@ -1022,6 +1029,10 @@ class Core:
         guard = self.guard_account if account_only else self.guard_evidence
         source_method=method
         source_session=None
+        if method=="bot_create" and req.manager_target is not None:
+            source_scope=Scope(network=req.network,account=req.account,target=req.manager_target)
+            _,source_key=self.select(source_scope)
+            self.authority.check(source_scope,method)
         if method == "forward_messages":
             source_scope = Scope(network=req.network, account=req.account, target=req.source_target)
             _, source_key = self.select(source_scope)
@@ -1205,6 +1216,8 @@ class Core:
                 intent=operation_intent(method,req)
                 self.guard_evidence(source_scope)
                 intent["source_identity"]=self.journal.recorded_identity(source_key,verified=True)
+            elif method in BOT_ACTOR_MUTATIONS:
+                invoke,intent=await self.bot_actor.prepare(method,req,session)
             elif method in LIFECYCLE_MUTATIONS:
                 invoke, intent = await self.lifecycle.prepare(method, req, session)
             else:

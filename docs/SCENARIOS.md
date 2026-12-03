@@ -517,3 +517,17 @@ step if the scenario requires it. A stable run ID reuses recorded completed
 effects; unknown delivery is not silently retried. Use dedicated test
 resources with explicit authority; the included synthetic journeys do not
 connect to a real Telegram account.
+
+### Bot actor actions
+
+Use `bot_actor_identity`, `bot_actor_chat_read`, `bot_actor_member_read`,
+`bot_actor_updates_peek`, `bot_actor_send`, `bot_actor_edit`,
+`bot_actor_delete`, `bot_actor_answer_callback`,
+`bot_actor_business_read`, `managed_bot_access_read` and
+`managed_bot_access_set` in typed scenarios. The scope selects the acting
+bot; destination IDs are explicit action arguments. Reference the returned
+Bot API message ID for later bot-side edits or deletion. User-session
+history and clicks have their own native IDs. Related identities, including
+the Business owner and access-setting recipients, remain subject to
+authority at execution and retained evidence readback. Update peek does not
+acknowledge or guarantee delivery of any queued event.

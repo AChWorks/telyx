@@ -459,8 +459,23 @@ class TargetRegistry:
         identity = record.get("identity") or {}
         if identity.get("user_id") != session.user_id:
             raise TelyxError("identity_configuration_changed")
+        managed_progress=record.get("progress")
         if absent(path) and absent(stage):
-            raise TelyxError("creation_credential_unavailable")
+            if (action!="bot_create" or not intent.get("manager_target")
+                    or not isinstance(managed_progress,dict)
+                    or managed_progress.get("stage") not in ("managed_create_intent","managed_bot_created","managed_token_staged")):
+                raise TelyxError("creation_credential_unavailable")
+            manager_scope=Scope(network=req.network,account=req.account,target=intent["manager_target"])
+            _,manager_key=self.core.select(manager_scope)
+            self.core.hold_scope(manager_key)
+            try:
+                _,child_id=await self.core.lifecycle.managed_stage(req,session,intent["manager_target"],
+                    intent["manager_bot_id"],stage,
+                    lambda value:self.core.journal.progress(req.operation_id,value,reconciliation=True),
+                    expected_id=managed_progress.get("bot_id"),method="target_reconcile")
+                managed_progress={"bot_id":child_id}
+            finally:
+                self.core.release_scope(manager_key)
         staged = not absent(stage)
         previous = None if absent(path) else read_token(path)
         source = stage if staged else path
@@ -473,6 +488,11 @@ class TargetRegistry:
             raise TelyxError("creation_credential_unavailable")
         token = read_token(source)
         expected = identity.get("bot_id")
+        if action=="bot_create" and intent.get("manager_bot_id") is not None:
+            self.core.authority.check(req,"target_reconcile",marked_id=intent["manager_bot_id"])
+            expected=await self.core.lifecycle.managed_child(req,session,intent["manager_bot_id"],
+                (managed_progress.get("bot_id") if isinstance(managed_progress,dict) else None) or expected)
+            self.core.authority.check(req,"target_reconcile",marked_id=expected)
         if action == "bot_rotate":
             if expected is None:
                 raise TelyxError("identity_verification_required")

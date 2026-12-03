@@ -1361,8 +1361,9 @@ and new explicit recipient IDs. Intro text changes preserve the existing
 sticker by default. Business connection changes use complete native rights
 and recipient selection; a provider replacement may remove another current
 connection. Related current and desired identities are checked before effects
-and rechecked for retained evidence. Actual connected Business bot actor
-execution and remaining rich template construction remain separate work.
+and rechecked for retained evidence. Explicit Business bot text sends and
+edits use the verified Bot API connection; live entitlement-dependent
+qualification and remaining rich template construction are separate work.
 The new scheduled/Quick Reply raw observations retain resource IDs and
 safe metadata, not template or scheduled bodies. They are observations,
 not proof of complete provider delivery; use exact readback/recovery.
@@ -1372,3 +1373,33 @@ acceptance is recorded separately against the exact candidate in Issue #22;
 provider entitlement and real-client qualification must not be inferred from
 synthetic acceptance. No actual account mutation is part of automated tests.
 See Issue #22 for remaining obligations and current candidate evidence.
+
+### Explicit Bot API actor operations
+
+The configured target selects the acting bot (not its user's destination
+chat). Credentials remain in the existing private registry. All operations
+use the same account authority and journal; an explicit destination uses
+the native Bot API chat ID and Bot API message ID namespace. Do not substitute
+a user-session message ID. Verify the bot identity, read a destination chat
+or member rights, and explicitly select a Business connection when required.
+
+| Method | Contract |
+| --- | --- |
+| bot_actor_identity | verified getMe identity and observed feature flags |
+| bot_actor_chat_read / bot_actor_member_read | exact chat and member identity/rights |
+| bot_actor_updates_peek | one unconfirmed native update page; no offset, acknowledgement, subscription change or webhook deletion |
+| bot_actor_send / bot_actor_edit | exact destination, text/entities, optional callback/URL keyboard and Business connection; send supports native topic and reply selectors |
+| bot_actor_delete | delete exact ordinary Bot API chat/message, native acknowledgement |
+| bot_actor_answer_callback | answer an exact observed callback query in the selected chat/message |
+| bot_actor_business_read | native Business connection identity, owner, enabled state and rights |
+| managed_bot_access_read / managed_bot_access_set | actual manager-side access settings and verified replacement |
+
+Bot API acknowledgements are not independent message readback. Confirm
+delivery/edit/delete separately through the enrolled user when applicable.
+Uncertain effects retain the original operation ID; replay does not send the
+request again. Update peek does not establish exhaustive delivery and may
+conflict with an existing polling consumer or webhook. Do not implicitly
+take over update consumption, drop the queue or alter subscriptions.
+The native access setting is an explicit provider operation, not a change
+to application authority. Live Managed Bots, Business actor, rich content
+and client-specific acceptance are tracked in Issue #22.
