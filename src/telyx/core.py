@@ -584,7 +584,7 @@ class Core:
                         if len(visible)!=len(result["authorizations"]):
                             result["peer_selection_partial"]=True
                         result["authorizations"]=visible
-                    if method in ("account_stars_transactions","account_stars_subscriptions","account_autosave_read"):
+                    if method in ("account_stars_transactions","account_stars_subscriptions","account_autosave_read","account_notification_exceptions"):
                         result=self.authority.project_account_rows(req,method,result)
                     if method=="account_privacy_read":
                         for rule in result["rules"]:

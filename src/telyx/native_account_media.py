@@ -11,8 +11,8 @@ from .diagnostic import exception_details
 from .peers import peer_id
 from .native_account import self_snapshot
 
-MEDIA_READS = {"account_autosave_read", "account_ringtones_list", "account_profile_photos_list"}
-MEDIA_MUTATIONS = {"account_autosave_set", "account_profile_photo_upload",
+MEDIA_READS = {"account_autosave_read", "account_autodownload_read", "account_ringtones_list", "account_profile_photos_list"}
+MEDIA_MUTATIONS = {"account_autosave_set", "account_autodownload_set", "account_profile_photo_upload",
                    "account_profile_photo_select", "account_profile_photo_delete",
                    "account_ringtone_upload", "account_ringtone_remove"}
 CATEGORIES = ("users", "chats", "broadcasts")
@@ -311,6 +311,8 @@ async def change_ringtone(client, req, method, check, authorize, progress):
 async def read_media_setting(client, actor, req, method, check):
     if method == "account_autosave_read":
         return await autosave_snapshot(client, check)
+    if method == "account_autodownload_read":
+        return await autodownload_snapshot(client, check)
     if method == "account_profile_photos_list":
         return await read_photos(client,actor,req,check)
     result=await ringtone_snapshot(client,check)
@@ -321,6 +323,8 @@ async def read_media_setting(client, actor, req, method, check):
 async def change_media_setting(client,actor,req,method,check,authorize,progress):
     if method == "account_autosave_set":
         return await change_autosave(client,req,check,authorize)
+    if method == "account_autodownload_set":
+        return await change_autodownload(client,req,check,authorize)
     if method.startswith("account_profile_photo_"):
         return await change_profile_photo(client,actor,req,method,check,authorize,progress)
     return await change_ringtone(client,req,method,check,authorize,progress)
@@ -375,3 +379,53 @@ async def change_autosave(client, req, check, authorize):
                          reason=exc.details["kind"] if isinstance(exc,TelyxError) else "native_readback_failed") from None
     return {**selector, **desired, "transition": "requested_state_verified",
             "basis": "native_account_autosave"}
+
+
+DOWNLOAD_PRESETS=("low","medium","high")
+DOWNLOAD_FLAGS=("disabled","video_preload_large","audio_preload_next","phonecalls_less_data","stories_preload")
+DOWNLOAD_NUMBERS=("photo_size_max","video_size_max","file_size_max","video_upload_maxbitrate",
+                  "small_queue_active_operations_max","large_queue_active_operations_max")
+
+
+def download_settings(native):
+    if not isinstance(native,types.AutoDownloadSettings):
+        raise TelyxError("autodownload_settings_unconfirmed")
+    result={name:getattr(native,name) for name in DOWNLOAD_NUMBERS}
+    if any(type(value) is not int for value in result.values()):
+        raise TelyxError("autodownload_settings_unconfirmed")
+    result.update({name:bool(getattr(native,name)) for name in DOWNLOAD_FLAGS})
+    return result
+
+
+async def autodownload_snapshot(client,check):
+    response=await client(functions.account.GetAutoDownloadSettingsRequest())
+    check()
+    if not isinstance(response,types.account.AutoDownloadSettings):
+        raise TelyxError("autodownload_snapshot_unconfirmed")
+    return {"presets":{name:download_settings(getattr(response,name)) for name in DOWNLOAD_PRESETS},
+            "basis":"native_autodownload_presets"}
+
+
+async def change_autodownload(client,req,check,authorize):
+    before=await autodownload_snapshot(client,check)
+    prior=before["presets"][req.preset]
+    desired={**prior,**req.value}
+    authorize(None)
+    if desired==prior:
+        return {"preset":req.preset,**prior,"basis":before["basis"],
+                "transition":"already_in_requested_state"}
+    flags={} if req.preset=="medium" else {req.preset:True}
+    check()
+    ack=await client(functions.account.SaveAutoDownloadSettingsRequest(types.AutoDownloadSettings(**desired),**flags))
+    try:
+        check()
+        if ack is not True:
+            raise TelyxError("autodownload_ack_unconfirmed")
+        after=await autodownload_snapshot(client,check)
+        expected={**before["presets"],req.preset:desired}
+        if after["presets"]!=expected:
+            raise TelyxError("autodownload_effect_unconfirmed")
+        authorize(None)
+    except Exception as exc:
+        raise media_readback_error("autodownload_readback_unconfirmed",exc) from None
+    return {"preset":req.preset,**desired,"basis":after["basis"],"transition":"requested_state_verified"}

@@ -16,7 +16,8 @@ from typing import Annotated, Literal
 from urllib.parse import urlsplit, parse_qs
 import re
 
-from pydantic import Field, JsonValue, PrivateAttr, field_validator, model_validator, model_serializer
+from pydantic import ConfigDict, Field, JsonValue, PrivateAttr, field_validator, model_validator, model_serializer
+from typing_extensions import TypedDict
 from .config import StrictModel, Network, TelyxError, AccountAccess
 from .diagnostic import validation_issues
 from .artifacts import ArtifactRef, NamedStream, disk_io, hash_stream
@@ -419,9 +420,23 @@ class BlockSet(BlockRead,AccountOperation):
     blocked: bool
 
 
+NotificationCategory = Literal["users","chats","broadcasts"]
+NotificationSoundChoice = Literal["default","none","inherit"] | Annotated[int,Field(ge=-(2**63),le=2**63-1)]
+
+
+class NotificationPatch(TypedDict,total=False):
+    __pydantic_config__ = ConfigDict(extra="forbid",strict=True)
+    show_previews: bool
+    silent: bool
+    mute_until: str
+    stories_muted: bool
+    stories_hide_sender: bool
+    sound: NotificationSoundChoice
+    stories_sound: NotificationSoundChoice
+
+
 def validate_notification_patch(values):
-    if not isinstance(values,dict) or not values or set(values)-{
-            "show_previews","silent","mute_until","stories_muted","stories_hide_sender"}:
+    if not isinstance(values,dict) or not values or set(values)-NotificationPatch.__annotations__.keys():
         raise ValueError("provide an explicit native notification patch")
     for key,value in values.items():
         if key=="mute_until":
@@ -429,6 +444,10 @@ def validate_notification_patch(values):
                 raise ValueError("mute_until is off, forever or an aware timestamp")
             if value not in ("off","forever"):
                 values[key]=utc_stamp(value)
+        elif key in ("sound","stories_sound"):
+            if not (type(value) is int and value!=0 and -(2**63)<=value<2**63
+                    or isinstance(value,str) and value in ("default","none","inherit")):
+                raise ValueError("select default, none, inherit or a native saved ringtone ID")
         elif type(value) is not bool:
             raise ValueError("notification flag requires a boolean")
 
@@ -491,16 +510,52 @@ class GlobalPrivacySet(AccountOperation):
 
 
 class AccountNotificationRead(AccountScope):
-    category: Literal["users","chats","broadcasts"]
+    category: NotificationCategory
 
 
 class AccountNotificationSet(AccountNotificationRead,AccountOperation):
-    value: dict[str,bool | str]
+    value: NotificationPatch
 
     @model_validator(mode="after")
     def patch(self):
         validate_notification_patch(self.value)
         return self
+
+
+class AccountNotificationExceptions(AccountScope):
+    category: NotificationCategory | None = None
+    compare_sound: bool = True
+    compare_stories: bool = True
+
+
+class AutoDownloadPatch(TypedDict,total=False):
+    __pydantic_config__ = ConfigDict(extra="forbid",strict=True)
+    disabled: bool
+    video_preload_large: bool
+    audio_preload_next: bool
+    phonecalls_less_data: bool
+    stories_preload: bool
+    photo_size_max: Annotated[int,Field(ge=0,le=2**31-1)]
+    video_size_max: Annotated[int,Field(ge=0,le=2**63-1)]
+    file_size_max: Annotated[int,Field(ge=0,le=2**63-1)]
+    video_upload_maxbitrate: Annotated[int,Field(ge=0,le=2**31-1)]
+    small_queue_active_operations_max: Annotated[int,Field(ge=0,le=2**31-1)]
+    large_queue_active_operations_max: Annotated[int,Field(ge=0,le=2**31-1)]
+
+
+class AccountAutoDownloadSet(AccountOperation):
+    preset: Literal["low","medium","high"]
+    value: AutoDownloadPatch
+
+    @model_validator(mode="after")
+    def nonempty_patch(self):
+        if not self.value:
+            raise ValueError("provide at least one native autodownload setting")
+        return self
+
+
+class AccountStatusSet(AccountOperation):
+    offline: bool
 
 
 class StarsTransactions(AccountScope):
@@ -659,7 +714,7 @@ class CloseFriendsSet(AccountOperation):
 
 class DialogConfigure(Operation):
     field: Literal["archived","pinned","unread_mark","notifications"]
-    value: bool | dict[str,bool | str]
+    value: bool | NotificationPatch
 
     @model_validator(mode="after")
     def native_patch(self):
@@ -928,7 +983,7 @@ class TopicPin(TopicOperation):
 
 
 class TopicNotifications(TopicOperation):
-    notifications: dict[str,bool | str]
+    notifications: NotificationPatch
 
     @model_validator(mode="after")
     def native_patch(self):
@@ -2499,7 +2554,12 @@ CORE_METHODS = {
     "account_global_privacy_read": MethodContract(AccountScope, "Read account-wide native privacy settings, including entitlement flags and gift settings.", scenario=True, account_wide=True),
     "account_global_privacy_set": MethodContract(GlobalPrivacySet, "Patch explicitly supplied global privacy settings, preserving omitted fields; no Stars purchase.", "account_mutation", scenario=True, account_wide=True),
     "account_notification_read": MethodContract(AccountNotificationRead, "Read native account notification defaults for private chats, groups or broadcasts.", scenario=True, account_wide=True),
-    "account_notification_set": MethodContract(AccountNotificationSet, "Patch explicit notification defaults for one category, preserving omitted settings and verifying readback.", "account_mutation", scenario=True, account_wide=True),
+    "account_notification_set": MethodContract(AccountNotificationSet, "Patch native category notification flags and message/story sound choices; verify readback.", "account_mutation", scenario=True, account_wide=True),
+    "account_notification_exceptions": MethodContract(AccountNotificationExceptions, "List native peer/topic notification exceptions, optionally by category, including sound/story differences and scoped evidence.", scenario=True, account_wide=True),
+    "account_autodownload_read": MethodContract(AccountScope, "Read native low, medium and high media autodownload presets.", scenario=True, account_wide=True),
+    "account_autodownload_set": MethodContract(AccountAutoDownloadSet, "Patch one native media autodownload preset, preserving omitted fields and other presets; verify readback.", "account_mutation", scenario=True, account_wide=True),
+    "account_status_read": MethodContract(AccountScope, "Read the verified own user presence representation and provider timestamps; presence is transient.", scenario=True, account_wide=True),
+    "account_status_set": MethodContract(AccountStatusSet, "Request online/offline presence and verify current native status, without a persistent presence guarantee.", "account_mutation", scenario=True, account_wide=True),
     "account_preference_read": MethodContract(AccountPreferenceRead, "Read one native signup-notification or default message/account/session retention setting.", scenario=True, account_wide=True),
     "account_preference_set": MethodContract(AccountPreferenceSet, "Set one explicit native preference with readback; provider determines allowed duration values.", "account_mutation", scenario=True, account_wide=True),
     "account_usernames_read": MethodContract(AccountScope, "Read own editable username and ordered active/inactive collectible usernames.", scenario=True, account_wide=True),
@@ -2563,7 +2623,7 @@ CORE_METHODS = {
     "identity": MethodContract(Scope, "Connect/reuse the selected session and verify the actual user and configured bot/group/channel identity.", scenario=True),
     "membership_read": MethodContract(Scope, "Read actual selected-account membership and role in a configured group or channel; unknown is not absence.", scenario=True),
     "dialog_read": MethodContract(Scope, "Read exact native dialog archive/pin/read/notification/draft state.", scenario=True, account_wide=True),
-    "dialog_configure": MethodContract(DialogConfigure, "Set archive, pin, manual unread mark or an explicit notification patch; verify readback.", "membership_mutation", scenario=True, account_wide=True),
+    "dialog_configure": MethodContract(DialogConfigure, "Set archive, pin, manual unread mark or explicit notification flags and message/story sound choices; verify readback.", "membership_mutation", scenario=True, account_wide=True),
     "dialog_read_history": MethodContract(DialogReadHistory, "Mark history read through the selected or observed latest message (at most the observed top ID); verify native read pointer.", "membership_mutation", scenario=True, account_wide=True),
     "dialog_alerts_read": MethodContract(DialogAlertsRead, "Mark all currently native unread mentions, reactions or poll votes in the selected ordinary dialog as read; verify its native counter.", "membership_mutation", scenario=True, account_wide=True),
     "dialog_draft_set": MethodContract(DialogDraft, "Replace a native text draft with explicit text, entities and optional same-peer reply; empty text without reply clears it.", "membership_mutation", scenario=True, account_wide=True),
@@ -2595,7 +2655,7 @@ CORE_METHODS = {
     "community_participant_chats": MethodContract(CommunityParticipantChats, "Read native chats created or joined by one exact selected participant through a Community.", scenario=True, account_wide=True),
     "topic_list": MethodContract(TopicList, "List exact native forum topics using provider pagination and optional search.", scenario=True, account_wide=True),
     "topic_read": MethodContract(TopicRead, "Read one native topic, including account-local notifications, draft and read pointers or explicit deleted state.", scenario=True, account_wide=True),
-    "topic_notifications_set": MethodContract(TopicNotifications, "Patch account-local native notifications for one forum topic and verify readback.", "membership_mutation", scenario=True, account_wide=True),
+    "topic_notifications_set": MethodContract(TopicNotifications, "Patch native notification flags and message/story sound choices for one forum topic; verify readback.", "membership_mutation", scenario=True, account_wide=True),
     "topic_draft_set": MethodContract(TopicDraft, "Replace the text draft in one exact native forum topic; empty text without reply clears it.", "membership_mutation", scenario=True, account_wide=True),
     "topic_alerts_read": MethodContract(TopicAlertsRead, "Mark unread mentions, reactions or poll votes for one exact forum topic as read; verify its native counter.", "membership_mutation", scenario=True, account_wide=True),
     "topic_read_history": MethodContract(TopicReadHistory, "Mark one forum topic read through a selected or observed latest message and verify its read pointer.", "membership_mutation", scenario=True, account_wide=True),

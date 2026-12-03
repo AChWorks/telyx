@@ -160,6 +160,9 @@ JSON request/result. CLI and API operations:
 | account_privacy_set | network/account, operation_id, key, rules (complete ordered vector of kind and peer_ids where applicable); verified replacement, not a merge |
 | account_global_privacy_read, account_global_privacy_set | network/account; set adds operation_id and explicit native field patches (including nested disallowed_gifts and noncontact_peers_paid_stars) |
 | account_notification_read, account_notification_set | network/account, category (users/chats/broadcasts); set adds operation_id and value (native notification patch) |
+| account_notification_exceptions | network/account, optional category, compare_sound and compare_stories (default true); native peer/topic exceptions with scoped authority and completeness |
+| account_autodownload_read, account_autodownload_set | network/account; native low/medium/high client presets; set adds operation_id, preset and explicit typed value patch |
+| account_status_read, account_status_set | network/account; transient own presence representation and native timestamps; set adds operation_id and offline boolean |
 | account_preference_read, account_preference_set | network/account, field (contact_signup_silent, default_history_ttl_seconds, account_ttl_days, authorization_ttl_days); set adds operation_id and typed value |
 | account_usernames_read | network/account; editable username, collectible usernames, active order |
 | account_username_check | network/account, username; native availability, not acquisition |
@@ -398,7 +401,15 @@ replacement vector; the native response must resolve every chat exception
 unambiguously before replacement. The existing peer grant must cover both
 added and removed exceptions. Global privacy and notification changes patch
 explicit fields and retain omitted values; category notifications use the same
-typed notification patch as dialogs. Account preference durations are native
+typed notification patch as dialogs and forum topics. Notification exceptions
+return exact marked peer/topic identities, filtered by the configured peer grant.
+The native [media autodownload presets](https://core.telegram.org/method/account.getAutoDownloadSettings)
+are account-synced client preferences, not limits on Telyx's file transfers.
+Patch one low/medium/high preset and verify the selected preset and preservation
+of the others. Own presence is transient: read the provider status/timestamp,
+request online or offline, and verify the native representation. It is not
+the Core connection state or a guarantee about future client activity.
+Account preference durations are native
 provider values: default_history_ttl_seconds applies to new chats, whereas
 account_ttl_days and authorization_ttl_days concern account/session retention.
 These setters do not reset individual sessions. Username availability may be
@@ -576,8 +587,17 @@ Dialog and custom folder management use the same selected account and
 durable operation model. dialog_configure changes archive, pin, manual
 unread marker or explicit notification fields (show_previews, silent,
 stories_muted, stories_hide_sender, mute_until as off/forever/aware
-timestamp). Preserve observed other notification flags and sound
-settings; verify their native fingerprints. Archive is the native
+timestamp, sound and stories_sound). Sound choices are `default`, `none`,
+`inherit` (request omission/inheritance), or a native nonzero saved ringtone
+document ID. All three category/peer/topic surfaces use the same native
+[notification contract](https://core.telegram.org/api/ringtones). Readback
+reports actual per-platform sound kinds, ringtone IDs and fingerprints, never
+local platform payloads. Native input has one message and one story sound;
+it does not promise independent iOS/Android settings or audible playback.
+Verify the requested other-platform choice, including absence for inherit,
+and preserve omitted families/flags; explicit provider fanout to the same
+requested choice is reported. An unsupported or unconfirmed effect is not
+reported as success. Archive is the native
 peer-folder 0/1 distinction, not a custom dialog filter. dialog_read_history
 updates the inbound read pointer through at most the observed latest
 message, not the outbound pointer or unrelated future messages.
@@ -1441,7 +1461,8 @@ content or explicit same-account staged artifact contract as Quick Reply files.
 Native file references and access hashes are not exposed. Ringtone upload and
 save are separate provider stages; the journal retains acknowledged upload
 and save identities so an uncertain later stage is not repeated blindly.
-Saved-sound management does not change notification category selection.
+Saved-sound upload/removal does not implicitly change notification selection;
+use the explicit notification patch above.
 
 Stars and Premium inspection does not perform financial effects. Existing
 peer grants apply to transaction counterparties, affiliates, subscriptions

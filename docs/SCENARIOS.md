@@ -34,7 +34,10 @@ Supported actions:
 | account_observation_recover, observation_recover | Account/peer scope respectively; request SDK difference catch-up, not a complete provider stream or verified mutation. |
 | account_privacy_read, account_privacy_set | Account scope; native key and exact ordered rules for replacement, including marked peer exceptions. |
 | account_global_privacy_read, account_global_privacy_set | Account scope; explicit native field patches including gift settings, preserve omitted fields. |
-| account_notification_read, account_notification_set | Account scope; category users/chats/broadcasts, explicit notification patch for set. |
+| account_notification_read, account_notification_set | Account scope; category users/chats/broadcasts, explicit flags and message/story sound patch for set (default/none/inherit or native ringtone ID). |
+| account_notification_exceptions | Account scope; optional category and native compare_sound/compare_stories flags, scoped peer/topic exception inventory. |
+| account_autodownload_read, account_autodownload_set | Account scope; native client presets, patch one low/medium/high preset without changing omitted fields/other presets. |
+| account_status_read, account_status_set | Account scope; transient native own presence, explicit offline boolean for set. |
 | account_preference_read, account_preference_set | Account scope; native preference field and typed value, including signup notification and retention durations. |
 | account_usernames_read, account_username_check, account_username_set, account_username_toggle, account_username_order | Account scope; inventory, availability, editable username, associated collectible activation or active order; no purchase. |
 | close_friends_read, close_friends_set | Account scope; native contact flags or exact replacement peer_ids; retained related effect evidence. |

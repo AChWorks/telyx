@@ -14,7 +14,7 @@ from .config import TelyxError
 from .native_account import verify_self,contact_snapshot,contact_reference,contact_projection
 from .native_business import BUSINESS_READS,BUSINESS_MUTATIONS,read_business,change_business,business_related_ids
 from .native_authorizations import read_authorizations,read_security,change_authorization
-from .native_dialogs import notification_patch,notification_projection
+from .native_notifications import notification_patch,notification_projection,notification_exceptions,NOTIFY_CATEGORIES
 from .peers import peer_id
 from .native_entitlements import ENTITLEMENT_READS, read_entitlement
 from .native_business_links import LINK_READS, LINK_MUTATIONS, read_links, change_link
@@ -215,11 +215,8 @@ async def change_global_privacy(client,req,check,authorize):
     return {**after,"transition":"requested_state_verified","basis":"native_global_privacy"}
 
 
-_NOTIFY={"users":types.InputNotifyUsers,"chats":types.InputNotifyChats,"broadcasts":types.InputNotifyBroadcasts}
-
-
 async def read_account_notification(client,req,check):
-    native=await client(functions.account.GetNotifySettingsRequest(_NOTIFY[req.category]()))
+    native=await client(functions.account.GetNotifySettingsRequest(NOTIFY_CATEGORIES[req.category]()))
     check()
     return {"category":req.category,**notification_projection(native),"basis":"native_account_notification"},native
 
@@ -231,14 +228,63 @@ async def change_account_notification(client,req,check,authorize):
     if matches(before):
         return {**before,"transition":"already_in_requested_state"}
     check()
-    await client(functions.account.UpdateNotifySettingsRequest(_NOTIFY[req.category](),settings))
+    ack=await client(functions.account.UpdateNotifySettingsRequest(NOTIFY_CATEGORIES[req.category](),settings))
     try:
+        check()
+        if ack is not True:
+            raise TelyxError("notification_ack_unconfirmed")
         after,_=await read_account_notification(client,req,check)
         if not matches(after):
             raise TelyxError("account_notification_effect_unconfirmed")
         authorize(None)
     except Exception as exc:
         raise uncertain("account_notification_readback_unconfirmed",exc) from None
+    return {**after,"transition":"requested_state_verified"}
+
+
+async def read_status(client,actor,check):
+    response=await client(functions.users.GetUsersRequest([types.InputUserSelf()]))
+    check()
+    if not isinstance(response,list) or len(response)!=1:
+        raise TelyxError("account_status_identity_unconfirmed")
+    user=response[0]
+    verify_self(user,actor)
+    native=user.status
+    value={"user_id":actor,"basis":"native_own_user_status","transient":True}
+    if isinstance(native,types.UserStatusOnline):
+        value.update(status="online",expires=native.expires.isoformat() if native.expires is not None else None)
+    elif isinstance(native,types.UserStatusOffline):
+        value.update(status="offline",was_online=native.was_online.isoformat() if native.was_online is not None else None)
+    elif isinstance(native,(types.UserStatusRecently,types.UserStatusLastWeek,types.UserStatusLastMonth)):
+        value.update(status={types.UserStatusRecently:"recently",types.UserStatusLastWeek:"last_week",
+                             types.UserStatusLastMonth:"last_month"}[type(native)])
+    elif native is None or isinstance(native,types.UserStatusEmpty):
+        value.update(status="unknown")
+    else:
+        value.update(status="unknown",native_type=type(native).__name__)
+    return value
+
+
+async def change_status(client,actor,req,check,authorize):
+    before=await read_status(client,actor,check)
+    desired="offline" if req.offline else "online"
+    authorize(None)
+    # Online is a time-limited native state; submitting an explicit online
+    # request refreshes it even when the prior snapshot was online.
+    if req.offline and before["status"]==desired:
+        return {**before,"transition":"already_in_requested_state"}
+    check()
+    ack=await client(functions.account.UpdateStatusRequest(req.offline))
+    try:
+        check()
+        if ack is not True:
+            raise TelyxError("account_status_ack_unconfirmed")
+        after=await read_status(client,actor,check)
+        if after["status"]!=desired:
+            raise TelyxError("account_status_effect_unconfirmed")
+        authorize(None)
+    except Exception as exc:
+        raise uncertain("account_status_readback_unconfirmed",exc) from None
     return {**after,"transition":"requested_state_verified"}
 
 
@@ -415,10 +461,11 @@ async def change_close_friends(client,actor,req,check,authorize,progress):
 
 
 SETTINGS_READS={"account_authorizations_list","account_security_read","account_privacy_read","account_global_privacy_read","account_notification_read",
-                "account_preference_read","account_usernames_read","account_username_check","close_friends_read"} | BUSINESS_READS | ENTITLEMENT_READS | LINK_READS | MEDIA_READS
+                "account_preference_read","account_usernames_read","account_username_check","close_friends_read",
+                "account_notification_exceptions","account_status_read"} | BUSINESS_READS | ENTITLEMENT_READS | LINK_READS | MEDIA_READS
 SETTINGS_MUTATIONS={"account_authorization_set","account_authorization_revoke","account_privacy_set","account_global_privacy_set","account_notification_set",
                     "account_preference_set","account_username_set","account_username_toggle",
-                    "account_username_order","close_friends_set"} | BUSINESS_MUTATIONS | LINK_MUTATIONS | MEDIA_MUTATIONS
+                    "account_username_order","close_friends_set","account_status_set"} | BUSINESS_MUTATIONS | LINK_MUTATIONS | MEDIA_MUTATIONS
 
 
 def setting_peer_ids(method,req):
@@ -452,6 +499,10 @@ async def read_account_setting(client,actor,req,method,check):
     if method=="account_notification_read":
         result,_=await read_account_notification(client,req,check)
         return result
+    if method=="account_notification_exceptions":
+        return await notification_exceptions(client,req,check)
+    if method=="account_status_read":
+        return await read_status(client,actor,check)
     if method=="account_preference_read":
         return await read_preference(client,req,check)
     if method=="account_usernames_read":
@@ -478,6 +529,8 @@ async def change_account_setting(client,actor,req,method,check,authorize,progres
         return await change_global_privacy(client,req,check,authorize)
     if method=="account_notification_set":
         return await change_account_notification(client,req,check,authorize)
+    if method=="account_status_set":
+        return await change_status(client,actor,req,check,authorize)
     if method=="account_preference_set":
         return await change_preference(client,req,check,authorize)
     if method.startswith("account_username_"):

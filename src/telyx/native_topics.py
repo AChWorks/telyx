@@ -13,8 +13,8 @@ from .bot_api import redact_json
 from .config import TelyxError
 from .native_chats import chat_context
 from .peers import peer_id, describe_peer
-from .native_dialogs import (draft_projection,draft_matches,notification_projection,
-                             notification_patch)
+from .native_dialogs import draft_projection,draft_matches
+from .native_notifications import notification_projection,notification_patch
 from .message_content import native_entities,redact_projected_links
 
 # Native paging window, not a limit on total discoverable topics.
@@ -128,7 +128,7 @@ async def change_topic_account_state(client,entity,actor,req,method,check,author
         result={"peer":asdict(peer),"topic_id":req.topic_id,"state":"active",
                 "basis":"native_forum_topic","transition":transition}
         if method=="topic_notifications_set":
-            result.update({k:snapshot[k] for k in ("notifications","notification_sound_fingerprints")})
+            result.update({k:snapshot[k] for k in ("notifications","notification_sound_fingerprints","notification_sounds")})
         elif method=="topic_draft_set":
             result["draft"]=snapshot["draft"]
         else:
@@ -138,9 +138,11 @@ async def change_topic_account_state(client,entity,actor,req,method,check,author
         return evidence(before,"already_in_requested_state")
     check()
     authorize()
-    await client(native)
+    ack=await client(native)
     try:
         check()
+        if method=="topic_notifications_set" and ack is not True:
+            raise TelyxError("notification_ack_unconfirmed")
         after_peer,after_topic=await native_topic(client,entity,actor,req.topic_id,check)
         after=topic_account_state(after_topic,after_peer,actor,method=method)
         if not matches(after):

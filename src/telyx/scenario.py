@@ -549,6 +549,25 @@ def validate_literals(step, run_id):
                 validate_media_items([value],minimum=1)
                 continue
             field = model.model_fields[key]
+            notification = ((step.action=="account_notification_set" and key=="value")
+                or (step.action=="dialog_configure" and key=="value" and isinstance(value,dict))
+                or (step.action=="topic_notifications_set" and key=="notifications"))
+            if notification and isinstance(value,dict):
+                from .models import validate_notification_patch
+                literal={k:reference_placeholder(v,1 if k in ("sound","stories_sound")
+                                                  else "off" if k=="mute_until" else False)
+                         for k,v in value.items()}
+                validate_notification_patch(literal)
+                TypeAdapter(field.rebuild_annotation()).validate_python(literal,strict=True)
+                continue
+            if step.action=="account_autodownload_set" and key=="value" and isinstance(value,dict):
+                from .native_account_media import DOWNLOAD_FLAGS
+                literal={k:reference_placeholder(v,False if k in DOWNLOAD_FLAGS else 0)
+                         for k,v in value.items()}
+                if not literal:
+                    raise TelyxError("invalid_request")
+                TypeAdapter(field.rebuild_annotation()).validate_python(literal,strict=True)
+                continue
             literal = (entity_literals(value) if key == "entities" else artifact_literals(value) if key == "artifact"
                        else native_payload_literals(value, key) if step.action in PAYLOAD_MUTATIONS and key in ("payload","button")
                        else {k:reference_placeholder(v,"reference" if k=="target" else 1) for k,v in value.items()}

@@ -5,8 +5,6 @@
 
 """Account-local dialog settings, read state and drafts on exact native peers."""
 from dataclasses import asdict
-from datetime import datetime
-from hashlib import sha256
 
 from telethon import functions, types, utils
 
@@ -15,6 +13,7 @@ from .config import TelyxError
 from .message_content import native_entities, projected_entities, redact_projected_links
 from .native_membership import channel_reference
 from .peers import describe_peer, peer_id
+from .native_notifications import notification_projection, notification_patch
 
 
 def dialog_context(entity,actor):
@@ -26,14 +25,6 @@ def dialog_context(entity,actor):
     if peer.representation!="full":
         raise TelyxError("dialog_peer_reference_unavailable")
     return peer,input_peer
-
-
-def mute_stamp(value):
-    if value is None:
-        return None
-    if type(value) is int:
-        return value
-    return int(value.timestamp())
 
 
 def draft_projection(draft,marked_id,actor):
@@ -73,43 +64,6 @@ def draft_matches(draft,req,*,anchor=None):
     return (no_extra and draft["text"]==req.text and reply_matches and
             draft["no_webpage"]==req.no_webpage and
             draft["entities"]==projected_entities(native_entities(req.entities),req.text))
-
-
-SOUND_FIELDS=("ios_sound","android_sound","other_sound",
-              "stories_ios_sound","stories_android_sound","stories_other_sound")
-
-
-def sound_evidence(notify):
-    return {name:sha256(bytes(value)).hexdigest() if value is not None else None
-            for name in SOUND_FIELDS for value in (getattr(notify,name),)}
-
-
-def notification_projection(notify):
-    if not isinstance(notify,types.PeerNotifySettings):
-        raise TelyxError("dialog_notification_snapshot_unavailable")
-    return {"notifications":{"show_previews":notify.show_previews,"silent":notify.silent,
-                            "mute_until":mute_stamp(notify.mute_until),
-                            "stories_muted":notify.stories_muted,
-                            "stories_hide_sender":notify.stories_hide_sender},
-            "notification_sound_fingerprints":sound_evidence(notify)}
-
-
-def notification_patch(before,notify,options):
-    options=dict(options)
-    if "mute_until" in options:
-        raw=options["mute_until"]
-        options["mute_until"]=0 if raw=="off" else 2147483647 if raw=="forever" else int(
-            datetime.fromisoformat(raw).timestamp())
-    expected={**before["notifications"],**options}
-    # Optional native fields are ternary: retain observed explicit values.
-    settings=types.InputPeerNotifySettings(**{k:v for k,v in expected.items() if v is not None},
-        sound=notify.other_sound,stories_sound=notify.stories_other_sound)
-    def matches(actual):
-        return (all(actual["notifications"].get(k)==v or
-                    (k=="mute_until" and v==0 and actual["notifications"].get(k) is None)
-                    for k,v in expected.items()) and
-                actual["notification_sound_fingerprints"]==before["notification_sound_fingerprints"])
-    return settings,matches
 
 
 async def read_dialog(client,entity,actor,check,*,project=True,include_native=False):
@@ -269,9 +223,11 @@ async def change_dialog(client,entity,actor,req,method,check,authorize):
     if matches(before):
         return evidence(before,"already_in_requested_state")
     authorize()
-    await client(native)
+    ack=await client(native)
     try:
         check()
+        if method=="dialog_configure" and field=="notifications" and ack is not True:
+            raise TelyxError("notification_ack_unconfirmed")
         after=await read_dialog(client,entity,actor,check,project=False)
         if not matches(after):
             raise TelyxError("dialog_effect_unconfirmed")

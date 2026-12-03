@@ -148,7 +148,7 @@ class EffectiveAuthority:
 
     def project_account_rows(self,req,method,result):
         key={"account_stars_transactions":"transactions","account_stars_subscriptions":"subscriptions",
-             "account_autosave_read":"exceptions"}[method]
+             "account_autosave_read":"exceptions","account_notification_exceptions":"exceptions"}[method]
         rows=result[key]
         visible=[]
         for row in rows:
@@ -236,9 +236,9 @@ class EffectiveAuthority:
         if action=="account_authorizations_list" and result.get("kind")=="web":
             for row in result.get("authorizations",[]):
                 self.check(req,method,marked_id=row["marked_id"])
-        if action in ("account_stars_transactions","account_stars_subscriptions","account_autosave_read"):
+        if action in ("account_stars_transactions","account_stars_subscriptions","account_autosave_read","account_notification_exceptions"):
             key={"account_stars_transactions":"transactions","account_stars_subscriptions":"subscriptions",
-                 "account_autosave_read":"exceptions"}[action]
+                 "account_autosave_read":"exceptions","account_notification_exceptions":"exceptions"}[action]
             for row in result.get(key,[]):
                 for field in ("marked_id","affiliate_marked_id"):
                     if field in row:

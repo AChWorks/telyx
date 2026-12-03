@@ -374,8 +374,10 @@ service, Select active target and MCP Tunnel Management.
   privacy/security/session authorizations, contacts, Close Friends, blocklists,
   folders/shared invitations, Business configuration, connected bot/peer
   state, owned Business chat links and text, file and contact/location Quick Replies,
-  native autosave settings, profile photo/video inventory and lifecycle, saved
-  notification sound inventory and upload/removal, entitlement and Stars
+  native autosave and autodownload settings, transient own presence, profile
+  photo/video inventory and lifecycle, saved notification sound inventory and
+  upload/removal, notification category/peer/topic sound choice and native
+  exception inventory, entitlement and Stars
   inspection using the same typed Core contracts. Account-owned file operations
   accept inline content or an existing staged artifact and its explicit source
   scope. Paid operations are not

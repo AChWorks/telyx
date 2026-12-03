@@ -14,7 +14,7 @@ from hashlib import sha256
 from telethon import types
 
 from .bot_api import redact_json
-from .native_dialogs import notification_projection
+from .native_notifications import notification_projection
 from .native_participants import rights_projection
 from .native_membership import _basic_state,_channel_state
 from .native_suggested import price_metadata,utc_date
