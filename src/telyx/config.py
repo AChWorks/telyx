@@ -151,8 +151,27 @@ class AccountConfig(StrictModel):
     session_file: str
     user_id: int | None = Field(default=None, gt=0)
     targets: dict[str, TargetConfig]
-    allow_provisioning: bool | None = None
     ai_access: AccountAccess | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def migrate_provisioning(cls, value):
+        # Read old registries without retaining a second authority switch.
+        # An explicit grant is authoritative; a legacy provisioning-only
+        # grant must not become unrestricted account management.
+        if not isinstance(value, dict) or "allow_provisioning" not in value:
+            return value
+        data = dict(value)
+        old = data.pop("allow_provisioning")
+        if old is not None and type(old) is not bool:
+            raise ValueError("invalid legacy provisioning grant")
+        if old is True and data.get("ai_access") is None:
+            from .models import CORE_METHODS, REGISTRY_OPERATIONS
+            methods = {name for name, spec in CORE_METHODS.items() if not spec.account_wide}
+            methods.update(REGISTRY_OPERATIONS)
+            methods.update(("status", "scenario_run", "scenario_status", "scenario_list", "backend_assert"))
+            data["ai_access"] = {"mode": "custom_access", "methods": sorted(methods)}
+        return data
 
 
 class BackendHookConfig(StrictModel):
@@ -267,7 +286,6 @@ class Account:
     session: Path
     user_id: int | None
     targets: dict[str, TargetConfig]
-    allow_provisioning: bool = False
     ai_access: AccountAccess | None = None
 
 
@@ -307,7 +325,7 @@ def load_accounts(state: Path, config: Config | None = None) -> dict[str, Accoun
                     target = target.model_copy(update={"webhook_secret_file": str(secret.parent.resolve() / secret.name)})
                 targets[alias] = target
             accounts[name] = Account(account.network, api, session.resolve(),
-                                     account.user_id, targets, bool(account.allow_provisioning), account.ai_access)
+                                     account.user_id, targets, account.ai_access)
         return accounts
     except ValidationError as exc:
         raise config_validation_error(exc, Config) from None

@@ -192,7 +192,7 @@ JSON request/result. CLI and API operations:
 | invite_join_reference | network/account, operation_id, source_account, source_target, invite_ref and optional admin_id; use exact native invitation from an authorized chat on the same network without handling the private link manually |
 | account_operation, account_operation_list | network/account; original operation_id or optional outcome/action/time/offset/limit filters |
 | peer_history | network/account, exact marked_id, optional limit and before_id; read without registering a target |
-| target_list | explicit network/account; configured target metadata and dedicated provisioning grant |
+| target_list | explicit network/account; configured target metadata and effective account authority |
 | peer_discover | explicit network/account, optional folder, limit, query and after; enumerate actual native dialogs under an opted-in grant |
 | peer_resolve | network/account, exactly one marked_id or public username; verify the native peer, no local change |
 | peer_associate | network/account, exact marked_id; reuse or create its stable local association, no provider mutation |
@@ -646,9 +646,24 @@ without restarting a running Core; the operator-only compare-and-set route
 is not an advertised delegated method. New delegated admissions and
 mutation preparation use the current grant; already submitted effects are
 not undone. The remaining complete account-wide management and real-network
-qualification are tracked in Issue #22, not implied by these contracts. This draft does not expand existing
-installed access. The existing dedicated-bot provisioning grant still
-governs dedicated-bot provisioning.
+qualification are tracked in Issue #22, not implied by these contracts.
+Full Management includes dedicated bot provisioning; Custom Access selects
+the exact operations (including target_prepare, target_update, bot_create,
+target_reconcile and target_remove); Read Only does not permit these writes.
+A custom fixed peer selection cannot authorize an as-yet unknown new peer.
+The private operator remains separate from delegated access.
+
+Existing registries may contain the former `allow_provisioning` field.
+On load, the explicit `ai_access` selection governs all operations. Legacy
+provisioning-only accounts become Custom Access with the former registered-peer
+methods and provisioning methods, not Full Management. Legacy accounts without
+a grant retain their existing registered-peer access. The next verified
+registry publication writes only `ai_access` and the existing account data;
+session, credentials and journal are unchanged. A pending local registry
+transaction with a superseded byte-level baseline remains subject to existing
+transaction reconciliation/conflict rules; do not replay an uncertain effect.
+Stop the old owner before upgrading and preserve a private recoverable
+configuration snapshot when needed.
 
 ## Scoped peers
 

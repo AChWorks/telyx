@@ -33,7 +33,7 @@ class TargetRegistry:
     def list(self, req):
         account = self.core.accounts[req.account]
         return {"ok": True, "result": {
-            "allow_provisioning": account.allow_provisioning,
+            "effective_authority": self.core.authority.description(req),
             "targets": [{"target": alias, "kind": target.kind,
                          "username": target.username, "peer_id": target.peer_id,
                          "bot_id": target.bot_id, "provision_id": target.provision_id,
@@ -274,8 +274,7 @@ class TargetRegistry:
             try:
                 commit_state = self.transaction_state(transaction)
                 if commit_state == "not_applied" and retry:
-                    if not self.core.accounts[req.account].allow_provisioning:
-                        raise TelyxError("provisioning_not_authorized")
+                    self.core.authority.check(req, intent["action"])
                     phase = "registry_prepare"
                     self.validate_intent(req, scope, intent)
                     entry = self.entry_for(req, intent)
@@ -372,9 +371,6 @@ class TargetRegistry:
         if record is not None and record["outcome"] not in ("pending", "outcome_unknown"):
             if req.operation_id not in self.core.unfinalized:
                 return record
-        account = self.core.accounts[req.account]
-        if not account.allow_provisioning and record is None:
-            raise TelyxError("provisioning_not_authorized")
         await session.account_identity()
         self.core.authority.check(req, method)
         if not self.core.accepting:
@@ -382,8 +378,6 @@ class TargetRegistry:
         record = self.prior(req, scope, fingerprint)
         if record is not None:
             return self.local_result(req, scope, record, retry=True)
-        if not account.allow_provisioning:
-            raise TelyxError("provisioning_not_authorized")
         self.core.journal.require_new_id(req.operation_id)
         self.core.guard_account(req)
         self.assert_current()
@@ -421,13 +415,12 @@ class TargetRegistry:
             raise TelyxError("bot_target_required")
         if target.token_file is None:
             raise TelyxError("private_token_file_required")
-        if target.provision_id and not target.bot_id and not self.core.accounts[req.account].allow_provisioning:
-            raise TelyxError("provisioning_not_authorized")
         self.assert_current()
         self.core.require_idle_target(scope)
         await session.account_identity()
         account_lock, bot_lock = self.core.lifecycle.locks(req, session)
         async with account_lock, bot_lock:
+            self.core.authority.check(req, "target_reconcile")
             self.core.require_idle_target(scope)
             return await self.reconcile_locked(req, session, scope, target)
 
@@ -488,6 +481,7 @@ class TargetRegistry:
         elif previous is not None and previous != token:
             raise TelyxError("private_token_changed")
         bot = await self.core.lifecycle.verified_bot(self.core.lifecycle.client(token, req), target, expected)
+        self.core.authority.check(req, "target_reconcile")
         self.core.require_idle_target(scope)
         self.core.guard_evidence(req)
         self.assert_current()

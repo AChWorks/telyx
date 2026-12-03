@@ -169,13 +169,12 @@ class ManagementMenu:
         baseline = op.read_registry()
         alias, account = self.select_account(baseline)
         t.line(f"Account: {alias} ({account['network']})", "title")
-        t.line("Dedicated bot provisioning: " + ("Granted" if account.get("allow_provisioning") else "Not granted"))
         grant = account.get("ai_access")
         t.line("AI access: " + (grant["mode"].replace("_", " ").title() if grant
                                  else "Existing registered peers (legacy)"))
         action = t.choice(["Change API application", "Adopt replacement authorized session",
-                           "Change dedicated bot provisioning grant", "Configure AI access"])
-        if action == 3:
+                           "Configure AI access"])
+        if action == 2:
             self.access(alias, account, baseline)
             return
         updates = {}
@@ -184,10 +183,6 @@ class ManagementMenu:
         elif action == 1:
             t.line("Use only a session for this same account and network. Existing session is retained.", "warning")
             updates["session_file"] = t.ask("Path to authorized session", op.session_path)
-        else:
-            t.line("Grant permits AI to prepare and manage new dedicated bot intents on this account; existing target access is unchanged.")
-            grant = t.choice(["Grant dedicated bot provisioning", "Revoke future provisioning"]) == 0
-            updates["allow_provisioning"] = grant
         if all(account.get(key) == value for key, value in updates.items()):
             return
         if t.choice(["Save account changes", "Cancel"]) != 0:
@@ -202,7 +197,7 @@ class ManagementMenu:
         scope = {"network": account["network"], "account": alias}
         previous = account.get("ai_access")
         t.line("The local operator remains separate from delegated AI access.", "muted")
-        choice = t.choice(["Full Management - all supported delegated methods on this account",
+        choice = t.choice(["Full Management - all supported methods, including bot creation",
                            "Custom Access - choose methods and peers",
                            "Read Only - no delegated write or mutation",
                            "Existing registered peers - remove account-wide grant"])
@@ -301,15 +296,11 @@ class ManagementMenu:
                 # are checked against the journal on actual verification.
                 t.line("The original identity remains bound. For a different peer use a new alias.", "warning")
                 if entry.get("provision_id") and not entry.get("bot_id"):
-                    if account.get("allow_provisioning"):
-                        username = t.ask("Correct intended bot username", nonempty)
-                        if t.choice(["Save prepared username", "Cancel"]) == 0:
-                            op.ready()
-                            op.scope = scope
-                            op.perform("target_update", {"provision_id":entry["provision_id"],"username":username})
-                    else:
-                        t.line("Pending creation: restore the provisioning grant or remove this registration locally.", "warning")
-                        t.pause()
+                    username = t.ask("Correct intended bot username", nonempty)
+                    if t.choice(["Save prepared username", "Cancel"]) == 0:
+                        op.ready()
+                        op.scope = scope
+                        op.perform("target_update", {"provision_id":entry["provision_id"],"username":username})
                     continue
                 name = t.ask("New username (blank keeps numeric peer selector)",
                              allow_empty=True, cancel=False)
@@ -333,7 +324,7 @@ class ManagementMenu:
             t.line("Telegram peer, bot, token files and journal evidence are retained.")
             if t.choice(["Remove local registration", "Cancel"]) != 0:
                 continue
-            if entry.get("provision_id") and account.get("allow_provisioning") and not hooks:
+            if entry.get("provision_id") and not hooks:
                 op.ready()
                 op.scope = scope
                 op.perform("target_remove", {"provision_id":entry["provision_id"]})
@@ -374,10 +365,6 @@ class ManagementMenu:
         target = op.alias_input("New target alias", account["targets"])
         username = t.ask("Intended bot username", nonempty)
         scope = {"network":account["network"],"account":alias,"target":target}
-        if not account.get("allow_provisioning"):
-            t.line("The selected account has no provisioning grant. Set it in Edit account / provisioning authority.", "warning")
-            t.pause()
-            raise Back()
         op.ready()
         op.scope = scope
         result = op.perform("target_prepare", {"username":username})

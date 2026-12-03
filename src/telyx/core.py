@@ -264,8 +264,6 @@ class Core:
             info = {"network": account.network,
                     "targets": [alias for alias in account.targets
                                 if self.authority.visible(scope, alias)]}
-            if account.allow_provisioning:
-                info["allow_provisioning"] = True
             if account.ai_access is not None:
                 info["ai_access"] = self.authority.description(scope)
             result[name] = info
@@ -660,8 +658,6 @@ class Core:
             if target.provision_id and not target.bot_id and method not in (
                     "bot_create", "operation", "operation_list", "diagnostics"):
                 raise TelyxError("target_provisioning_pending")
-            if target.provision_id and method == "bot_create" and not self.accounts[req.account].allow_provisioning:
-                raise TelyxError("provisioning_not_authorized")
             if (method == "bot_inspect" or method in LIFECYCLE_MUTATIONS) and target.kind != "bot":
                 raise TelyxError("bot_target_required")
             if method == "observation_recover":

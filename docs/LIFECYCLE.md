@@ -55,14 +55,16 @@ or credentials concurrently from another client.
 
 ## AI-assisted dedicated target provisioning
 
-In the trusted terminal, grant dedicated-bot provisioning to the selected
-account under **Accounts & sessions > Edit account / provisioning authority**.
-The private account setting is `allow_provisioning: true`; it is not
-enabled implicitly for existing accounts. This grants the intended
-dedicated-bot workflow, not access to additional accounts or existing
-unregistered peers. Existing explicitly registered targets keep their
-established capabilities. Revocation affects new provisioning, not already
-authorized established targets.
+In the trusted terminal, configure the selected account under
+**Accounts & sessions > Edit account / AI access > Configure AI access**.
+Full Management includes dedicated bot preparation, creation, management and
+reconciliation without a separate switch. Custom Access selects the needed
+methods and peer scope; Read Only cannot provision or change bots. The local
+operator retains its separate trusted surface. These grants never confer
+Telegram ownership, bypass native eligibility or authorize unrelated accounts.
+Revocation is evaluated by the same authority as other delegated actions;
+already submitted effects are not undone. See the
+[unified authority contract](RUNTIME.md#configured-authority-development-candidate).
 
 Use `target_list` with network/account to discover registrations, even
 when the account has zero targets. Through the same CLI/API/MCP contracts:
@@ -149,7 +151,7 @@ intended action.
 | Method | Additional arguments and result |
 | --- | --- |
 | account_identity | account/network only; verified user ID |
-| target_list | account/network only; target metadata and provisioning grant, no credential paths |
+| target_list | account/network only; target metadata and effective account authority, no credential paths |
 | bot_inspect | optional setting and its selectors; token getMe matched with the native user-client bot identity; without setting, returns the original name, description, short_description and default-scope commands |
 | bot_create | username matching the configured target, name; verified bot ID and username, token retained locally |
 | bot_configure | setting, typed value and applicable selectors; provider acknowledgement and actual readback |

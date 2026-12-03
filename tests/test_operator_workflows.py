@@ -54,7 +54,7 @@ class WorkflowTests(unittest.TestCase):
         op,_ = self.operator("1\n3\n1\n1\n")
         ManagementMenu(op).account()
         data = json.loads((self.state/"config.json").read_text())
-        self.assertIs(data["accounts"]["alice"]["allow_provisioning"],True)
+        self.assertEqual(data["accounts"]["alice"]["ai_access"], {"mode":"full_management"})
         old = (self.state/"config.json").read_bytes()
         replacement = self.state/"replacement.session"
         replacement.touch(mode=0o600)
@@ -74,11 +74,11 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual((self.state/"config.json").read_bytes(),old)
 
     def test_offline_grant_picker_and_cancel(self):
-        op,_ = self.operator("1\n4\n3\n1\n")
+        op,_ = self.operator("1\n3\n3\n1\n")
         ManagementMenu(op).account()
         data = json.loads((self.state/"config.json").read_text())
         self.assertEqual(data["accounts"]["alice"]["ai_access"], {"mode":"read_only"})
-        op,_ = self.operator("1\n4\n1\n2\n")
+        op,_ = self.operator("1\n3\n1\n2\n")
         ManagementMenu(op).account()
         self.assertEqual(json.loads((self.state/"config.json").read_text()),data)
 

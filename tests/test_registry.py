@@ -22,7 +22,7 @@ class RegistryTests(LifecycleFixture):
         await self.core.close()
         cfg = json.loads((self.state / "config.json").read_text())
         cfg["accounts"]["alice"]["targets"] = {}
-        cfg["accounts"]["alice"]["allow_provisioning"] = True
+        cfg["accounts"]["alice"]["ai_access"] = {"mode":"full_management"}
         private_write(self.state / "config.json", cfg)
         self.core = self.make_core()
 
@@ -41,6 +41,8 @@ class RegistryTests(LifecycleFixture):
         self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
         listed = await self.core.dispatch("target_list", {"network":"main","account":"alice"})
         self.assertTrue(listed["result"]["targets"][0]["provisioning_pending"])
+        self.assertEqual(listed["result"]["effective_authority"]["mode"],"full_management")
+        self.assertNotIn("allow_provisioning",listed["result"])
         self.assertNotIn(str(path), json.dumps(listed))
         self.provider.add("synthetic_bot")
         self.assertEqual((await self.call("identity"))["error"]["kind"], "target_provisioning_pending")
@@ -68,7 +70,7 @@ class RegistryTests(LifecycleFixture):
 
     async def test_grant_and_conflict(self):
         denied = await self.call("target_prepare", "deny", username="x_bot", account="bob", target="new")
-        self.assertEqual(denied["error"]["kind"], "provisioning_not_authorized")
+        self.assertEqual(denied["error"]["kind"], "account_management_grant_required")
         self.assertTrue((await self.prepare_target())["ok"])
         conflict = await self.call("target_prepare", "prepare", username="different_bot")
         self.assertEqual(conflict["error"]["kind"], "operation_identity_conflict")
@@ -76,6 +78,58 @@ class RegistryTests(LifecycleFixture):
         self.assertEqual(result["error"]["kind"], "target_registration_changed")
         result = await self.call("target_prepare", "other", username="different_bot")
         self.assertEqual(result["error"]["kind"], "target_alias_exists")
+
+    async def test_unified_custom_creation_and_live_revocation(self):
+        scope = {"network":"main","account":"alice"}
+        full = {"mode":"full_management"}
+        selected = {"mode":"custom_access","methods":["target_prepare","bot_create","target_list"]}
+        async def grant(expected, value):
+            response = await self.core.dispatch("operator_access_set",
+                {**scope,"expected":expected,"grant":value}, trusted_caller="operator")
+            self.assertTrue(response["ok"],response)
+        await grant(full, {"mode":"read_only"})
+        denied = await self.prepare_target()
+        self.assertEqual(denied["error"]["kind"],"authority_method_denied")
+        self.assertEqual(self.core.accounts["alice"].targets,{})
+        await grant({"mode":"read_only"}, selected)
+        prepared = await self.prepare_target()
+        self.assertTrue(prepared["ok"],prepared)
+        self.assertEqual((await self.call("target_remove","remove-denied",provision_id="prepare"))["error"]["kind"],
+                         "authority_method_denied")
+        await grant(selected, {"mode":"read_only"})
+        before = list(self.provider.actions)
+        rejected = await self.call("bot_create","create-denied",username="synthetic_bot",name="Synthetic")
+        self.assertEqual(rejected["error"]["kind"],"authority_method_denied")
+        self.assertEqual(self.provider.actions,before)
+        await grant({"mode":"read_only"},selected)
+        created = await self.call("bot_create","create",username="synthetic_bot",name="Synthetic")
+        self.assertTrue(created["ok"],created)
+        self.assertEqual(await self.call("bot_create","create",username="synthetic_bot",name="Synthetic"),created)
+        self.assertNotIn("allow_provisioning",json.loads((self.state/"config.json").read_text())["accounts"]["alice"])
+
+    async def test_custom_fixed_peer_selection_does_not_grant_unknown_target(self):
+        response = await self.core.dispatch("operator_access_set",
+            {"network":"main","account":"alice","expected":{"mode":"full_management"},
+             "grant":{"mode":"custom_access","methods":["target_prepare"],"peer_ids":[202]}},
+            trusted_caller="operator")
+        self.assertTrue(response["ok"],response)
+        result = await self.prepare_target()
+        self.assertEqual(result["error"]["kind"],"authority_peer_unverified")
+        self.assertEqual(self.core.accounts["alice"].targets,{})
+
+    async def test_trusted_operator_provisions_without_delegated_write(self):
+        response = await self.core.dispatch("operator_access_set",
+            {"network":"main","account":"alice","expected":{"mode":"full_management"},
+             "grant":{"mode":"read_only"}},trusted_caller="operator")
+        self.assertTrue(response["ok"],response)
+        prepared = await self.core.dispatch("target_prepare",
+            {**SCOPE,"operation_id":"operator-prepare","username":"synthetic_bot"},trusted_caller="operator")
+        self.assertTrue(prepared["ok"],prepared)
+        self.assertEqual((await self.call("bot_create","denied",username="synthetic_bot",name="Synthetic"))["error"]["kind"],
+                         "authority_method_denied")
+        created = await self.core.dispatch("bot_create",
+            {**SCOPE,"operation_id":"operator-create","username":"synthetic_bot","name":"Synthetic"},trusted_caller="operator")
+        self.assertTrue(created["ok"],created)
 
     async def test_concurrent_prepare_and_busy_remove(self):
         left, right = await asyncio.gather(self.prepare_target(), self.prepare_target())
@@ -114,7 +168,7 @@ class RegistryTests(LifecycleFixture):
 
     async def test_registry_drift_prevents_mutation(self):
         data = json.loads((self.state/"config.json").read_text())
-        data["accounts"]["alice"]["allow_provisioning"] = False
+        data["accounts"]["alice"]["ai_access"] = {"mode":"read_only"}
         private_write(self.state/"config.json", data)
         result = await self.prepare_target()
         self.assertEqual(result["error"]["kind"], "registry_changed")
@@ -209,7 +263,7 @@ class RegistryTests(LifecycleFixture):
         # A different real identity and network do not inherit this intent.
         await self.core.close()
         cfg = json.loads((self.state/"config.json").read_text())
-        cfg["accounts"]["bob"]["allow_provisioning"] = True
+        cfg["accounts"]["bob"]["ai_access"] = {"mode":"full_management"}
         cfg["accounts"]["bob"]["targets"] = {}
         private_write(self.state/"config.json", cfg)
         self.core = self.make_core()
@@ -249,7 +303,7 @@ class RegistryTests(LifecycleFixture):
         self.assertTrue((await self.call("target_remove", "remove", provision_id="prepare"))["ok"])
         await self.core.close()
         cfg = json.loads((self.state/"config.json").read_text())
-        cfg["accounts"]["bob"]["allow_provisioning"] = True
+        cfg["accounts"]["bob"]["ai_access"] = {"mode":"full_management"}
         cfg["accounts"]["bob"]["targets"] = {}
         private_write(self.state/"config.json", cfg)
         self.core = self.make_core()

@@ -303,15 +303,17 @@ class CredentialTests(unittest.TestCase):
     def test_actual_cli_pty_grant_configuration(self):
         self.configure_account()
         transcript = self.cli_pty("interactive", [
-            (b"Accounts & sessions", b"1\n6\n1\n4\n3\n1\n0\n0\n"),
+            (b"Accounts & sessions", b"1\n6\n1\n3\n3\n1\n0\n0\n"),
         ])
         self.assertIn(b"Configure AI access", transcript)
         self.assertIn(b"Read Only", transcript)
+        self.assertIn(b"including bot creation", transcript)
+        self.assertNotIn(b"Change dedicated bot provisioning grant", transcript)
         account = json.loads((self.state / "config.json").read_text())["accounts"]["alice"]
         self.assertEqual(account["ai_access"], {"mode":"read_only"})
         before = (self.state / "config.json").read_bytes()
         self.cli_pty("interactive", [
-            (b"Accounts & sessions", b"1\n6\n1\n4\n1\n2\n0\n0\n"),
+            (b"Accounts & sessions", b"1\n6\n1\n3\n1\n2\n0\n0\n"),
         ])
         self.assertEqual((self.state / "config.json").read_bytes(), before)
 

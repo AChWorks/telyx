@@ -52,7 +52,6 @@ ERRORS = {
     "user_identity_mismatch": "The connected user does not match the configured identity. Verify the account; do not reuse its alias for another user.",
     "identity_verification_required": "The stored identity needs verification. Check the selected account and target, then verify identity.",
     "identity_configuration_changed": "The stored identity association differs from the current configuration. Verify the intended account and target.",
-    "provisioning_not_authorized": "This account has no dedicated bot provisioning grant. The local operator can change the grant in Accounts & sessions.",
     "target_provisioning_pending": "This target is a preparation intent, not a verified bot. Complete bot creation or reconcile the original creation operation.",
     "target_registration_changed": "The selected registration has changed. Refresh target details before removing it.",
     "target_busy": "An operation or scenario is still using this target. Inspect its result, then retry the local change.",
@@ -844,7 +843,7 @@ class Operator:
             try:
                 action = self.terminal.choice(["Add account", "Verify account identity",
                                                "Select active account and target", "Apply private registry JSON (advanced)",
-                                               "Remove account", "Edit account / provisioning authority",
+                                               "Remove account", "Edit account / AI access",
                                                "API applications"],
                                               redraw=lambda: self.header("Accounts & sessions"))
             except Back:

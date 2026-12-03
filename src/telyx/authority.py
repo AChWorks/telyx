@@ -83,7 +83,10 @@ class EffectiveAuthority:
             raise TelyxError("authority_method_denied", method=method)
         if grant is None:
             spec = CORE_METHODS.get(method)
-            if spec is not None and spec.account_wide:
+            entry = account.targets.get(target if target is not None else getattr(req, "target", None))
+            pending_bot = entry is not None and entry.provision_id and not entry.bot_id
+            if (spec is not None and spec.account_wide) or (
+                    pending_bot and method in ("bot_create", "target_reconcile")):
                 raise TelyxError("account_management_grant_required", method=method)
             return
         if grant.mode != "custom_access" or grant.peer_ids is None:

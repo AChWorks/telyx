@@ -345,11 +345,11 @@ service, Select active target and MCP Tunnel Management.
   **API applications** lists saved/imported applications and their account
   references, supports new applications, replacement/reassignment, rename,
   and removal of unused managed applications. Existing referenced
-  credentials are preserved. **Edit account / provisioning authority**
+  credentials are preserved. **Edit account / AI access**
   changes the selected account's API application, verifies a replacement
-  authorized session before publishing it, and grants/revokes dedicated
-  AI-assisted bot provisioning. **Configure AI access** selects Full
-  Management, Custom Access (methods and native marked peer IDs), Read Only
+  authorized session before publishing it, and configures unified AI access.
+  **Configure AI access** selects Full Management (including bot creation),
+  Custom Access (methods and native marked peer IDs), Read Only
   or existing registered-peer access. Review the selected account and grant
   before saving. A running Core applies this local access change without
   restarting its session; previously submitted effects are not cancelled.
