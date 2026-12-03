@@ -675,6 +675,27 @@ class TunnelTests(unittest.TestCase):
         self.assertFalse(m.recovery_required())
         self.assertTrue(m.action("start")["connection_confirmed"])
 
+    def test_registry_pause_failure_restores_prior_services_without_commit(self):
+        m = self.manager
+        m.configure_fixture()
+        before = (m.state / "config.json").read_bytes()
+        op = Operator(self.state, scripted("")[0],
+                      invoke=Mock(side_effect=AssertionError("no Core calls")),
+                      tunnel_manager=m)
+        def snapshot():
+            op.running = m.core_unit in m.running
+        ctl = m.ctl
+        def stop_failure(*args, **kwargs):
+            if args == ("stop", m.core_unit):
+                raise TelyxError("tunnel_supervisor_failed", stage="systemd")
+            return ctl(*args, **kwargs)
+        with patch.object(op, "snapshot", side_effect=snapshot), \
+             patch.object(m, "ctl", side_effect=stop_failure):
+            with self.assertRaisesRegex(TelyxError, "tunnel_supervisor_failed"):
+                op.edit_registry(lambda registry: None)
+        self.assertEqual((m.state / "config.json").read_bytes(), before)
+        self.assertEqual(m.running, {m.core_unit, m.tunnel_unit})
+
     def test_registry_saved_with_warning_if_managed_tunnel_restore_fails(self):
         m = self.manager
         m.configure_fixture()

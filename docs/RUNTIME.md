@@ -26,8 +26,8 @@ Use an operator-enrolled Telethon SQLite session for each account. Enrollment
 and bot lifecycle qualification are described in [the fixture guide](../qualification/README.md)
 and [Issue #1](https://github.com/AChWorks/telyx/issues/1). The shared core and API/MCP do not enroll accounts, copy sessions or log in
 using chat-supplied secrets. The optional operator terminal provides
-guided local Main Network user login or adoption of an already enrolled
-Main/Test session. Existing authorized sessions can be used in place.
+guided local login to an existing Main or Test Network user account, or
+adoption of an already authorized session on the selected network. Existing authorized sessions can be used in place.
 Use the [account configuration and bot lifecycle guide](LIFECYCLE.md)
 for atomic registry updates, targetless identity checks and managed bots. Keep configuration,
 API credentials and sessions owner-only (directories 0700, files 0600).
@@ -66,8 +66,10 @@ proof of current remote identity, and routine historical reconciliation
 does not contact Telegram. Each account explicitly selects main or test and uses a separate
 session. Both networks need the application API ID/hash for Telethon;
 multiple accounts may reference the same operator-owned application JSON.
-A Test Network session must already have been enrolled on that network.
-The core checks the actual network and never switches to another implicitly.
+Create a Test Network user account in an official Telegram client before
+using guided Test login. Telyx does not register new Telegram users. The
+core verifies the actual network and keeps native DC discovery separate
+for Main and Test; it never switches to another network implicitly.
 Optional operator-configured [backend assertion hooks](SCENARIOS.md#backend-assertion-hooks)
 use the same private registry and existing scenario transports. No new
 listener or execution capability is required.

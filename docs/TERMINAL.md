@@ -300,8 +300,9 @@ active target and MCP Tunnel Management.
   fields; optional blank fields say so. Ctrl+C cancels the current action
   or wait. NO_COLOR disables semantic colors; a non-TTY or TERM=dumb
   uses plain text without screen-control sequences.
-- Adopt existing authorized Main/Test sessions or sign in to an existing
-  Main Network user in the trusted operator terminal. Select or create your
+- Select **Main Network** or **Test Network**, then **Sign in to existing
+  account** or **Adopt existing authorized session** in the trusted operator
+  terminal. Select or create your
   Telegram API application from [my.telegram.org](https://my.telegram.org): choose
   **Add new API application**, enter its name and positive API ID, then the
   hidden API Hash. Telyx creates and saves its private files automatically.
@@ -322,10 +323,19 @@ active target and MCP Tunnel Management.
   login is not silently retried. The private session locator is saved
   before the first login-code request and remains available after
   interruption, including before registry registration. Adopt only after
-  verifying the intended session; registration clears its recovery reference.
-  New Test Network enrollment requires a separately supported operator
-  flow; adopt an already enrolled Test session. Actual guided Main enrollment
-  is recorded in [Issue #1](https://github.com/AChWorks/telyx/issues/1).
+  verifying the intended session. A verified fresh login clears its recovery
+  reference after registration. Offline adoption keeps the reference until
+  **Verify account identity** confirms the selected network and user.
+  For Test Network, create the account using the official Telegram client
+  first; Telyx does not register Telegram accounts. On iOS, tap Settings ten
+  times, then Accounts > Login to another account > Test. See the
+  [official Telegram test environment guide](https://core.telegram.org/bots/webapps#using-bots-in-the-test-environment)
+  for Desktop and macOS entry points. A new Test session uses the native
+  [Telethon Test DC bootstrap](https://docs.telethon.dev/en/stable/developing/test-servers.html);
+  subsequent redirects are provider-directed and network-verified.
+  Never reuse a Main authorization key in Test or vice versa. Actual guided
+  Main enrollment is recorded in [Issue #1](https://github.com/AChWorks/telyx/issues/1);
+  new Test qualification is tracked in [Issue #20](https://github.com/AChWorks/telyx/issues/20).
 - In **Accounts & sessions**, use **Add account** to sign in or adopt, and
   **Remove account** to remove only the selected local registry entry. Review
   its target/backend-hook reference counts and confirm. The Telegram account,
@@ -393,9 +403,8 @@ state directory:
   offers saved operation IDs and their exact network/account/target scope.
 - **Run scenario > Inspect saved run** offers saved run IDs. Status lookup
   uses the original run and does not execute the plan again.
-- **Accounts & sessions > Add account > Adopt existing
-  Main/Test Network session** shows retained session paths for the selected
-  network. Verify the intended authorization before adoption; do not request
+- **Accounts & sessions > Add account > [network] > Adopt existing
+  authorized session** shows retained session paths for the selected network. Verify the intended authorization before adoption; do not request
   another login merely because the first result was lost.
 
 References are owner-only JSON files in `operator-recovery/` under the

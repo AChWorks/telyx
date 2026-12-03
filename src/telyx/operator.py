@@ -70,6 +70,11 @@ ERRORS = {
     "invalid_recovery_locator": "The private recovery reference is invalid. Check the operation or run ID and local recovery files.",
     "enrollment_cancelled": "Login was interrupted after submission. A private session was retained for inspection before another attempt.",
     "session_close_failed": "The native session did not close cleanly. Inspect the retained session and do not start a competing owner.",
+    "enrollment_existing_account_required": "Telegram requires an existing registered user. Create the account in the official client for the selected network before signing in.",
+    "enrollment_code_expired": "Telegram reports that the login code expired. No new code was requested. Inspect the retained session before starting another login.",
+    "enrollment_restart_required": "Telegram requested a fresh authentication attempt. No new code was requested. Inspect the retained session before starting another login.",
+    "enrollment_provider_payment_required": "Telegram returned a payment-required login response. No payment or additional authentication request was made. Inspect the provider requirements.",
+    "enrollment_code_unavailable": "Telegram did not return a usable login-code reference. Inspect the retained session and provider outcome.",
     "enrollment_failed": "Telegram login could not start. Check the API credentials, network access and provider error.",
     "enrollment_unconfirmed": "Login may have changed the new session. Inspect the retained private session; do not request another login blindly.",
     "account_alias_exists": "That account alias is already registered. Choose another alias or reuse the existing account.",
@@ -485,12 +490,17 @@ class Operator:
         if managed:
             update = self.tunnel.verified_update()
             if managed_restart or self.tunnel.active(self.tunnel.core_unit):
-                self.terminal.line("Applying registry: gracefully restarting the Telyx-managed services.", "muted")
-                previous = self.tunnel.pause_core()
+                # Capture intent before either stop: a failure stopping the
+                # core may otherwise leave its previously running tunnel down.
+                previous = (self.tunnel.active(self.tunnel.core_unit),
+                            self.tunnel.active(self.tunnel.tunnel_unit))
         if restart:
             self.terminal.line("Applying registry: gracefully restarting the core started by this menu.", "muted")
             self.stop_owned()
         try:
+            if previous is not None:
+                self.terminal.line("Applying registry: gracefully restarting the Telyx-managed services.", "muted")
+                self.tunnel.pause_core()
             fd, name = tempfile.mkstemp(prefix=".operator-config-", dir=self.state)
             try:
                 with os.fdopen(fd, "w", encoding="utf-8") as stream:
@@ -500,8 +510,19 @@ class Operator:
                 Path(name).unlink(missing_ok=True)
         finally:
             if previous is not None and start_after:
-                resumed = self.tunnel.resume_core(previous, updating=update is not None)
-                self.snapshot()
+                primary = sys.exception()
+                try:
+                    resumed = self.tunnel.resume_core(previous, updating=update is not None)
+                    self.snapshot()
+                except TelyxError as restore:
+                    if primary is None:
+                        raise
+                    resumed = {"ok": False, "error": restore.details}
+                if primary is not None and resumed is not None and not resumed["ok"]:
+                    if isinstance(primary, TelyxError):
+                        primary.details["restore_error"] = resumed["error"]
+                    self.terminal.line("Managed service restoration is incomplete. " +
+                                       describe(resumed)[0], "warning")
             elif restart and start_after:
                 self.start_core()
                 self.snapshot()
@@ -636,18 +657,35 @@ class Operator:
                 entry["user_id"] = user_id
             data["accounts"][alias] = entry
         self.edit_registry(mutate, baseline=baseline)
-        # Clear only this session's locator after successful registration.
-        self.recovery.forget_session(network, Path(session).resolve())
+        # An offline adoption alone does not prove the retained login.
+        # A fresh login has already verified both actual network and user.
+        if user_id is not None:
+            self.recovery.forget_session(network, Path(session).resolve())
 
-    def adopt(self):
+    def verify_account(self):
+        self.ready()
+        alias, account = self.select_account()
+        registry, expected = self.read_registry()
+        entry = registry["accounts"].get(alias)
+        result = self.call("account_identity", {"network": account["network"], "account": alias})
+        user_id = result.get("result", {}).get("user_id") if result.get("ok") else None
+        if (type(user_id) is int and user_id > 0 and entry is not None
+                and entry["network"] == account["network"]
+                and entry.get("user_id", user_id) == user_id
+                and self.registry_bytes() == expected):
+            session = (self.state / Path(entry["session_file"]).expanduser()).resolve()
+            self.recovery.forget_session(account["network"], session)
+        self.report(result)
+
+    def adopt(self, network):
         self.header("Adopt enrolled account")
         t = self.terminal
+        t.line(f"Selected network: {network.title()} Network.", "muted")
         t.line("Use an already authorized Telethon user session and select its Telegram API application.")
         t.line("No login code, session export or credential copying is required.", "muted")
         t.line("Add or reuse your API application; existing private files can also be imported.", "muted")
         baseline = self.read_registry()
         alias = self.alias_input("Account alias", baseline[0]["accounts"])
-        network = ("main", "test")[t.choice(["Main Network", "Test Network"])]
         api = self.choose_api_file(baseline[0]["accounts"])
         for _, record in self.recovery_records("enrollment"):
             if record["network"] == network:
@@ -659,9 +697,10 @@ class Operator:
         self.header("Add account")
         t = self.terminal
         t.line("Use an existing authorized session or sign in directly in this trusted terminal.", "muted")
-        action = t.choice(["Adopt existing Main/Test Network session", "Sign in to an existing Main Network user"])
-        if action == 0:
-            self.adopt()
+        network = ("main", "test")[t.choice(["Main Network", "Test Network"], prompt="Select Telegram network")]
+        action = t.choice(["Sign in to existing account", "Adopt existing authorized session"])
+        if action == 1:
+            self.adopt(network)
             return
         # Do not begin a login when an external core prevents registry changes.
         self.snapshot()
@@ -671,19 +710,22 @@ class Operator:
         baseline = self.read_registry()
         alias = self.alias_input("New account alias", baseline[0]["accounts"])
         api = self.choose_api_file(baseline[0]["accounts"])
-        t.line("Login is for an existing Main Network user only. For Test Network, adopt a separately enrolled session.", "warning")
+        t.line(f"Selected network: {network.title()} Network.", "muted")
+        if network == "test":
+            t.line("Create your Test Network account in an official Telegram client first. Telyx signs in to existing accounts only.", "warning")
+            t.line("iOS: tap Settings 10 times > Accounts > Login to another account > Test.", "muted")
         t.line("Phone and login code are visible while you type in this trusted terminal; the two-step password remains hidden.", "muted")
         t.line("Never share authentication inputs or record the login terminal.", "warning")
         if t.choice(["Continue with operator login", "Cancel"]) != 0:
             return
-        from .enrollment import enroll_main
+        from .enrollment import enroll_existing
         try:
-            session, user_id = asyncio.run(enroll_main(self.state, api, t))
+            session, user_id = asyncio.run(enroll_existing(self.state, api, t, network=network))
         except ValueError as exc:
             self.notice = (str(exc), "error")
             return
         try:
-            self.add_account(alias, "main", api, session, user_id, baseline=baseline)
+            self.add_account(alias, network, api, session, user_id, baseline=baseline)
         except (Back, KeyboardInterrupt):
             raise TelyxError("enrollment_cancelled", retained_session=session) from None
         except (TelyxError, OSError) as exc:
@@ -771,9 +813,7 @@ class Operator:
                 if action == 0:
                     self.enroll_account()
                 elif action == 1:
-                    self.ready()
-                    alias, account = self.select_account()
-                    self.report(self.call("account_identity", {"network": account["network"], "account": alias}))
+                    self.verify_account()
                 elif action == 2:
                     self.select_target()
                 elif action == 4:

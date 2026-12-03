@@ -12,10 +12,11 @@ import hashlib
 from contextlib import AsyncExitStack
 from functools import partial
 
-from telethon import TelegramClient, events, errors, functions, types
+from telethon import events, errors, functions, types
 from telethon.tl.custom.file import File
 
 from .config import TelyxError
+from .native_client import native_client, verify_network
 from .diagnostic import exception_details, failure_log
 from .bot_api import redact, redact_json
 from .store import encode, now
@@ -353,17 +354,19 @@ class TelegramAccount:
         client = self.client
         fresh = client is None
         if fresh:
-            client = TelegramClient(str(self.account.session), self.account.api.api_id,
-                                    self.account.api.api_hash, request_retries=0,
-                                    flood_sleep_threshold=0, raise_last_call_error=True)
+            client = native_client(self.account.network, str(self.account.session), self.account.api.api_id,
+                                   self.account.api.api_hash, request_retries=0,
+                                   flood_sleep_threshold=0, raise_last_call_error=True)
         self.client = None
         self.targets = {}
         try:
-            await client.connect()
-            config = await client(functions.help.GetConfigRequest())
-            if bool(config.test_mode) != (self.account.network == "test"):
-                self.invalidate("user")
-                raise TelyxError("network_mismatch")
+            try:
+                await client.connect()
+                await verify_network(client, self.account.network)
+            except TelyxError as exc:
+                if exc.details["kind"] == "network_mismatch":
+                    self.invalidate("user")
+                raise
             me = await client.get_me()
             if me is None or me.bot:
                 self.invalidate("user")

@@ -286,7 +286,7 @@ class CredentialTests(unittest.TestCase):
     def test_actual_cli_pty_api_hash_hidden_and_saved_before_login(self):
         secret = b"synthetic-hidden-hash-pty"
         transcript = self.cli_pty("enroll", [
-            (b"Sign in to an existing Main Network user", b"2\nalice\n1\nPTY app\n12345\n"),
+            (b"Select Telegram network", b"1\n1\nalice\n1\nPTY app\n12345\n"),
             (b"API Hash (hidden) (Enter to cancel): ", secret + b"\n"),
             (b"Continue with operator login", b"2\n0\n"),
         ])

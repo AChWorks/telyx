@@ -21,8 +21,8 @@ from unittest.mock import AsyncMock, Mock, call
 
 from telethon import errors
 
-from telyx.config import TelyxError, configure
-from telyx.enrollment import enroll_main
+from telyx.config import FileLease, TelyxError, configure
+from telyx.enrollment import enroll_existing, TEST_DC
 from telyx.operator import Operator
 from telyx.recovery import Recovery
 from telyx.terminal import Back, Terminal, safe_text, wrap, cell_width
@@ -149,7 +149,7 @@ class OperatorTests(unittest.TestCase):
 
     def test_adoption_invalid_input_recovers_and_target_saved_offline(self):
         t, out = scripted(
-            "bad\n1\n1\n1\nalice\n9\n1\n2\nmissing.json\napi.json\napi.json\nalice.session\n"
+            "bad\n1\n1\n9\n1\n2\nalice\n2\nmissing.json\napi.json\napi.json\nalice.session\n"
             "0\n2\n1\n1\nprobe\nsynthetic_bot\n1\n0\n7\n1\n1\n0\n")
         invoke = Mock(side_effect=AssertionError("Unexpected network or API invocation"))
         op = Operator(self.state, t, invoke=invoke)
@@ -169,7 +169,7 @@ class OperatorTests(unittest.TestCase):
         private_write(self.state / "config.json", {"accounts": {"alice": {
             "network": "main", "api_file": "api.json", "session_file": "alice.session", "targets": {}}}})
         (self.state / "bob.session").touch(mode=0o600)
-        t, out = scripted("1\n1\n1\nbob\n1\n2\n1\nbob.session\n0\n0\n")
+        t, out = scripted("1\n1\n1\n2\nbob\n2\n1\nbob.session\n0\n0\n")
         invoke = Mock(side_effect=AssertionError("No remote operation expected"))
         op = Operator(self.state, t, invoke=invoke)
         self.assertEqual(op.run(), 0)
@@ -331,6 +331,7 @@ class EnrollmentTests(unittest.IsolatedAsyncioTestCase):
         self.client.return_value = SimpleNamespace(test_mode=False)
         self.client.get_me.return_value = SimpleNamespace(id=101, bot=False)
         self.client.send_code_request.return_value = SimpleNamespace(phone_code_hash="private-hash")
+        self.client.session = Mock()
         self.factory = Mock(return_value=self.client)
 
     async def test_operator_entered_code_and_2fa_correction_no_resend(self):
@@ -340,7 +341,7 @@ class EnrollmentTests(unittest.IsolatedAsyncioTestCase):
         self.client.sign_in.side_effect = [
             errors.PhoneCodeInvalidError(request=None), errors.SessionPasswordNeededError(request=None),
             errors.PasswordHashInvalidError(request=None), None]
-        session, user = await enroll_main(self.state, self.api, t, factory=self.factory)
+        session, user = await enroll_existing(self.state, self.api, t, network="main", factory=self.factory)
         self.assertEqual(user, 101)
         self.assertEqual(Path(session).stat().st_mode & 0o777, 0o600)
         self.assertEqual(Path(session).parent.stat().st_mode & 0o777, 0o700)
@@ -363,7 +364,7 @@ class EnrollmentTests(unittest.IsolatedAsyncioTestCase):
         t = Mock()
         t.secret.return_value = "+10000000000"
         with self.assertRaisesRegex(TelyxError, "network_mismatch"):
-            await enroll_main(self.state, self.api, t, factory=self.factory)
+            await enroll_existing(self.state, self.api, t, network="main", factory=self.factory)
         self.client.send_code_request.assert_not_awaited()
         self.client.sign_in.assert_not_awaited()
         self.assertEqual(list(self.state.glob("enrolled-*")), [])
@@ -373,7 +374,7 @@ class EnrollmentTests(unittest.IsolatedAsyncioTestCase):
         t.secret.side_effect = ["+10000000000", "synthetic-code", Back()]
         self.client.sign_in.side_effect = errors.SessionPasswordNeededError(request=None)
         with self.assertRaisesRegex(TelyxError, "enrollment_cancelled") as caught:
-            await enroll_main(self.state, self.api, t, factory=self.factory)
+            await enroll_existing(self.state, self.api, t, network="main", factory=self.factory)
         self.assertTrue(Path(caught.exception.details["retained_session"]).is_file())
         self.client.sign_in.assert_awaited_once()
         self.client.disconnect.assert_awaited_once()
@@ -386,7 +387,7 @@ class EnrollmentTests(unittest.IsolatedAsyncioTestCase):
             return self.client
         t = Mock()
         t.secret.side_effect = ["+10000000000", "synthetic-code"]
-        session, _ = await enroll_main(self.state, self.api, t, factory=factory)
+        session, _ = await enroll_existing(self.state, self.api, t, network="main", factory=factory)
         self.assertEqual(Path(session).stat().st_mode & 0o777, 0o600)
         with closing(sqlite3.connect(session)) as db:
             self.assertEqual(db.execute("PRAGMA integrity_check").fetchone(), ("ok",))
@@ -396,8 +397,92 @@ class EnrollmentTests(unittest.IsolatedAsyncioTestCase):
         t.secret.side_effect = ["+10000000000", "synthetic-code"]
         self.client.sign_in.side_effect = OSError("private code must not appear")
         with self.assertRaisesRegex(TelyxError, "enrollment_unconfirmed") as caught:
-            await enroll_main(self.state, self.api, t, factory=self.factory)
+            await enroll_existing(self.state, self.api, t, network="main", factory=self.factory)
         self.assertTrue(Path(caught.exception.details["retained_session"]).is_file())
         self.assertNotIn("private code", str(caught.exception.details))
         self.client.sign_in.assert_awaited_once()
         self.client.send_code_request.assert_awaited_once()
+
+
+    async def test_test_network_bootstrap_and_recovery_are_network_specific(self):
+        self.client.return_value = SimpleNamespace(test_mode=True)
+        t = Mock()
+        t.secret.side_effect = ["+10000000000", "synthetic-code"]
+        # Keep the native SQLite DC and save contract even with synthetic I/O.
+        from telethon.sessions import SQLiteSession
+        def factory(path, *args, **kwargs):
+            self.client.session = SQLiteSession(path)
+            self.client.disconnect.side_effect = lambda: self.client.session.close()
+            return self.client
+        session, user = await enroll_existing(self.state, self.api, t, network="test", factory=factory)
+        self.assertEqual(user, 101)
+        native = SQLiteSession(session)
+        try:
+            self.assertEqual((native.dc_id, native.server_address, native.port), TEST_DC)
+            self.assertFalse(native.auth_key and native.auth_key.key)
+        finally:
+            native.close()
+        self.client.send_code_request.assert_awaited_once()
+        self.client.sign_in.assert_awaited_once()
+        self.assertEqual(self.client.await_count, 2)
+        [(path, record)], invalid = Recovery(self.state).records("enrollment")
+        self.assertEqual(invalid, 0)
+        self.assertEqual(record, {"kind": "enrollment", "network": "test", "session": session})
+
+    async def test_test_network_mismatch_before_and_after_auth(self):
+        for after in (False, True):
+            with self.subTest(after=after):
+                self.client.reset_mock()
+                self.client.side_effect = ([SimpleNamespace(test_mode=True), SimpleNamespace(test_mode=False)]
+                                           if after else [SimpleNamespace(test_mode=False)])
+                t = Mock()
+                t.secret.side_effect = ["+10000000000", "synthetic-code"]
+                with self.assertRaisesRegex(TelyxError, "network_mismatch") as caught:
+                    await enroll_existing(self.state, self.api, t, network="test", factory=self.factory)
+                self.assertEqual(self.client.send_code_request.await_count, int(after))
+                self.assertEqual(self.client.sign_in.await_count, int(after))
+                self.assertEqual("retained_session" in caught.exception.details, after)
+        self.client.side_effect = None
+
+    async def test_expired_code_unregistered_user_and_restart_have_explicit_diagnostics(self):
+        for error_type, kind, stage in (
+                (errors.PhoneCodeExpiredError, "enrollment_code_expired", "sign_in"),
+                (errors.PhoneNumberUnoccupiedError, "enrollment_existing_account_required", "sign_in"),
+                (errors.AuthRestartError, "enrollment_restart_required", "send_code_request")):
+            with self.subTest(kind=kind):
+                self.client.reset_mock()
+                member = getattr(self.client, stage)
+                member.side_effect = error_type(request=None)
+                t = Mock()
+                t.secret.side_effect = ["+10000000000", "synthetic-code"]
+                with self.assertRaisesRegex(TelyxError, kind) as caught:
+                    await enroll_existing(self.state, self.api, t, network="main", factory=self.factory)
+                self.assertTrue(Path(caught.exception.details["retained_session"]).is_file())
+                self.client.send_code_request.assert_awaited_once()
+                self.assertEqual(self.client.sign_in.await_count, int(stage == "sign_in"))
+                member.side_effect = None
+
+    async def test_blank_code_is_not_submitted(self):
+        t = Mock()
+        t.secret.side_effect = ["+10000000000", "  ", "synthetic-code"]
+        await enroll_existing(self.state, self.api, t, network="main", factory=self.factory)
+        self.client.send_code_request.assert_awaited_once()
+        self.client.sign_in.assert_awaited_once_with(phone="10000000000", code="synthetic-code",
+                                                    phone_code_hash="private-hash")
+
+
+    async def test_lease_held_during_authentication_and_disconnect(self):
+        t = Mock()
+        t.secret.side_effect = ["+10000000000", "synthetic-code"]
+        checked = []
+        def assert_leased(*args, **kwargs):
+            [(path, record)], invalid = Recovery(self.state).records("enrollment")
+            self.assertEqual(invalid, 0)
+            with self.assertRaisesRegex(TelyxError, "session_owner_active"):
+                FileLease(Path(record["session"]))
+            checked.append(record["session"])
+        self.client.sign_in.side_effect = assert_leased
+        self.client.disconnect.side_effect = assert_leased
+        session, _ = await enroll_existing(self.state, self.api, t, network="main", factory=self.factory)
+        self.assertEqual(checked, [session, session])
+        FileLease(Path(session)).close()
