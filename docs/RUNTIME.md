@@ -1292,7 +1292,7 @@ not a safe invitation to repeat an effect with a new operation ID.
 | message_search | Selected peer, optional forum topic or monoforum user thread; query/filter, limit, before_id, native pagination and explicit completeness |
 | message_interaction_read, message_reactions_set, message_pin_set | Exact message ID within its selected scope; native reaction selection, pin state; silent/one_side are requested flags, not proof of counterparty state |
 | poll_create, poll_vote, poll_close | Create with typed formatted question/answers; vote or retract by native poll ID and option_sha256 references from readback; verify selected options or closure |
-| scheduled_list, scheduled_create, scheduled_edit, scheduled_cancel, scheduled_send | Separate scheduled_id namespace; ISO timestamp with timezone, optional repeat period, queue readback; delivery verifies mapping to ordinary message ID |
+| scheduled_list, scheduled_create, scheduled_edit, scheduled_cancel, scheduled_send | Separate scheduled_id namespace; ISO timestamp with timezone, optional repeat period, queue readback; delivery verifies native queue-to-ordinary ID mapping and exact outgoing message readback; optional from_scheduled flag is reported, not required |
 | chat_send_as_read, chat_send_as_set | Native eligible identities and stored default; explicit marked peer ID, existing related-peer authority, provider entitlement and stored default readback |
 | account_owned_bots_list | Native owned bot inventory, not bot tokens or Managed Bots lifecycle |
 | account_extended_profile_read, account_birthday_set | Own birthday, Premium flag, emoji status and personal-channel metadata; set/clear birthday |

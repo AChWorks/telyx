@@ -525,14 +525,20 @@ async def change_schedule(client, entity, peer, input_peer, subject, actor, req,
         progress({"stage": "scheduled_send_acknowledged", "scheduled_id": req.scheduled_id,
                   "message_id": mid, **selected_fields(req)})
         actual = await exact_message(client, entity, peer, req, check, message_id=mid)
-        if not actual.from_scheduled or not actual.out or actual.id<=0:
+        # The explicit native deletion-update mapping is the delivery
+        # identity. Telegram can omit from_scheduled on subsequent history
+        # reads, even when that exact mapped outgoing message was delivered.
+        if (not actual.out or actual.id<=0 or
+                (actual.raw_text or "")!=(before.raw_text or "")):
             raise TelyxError("scheduled_send_readback_unconfirmed")
         remaining=await scheduled_one(client,peer,input_peer,req,check,project,req.scheduled_id)
         if remaining is not None and before.schedule_repeat_period is None:
             raise TelyxError("scheduled_removal_unconfirmed")
         authorize()
         return {"scheduled_id": req.scheduled_id, **project(actual), **selected_fields(req),
-                "sent": True, "repeat_period": before.schedule_repeat_period,
+                "sent": True, "delivery_basis":"native_scheduled_update_mapping_and_readback",
+                "from_scheduled_observed":bool(actual.from_scheduled),
+                "repeat_period": before.schedule_repeat_period,
                 "original_queue_entry_remaining": remaining is not None,
                 "repeat_queue_requires_readback": before.schedule_repeat_period is not None}
     except Exception as exc:

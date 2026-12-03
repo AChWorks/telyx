@@ -134,7 +134,9 @@ class NativeInteractionTests(unittest.IsolatedAsyncioTestCase):
                     state["next_id"]+=1
                     msg.id=state["next_id"]
                     msg.date=STAMP
-                    msg.from_scheduled=True
+                    msg.from_scheduled=not state.get("scheduled_flag_absent")
+                    if state.get("scheduled_wrong_content"):
+                        msg.message="different fixture"
                     messages[msg.id]=msg
                     sent.append(msg.id)
                 return updates(types.UpdateDeleteScheduledMessages(PEER,req.id,sent_messages=sent))
@@ -223,6 +225,7 @@ class NativeInteractionTests(unittest.IsolatedAsyncioTestCase):
     async def test_scheduled_queue_id_namespace_and_workflow(self):
         messages,queued,calls,state=self.fixture()
         state["scheduled_channel_page"]=True
+        state["scheduled_flag_absent"]=True
         due=DUE.isoformat()
         created=await self.successful("scheduled_create",operation_id="create",text="future",schedule_at=due)
         sid=created["scheduled_id"]
@@ -241,6 +244,8 @@ class NativeInteractionTests(unittest.IsolatedAsyncioTestCase):
         sent=await self.successful("scheduled_send",operation_id="deliver",scheduled_id=sid)
         self.assertNotEqual(sent["message_id"],sid)
         self.assertEqual(sent["text"],"changed")
+        self.assertFalse(sent["from_scheduled_observed"])
+        self.assertEqual(sent["delivery_basis"],"native_scheduled_update_mapping_and_readback")
         self.assertNotIn(sid,queued)
         self.assertIn(sent["message_id"],messages)
         next_one=await self.successful("scheduled_create",operation_id="next",text="cancel fixture",schedule_at=due)
@@ -250,6 +255,18 @@ class NativeInteractionTests(unittest.IsolatedAsyncioTestCase):
         past=await self.invoke("scheduled_create",operation_id="past",text="no accidental immediate delivery",schedule_at=STAMP.isoformat())
         self.assertEqual(past["error"]["kind"],"schedule_date_would_send_immediately")
         self.assertEqual(sum(isinstance(c,functions.messages.SendMessageRequest) for c in calls),2)
+
+    async def test_scheduled_send_requires_mapped_content(self):
+        _,queued,calls,state=self.fixture()
+        created=await self.successful("scheduled_create",operation_id="queue-wrong",text="correct",schedule_at=DUE.isoformat())
+        state["scheduled_flag_absent"]=True
+        state["scheduled_wrong_content"]=True
+        result=await self.invoke("scheduled_send",operation_id="send-wrong",scheduled_id=created["scheduled_id"])
+        self.assertEqual(result["outcome"],"outcome_unknown")
+        self.assertEqual(result["error"]["reason"],"scheduled_send_readback_unconfirmed")
+        self.assertNotIn(created["scheduled_id"],queued)
+        self.assertEqual((await self.invoke("scheduled_send",operation_id="send-wrong",scheduled_id=created["scheduled_id"]))["outcome"],"outcome_unknown")
+        self.assertEqual(sum(isinstance(c,functions.messages.SendScheduledMessagesRequest) for c in calls),1)
 
     async def test_readback_loss_durable_replay_and_restart(self):
         _,_,calls,state=self.fixture()
