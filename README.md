@@ -42,8 +42,10 @@ evidence workflows. AI-assisted dedicated bot provisioning uses an explicit
 account grant and the same Core as the terminal. See
 [account and bot lifecycle](docs/LIFECYCLE.md). The comprehensive development
 candidate extends native peer discovery and stable association, ordinary
-channel/group membership workflows, native Forward/Copy, configurable AI
-access and verified resource references in scenarios. See the
+channel/group membership workflows, private invitation inspection and join,
+account profile and known-user contact management, native participant and
+administrator management, native Forward/Copy, configurable AI access and
+verified resource references in scenarios. See the
 [terminal guide](docs/TERMINAL.md#use-the-menu) and
 [runtime guide](docs/RUNTIME.md#configured-authority-development-candidate)
 for implemented contracts and [Issue #22](https://github.com/AChWorks/telyx/issues/22)

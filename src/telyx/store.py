@@ -357,7 +357,7 @@ class Journal:
         """,(scope,encode(identity),message_id,message_id)).fetchone()
         return row is not None
 
-    def list_operations(self, scope, req, username, *, visible_intent=None):
+    def list_operations(self, scope, req, username, *, visible_intent=None, visible_record=None):
         # Scope association is guarded by Core. Keep summaries lightweight;
         # the exact operation method retrieves complete historical evidence.
         filters, parameters = ["scope=?"], [scope]
@@ -370,16 +370,20 @@ class Journal:
         if req.updated_before is not None:
             filters.append("julianday(updated_at)<julianday(?)")
             parameters.append(req.updated_before)
-        query = ("SELECT id,outcome,submitted_at,updated_at,intent FROM operations WHERE "
+        query = ("SELECT id,outcome,submitted_at,updated_at,intent,"
+                 + ("response" if visible_record is not None else "NULL") + " FROM operations WHERE "
                  + " AND ".join(filters) + " ORDER BY updated_at,id LIMIT ? OFFSET ?")
         rows = self.db.execute(query, (*parameters, req.limit, req.offset)).fetchall()
         results, skipped = [], 0
-        for op_id, outcome, submitted, updated, raw in rows:
+        for op_id, outcome, submitted, updated, raw, response in rows:
             intent = json.loads(raw) if raw else {}
             if intent.get("action") in LIFECYCLE_MUTATIONS and intent.get("username") != username:
                 skipped += 1
                 continue
             if visible_intent is not None and not visible_intent(intent):
+                skipped += 1
+                continue
+            if visible_record is not None and not visible_record(intent, json.loads(response)):
                 skipped += 1
                 continue
             results.append({"operation_id": op_id, "outcome": outcome, "submitted_at": submitted,

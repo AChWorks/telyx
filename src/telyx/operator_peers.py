@@ -5,6 +5,8 @@
 
 """Guided discovery and exact peer membership on the trusted operator surface."""
 from .terminal import Back
+from .models import normalize_invite
+from .operator_credentials import hidden_value
 
 
 class PeerMenu:
@@ -131,6 +133,47 @@ class PeerMenu:
                     return
             op.perform("membership_join" if action == 1 else "membership_leave", {})
 
+    def invite(self, account):
+        op, t = self.op, self.t
+        def valid(value):
+            try:
+                normalize_invite(value)
+                return True
+            except ValueError:
+                return False
+        raw = hidden_value(t, "Private invitation link or hash (hidden)", valid,
+                           "Enter a valid Telegram private invite link or hash.")
+        payload = {"invite_hash":normalize_invite(raw)}
+        result = op.call("invite_inspect", {**account, **payload})
+        if not result.get("ok"):
+            op.report(result,"Private invitation")
+            return
+        preview = result["result"]
+        t.line(preview.get("title") or "Private invitation", "title")
+        t.line("Membership: " + preview["state"].replace("_"," "))
+        if preview.get("peer"):
+            t.line(self.label({**preview["peer"],"label":preview.get("title")}))
+        if preview.get("participants_count") is not None:
+            t.line(f"Participants: {preview['participants_count']}")
+        if preview.get("subscription_required"):
+            t.line("Telegram requires a paid subscription. No purchase was attempted.", "warning")
+            t.pause()
+            return
+        if preview.get("requires_approval"):
+            t.line("Joining submits an approval request; it does not establish membership.", "warning")
+        if preview["state"] == "already_joined" and preview.get("peer"):
+            if t.choice(["Select existing membership", "Cancel"]) == 0:
+                self.associate(account,preview["peer"])
+            return
+        if t.choice(["Join using this invitation", "Cancel"]) != 0:
+            return
+        joined = op.perform("invite_join", payload, scope=account)
+        if joined and joined.get("ok"):
+            actual = joined["result"]
+            if actual.get("is_member") and actual.get("peer"):
+                if t.choice(["Select joined peer", "Return"]) == 0:
+                    self.associate(account,actual["peer"])
+
     def run(self):
         op, t = self.op, self.t
         op.ready()
@@ -140,7 +183,8 @@ class PeerMenu:
             self.header(account)
             try:
                 choice = t.choice(["Browse dialogs", "Search dialogs", "Resolve by ID or username",
-                                   "Selected peer membership"], redraw=lambda: self.header(account))
+                                   "Selected peer membership", "Inspect private invitation",
+                                   "Inspect account operation"], redraw=lambda: self.header(account))
             except Back:
                 return
             try:
@@ -150,7 +194,11 @@ class PeerMenu:
                     self.browse(account, t.ask("Search by name, username, type or ID", lambda v: v.strip() or None))
                 elif choice == 2:
                     self.resolve(account)
-                else:
+                elif choice == 3:
                     self.membership(account)
+                elif choice == 4:
+                    self.invite(account)
+                else:
+                    op.inspect_operation(scope=account)
             except Back:
                 continue

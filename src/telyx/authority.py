@@ -95,11 +95,46 @@ class EffectiveAuthority:
         if marked_id is not None and marked_id not in grant.peer_ids:
             raise TelyxError("authority_peer_denied")
 
+    def check_peer_result(self, req, method, marked_id):
+        # An invite preview can omit the actual peer. An explicitly
+        # peer-restricted grant cannot establish authority over that peer.
+        grant = self.account(req).ai_access
+        self.check(req, method, marked_id=marked_id)
+        if (marked_id is None and not is_operator() and grant is not None
+                and grant.mode == "custom_access" and grant.peer_ids is not None):
+            raise TelyxError("authority_peer_unverified")
+
+    def check_related_evidence(self, req, method, action, result, intent=None):
+        spec = CORE_METHODS.get(action)
+        if spec is not None and spec.account_wide and self.account(req).ai_access is None:
+            self.check(req, action)
+        result = result if isinstance(result, dict) else {}
+        intent = intent or {}
+        if action in ("invite_inspect", "invite_join"):
+            peer = result.get("peer") or {}
+            selected = peer.get("marked_id", intent.get("marked_id"))
+            self.check_peer_result(req, method, selected)
+        if action in ("contact_add","contact_remove") and type(intent.get("marked_id")) is int:
+            self.check(req,method,marked_id=intent["marked_id"])
+        for marked_id in ([result["marked_id"]] if type(result.get("marked_id")) is int else []):
+            self.check(req, method, marked_id=marked_id)
+        for peer in result.get("peers", []):
+            if isinstance(peer, dict) and type(peer.get("marked_id")) is int:
+                self.check(req, method, marked_id=peer["marked_id"])
+        if action in ("participant_read","participant_admin_set"):
+            subject = result.get("participant_id",intent.get("participant_id"))
+            if subject is not None:
+                self.check(req, method, marked_id=subject)
+        if action == "participant_list":
+            for participant in result.get("participants",[]):
+                self.check(req,method,marked_id=participant["participant_id"])
+
     def intent_visible(self, req, intent, method):
-        if intent.get("action") != "forward_messages":
-            return True
         try:
-            self.check(req, method, target=intent["source_target"])
+            if intent.get("action") == "forward_messages":
+                self.check(req, method, target=intent["source_target"])
+            elif intent.get("action") == "participant_admin_set":
+                self.check_related_evidence(req,method,intent["action"],None,intent)
             return True
         except TelyxError:
             return False

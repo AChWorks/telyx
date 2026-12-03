@@ -32,7 +32,8 @@ def valid(record):
         return False
     kind = record.get("kind")
     return (isinstance(kind, str) and kind in FIELDS
-            and set(record) == FIELDS[kind] | {"kind"}
+            and (set(record) == FIELDS[kind] | {"kind"} or
+                 (kind == "operation" and set(record) == (FIELDS[kind] - {"target"}) | {"kind"}))
             and all(isinstance(v, str) and v for v in record.values())
             and record.get("network", "main") in ("main", "test"))
 

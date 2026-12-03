@@ -138,6 +138,16 @@ def validate_plan(payload):
         raise TelyxError("invalid_scenario_plan") from None
 
 
+def display_plan(plan):
+    # Preserve the exact private recovery input on disk; review/inspection
+    # screens must not echo an invitation credential.
+    value = json.loads(json.dumps(plan,ensure_ascii=False))
+    for step in value.get("steps",[]):
+        if step.get("action") in ("invite_inspect","invite_join") and "invite_hash" in step.get("args",{}):
+            step["args"]["invite_hash"] = "[private invitation input]"
+    return redact_json(value)
+
+
 class ScenarioMenu:
     def __init__(self, op):
         self.op, self.t = op, op.terminal
@@ -276,7 +286,7 @@ class ScenarioMenu:
                     op.report({"ok":False,"error":exc.details}, "Invalid step change - previous plan kept")
                 continue
             plan = {"steps":steps}
-            if not t.show("Review scenario plan",json.dumps(redact_json(plan),ensure_ascii=False,indent=2).splitlines()):
+            if not t.show("Review scenario plan",json.dumps(display_plan(plan),ensure_ascii=False,indent=2).splitlines()):
                 continue
             self.files.save(name, plan, record[0] if record else None,
                             expected=record[1] if record else None)
@@ -299,7 +309,7 @@ class ScenarioMenu:
         elif action == 1:
             self.author((path,value))
         elif action == 2:
-            t.show(value["name"],json.dumps(value["plan"],ensure_ascii=False,indent=2).splitlines())
+            t.show(value["name"],json.dumps(display_plan(value["plan"]),ensure_ascii=False,indent=2).splitlines())
         else:
             if t.choice(["Remove reusable definition only", "Cancel"]) == 0:
                 self.files.remove(path, value)

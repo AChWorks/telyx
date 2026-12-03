@@ -20,7 +20,7 @@ from pydantic import ValidationError
 
 from .config import (FileLease, TelyxError, load_accounts, load_backend_hooks,
                      load_config, state_directory, private_stat)
-from .models import REQUESTS, LIFECYCLE_MUTATIONS, MUTATIONS, Scope, AccountAccessChange, validation_issues
+from .models import REQUESTS, LIFECYCLE_MUTATIONS, MUTATIONS, ACCOUNT_MUTATIONS, MEMBERSHIP_MUTATIONS, Scope, AccountAccessChange, validation_issues
 from .bot_api import redact
 from .diagnostic import exception_details, failure_log
 from .artifacts import ArtifactStore, ArtifactRef, disk_io
@@ -79,6 +79,9 @@ def operation_intent(method, req):
         return intent
     if method in ("membership_join", "membership_leave"):
         return {"action":method}
+    if method == "participant_admin_set":
+        return {"action":method,"participant_id":req.participant_id,"is_admin":req.is_admin,
+                "rights":req.rights,"rank_sha256":digest(req.rank) if req.rank is not None else None}
     if method == "forward_messages":
         return {"action":method, "source_target":req.source_target,
                 "message_ids":req.message_ids, "mode":req.mode}
@@ -140,7 +143,7 @@ class Core:
         self.sessions = {}
         self.session_files = {}
         self.mutations = {}
-        self._membership_locks = WeakValueDictionary()
+        self._resource_locks = WeakValueDictionary()
         self.scope_activity = Counter()
         self.unfinalized = {}
         self.accepting = True
@@ -371,10 +374,59 @@ class Core:
             self.authority.check(req, method)
             if method == "forward_messages":
                 self.authority.check(req, method, target=req.source_target)
+            if method in ("participant_read","participant_admin_set"):
+                self.authority.check(req,method,marked_id=req.participant_id)
             if method == "account_identity":
                 session = self.select_account(req)
                 stage = "account_identity"
                 return {"ok": True, "result": await session.account_identity()}
+            if method in ("account_profile", "contacts_list", "invite_inspect", "peer_history",
+                          "account_operation", "account_operation_list") or method in ACCOUNT_MUTATIONS:
+                session = self.select_account(req)
+                stage = method
+                scope = encode([req.network, req.account, None])
+                if method in ACCOUNT_MUTATIONS:
+                    return await self.mutate(method, req, session, scope, scenario_run_id=scenario_run_id)
+                if method == "account_operation":
+                    result = self.operation_result(req, scope, access_method=method)
+                    if result is None:
+                        self.journal.require_new_id(req.operation_id)
+                        raise TelyxError("unknown_operation")
+                    return result
+                if method == "account_operation_list":
+                    self.guard_account(req)
+                    def visible(intent, response):
+                        try:
+                            self.authority.check_related_evidence(req, method, intent.get("action"),
+                                                                  response.get("result"), intent)
+                            return True
+                        except TelyxError:
+                            return False
+                    return {"ok":True,"result":self.journal.list_operations(
+                        scope, req, None, visible_record=visible)}
+                if method == "account_profile":
+                    result = await session.account_profile()
+                elif method == "contacts_list":
+                    result = await session.contacts_list()
+                    visible = []
+                    for peer in result["peers"]:
+                        try:
+                            self.authority.check(req, method, marked_id=peer["marked_id"])
+                        except TelyxError as exc:
+                            if exc.details["kind"] != "authority_peer_denied":
+                                raise
+                        else:
+                            visible.append(peer)
+                    result["peers"] = visible
+                elif method == "invite_inspect":
+                    result = asdict(await session.inspect_invite(req.invite_hash))
+                else:
+                    self.authority.check(req, method, marked_id=req.marked_id)
+                    result = await session.read_peer_history(req.marked_id, req.limit, req.before_id)
+                self.guard_account(req)
+                self.authority.check(req, method)
+                self.authority.check_related_evidence(req, method, method, result)
+                return {"ok":True,"result":result}
             if method == "peer_discover":
                 session = self.select_account(req)
                 stage = "peer_discover"
@@ -484,6 +536,24 @@ class Core:
                 return {"ok": True, "result": self.observations.diagnostics(req)}
             if method == "identity":
                 return {"ok": True, "result": await session.identity(req.target)}
+            if method in ("participant_read","participant_list"):
+                result = await (session.participant_read(req) if method=="participant_read"
+                                else session.participant_list(req))
+                self.guard_evidence(req)
+                self.authority.check(req,method)
+                if method == "participant_list":
+                    visible = []
+                    for row in result["participants"]:
+                        try:
+                            self.authority.check(req,method,marked_id=row["participant_id"])
+                        except TelyxError as exc:
+                            if exc.details["kind"] != "authority_peer_denied":
+                                raise
+                        else:
+                            visible.append(row)
+                    result["participants"] = visible
+                self.authority.check_related_evidence(req,method,method,result)
+                return {"ok":True,"result":result}
             if method == "membership_read":
                 result = await session.read_registered_membership(req.target)
                 self.guard_evidence(req)
@@ -596,8 +666,18 @@ class Core:
                                      equivalent_fingerprint=equivalent_fingerprint)
         if record is None:
             return None
-        self.guard_evidence(req)
         intent = record.get("intent") or {}
+        if not isinstance(req, Scope):
+            self.guard_account(req)
+            if self.journal.recorded_identity(scope, verified=True, account_only=True) != record.get("identity"):
+                raise TelyxError("identity_configuration_changed")
+            self.authority.check_related_evidence(req, access_method, intent.get("action"),
+                                                  record.get("result"), intent)
+            return self.settle_operation_record(op_id, record)
+        self.guard_evidence(req)
+        if intent.get("action") == "participant_admin_set":
+            self.authority.check_related_evidence(req,access_method,intent["action"],
+                                                  record.get("result"),intent)
         if intent.get("action") == "forward_messages":
             source = Scope(network=req.network, account=req.account, target=intent["source_target"])
             self.authority.check(source, access_method)
@@ -650,11 +730,28 @@ class Core:
                 raise TelyxError("scenario_not_active")
         source_scope = None
         source_key = None
+        account_only = method in ACCOUNT_MUTATIONS
+        guard = self.guard_account if account_only else self.guard_evidence
         if method == "forward_messages":
             source_scope = Scope(network=req.network, account=req.account, target=req.source_target)
             _, source_key = self.select(source_scope)
         try:
-            if method in LIFECYCLE_MUTATIONS:
+            if account_only:
+                def check_account_authority(marked_id):
+                    guard(req)
+                    if method == "invite_join":
+                        self.authority.check_peer_result(req, method, marked_id)
+                    else:
+                        self.authority.check(req, method, marked_id=marked_id)
+                invoke, intent = await session.prepare_account(method, req, check_account_authority)
+            elif method == "participant_admin_set":
+                def check_subject_authority():
+                    guard(req)
+                    self.authority.check(req,method)
+                    self.authority.check(req,method,marked_id=req.participant_id)
+                invoke = await session.prepare_participant_admin(req, check_subject_authority)
+                intent = operation_intent(method, req)
+            elif method in LIFECYCLE_MUTATIONS:
                 invoke, intent = await self.lifecycle.prepare(method, req, session)
             else:
                 target = self.accounts[req.account].targets[req.target]
@@ -695,21 +792,31 @@ class Core:
         self.authority.check(req, method)
         if source_scope is not None:
             self.authority.check(source_scope, method)
-        self.guard_evidence(req)
+        guard(req)
+        if account_only:
+            check_account_authority(intent.get("marked_id"))
+        elif method == "participant_admin_set":
+            check_subject_authority()
         created, record = self.journal.begin(req.operation_id, scope, fingerprint,
-                                             intent, account_only=method == "bot_create",
+                                             intent, account_only=account_only or method == "bot_create",
                                              equivalent_fingerprint=equivalent)
         if not created:
             return self.operation_result(req, scope, fingerprint, equivalent_fingerprint=equivalent, access_method=method)
-        if method in ("membership_join", "membership_leave"):
+        if account_only or method in MEMBERSHIP_MUTATIONS:
             # Different session aliases may represent the same provider actor.
-            # Serialize the membership transition by verified native identity.
-            identity = self.journal.recorded_identity(scope, verified=True)
-            key = (req.network, identity["user_id"], identity_peer(identity))
-            lock = self._membership_locks.setdefault(key, asyncio.Lock())
+            # Serialize related account/peer transitions by verified native identity.
+            identity = self.journal.recorded_identity(scope, verified=True, account_only=account_only)
+            resource = (intent.get("marked_id") or ("invite", intent["invite_sha256"])
+                        if method == "invite_join" else
+                        ("contact",req.marked_id) if method in ("contact_add","contact_remove") else
+                        "profile" if account_only else
+                        ("admin",identity_peer(identity),req.participant_id) if method=="participant_admin_set"
+                        else identity_peer(identity))
+            key = (req.network, identity["user_id"], resource)
+            lock = self._resource_locks.setdefault(key, asyncio.Lock())
             async def serialized(invoke=invoke, lock=lock):
                 async with lock:
-                    self.guard_evidence(req)
+                    guard(req)
                     return await invoke()
             invoke = serialized
         held = {scope} if source_key is None else {scope, source_key}
@@ -739,7 +846,9 @@ class Core:
             response["error"] = {"stage": "operation_effect", **exc.details}
         except Exception as exc:
             error = {"stage": "operation_effect", **provider_error(
-                exc, membership_effect=method in ("membership_join", "membership_leave"))}
+                exc, membership_effect=method in MEMBERSHIP_MUTATIONS or method=="invite_join",
+                profile_effect=method == "account_profile_update",
+                contact_effect=method in ("contact_add","contact_remove"))}
             # A rejected later BotFather/album group says nothing conclusive
             # about earlier accepted effects in the same logical operation.
             response.update(outcome="outcome_unknown" if method in LIFECYCLE_MUTATIONS or method == "send_album"

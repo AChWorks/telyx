@@ -13,12 +13,15 @@ from io import BytesIO
 from datetime import datetime, timezone
 from dataclasses import dataclass
 from typing import Literal
+from urllib.parse import urlsplit, parse_qs
+import re
 
 from pydantic import Field, JsonValue, PrivateAttr, field_validator, model_validator, model_serializer
 from .config import StrictModel, Network, TelyxError, AccountAccess
 from .diagnostic import validation_issues
 from .artifacts import ArtifactRef, NamedStream, disk_io, hash_stream
 from .native_payload import NativePayload, PayloadButton
+from .native_participants import admin_fields
 from .predicates import Predicate, evaluate, matches_fields
 from .message_content import TextContent, FormattingEntity, validate_text_spans
 from .bot_settings import (BotCommand, SETTINGS, SettingSelectors, known_setting, normalize_value)
@@ -87,6 +90,75 @@ class PeerAssociation(AccountScope):
         return value
 
 
+def normalize_invite(value):
+    # A private invite is an opaque provider credential, not a URL to fetch.
+    # Accept native hashes and official private-invite links; do not impose
+    # a guessed hash length. Telegram validates the actual token.
+    value = value.strip()
+    if re.match(r"^(?:t\.me|telegram\.me|telegram\.dog)/", value, re.IGNORECASE):
+        value = "https://" + value
+    if "://" in value:
+        url = urlsplit(value)
+        if url.scheme == "tg" and url.netloc == "join" and not url.path and not url.fragment:
+            query = parse_qs(url.query, keep_blank_values=True)
+            values = query.get("invite", [])
+            value = values[0] if set(query) == {"invite"} and len(values) == 1 else ""
+        else:
+            if (url.scheme not in ("http","https") or url.netloc.casefold() not in ("t.me", "telegram.me", "telegram.dog")
+                    or url.query or url.fragment):
+                raise ValueError("provide a Telegram private invite link or hash")
+            path = url.path.strip("/")
+            value = path[1:] if path.startswith("+") else path.removeprefix("joinchat/") if path.startswith("joinchat/") else ""
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", value):
+        raise ValueError("provide a Telegram private invite link or hash")
+    return value
+
+
+class InviteInspect(AccountScope):
+    invite_hash: str = Field(min_length=1, repr=False,
+                            description="Private invite hash or official private invite link; never returned in results.",
+                            json_schema_extra={"writeOnly": True})
+
+    @field_validator("invite_hash")
+    @classmethod
+    def normalized(cls, value):
+        return normalize_invite(value)
+
+
+class AccountOperation(AccountScope):
+    operation_id: str = Field(min_length=1)
+
+
+class InviteJoin(InviteInspect, AccountOperation):
+    pass
+
+
+class ProfileUpdate(AccountOperation):
+    first_name: str | None = None
+    last_name: str | None = None
+    about: str | None = None
+
+    @model_validator(mode="after")
+    def changed_fields(self):
+        if all(getattr(self, name) is None for name in ("first_name","last_name","about")):
+            raise ValueError("provide at least one profile field")
+        return self
+
+
+class ContactOperation(AccountOperation):
+    marked_id: int = Field(gt=0)
+
+
+class ContactAdd(ContactOperation):
+    first_name: str
+    last_name: str = ""
+
+
+class PeerHistory(PeerAssociation):
+    limit: int = Field(default=20, gt=0)
+    before_id: int | None = Field(default=None, gt=0)
+
+
 class History(Scope):
     limit: int = Field(default=20, gt=0)
     before_id: int | None = Field(default=None, gt=0)
@@ -125,8 +197,49 @@ class WaitEvent(Scope, WaitArgs):
     pass
 
 
-class Operation(Scope):
-    operation_id: str = Field(min_length=1)
+class Operation(Scope, AccountOperation):
+    pass
+
+
+class ParticipantRead(Scope):
+    participant_id: int
+
+    @field_validator("participant_id")
+    @classmethod
+    def valid_participant(cls, value):
+        if value == 0:
+            raise ValueError("provide a nonzero marked participant ID")
+        return value
+
+
+class ParticipantList(Scope):
+    offset: int = Field(default=0, ge=0)
+    limit: int = Field(default=50, gt=0)
+    mode: Literal["recent","admins","search","restricted","kicked"] = "recent"
+    query: str | None = None
+
+    @model_validator(mode="after")
+    def query_filter(self):
+        if self.query is not None and self.mode not in ("search","restricted","kicked"):
+            raise ValueError("select a native search filter when providing a query")
+        return self
+
+
+class ParticipantAdmin(Operation):
+    participant_id: int = Field(gt=0)
+    is_admin: bool
+    rights: dict[str,bool] | None = Field(default=None,
+        description="Patch named rights supported by the installed native schema; omitted rights are preserved.",
+        json_schema_extra={"propertyNames":{"enum":list(admin_fields())}})
+    rank: str | None = None
+
+    @model_validator(mode="after")
+    def exact_rights(self):
+        if self.rights is not None and set(self.rights)-set(admin_fields()):
+            raise ValueError("unsupported native administrator right")
+        if not self.is_admin and (self.rank or any((self.rights or {}).values())):
+            raise ValueError("demotion cannot simultaneously grant administrator rights or rank")
+        return self
 
 
 class Send(Operation, TextContent):
@@ -321,7 +434,7 @@ class DownloadArtifact(Scope):
     message_id: int = Field(gt=0)
 
 
-class OperationList(Scope):
+class AccountOperationList(AccountScope):
     outcome: str | None = None
     action: str | None = None
     updated_before: str | None = None
@@ -332,6 +445,10 @@ class OperationList(Scope):
     @classmethod
     def timestamp(cls, value):
         return utc_stamp(value)
+
+
+class OperationList(Scope, AccountOperationList):
+    pass
 
 
 class EventSearch(Events):
@@ -432,7 +549,7 @@ class BotConfigure(BotOperation, SettingSelectors):
 class MethodContract:
     model: type[StrictModel] | None
     description: str
-    effect: Literal["read", "local_write", "message_mutation", "bot_mutation", "membership_mutation", "scenario"] = "read"
+    effect: Literal["read", "local_write", "message_mutation", "bot_mutation", "membership_mutation", "account_mutation", "scenario"] = "read"
     scenario: bool = False
     scenario_omit: tuple[str, ...] = ()
     token_reference: bool = False
@@ -444,6 +561,16 @@ class MethodContract:
 CORE_METHODS = {
     "capabilities": MethodContract(Capabilities, "Discover local runtime identity and supported method contracts; optional selected scope or schema, no Telegram call."),
     "account_identity": MethodContract(AccountScope, "Connect/reuse and verify the selected enrolled account without a bot target.", scenario=True),
+    "account_profile": MethodContract(AccountScope, "Read the selected account's verified native profile and entitlement flags; no phone or credentials.", scenario=True, account_wide=True),
+    "account_profile_update": MethodContract(ProfileUpdate, "Change explicitly supplied own name or bio fields; verify native readback and retain durable operation identity.", "account_mutation", scenario=True, account_wide=True),
+    "contacts_list": MethodContract(AccountScope, "Read native contacts of the selected account, filtered by its effective grant; no phone or access hash.", scenario=True, account_wide=True),
+    "contact_add": MethodContract(ContactAdd, "Add or rename one exact native user contact with explicit names, without importing a phone number or sharing phone visibility; verify readback.", "account_mutation", scenario=True, account_wide=True),
+    "contact_remove": MethodContract(ContactOperation, "Remove one exact contact from the selected account's contacts; no chat or remote account deletion; verify readback.", "account_mutation", scenario=True, account_wide=True),
+    "invite_inspect": MethodContract(InviteInspect, "Inspect a private Telegram invitation without joining or exposing the private invite reference.", scenario=True, account_wide=True),
+    "invite_join": MethodContract(InviteJoin, "Import an explicit private invitation, distinguish already joined, joined, pending approval and unknown effects; no purchase.", "account_mutation", scenario=True, account_wide=True),
+    "account_operation": MethodContract(AccountOperation, "Inspect durable account-scoped operation evidence by original operation ID; no remote request.", account_wide=True),
+    "account_operation_list": MethodContract(AccountOperationList, "List retained account-scoped operation summaries without Telegram access.", account_wide=True),
+    "peer_history": MethodContract(PeerHistory, "Read history of an exact native marked peer ID without creating a local association; no local observation journal write.", scenario=True, account_wide=True),
     "peer_discover": MethodContract(PeerDiscovery, "Enumerate native dialogs of the selected account; optional folder, search, result limit and marked-peer continuation. Actual provider identity, no implicit registration or membership.", scenario=True, account_wide=True),
     "peer_resolve": MethodContract(PeerSelector, "Resolve one exact marked peer ID or public username on the selected account; no local association.", scenario=True, account_wide=True),
     "peer_associate": MethodContract(PeerAssociation, "Verify the exact marked peer ID and reuse or create its stable local association for subsequent scoped operations; no remote mutation. Safe to repeat.", "local_write", scenario=True, account_wide=True),
@@ -459,6 +586,9 @@ CORE_METHODS = {
     "bot_delete": MethodContract(BotOperation, "Irreversibly delete only the explicitly authorized dedicated bot after exact target confirmation.", "bot_mutation", token_reference=True),
     "identity": MethodContract(Scope, "Connect/reuse the selected session and verify the actual user and configured bot/group/channel identity.", scenario=True),
     "membership_read": MethodContract(Scope, "Read actual selected-account membership and role in a configured group or channel; unknown is not absence.", scenario=True),
+    "participant_read": MethodContract(ParticipantRead, "Read one exact native member or channel participant's role and actual rights; distinguish unavailable evidence from absence.", scenario=True, account_wide=True),
+    "participant_list": MethodContract(ParticipantList, "Read a native paged participant or administrator list; native filter and explicit partial result, scoped by the selected account grant.", scenario=True, account_wide=True),
+    "participant_admin_set": MethodContract(ParticipantAdmin, "Set or remove administrator role for one exact user; native rights patch and rank with actual readback; no ownership transfer.", "membership_mutation", scenario=True, account_wide=True),
     "membership_join": MethodContract(Operation, "Join an exact verified channel or supergroup; distinguish membership from a submitted approval request, with durable operation identity.", "membership_mutation", scenario=True, account_wide=True),
     "membership_leave": MethodContract(Operation, "Leave an exact verified chat without deleting other members' history; verify membership readback and preserve uncertain outcomes.", "membership_mutation", scenario=True, account_wide=True),
     "history": MethodContract(History, "Read actual history of the configured peer, including observed keyboard identities.", scenario=True),
@@ -490,7 +620,8 @@ REQUESTS = {name: spec.model for name, spec in CORE_METHODS.items()}
 MESSAGE_MUTATIONS = frozenset(name for name, spec in CORE_METHODS.items() if spec.effect == "message_mutation")
 LIFECYCLE_MUTATIONS = frozenset(name for name, spec in CORE_METHODS.items() if spec.effect == "bot_mutation")
 MEMBERSHIP_MUTATIONS = frozenset(name for name, spec in CORE_METHODS.items() if spec.effect == "membership_mutation")
-MUTATIONS = LIFECYCLE_MUTATIONS | MESSAGE_MUTATIONS | MEMBERSHIP_MUTATIONS
+ACCOUNT_MUTATIONS = frozenset(name for name, spec in CORE_METHODS.items() if spec.effect == "account_mutation")
+MUTATIONS = LIFECYCLE_MUTATIONS | MESSAGE_MUTATIONS | MEMBERSHIP_MUTATIONS | ACCOUNT_MUTATIONS
 
 REGISTRY_OPERATIONS = frozenset({"target_prepare", "target_update", "target_remove"})
 DURABLE_OPERATIONS = MUTATIONS | REGISTRY_OPERATIONS

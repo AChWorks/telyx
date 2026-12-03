@@ -177,7 +177,7 @@ def verify_response(method, payload, status, value):
     if ("error" in value and (not isinstance(error, dict) or not isinstance(error.get("kind"), str))
             or not value["ok"] and not any(key in value for key in ("error", "outcome", "status"))):
         raise ResponseMismatch("invalid_envelope")
-    if method in DURABLE_OPERATIONS or method == "operation":
+    if method in DURABLE_OPERATIONS or method in ("operation", "account_operation"):
         recorded = value["ok"] or "outcome" in value or "operation_id" in value
         if recorded:
             if value.get("operation_id") != payload.get("operation_id") or not isinstance(value.get("operation_id"), str):

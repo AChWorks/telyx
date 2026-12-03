@@ -27,6 +27,10 @@ Supported actions:
 | Action | Arguments and result |
 | --- | --- |
 | account_identity | Verify the selected enrolled account (account scope). |
+| account_profile, account_profile_update | Read own native profile or patch explicit first_name/last_name/about fields (account scope). |
+| contacts_list, contact_add, contact_remove | Account scope; contact snapshot, exact marked_id and explicit names for add/rename, or exact marked_id for remove. |
+| invite_inspect, invite_join | Account scope, private invite_hash; inspection or durable join with verified/pending/unknown outcome. |
+| peer_history | Account scope, exact marked_id, optional limit/before_id; no target registration. |
 | peer_discover | Account scope, optional query, folder, limit and after; native visible dialog identities. |
 | peer_resolve | Account scope, exact marked_id or public username; verify one peer. |
 | peer_associate | Account scope, exact marked_id; associate or reuse a stable local peer. |
@@ -35,6 +39,8 @@ Supported actions:
 | history | Optional `limit`, `before_id`, same as the direct core method. |
 | membership_read | Read actual group/channel membership and role of the selected account. |
 | membership_join, membership_leave | Native ordinary membership change on a peer scope; runner derives its durable operation ID and preserves actual outcome. |
+| participant_read, participant_list | Peer scope, exact participant_id or native mode/query/offset/limit; actual participant role and rights. |
+| participant_admin_set | Peer scope, exact positive participant_id, is_admin, optional rights patch and rank; durable native admin role change. |
 | send | `text`, optional `reply_to`, `entities`; core returns the recorded send operation. |
 | forward_messages | Literal `source_target` in the destination account/network, ordered `message_ids`, optional `mode` (forward or copy); native acknowledgement and readback. |
 | edit_message | `message_id`, `text`, optional `entities`; exact outgoing message. |
@@ -63,7 +69,10 @@ A top-level `scopes` object can name reusable literal scope objects
 and a step can refer to one by its string alias. A fixture step has no scope
 and returns its JSON value without evaluating any embedded references.
 Use it for test inputs and expected values, not credential material or
-binary artifact storage. Known fixture references are checked before
+binary artifact storage. Private invitation arguments belong in the explicit
+invite_hash input. Guided review hides that input; an exact locally saved
+plan is private credential-bearing material and must be protected. A pending
+join request must be asserted as pending_approval, not as membership. Known fixture references are checked before
 external steps when their arguments are resolvable. Aliases resolve into the
 same scoped action contract and plan fingerprint. The definition is checked
 before execution, including

@@ -389,7 +389,7 @@ class Operator:
     def recovery_label(record):
         if record["kind"] == "operation":
             return (f"Operation {record['operation_id']} | "
-                    f"{record['network']} / {record['account']} / {record['target']}")
+                    f"{record['network']} / {record['account']} / {record.get('target', 'account scope')}")
         if record["kind"] == "scenario":
             return f"Scenario run {record['run_id']}"
         return f"Session for verification/adoption ({record['network']}): {record['session']}"
@@ -412,7 +412,8 @@ class Operator:
 
     def inspect_recovery(self, entry):
         path, record = entry
-        method = "operation" if record["kind"] == "operation" else "scenario_status"
+        method = (("operation" if "target" in record else "account_operation")
+                  if record["kind"] == "operation" else "scenario_status")
         result = self.call(method, {key: value for key, value in record.items() if key != "kind"})
         if self.report(result):
             if self.resolved(record, result):
@@ -422,20 +423,21 @@ class Operator:
                 if self.terminal.choice(["Keep reference", "Remove reference (journal and evidence unchanged)"]) == 1:
                     self.recovery.forget(path)
 
-    def perform(self, method, payload):
+    def perform(self, method, payload, *, scope=None):
+        scope = self.scope if scope is None else scope
         discovery = self.call("capabilities", {"method": method})
         if not discovery.get("ok"):
             self.report(discovery)
             return
         op = discovery["result"].get("replay", {}).get("new_id_prefix", "") + str(uuid4())
-        self.last_operation = {**self.scope, "operation_id": op}
+        self.last_operation = {**scope, "operation_id": op}
         # Persist the exact locator before dispatch, without duplicating
         # arguments, results or credentials from the core journal.
         path = self.recovery.remember("operation", **self.last_operation)
         self.terminal.line(f"Operation ID: {op}", "muted")
         self.terminal.line("Request in progress. Ctrl+C stops waiting, not necessarily the operation.", "warning")
         try:
-            result = self.call(method, {**self.scope, **payload, "operation_id": op})
+            result = self.call(method, {**scope, **payload, "operation_id": op})
         except KeyboardInterrupt:
             self.notice = (f"Wait interrupted. Inspect operation {op}; do not repeat blindly.", "warning")
             raise Back() from None
@@ -1058,18 +1060,19 @@ class Operator:
             except TelyxError as exc:
                 self.report({"ok": False, "error": exc.details})
 
-    def inspect_operation(self):
+    def inspect_operation(self, *, scope=None):
         self.ready()
         entry = self.choose_recovery("operation")
         if entry is not None:
             self.inspect_recovery(entry)
             return
-        scope = self.scope or self.select_target()
+        scope = scope or self.scope or self.select_target()
         t = self.terminal
-        if self.last_operation and all(self.last_operation[key] == value for key,value in scope.items()):
+        if self.last_operation and all(self.last_operation.get(key) == value for key,value in scope.items()):
             t.line(f"Last operation: {self.last_operation['operation_id']}", "muted")
         op = t.ask("Operation ID")
-        self.report(self.call("operation", {**scope, "operation_id": op}))
+        self.report(self.call("operation" if "target" in scope else "account_operation",
+                              {**scope, "operation_id": op}))
 
     def scenarios(self):
         from .operator_scenarios import ScenarioMenu

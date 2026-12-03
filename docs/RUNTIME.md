@@ -150,6 +150,13 @@ JSON request/result. CLI and API operations:
 | Method | Additional arguments (all scoped calls require network/account/target) |
 | --- | --- |
 | capabilities | optional scope object, method name, include_schema (default false), provider_types category; installed runtime, typed contracts and SDK discovery without a Telegram request |
+| account_profile | network/account; verified native own profile and Premium flag, without phone or credentials |
+| account_profile_update | network/account, operation_id and explicit first_name, last_name and/or about; omitted fields preserved |
+| contacts_list | network/account; verified contact snapshot with explicit completeness |
+| contact_add, contact_remove | network/account, operation_id, exact positive marked_id; add/rename requires first_name, optional last_name, without phone import |
+| invite_inspect, invite_join | network/account, invite_hash (private hash or Telegram invite link); join additionally requires operation_id |
+| account_operation, account_operation_list | network/account; original operation_id or optional outcome/action/time/offset/limit filters |
+| peer_history | network/account, exact marked_id, optional limit and before_id; read without registering a target |
 | target_list | explicit network/account; configured target metadata and dedicated provisioning grant |
 | peer_discover | explicit network/account, optional folder, limit, query and after; enumerate actual native dialogs under an opted-in grant |
 | peer_resolve | network/account, exactly one marked_id or public username; verify the native peer, no local change |
@@ -160,6 +167,9 @@ JSON request/result. CLI and API operations:
 | history | optional positive limit, before_id |
 | membership_read | read the selected account's actual group/channel membership and role; unknown is not absence |
 | membership_join, membership_leave | operation_id; ordinary verified channel/supergroup join or channel/group leave; durable result and actual readback |
+| participant_read | participant_id (exact marked identity); native membership, role and rights |
+| participant_list | optional mode (recent/admins/search/restricted/kicked), query, offset and limit; provider pagination and explicit partial evidence |
+| participant_admin_set | operation_id, positive participant_id, is_admin; optional native rights patch and rank for channels/supergroups |
 | checkpoint | none; resolve the target and return the current scoped event cursor |
 | wait_event | after (exclusive cursor), match and/or predicate, finite nonnegative timeout_seconds |
 | diagnostics | none; read local session/cache, historical association, cursor and observation-failure evidence without connecting |
@@ -260,8 +270,35 @@ IDs. An already-achieved state is a verified no-op; a submitted join request
 is `state: pending_approval` with unknown current membership, not a confirmed
 join. Inspect membership and the same operation after lost acknowledgement;
 do not repeat with a new operation ID merely because delivery is uncertain.
-Basic-group invite join, private invitation import/management and specialized
-Community/monoforum membership remain separate unfinished capabilities.
+Private invitations are account-scoped: inspect using `invite_inspect`,
+then submit `invite_join` with a stable operation ID. A preview is not
+proof of membership; a pending approval is not a joined peer. A successful
+join requires native readback, and an already-joined result is a verified
+no-op. A peer-restricted grant can authorize an invite only when the
+provider exposes an allowed exact peer identity. Paid subscription invites
+are reported separately; these methods do not purchase subscriptions.
+The normalized invite hash is not returned or retained in journal evidence;
+only its digest identifies the submitted intent. An interrupted account
+operation can be inspected by `account_operation` without a target alias.
+
+Account-scoped profile patches preserve omitted fields (an explicit empty
+string is distinct from omission). Contact add/rename and remove use exact
+native user identity; they do not import phone numbers or change phone
+visibility. Contact absence requires a complete native snapshot. Read-only
+clients can use `peer_history` with an authorized marked ID without creating
+a local association. These reads do not establish a live observation target.
+
+Participant read/list uses native role and rights evidence. For channels
+and supergroups the native request window is 200, not a total traversal
+cap; use the returned next_offset with the same filter. Basic groups use
+their native participant snapshot and support recent/admins listing.
+Both the chat and selected participant must be within the effective grant.
+Administrator changes preserve unspecified channel rights and rank,
+read back actual state, and do not transfer ownership. Basic groups expose
+the native boolean admin role rather than a fabricated granular rights
+model. Private invitation administration, approval/decline by admins,
+other participant mutations and specialized Community/monoforum membership
+remain unfinished capabilities.
 
 In the trusted local Terminal account editor, choose Full Management,
 Custom Access, Read Only, or restore the existing registered-peer mode.

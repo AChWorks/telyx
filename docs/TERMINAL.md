@@ -363,8 +363,17 @@ service, Select active target and MCP Tunnel Management.
   verifies identity, reads own role/membership, joins an ordinary
   channel/supergroup or leaves a group/channel. Pending approval and
   uncertain provider outcomes are shown separately. The original operation
-  ID is retained for recovery. Private invite import, participant
-  administration and specialized memberships remain in Issue #22.
+  ID is retained for recovery. **Inspect private invitation** accepts a
+  hidden private invite hash/link and previews the actual provider response.
+  Cancel leaves membership unchanged; joining explicitly submits the
+  invitation and shows the verified, pending or uncertain result. Paid
+  subscription invitations do not trigger purchases. After verified join,
+  the peer can be selected as a local association. **Inspect account
+  operation** recovers the original account-scoped operation ID without
+  requiring a target. Profile, contact and participant/admin contracts
+  are available through CLI/API/MCP and the guided scenario builder;
+  dedicated direct-management menus, invite administration, approval
+  handling and specialized memberships remain in Issue #22.
 - **Targets & bot lifecycle > Manage target registrations** adds existing
   bots or explicit group/channel peers, edits selectors, and removes local
   registrations. Group/channel registration and changed selectors are

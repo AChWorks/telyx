@@ -609,24 +609,13 @@ class ScenarioRunner:
         self.core.guard_account(scope)
         return encode([scope.network, scope.account, None])
 
-    def check_account_result(self, scope, action, record, method):
-        if scope is None or isinstance(scope, Scope):
+    def check_related_result(self, scope, action, record, method):
+        if scope is None or (isinstance(scope,Scope) and action not in
+                             ("participant_read","participant_list","participant_admin_set")):
             return
-        spec = CORE_METHODS.get(action)
-        account = self.core.accounts[scope.account]
-        # Revoking opt-in management restores the historical registered-peer
-        # authority; old account-wide results must not reopen that access.
-        if spec is not None and spec.account_wide and account.ai_access is None:
-            self.core.authority.check(scope, action)
         response = json.loads(record).get("response", {}) if record else {}
-        result = response.get("result") or {}
-        if not isinstance(result, dict):
-            return
-        marked_ids = ([result["marked_id"]] if type(result.get("marked_id")) is int else [])
-        marked_ids += [item["marked_id"] for item in result.get("peers", [])
-                       if isinstance(item, dict) and type(item.get("marked_id")) is int]
-        for marked_id in marked_ids:
-            self.core.authority.check(scope, method, marked_id=marked_id)
+        self.core.authority.check_related_evidence(scope, method, action, response.get("result"),
+                                                  response.get("intent"))
 
     def resolve_peer_scope(self, scope, results):
         if not isinstance(scope, PeerScopeReference):
@@ -667,7 +656,7 @@ class ScenarioRunner:
                 for _, _, action, scope_json, _, record in self.store.rows(run_id):
                     scope = stored_scope(scope_json)
                     self.check_forward_scope(scope, action, record, "scenario_list")
-                    self.check_account_result(scope, action, record, "scenario_list")
+                    self.check_related_result(scope, action, record, "scenario_list")
             except TelyxError:
                 # Don't expose a reconfigured/removed identity's run ID or
                 # details through a new discovery surface.
@@ -705,7 +694,7 @@ class ScenarioRunner:
             else:
                 item = json.loads(record)
                 self.check_forward_scope(scope, action, record, method)
-                self.check_account_result(scope, action, record, method)
+                self.check_related_result(scope, action, record, method)
                 steps.append(item)
         result = {"ok": row[2] == "passed", "run_id": run_id,
                   "status": row[2], "created_at": row[1], "steps": steps}
@@ -736,8 +725,10 @@ class ScenarioRunner:
                         self.core.authority.check(step.scope, step.action)
                         # Known account peer selectors can be authorized now,
                         # before any earlier step causes an effect.
-                        if step.action in ("peer_associate", "peer_resolve") and type(step.args.get("marked_id")) is int:
+                        if step.action in ("peer_associate", "peer_resolve", "peer_history","contact_add","contact_remove") and type(step.args.get("marked_id")) is int:
                             self.core.authority.check(step.scope, step.action, marked_id=step.args["marked_id"])
+                        if step.action in ("participant_read","participant_admin_set") and type(step.args.get("participant_id")) is int:
+                            self.core.authority.check(step.scope,step.action,marked_id=step.args["participant_id"])
                     if step.action == "forward_messages" and isinstance(step.args.get("source_target"), str):
                         source = Scope(network=step.scope.network, account=step.scope.account,
                                        target=step.args["source_target"])

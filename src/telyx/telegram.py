@@ -23,7 +23,9 @@ from .store import encode, now
 from .native_payload import native_media, payload_metadata, verify_payload
 from .peers import (peer_id, peer_fields, peer_namespace, matches_context,
                     sent_by_actor, owned_outgoing, iter_dialog_identities, describe_peer, ResolvedNativePeer)
-from .native_membership import read_membership, read_invite, membership_request, change_membership
+from .native_membership import read_membership, read_invite, membership_request, change_membership, join_invite
+from .native_account import read_profile, update_profile, read_contacts, contact_reference, change_contact
+from .native_participants import read_participant, list_participants, subject_reference, change_admin
 from .message_content import (native_entities, projected_entities, redact_projected_links,
                               reply_context, verify_text, verify_content)
 
@@ -265,7 +267,7 @@ def serialize_message(message, network, user_id, chat_id, *, peer_kind=None):
     return projected
 
 
-def provider_error(exc, *, membership_effect=False):
+def provider_error(exc, *, membership_effect=False, profile_effect=False, contact_effect=False):
     # Explicit provider rejection is distinct from timeout/unknown delivery.
     # A callback timeout is NOT proof that the bot did nothing.
     definitive = (
@@ -283,7 +285,15 @@ def provider_error(exc, *, membership_effect=False):
                        errors.UserBannedInChannelError, errors.UserNotParticipantError,
                        errors.ChatIdInvalidError, errors.UserCreatorError,
                        errors.InviteHashExpiredError, errors.InviteHashInvalidError,
-                       errors.InviteHashEmptyError, errors.UsersTooMuchError)
+                       errors.InviteHashEmptyError, errors.UsersTooMuchError,
+                       errors.RightForbiddenError, errors.AdminRankInvalidError,
+                       errors.AdminRankEmojiNotAllowedError, errors.UserAdminInvalidError,
+                       errors.ChatAdminInviteRequiredError, errors.AdminsTooMuchError,
+                       errors.UserIdInvalidError, errors.UserPrivacyRestrictedError)
+    if profile_effect:
+        definitive += (errors.FirstNameInvalidError, errors.AboutTooLongError)
+    if contact_effect:
+        definitive += (errors.UserIdInvalidError,errors.FirstNameInvalidError,errors.UserPrivacyRestrictedError)
     error = {"kind": "provider_rejected" if isinstance(exc, definitive) else "outcome_unknown",
              "provider_error": type(exc).__name__, **exception_details(exc)}
     if isinstance(exc, errors.RPCError):
@@ -576,25 +586,124 @@ class TelegramAccount:
             raise TelyxError("membership_context_changed")
         return result
 
-    async def inspect_invite(self, invite_hash):
-        # Internal readback. Future public callers must establish their
-        # own scoped authority before passing a private invite reference.
+    async def participant_context(self, target):
+        client, entity = await self.resolve(target)
+        actor = self.user_id
+        def check():
+            if self.client is not client or self.user_id != actor or self.targets.get(target) is not entity:
+                raise TelyxError("membership_context_changed")
+        return client, entity, actor, check
+
+    async def participant_read(self, req):
+        client, entity, actor, check = await self.participant_context(req.target)
+        return await read_participant(client, entity, actor, req.participant_id, check)
+
+    async def participant_list(self, req):
+        client, entity, actor, check = await self.participant_context(req.target)
+        return await list_participants(client, entity, actor, req.offset, req.limit,
+                                       req.mode, req.query, check)
+
+    async def prepare_participant_admin(self, req, check_authority):
+        client, entity, actor, check = await self.participant_context(req.target)
+        peer = describe_peer(entity, actor_id=actor)
+        if peer.kind not in ("basic_group","supergroup","broadcast","gigagroup"):
+            raise TelyxError("membership_semantics_unqualified")
+        if peer.namespace == "chat" and (req.rights is not None or req.rank is not None):
+            raise TelyxError("basic_group_admin_rights_unavailable")
+        subject = await subject_reference(client, req.participant_id, actor)
+        check()
+        check_authority()
+        async def invoke():
+            return await change_admin(client,entity,actor,req.participant_id,subject,req,
+                                      check,check_authority)
+        return invoke
+
+    async def account_context(self):
         await self.connect()
         client, actor = self.client, self.user_id
+        def check_context():
+            if self.client is not client or self.user_id != actor:
+                raise TelyxError("account_identity_changed")
+        return client, actor, check_context
+
+    async def account_profile(self):
+        client, actor, check = await self.account_context()
+        return redact_json(await read_profile(client, actor, check))
+
+    async def contacts_list(self):
+        client, actor, check = await self.account_context()
+        return await read_contacts(client, actor, check)
+
+    async def inspect_invite(self, invite_hash):
+        client, actor, check = await self.account_context()
         result = await read_invite(client, invite_hash, actor)
-        if self.client is not client or self.user_id != actor:
-            raise TelyxError("account_identity_changed")
+        check()
         return result
+
+    async def prepare_account(self, method, req, check_authority):
+        client, actor, check = await self.account_context()
+        if method == "account_profile_update":
+            values = {name: getattr(req, name) for name in ("first_name","last_name","about")
+                      if getattr(req, name) is not None}
+            async def invoke():
+                return await update_profile(client,actor,values,check,lambda:check_authority(None))
+            return invoke, {"action":method, "fields":sorted(values)}
+        if method in ("contact_add","contact_remove"):
+            check_authority(req.marked_id)
+            subject = await contact_reference(client,actor,req.marked_id,check)
+            check_authority(req.marked_id)
+            async def invoke():
+                return await change_contact(client,actor,method,req,subject,check,
+                                            lambda:check_authority(req.marked_id))
+            return invoke, {"action":method,"marked_id":req.marked_id}
+        if method == "invite_join":
+            before = await read_invite(client, req.invite_hash, actor)
+            check()
+            marked = before.peer.marked_id if before.peer else None
+            check_authority(marked)
+            if before.subscription_required:
+                raise TelyxError("invite_subscription_required")
+            async def invoke():
+                # Refresh within the shared resource lock, so concurrent
+                # requests for the same invite do not replay a completed join.
+                check()
+                fresh = await read_invite(client, req.invite_hash, actor)
+                check()
+                if before.peer is not None and (fresh.peer is None or
+                        fresh.peer.marked_id != before.peer.marked_id):
+                    raise TelyxError("invite_identity_changed")
+                if fresh.subscription_required:
+                    raise TelyxError("invite_subscription_required")
+                return await join_invite(client, req.invite_hash, actor, fresh, check,
+                                         check_authority)
+            return invoke, {"action":method,
+                            "invite_sha256":hashlib.sha256(req.invite_hash.encode()).hexdigest(),
+                            "marked_id":marked}
+        raise TelyxError("unknown_account_action")
+
+    async def read_peer_history(self, marked_id, limit, before_id):
+        client, actor, check = await self.account_context()
+        entity = await client.get_entity(marked_id)
+        check()
+        if peer_id(entity) != marked_id:
+            raise TelyxError("peer_identity_mismatch")
+        result = await self._native_history(client, entity, actor, limit, before_id)
+        check()
+        return {"marked_id":marked_id, "messages":result}
+
+    async def _native_history(self, client, entity, actor, limit, before_id):
+        marked = peer_id(entity)
+        kind = describe_peer(entity, actor_id=actor).kind
+        messages = await client.get_messages(entity, limit=limit, offset_id=before_id or 0)
+        actual = [m for m in messages if isinstance(m, types.Message)]
+        if any(m.chat_id != marked or m.id <= 0 for m in actual):
+            raise TelyxError("history_message_mismatch")
+        return [serialize_message(m, self.account.network, actor, marked, peer_kind=kind)
+                for m in actual]
 
     async def history(self, target, limit, before_id):
         client, bot = await self.resolve(target)
-        messages = await client.get_messages(bot, limit=limit, offset_id=before_id or 0)
-        actual = [m for m in messages if isinstance(m, types.Message)]
-        if any(m.chat_id != peer_id(bot) or m.id <= 0 for m in actual):
-            raise TelyxError("history_message_mismatch")
-        return [serialize_message(m, self.account.network, self.user_id, peer_id(bot),
-                                  peer_kind=describe_peer(bot, actor_id=self.user_id).kind)
-                for m in actual]
+        return await self._native_history(client, bot, self.user_id, limit, before_id)
 
     async def scoped_message(self, client, bot, message_id, error_kind, *, outgoing=None, recorded_send=False):
         chat_id = peer_id(bot)
