@@ -8,19 +8,25 @@ set -euo pipefail
 caller="$PWD"
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 root="$PWD"
-env_dir="$root/.venv"
+env_dir=""
+default_venv="$root/.venv"
+register_owner=""
+register_local=true
 menu=true
 state=""
 while (($#)); do
     case "$1" in
+        --register-owner) [[ $# -ge 2 && -n "$2" ]] || { echo "Missing account after --register-owner." >&2; exit 2; }; register_owner="$2"; shift 2 ;;
+        --default-venv) [[ $# -ge 2 && -n "$2" ]] || { echo "Missing default environment path." >&2; exit 2; }; default_venv="$2"; shift 2 ;;
+        --no-launcher) register_local=false; shift ;;
         --no-menu) menu=false; shift ;;
-        --venv) [[ $# -ge 2 ]] || { echo "Missing path after --venv." >&2; exit 2; }; env_dir="$2"; shift 2 ;;
-        --state) [[ $# -ge 2 ]] || { echo "Missing path after --state." >&2; exit 2; }; state="$2"; shift 2 ;;
-        --help) printf 'Usage: bash install.sh [--no-menu] [--state PATH] [--venv PATH]\nInstall or update the current checkout; reuse its compatible virtual environment.\n'; exit 0 ;;
+        --venv) [[ $# -ge 2 && -n "$2" ]] || { echo "Missing path after --venv." >&2; exit 2; }; env_dir="$2"; shift 2 ;;
+        --state) [[ $# -ge 2 && -n "$2" ]] || { echo "Missing path after --state." >&2; exit 2; }; state="$2"; shift 2 ;;
+        --help) printf 'Usage: bash install.sh [--no-menu] [--no-launcher] [--state PATH] [--venv PATH] [--register-owner USER]\nInstall or update the current checkout; reuse its compatible virtual environment.\n'; exit 0 ;;
         *) printf 'Unknown option: %s. Use --help.\n' "$1" >&2; exit 2 ;;
     esac
 done
-if [[ "$env_dir" != /* ]]; then env_dir="$caller/$env_dir"; fi
+if [[ -n "$env_dir" && "$env_dir" != /* && "$env_dir" != "~/"* ]]; then env_dir="$caller/$env_dir"; fi
 if [[ -n "$state" && "$state" != /* && "$state" != "~/"* ]]; then state="$caller/$state"; fi
 if [[ -t 1 && "${TERM:-dumb}" != dumb && -z "${NO_COLOR+x}" ]]; then
     green=$'\033[32m'; yellow=$'\033[33m'; red=$'\033[31m'; reset=$'\033[0m'
@@ -46,16 +52,43 @@ find_python() {
     done < <(compgen -c python3. | sort -Vu)
     return 1
 }
+# Registration is an administrative operation, separate from executing the
+# selected user's installer/package. Never run an existing user venv as root.
+if [[ -n "$register_owner" ]]; then
+    (( EUID == 0 )) || fail "Run system registration from a trusted checkout/release as an administrator."
+    system_python=""
+    for candidate in /usr/bin/python3 /usr/local/bin/python3 /usr/bin/python3.[0-9]* /usr/local/bin/python3.[0-9]*; do
+        [[ -x "$candidate" ]] || continue
+        actual=$(/usr/bin/readlink -f -- "$candidate") || continue
+        trusted=true
+        [[ $(/usr/bin/stat -c '%u' -- "$candidate") == 0 ]] || continue
+        for check in "$actual" "${candidate%/*}"; do
+            while [[ "$check" != / ]]; do
+                metadata=$(/usr/bin/stat -Lc '%u %a' -- "$check") || { trusted=false; break; }
+                read -r owner mode <<< "$metadata"
+                if [[ "$owner" != 0 ]] || (( (8#$mode & 022) != 0 )); then trusted=false; break; fi
+                check="${check%/*}"; [[ -n "$check" ]] || check=/
+            done
+            $trusted || break
+        done
+        $trusted || continue
+        if "$actual" -I -c 'import sys; raise SystemExit(sys.version_info < (3,11))'; then
+            system_python="$candidate"; break
+        fi
+    done
+    [[ -n "$system_python" ]] || fail "System registration requires a trusted system Python 3.11+."
+    registration=(register-system --owner "$register_owner")
+    [[ -z "$env_dir" ]] || registration+=(--venv "$env_dir")
+    [[ -z "$state" ]] || registration+=(--state "$state")
+    exec "$system_python" -I "$root/scripts/launcher.py" "${registration[@]}"
+fi
+if (( EUID == 0 )); then
+    fail "Install or update as the intended installation owner. To register an existing non-root installation for root and its owner, use --register-owner USER. No root runtime or state was created."
+fi
+
 printf '\nTelyx | Installation and update\nhttps://github.com/AChWorks/telyx\n\n'
 [[ -f pyproject.toml && -d src/telyx ]] || fail "Run this installer from a complete Telyx source checkout."
-if [[ -e "$env_dir" || -L "$env_dir" ]]; then
-    [[ -d "$env_dir" && ! -L "$env_dir" && -f "$env_dir/pyvenv.cfg" ]] || fail "The selected path is not a normal virtual environment. It was left untouched. Choose another path with --venv."
-    python="$env_dir/bin/python"
-    usable_python "$python" || fail "Existing environment is incompatible or damaged (Python 3.11+ required). It was preserved; choose another path with --venv."
-    "$python" -c 'import sys; assert sys.prefix != sys.base_prefix' || fail "Existing environment does not isolate Python packages."
-    info "Reusing existing virtual environment."
-else
-    if ! python=$(find_python); then
+provision_python() {
         warn "No usable installed Python 3.11+ with venv/ensurepip was found."
         # Offer only missing Debian/Ubuntu packages, never upgrade the host.
         if command -v apt-cache >/dev/null && command -v apt-get >/dev/null && [[ -t 0 && -t 1 ]]; then
@@ -91,6 +124,40 @@ else
         else
             fail "Install a supported Python 3.11+ interpreter with venv/ensurepip using your distribution, then rerun. No system changes were made."
         fi
+}
+
+# Resolve the selection before modifying any runtime, including legacy custom
+# paths explicitly provided by the owner. The registered paths win as defaults.
+if ! selection_python=$(find_python no); then
+    provision_python
+    selection_python="$python"
+fi
+selection_args=(paths --default-venv "$default_venv")
+$register_local || selection_args+=(--no-launcher)
+[[ -z "$env_dir" ]] || selection_args+=(--venv "$env_dir")
+[[ -z "$state" ]] || selection_args+=(--state "$state")
+# NUL-delimited absolute paths; propagate helper failure.
+selection_file=$(mktemp)
+trap 'rm -f -- "$selection_file"' EXIT
+"$selection_python" -I "$root/scripts/launcher.py" "${selection_args[@]}" > "$selection_file" ||
+    fail "Could not select the intended installation; no runtime was changed."
+mapfile -d '' -t selected_paths < "$selection_file"
+rm -f -- "$selection_file"
+trap - EXIT
+[[ ${#selected_paths[@]} == 4 ]] || fail "Invalid installation selection."
+env_dir="${selected_paths[0]}"
+state="${selected_paths[1]}"
+export XDG_CONFIG_HOME="${selected_paths[2]}"
+export XDG_RUNTIME_DIR="${selected_paths[3]}"
+if [[ -e "$env_dir" || -L "$env_dir" ]]; then
+    [[ -d "$env_dir" && ! -L "$env_dir" && -f "$env_dir/pyvenv.cfg" ]] || fail "The selected path is not a normal virtual environment. It was left untouched. Choose another path with --venv."
+    python="$env_dir/bin/python"
+    usable_python "$python" || fail "Existing environment is incompatible or damaged (Python 3.11+ required). It was preserved; choose another path with --venv."
+    "$python" -c 'import sys; assert sys.prefix != sys.base_prefix' || fail "Existing environment does not isolate Python packages."
+    info "Reusing existing virtual environment."
+else
+    if ! python=$(find_python); then
+        provision_python
     fi
     info "Using $("$python" --version). Creating a private project environment."
     "$python" -m venv "$env_dir" || fail "Virtual environment creation failed. Check disk space and Python venv support."
@@ -173,10 +240,21 @@ if $managed && [[ -e "$selected_state/tunnel/update.json" || -L "$selected_state
     fi
     ready_message=true
 fi
+if $register_local; then
+    "$selection_python" -I "$root/scripts/launcher.py" register-local --venv "$env_dir" --state "$state" ||
+        fail "Package is installed, but native launcher registration failed. Resolve the reported collision and rerun."
+    native_path=$("$selection_python" -I -c 'import pwd,os; print(pwd.getpwuid(os.getuid()).pw_dir + "/.local/bin/telyx")')
+    resolved_command=$(command -v telyx 2>/dev/null || true)
+    if [[ "$resolved_command" != "$native_path" && "$resolved_command" != /usr/local/bin/telyx ]]; then
+        warn "The native launcher is $native_path. Open a fresh login shell; if another command shadows it or your distribution omits ~/.local/bin from PATH, see docs/TERMINAL.md."
+    fi
+fi
 if $ready_message; then info "Telyx is ready."; fi
 if $menu && [[ -t 0 && -t 1 ]]; then
     exec "$python" -m telyx.cli "${args[@]}" interactive --offer-tunnel
 fi
-printf 'Start the menu: %q -m telyx.cli' "$python"
-printf ' %q' "${args[@]}" interactive
-printf '\n'
+if $register_local; then
+    printf 'Start the menu: telyx\n'
+else
+    printf 'Start the menu: %q --state %q\n' "$env_dir/bin/telyx" "$state"
+fi

@@ -22,7 +22,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state", type=Path,
                         default=Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "telyx")
-    sub = parser.add_subparsers(dest="command", required=True)
+    sub = parser.add_subparsers(dest="command")
     sub.add_parser("serve", help="Run the shared session core and private HTTP API")
     sub.add_parser("status", help="Discover the running core and configured identities")
     interactive_parser = sub.add_parser("interactive", help="Open the interactive terminal menu")
@@ -40,6 +40,8 @@ def main():
     tunnel.add_argument("action", choices=("status", "start", "stop", "restart", "doctor", "enable",
                                            "disable", "remove", "recover", "run", "update-pause", "update-resume"))
     args = parser.parse_args()
+    if args.command is None:
+        args.command = "interactive"
     try:
         # All task-created state and sidecars should be private by default.
         os.umask(0o077)

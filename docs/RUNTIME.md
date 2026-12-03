@@ -93,13 +93,14 @@ printf '%s\n' '{"network":"main","account":"test-user","target":"qualification"}
   .venv/bin/telyx --state /private/telyx call identity
 ```
 
-For a remote-bootstrap installation, optionally add the installed environment
-to the PATH of the **current shell** (no shell profile is modified):
-
-```sh
-export PATH="${XDG_DATA_HOME:-$HOME/.local/share}/telyx/venv/bin:$PATH"
-telyx --help
-```
+The installer registers the native `telyx` command, with the selected private
+state as its default. No subcommand opens the terminal menu; explicit CLI,
+API and MCP workflows remain machine-oriented. See
+[shared launcher registration](TERMINAL.md#shared-command-from-root-and-the-installation-owner)
+for the root/owner command. A root invocation of that command runs as the
+selected owner and accesses the same Core, not a second privileged runtime.
+Existing automation may continue calling the virtual environment's console
+entry point and passing an explicit `--state`.
 
 For a headless first-use check with no enrolled accounts, create an owner-only
 configuration and state directory (choose new private paths, not existing
