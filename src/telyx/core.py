@@ -20,11 +20,12 @@ from pydantic import ValidationError
 
 from .config import (FileLease, TelyxError, load_accounts, load_backend_hooks,
                      load_config, state_directory, private_stat)
-from .models import REQUESTS, LIFECYCLE_MUTATIONS, MUTATIONS, ACCOUNT_MUTATIONS, MEMBERSHIP_MUTATIONS, Scope, AccountAccessChange, validation_issues
+from .models import REQUESTS, LIFECYCLE_MUTATIONS, MUTATIONS, ACCOUNT_MUTATIONS, MEMBERSHIP_MUTATIONS, PARTICIPANT_MUTATIONS, CHAT_MUTATIONS, Scope, AccountAccessChange, validation_issues
 from .bot_api import redact
 from .diagnostic import exception_details, failure_log
 from .artifacts import ArtifactStore, ArtifactRef, disk_io
 from .native_payload import comparable_payload
+from .native_participants import InviteNotAccepted
 from .peers import identity_peer
 from .store import Journal, binding_scope, digest, encode
 from .telegram import TelegramAccount, provider_error
@@ -79,9 +80,18 @@ def operation_intent(method, req):
         return intent
     if method in ("membership_join", "membership_leave"):
         return {"action":method}
+    if method == "chat_configure":
+        return {"action":method,"field":req.field,"value_sha256":digest(req.value)}
+    if method in CHAT_MUTATIONS:
+        return {"action":method,"admin_id":getattr(req,"admin_id",None),
+                "invite_ref":getattr(req,"invite_ref",None),
+                "parameters_sha256":digest(req.model_dump(exclude={"operation_id"}))}
     if method == "participant_admin_set":
         return {"action":method,"participant_id":req.participant_id,"is_admin":req.is_admin,
                 "rights":req.rights,"rank_sha256":digest(req.rank) if req.rank is not None else None}
+    if method in PARTICIPANT_MUTATIONS:
+        return {"action":method,"participant_id":req.participant_id,
+                "parameters_sha256":digest(req.model_dump(exclude={"operation_id"}))}
     if method == "forward_messages":
         return {"action":method, "source_target":req.source_target,
                 "message_ids":req.message_ids, "mode":req.mode}
@@ -374,8 +384,10 @@ class Core:
             self.authority.check(req, method)
             if method == "forward_messages":
                 self.authority.check(req, method, target=req.source_target)
-            if method in ("participant_read","participant_admin_set"):
+            if method=="participant_read" or method in PARTICIPANT_MUTATIONS:
                 self.authority.check(req,method,marked_id=req.participant_id)
+            if method.startswith("invite_admin_") and getattr(req,"admin_id",None) is not None:
+                self.authority.check(req,method,marked_id=req.admin_id)
             if method == "account_identity":
                 session = self.select_account(req)
                 stage = "account_identity"
@@ -536,12 +548,22 @@ class Core:
                 return {"ok": True, "result": self.observations.diagnostics(req)}
             if method == "identity":
                 return {"ok": True, "result": await session.identity(req.target)}
-            if method in ("participant_read","participant_list"):
-                result = await (session.participant_read(req) if method=="participant_read"
-                                else session.participant_list(req))
+            if method in ("invite_admin_list","invite_admin_link"):
+                result=await session.invite_admin_read(method,req)
                 self.guard_evidence(req)
                 self.authority.check(req,method)
-                if method == "participant_list":
+                self.authority.check_related_evidence(req,method,method,result)
+                return {"ok":True,"result":result}
+            if method == "chat_inspect":
+                result=await session.chat_inspect(req)
+                self.guard_evidence(req)
+                self.authority.check(req,method)
+                return {"ok":True,"result":result}
+            if method in ("participant_read","participant_list","participant_request_list"):
+                result = await getattr(session,method)(req)
+                self.guard_evidence(req)
+                self.authority.check(req,method)
+                if method in ("participant_list","participant_request_list"):
                     visible = []
                     for row in result["participants"]:
                         try:
@@ -675,7 +697,7 @@ class Core:
                                                   record.get("result"), intent)
             return self.settle_operation_record(op_id, record)
         self.guard_evidence(req)
-        if intent.get("action") == "participant_admin_set":
+        if intent.get("action") in PARTICIPANT_MUTATIONS | CHAT_MUTATIONS:
             self.authority.check_related_evidence(req,access_method,intent["action"],
                                                   record.get("result"),intent)
         if intent.get("action") == "forward_messages":
@@ -739,17 +761,31 @@ class Core:
             if account_only:
                 def check_account_authority(marked_id):
                     guard(req)
-                    if method == "invite_join":
+                    if method in ("invite_join","chat_create"):
                         self.authority.check_peer_result(req, method, marked_id)
                     else:
                         self.authority.check(req, method, marked_id=marked_id)
-                invoke, intent = await session.prepare_account(method, req, check_account_authority)
-            elif method == "participant_admin_set":
+                invoke, intent = await session.prepare_account(method, req, check_account_authority,
+                    progress=lambda value:self.journal.progress(req.operation_id,value))
+            elif method in CHAT_MUTATIONS:
+                def authorize_chat():
+                    guard(req)
+                    self.authority.check(req,method)
+                    if getattr(req,"admin_id",None) is not None:
+                        self.authority.check(req,method,marked_id=req.admin_id)
+                if method=="chat_configure":
+                    invoke = await session.prepare_chat_configure(req,authorize_chat)
+                else:
+                    invoke = await session.prepare_invite_admin(method,req,authorize_chat,
+                        progress=lambda value:self.journal.progress(req.operation_id,value))
+                intent = operation_intent(method,req)
+            elif method in PARTICIPANT_MUTATIONS:
                 def check_subject_authority():
                     guard(req)
                     self.authority.check(req,method)
                     self.authority.check(req,method,marked_id=req.participant_id)
-                invoke = await session.prepare_participant_admin(req, check_subject_authority)
+                invoke = await session.prepare_participant(method, req, check_subject_authority,
+                    progress=lambda value:self.journal.progress(req.operation_id,value))
                 intent = operation_intent(method, req)
             elif method in LIFECYCLE_MUTATIONS:
                 invoke, intent = await self.lifecycle.prepare(method, req, session)
@@ -795,7 +831,7 @@ class Core:
         guard(req)
         if account_only:
             check_account_authority(intent.get("marked_id"))
-        elif method == "participant_admin_set":
+        elif method in PARTICIPANT_MUTATIONS:
             check_subject_authority()
         created, record = self.journal.begin(req.operation_id, scope, fingerprint,
                                              intent, account_only=account_only or method == "bot_create",
@@ -809,8 +845,9 @@ class Core:
             resource = (intent.get("marked_id") or ("invite", intent["invite_sha256"])
                         if method == "invite_join" else
                         ("contact",req.marked_id) if method in ("contact_add","contact_remove") else
+                        "chat_create" if method=="chat_create" else
                         "profile" if account_only else
-                        ("admin",identity_peer(identity),req.participant_id) if method=="participant_admin_set"
+                        ("participant",identity_peer(identity),req.participant_id) if method in PARTICIPANT_MUTATIONS
                         else identity_peer(identity))
             key = (req.network, identity["user_id"], resource)
             lock = self._resource_locks.setdefault(key, asyncio.Lock())
@@ -840,13 +877,13 @@ class Core:
             response["error"] = {"kind": "interrupted_operation"}
             self._finalize(op_id, record, response)
             raise
-        except ConfigurationRejected as exc:
+        except (ConfigurationRejected,InviteNotAccepted) as exc:
             response.update(outcome="provider_rejected", error={"stage": "operation_effect", **exc.details})
         except TelyxError as exc:
             response["error"] = {"stage": "operation_effect", **exc.details}
         except Exception as exc:
             error = {"stage": "operation_effect", **provider_error(
-                exc, membership_effect=method in MEMBERSHIP_MUTATIONS or method=="invite_join",
+                exc, membership_effect=method in MEMBERSHIP_MUTATIONS or method in ("invite_join","chat_create"),
                 profile_effect=method == "account_profile_update",
                 contact_effect=method in ("contact_add","contact_remove"))}
             # A rejected later BotFather/album group says nothing conclusive

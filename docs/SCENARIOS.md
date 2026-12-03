@@ -39,6 +39,11 @@ Supported actions:
 | history | Optional `limit`, `before_id`, same as the direct core method. |
 | membership_read | Read actual group/channel membership and role of the selected account. |
 | membership_join, membership_leave | Native ordinary membership change on a peer scope; runner derives its durable operation ID and preserves actual outcome. |
+| chat_create | Account scope, kind/title, optional about and explicit initial_member_ids; verified creation and marked_id for a later peer association. |
+| chat_inspect, chat_configure | Peer scope; actual metadata or a verified title/about change. |
+| invite_admin_list, invite_admin_create, invite_admin_edit, invite_admin_revoke | Peer scope, native invite metadata and digest references; explicit settings and selected admin where applicable. Link retrieval is direct, not scenario evidence. |
+| participant_request_list, participant_request_decide | Peer scope, offset/limit or exact participant_id and approve; verified pending requests and decision outcome. |
+| participant_invite, participant_remove, participant_restrictions_set | Peer scope; exact participant_id, native invitation/removal or explicit rights/expiry patch. |
 | participant_read, participant_list | Peer scope, exact participant_id or native mode/query/offset/limit; actual participant role and rights. |
 | participant_admin_set | Peer scope, exact positive participant_id, is_admin, optional rights patch and rank; durable native admin role change. |
 | send | `text`, optional `reply_to`, `entities`; core returns the recorded send operation. |

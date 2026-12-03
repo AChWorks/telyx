@@ -21,7 +21,7 @@ from .config import StrictModel, Network, TelyxError, AccountAccess
 from .diagnostic import validation_issues
 from .artifacts import ArtifactRef, NamedStream, disk_io, hash_stream
 from .native_payload import NativePayload, PayloadButton
-from .native_participants import admin_fields
+from .native_participants import admin_fields, banned_fields
 from .predicates import Predicate, evaluate, matches_fields
 from .message_content import TextContent, FormattingEntity, validate_text_spans
 from .bot_settings import (BotCommand, SETTINGS, SettingSelectors, known_setting, normalize_value)
@@ -154,6 +154,24 @@ class ContactAdd(ContactOperation):
     last_name: str = ""
 
 
+class ChatCreate(AccountOperation):
+    kind: Literal["basic_group","supergroup","broadcast","forum"]
+    title: str = Field(min_length=1)
+    about: str | None = None
+    initial_member_ids: list[int] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def native_creation_shape(self):
+        if any(value <= 0 for value in self.initial_member_ids) or len(set(self.initial_member_ids)) != len(self.initial_member_ids):
+            raise ValueError("initial members must be distinct positive user IDs")
+        if self.kind == "basic_group":
+            if not self.initial_member_ids or self.about is not None:
+                raise ValueError("basic group creation requires initial members; set description separately")
+        elif self.initial_member_ids:
+            raise ValueError("channel/supergroup creation does not accept initial members; use participant invitation")
+        return self
+
+
 class PeerHistory(PeerAssociation):
     limit: int = Field(default=20, gt=0)
     before_id: int | None = Field(default=None, gt=0)
@@ -201,6 +219,59 @@ class Operation(Scope, AccountOperation):
     pass
 
 
+class ChatConfigure(Operation):
+    field: Literal["title","about"]
+    value: str
+
+    @model_validator(mode="after")
+    def native_value(self):
+        if self.field=="title" and not self.value:
+            raise ValueError("title is required")
+        return self
+
+
+class InviteAdminSettings(StrictModel):
+    title: str | None = None
+    request_needed: bool | None = None
+    usage_limit: int | None = Field(default=None, ge=0)
+    expires_at: str | None = Field(default=None, description="Timezone-aware timestamp, or never to remove expiry.")
+
+    @field_validator("expires_at")
+    @classmethod
+    def normalized_expiry(cls, value):
+        return value if value in (None,"never") else utc_stamp(value)
+
+
+class InviteAdminSelection(Scope):
+    admin_id: int | None = Field(default=None, gt=0)
+    revoked: bool = False
+
+
+class InviteAdminList(InviteAdminSelection):
+    offset: int = Field(default=0, ge=0)
+    limit: int = Field(default=50, gt=0)
+
+
+class InviteAdminReference(InviteAdminSelection):
+    invite_ref: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
+class InviteAdminCreate(Operation, InviteAdminSettings):
+    pass
+
+
+class InviteAdminEdit(Operation, InviteAdminReference, InviteAdminSettings):
+    @model_validator(mode="after")
+    def nonempty_patch(self):
+        if all(getattr(self,key) is None for key in InviteAdminSettings.model_fields):
+            raise ValueError("provide at least one explicit invite setting")
+        return self
+
+
+class InviteAdminRevoke(Operation, InviteAdminReference):
+    pass
+
+
 class ParticipantRead(Scope):
     participant_id: int
 
@@ -225,6 +296,11 @@ class ParticipantList(Scope):
         return self
 
 
+class ParticipantRequestList(Scope):
+    offset: int = Field(default=0, ge=0)
+    limit: int = Field(default=50, gt=0)
+
+
 class ParticipantAdmin(Operation):
     participant_id: int = Field(gt=0)
     is_admin: bool
@@ -239,6 +315,43 @@ class ParticipantAdmin(Operation):
             raise ValueError("unsupported native administrator right")
         if not self.is_admin and (self.rank or any((self.rights or {}).values())):
             raise ValueError("demotion cannot simultaneously grant administrator rights or rank")
+        return self
+
+
+class ParticipantMutation(Operation):
+    participant_id: int = Field(gt=0)
+
+
+class ParticipantRequestDecision(ParticipantMutation):
+    approve: bool
+
+
+class ParticipantInvite(ParticipantMutation):
+    history_limit: int = Field(default=0, ge=0,
+        description="Basic-group history count forwarded to the invited user; channel invite does not use it.")
+
+
+class ParticipantRestrictions(Operation):
+    participant_id: int
+
+    @field_validator("participant_id")
+    @classmethod
+    def marked_identity(cls,value):
+        if value==0:
+            raise ValueError("provide a marked participant ID")
+        return value
+
+    rights: dict[str,bool] = Field(
+        description="Explicit patch of native banned rights (true restricts, false lifts).",
+        json_schema_extra={"propertyNames":{"enum":list(banned_fields())}})
+    until_date: str | None = Field(default=None,description="Omit to retain expiry; forever or timezone-aware timestamp.")
+
+    @model_validator(mode="after")
+    def native_patch(self):
+        if set(self.rights)-set(banned_fields()) or (not self.rights and self.until_date is None):
+            raise ValueError("provide supported native rights or an expiry change")
+        if self.until_date not in (None,"forever"):
+            self.until_date=utc_stamp(self.until_date)
         return self
 
 
@@ -561,6 +674,7 @@ class MethodContract:
 CORE_METHODS = {
     "capabilities": MethodContract(Capabilities, "Discover local runtime identity and supported method contracts; optional selected scope or schema, no Telegram call."),
     "account_identity": MethodContract(AccountScope, "Connect/reuse and verify the selected enrolled account without a bot target.", scenario=True),
+    "chat_create": MethodContract(ChatCreate, "Create an explicitly selected basic group, supergroup, broadcast channel or forum with native acknowledgement, creator readback and durable identity. Use peer_associate on the returned marked ID.", "account_mutation", scenario=True, account_wide=True),
     "account_profile": MethodContract(AccountScope, "Read the selected account's verified native profile and entitlement flags; no phone or credentials.", scenario=True, account_wide=True),
     "account_profile_update": MethodContract(ProfileUpdate, "Change explicitly supplied own name or bio fields; verify native readback and retain durable operation identity.", "account_mutation", scenario=True, account_wide=True),
     "contacts_list": MethodContract(AccountScope, "Read native contacts of the selected account, filtered by its effective grant; no phone or access hash.", scenario=True, account_wide=True),
@@ -586,9 +700,21 @@ CORE_METHODS = {
     "bot_delete": MethodContract(BotOperation, "Irreversibly delete only the explicitly authorized dedicated bot after exact target confirmation.", "bot_mutation", token_reference=True),
     "identity": MethodContract(Scope, "Connect/reuse the selected session and verify the actual user and configured bot/group/channel identity.", scenario=True),
     "membership_read": MethodContract(Scope, "Read actual selected-account membership and role in a configured group or channel; unknown is not absence.", scenario=True),
+    "chat_inspect": MethodContract(Scope, "Read verified native group/channel title, description, forum and creator state without exposing invite links or access hashes.", scenario=True, account_wide=True),
+    "chat_configure": MethodContract(ChatConfigure, "Change one native group/channel title or description, preserving other settings; verify readback.", "membership_mutation", scenario=True, account_wide=True),
+    "invite_admin_list": MethodContract(InviteAdminList, "List scoped native invite metadata and stable digest references for own or selected administrator; no private links.", scenario=True, account_wide=True),
+    "invite_admin_link": MethodContract(InviteAdminReference, "Explicitly retrieve one verified private invite link by digest reference; not retained as scenario or operation evidence.", account_wide=True),
+    "invite_admin_create": MethodContract(InviteAdminCreate, "Create one ordinary private invite with explicit optional expiry, usage, approval and title; verify native metadata without retaining the link.", "membership_mutation", scenario=True, account_wide=True),
+    "invite_admin_edit": MethodContract(InviteAdminEdit, "Patch explicit native invite settings by exact digest reference; verify actual provider readback.", "membership_mutation", scenario=True, account_wide=True),
+    "invite_admin_revoke": MethodContract(InviteAdminRevoke, "Revoke one exact invite; verify revocation and any provider-issued replacement reference.", "membership_mutation", scenario=True, account_wide=True),
     "participant_read": MethodContract(ParticipantRead, "Read one exact native member or channel participant's role and actual rights; distinguish unavailable evidence from absence.", scenario=True, account_wide=True),
     "participant_list": MethodContract(ParticipantList, "Read a native paged participant or administrator list; native filter and explicit partial result, scoped by the selected account grant.", scenario=True, account_wide=True),
+    "participant_request_list": MethodContract(ParticipantRequestList, "List native pending join requests with provider pagination and explicit partial evidence.", scenario=True, account_wide=True),
+    "participant_request_decide": MethodContract(ParticipantRequestDecision, "Approve or decline one exact pending join request; verify request absence and resulting membership.", "membership_mutation", scenario=True, account_wide=True),
     "participant_admin_set": MethodContract(ParticipantAdmin, "Set or remove administrator role for one exact user; native rights patch and rank with actual readback; no ownership transfer.", "membership_mutation", scenario=True, account_wide=True),
+    "participant_invite": MethodContract(ParticipantInvite, "Invite one explicit native user to the selected group/channel; verify membership and report provider missing invitee.", "membership_mutation", scenario=True, account_wide=True),
+    "participant_remove": MethodContract(ParticipantMutation, "Remove one exact member without revoking history. Channel removal verifies the ban and restoration of prior restrictions; a permanent ban is a separate explicit action.", "membership_mutation", scenario=True, account_wide=True),
+    "participant_restrictions_set": MethodContract(ParticipantRestrictions, "Patch one channel/supergroup participant's native banned rights and expiry; view_messages explicitly bans, false rights lift restrictions; verify actual rights.", "membership_mutation", scenario=True, account_wide=True),
     "membership_join": MethodContract(Operation, "Join an exact verified channel or supergroup; distinguish membership from a submitted approval request, with durable operation identity.", "membership_mutation", scenario=True, account_wide=True),
     "membership_leave": MethodContract(Operation, "Leave an exact verified chat without deleting other members' history; verify membership readback and preserve uncertain outcomes.", "membership_mutation", scenario=True, account_wide=True),
     "history": MethodContract(History, "Read actual history of the configured peer, including observed keyboard identities.", scenario=True),
@@ -621,6 +747,12 @@ MESSAGE_MUTATIONS = frozenset(name for name, spec in CORE_METHODS.items() if spe
 LIFECYCLE_MUTATIONS = frozenset(name for name, spec in CORE_METHODS.items() if spec.effect == "bot_mutation")
 MEMBERSHIP_MUTATIONS = frozenset(name for name, spec in CORE_METHODS.items() if spec.effect == "membership_mutation")
 ACCOUNT_MUTATIONS = frozenset(name for name, spec in CORE_METHODS.items() if spec.effect == "account_mutation")
+PARTICIPANT_MUTATIONS = frozenset(name for name in MEMBERSHIP_MUTATIONS
+                                  if "participant_id" in CORE_METHODS[name].model.model_fields)
+PARTICIPANT_ACTIONS = PARTICIPANT_MUTATIONS | {"participant_read","participant_list","participant_request_list"}
+CHAT_MUTATIONS = frozenset({"chat_configure"}) | frozenset(
+    name for name in MEMBERSHIP_MUTATIONS if name.startswith("invite_admin_"))
+CHAT_ACTIONS = CHAT_MUTATIONS | {"chat_inspect","invite_admin_list","invite_admin_link"}
 MUTATIONS = LIFECYCLE_MUTATIONS | MESSAGE_MUTATIONS | MEMBERSHIP_MUTATIONS | ACCOUNT_MUTATIONS
 
 REGISTRY_OPERATIONS = frozenset({"target_prepare", "target_update", "target_remove"})

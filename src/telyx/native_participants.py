@@ -194,3 +194,155 @@ async def change_admin(client, entity, actor, subject_id, subject, request, chec
         if after["admin_rights"]!=desired_rights or (after.get("rank") or "")!=desired_rank:
             raise TelyxError("admin_rights_readback_mismatch")
     return redact_json({**after,"transition":"requested_state_verified"})
+
+
+def banned_fields():
+    return tuple(name for name in signature(types.ChatBannedRights).parameters
+                 if name != "until_date")
+
+
+def expiry(value):
+    """Telegram represents an unlimited duration as an absent/zero date."""
+    from datetime import datetime, timezone
+    if value is None:
+        return None
+    actual = datetime.fromisoformat(value) if isinstance(value,str) else value
+    if actual.tzinfo is None:
+        actual = actual.replace(tzinfo=timezone.utc)
+    actual = actual.astimezone(timezone.utc).replace(microsecond=0)
+    return None if actual.timestamp()==0 else actual
+
+
+async def remove_channel_member(client, entity, actor, req, subject, channel, before, check, authorize, progress):
+    """Remove, rather than permanently ban, an exact current member.
+
+    Telegram's native kick is ban followed by clearing the access ban.
+    Preserve the observed individual restrictions, journal the compensation
+    parameters before submission, and never replay an uncertain phase.
+    """
+    current=before["banned_rights"]
+    if before["state"]=="restricted" and current is None:
+        raise TelyxError("participant_restrictions_unavailable")
+    flags={name:bool((current or {}).get(name)) for name in banned_fields()}
+    previous_expiry=expiry((current or {}).get("until_date"))
+    if not any(flags.values()):
+        previous_expiry=None
+    restore={"rights":flags,"until_date":previous_expiry.isoformat() if previous_expiry else "forever"}
+    progress({"stage":"participant_removal_ban_submitting","restore":restore})
+    await client(functions.channels.EditBannedRequest(channel,subject,
+                 types.ChatBannedRights(None,**{**flags,"view_messages":True})))
+    try:
+        check()
+        removed=await read_participant(client,entity,actor,req.participant_id,check,
+                                       subject=subject,project=False)
+        if removed["is_member"] is not False or not (removed["banned_rights"] or {}).get("view_messages"):
+            raise TelyxError("participant_removal_ban_unconfirmed")
+        progress({"stage":"participant_removal_ban_verified","restore":restore})
+        authorize()
+        progress({"stage":"participant_removal_restore_submitting","restore":restore})
+        await client(functions.channels.EditBannedRequest(channel,subject,
+                     types.ChatBannedRights(previous_expiry,**flags)))
+        check()
+        after=await read_participant(client,entity,actor,req.participant_id,check,
+                                     subject=subject,project=False)
+        observed=after["banned_rights"] or {}
+        if (after["is_member"] is not False
+                or {name:bool(observed.get(name)) for name in banned_fields()}!=flags
+                or expiry(observed.get("until_date"))!=previous_expiry):
+            raise TelyxError("participant_removal_restore_unconfirmed")
+        progress({"stage":"participant_removal_verified"})
+    except Exception as exc:
+        raise TelyxError("participant_removal_incomplete",error_type=type(exc).__name__,
+                         reason=exc.details["kind"] if isinstance(exc,TelyxError) else type(exc).__name__) from None
+    return redact_json({**after,"transition":"requested_state_verified"})
+
+
+async def change_participant(client, entity, actor, req, subject, method, check, authorize, progress):
+    """Native exact-member mutation with verified membership and rights."""
+    peer=describe_peer(entity,actor_id=actor)
+    before=await read_participant(client,entity,actor,req.participant_id,check,subject=subject,project=False)
+    authorize()
+    if method=="participant_invite" and before["is_member"] is True:
+        return redact_json({**before,"transition":"already_in_requested_state"})
+    if before["state"]=="creator":
+        raise TelyxError("ownership_transfer_required")
+    if before["is_member"] is None:
+        raise TelyxError("participant_membership_unconfirmed")
+    channel=channel_reference(entity,peer) if peer.namespace=="channel" else None
+    if peer.namespace=="channel" and channel is None:
+        raise TelyxError("channel_reference_unavailable")
+    if method=="participant_invite":
+        user=types.InputUserSelf() if req.participant_id==actor else utils.get_input_user(subject)
+        native=(functions.channels.InviteToChannelRequest(channel,[user])
+                if channel is not None else functions.messages.AddChatUserRequest(entity.id,user,req.history_limit))
+    elif method=="participant_remove":
+        if before["is_member"] is False:
+            return redact_json({**before,"transition":"already_in_requested_state"})
+        if channel is not None:
+            if req.participant_id==actor:
+                native=functions.channels.LeaveChannelRequest(channel)
+            else:
+                return await remove_channel_member(client,entity,actor,req,subject,channel,before,
+                                                   check,authorize,progress)
+        else:
+            user=types.InputUserSelf() if req.participant_id==actor else utils.get_input_user(subject)
+            native=functions.messages.DeleteChatUserRequest(entity.id,user,revoke_history=False)
+    else:
+        if channel is None:
+            raise TelyxError("participant_restrictions_unavailable")
+        # Patch the individual native rights, not the group's default
+        # permissions. Omitted flags and expiry retain the observed state.
+        current=before["banned_rights"]
+        if before["state"]=="restricted" and current is None:
+            raise TelyxError("participant_restrictions_unavailable")
+        flags={name:bool((current or {}).get(name)) for name in banned_fields()}
+        desired={**flags,**req.rights}
+        before_expiry=expiry((current or {}).get("until_date"))
+        desired_expiry=(before_expiry if req.until_date is None else
+                        None if req.until_date=="forever" else expiry(req.until_date))
+        if not any(desired.values()):
+            desired_expiry=None
+        if desired==flags and desired_expiry==before_expiry:
+            return redact_json({**before,"transition":"already_in_requested_state"})
+        native=functions.channels.EditBannedRequest(channel,subject,
+                  types.ChatBannedRights(desired_expiry,**desired))
+
+    response=await client(native)
+    try:
+        check()
+        missing=False
+        if method=="participant_invite":
+            if not isinstance(response,types.messages.InvitedUsers):
+                raise TelyxError("participant_invite_acknowledgement_unconfirmed")
+            for item in response.missing_invitees:
+                if not isinstance(item,types.MissingInvitee) or item.user_id!=req.participant_id:
+                    raise TelyxError("participant_invite_acknowledgement_unconfirmed")
+                missing=True
+        after=await read_participant(client,entity,actor,req.participant_id,check,subject=subject,project=False)
+        if method=="participant_invite":
+            if after["is_member"] is not True:
+                if missing and after["is_member"] is False:
+                    # The provider explicitly reported that this exact user
+                    # was not invited. Do not equate a missing invitee to success.
+                    raise InviteNotAccepted("participant_invite_not_accepted")
+                raise TelyxError("participant_invite_effect_unconfirmed")
+        elif method=="participant_remove":
+            if after["is_member"] is not False:
+                raise TelyxError("participant_removal_effect_unconfirmed")
+        else:
+            if after["is_member"] is None:
+                raise TelyxError("participant_restrictions_effect_unconfirmed")
+            actual=after["banned_rights"] or {}
+            actual_flags={name:bool(actual.get(name)) for name in banned_fields()}
+            if actual_flags!=desired or expiry(actual.get("until_date"))!=desired_expiry:
+                raise TelyxError("participant_restrictions_readback_mismatch")
+    except InviteNotAccepted:
+        raise
+    except Exception as exc:
+        raise TelyxError("participant_effect_unconfirmed",error_type=type(exc).__name__,
+                         reason=exc.details["kind"] if isinstance(exc,TelyxError) else "native_readback_failed") from None
+    return redact_json({**after,"transition":"requested_state_verified"})
+
+
+class InviteNotAccepted(TelyxError):
+    """Explicit provider missing-invitee response, corroborated by readback."""

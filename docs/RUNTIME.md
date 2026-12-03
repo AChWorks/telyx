@@ -167,6 +167,19 @@ JSON request/result. CLI and API operations:
 | history | optional positive limit, before_id |
 | membership_read | read the selected account's actual group/channel membership and role; unknown is not absence |
 | membership_join, membership_leave | operation_id; ordinary verified channel/supergroup join or channel/group leave; durable result and actual readback |
+| chat_create | network/account, operation_id, kind (basic_group/supergroup/broadcast/forum), title; about for non-basic creation, explicit initial_member_ids for basic groups |
+| chat_inspect | exact native group/channel metadata and creator/forum evidence |
+| chat_configure | operation_id, field (title/about), value; verify one setter |
+| invite_admin_list | optional admin_id (default self), revoked, offset, limit; verified metadata and digest references |
+| invite_admin_link | invite_ref, optional admin_id/revoked; explicitly return the matching private link without operation or scenario evidence |
+| invite_admin_create | operation_id; optional title/request_needed/usage_limit/expires_at (timezone-aware timestamp or never) |
+| invite_admin_edit | operation_id, invite_ref, optional admin_id/revoked and explicit settings; verify readback |
+| invite_admin_revoke | operation_id, invite_ref, optional admin_id/revoked; verify revocation and provider replacement if any |
+| participant_request_list | optional offset/limit; native pending requests |
+| participant_request_decide | operation_id, positive participant_id, approve; verify request absence and actual membership |
+| participant_invite | operation_id, positive participant_id, optional basic-group history_limit; verify membership |
+| participant_remove | operation_id, positive participant_id; verify removal without intentional permanent ban or history revocation |
+| participant_restrictions_set | operation_id, marked participant_id, rights patch, optional until_date (timezone-aware timestamp or forever); verified individual restrictions |
 | participant_read | participant_id (exact marked identity); native membership, role and rights |
 | participant_list | optional mode (recent/admins/search/restricted/kicked), query, offset and limit; provider pagination and explicit partial evidence |
 | participant_admin_set | operation_id, positive participant_id, is_admin; optional native rights patch and rank for channels/supergroups |
@@ -296,9 +309,36 @@ Both the chat and selected participant must be within the effective grant.
 Administrator changes preserve unspecified channel rights and rank,
 read back actual state, and do not transfer ownership. Basic groups expose
 the native boolean admin role rather than a fabricated granular rights
-model. Private invitation administration, approval/decline by admins,
-other participant mutations and specialized Community/monoforum membership
-remain unfinished capabilities.
+model. Individual invitation/removal and restriction changes use native
+member identity and actual readback. A channel kick is two provider effects:
+ban, then restore prior individual restrictions. The journal retains
+restoration evidence if the second effect is uncertain. Existing bans on
+nonmembers are preserved; permanent ban and lifting restrictions are
+explicit rights changes. A pending request decision first verifies the exact
+request, then checks its absence and resulting membership; unknown snapshots
+cannot prove absence.
+
+Group/channel/forum creation is account-scoped. It requires a verified
+creation service update and creator/full-chat readback, reports missing
+initial invitees separately, and retains the new marked identity if later
+readback fails. It does not assume a title uniquely identifies a chat.
+Use peer_associate on the verified marked ID before scoped operations.
+Title/description configuration verifies one native field at a time.
+
+Invite administration uses the selected chat and own or explicitly selected
+administrator. List, create, edit and revoke return metadata and SHA-256
+references to normalized native links; the links themselves are not stored
+as operation or scenario evidence. Use invite_admin_link explicitly to
+retrieve a matching private link. Treat that response as private; do not
+publish it to shared logs. Link retrieval is a direct method rather than a
+durable scenario step. Provider-created replacement links are reported by
+reference after verification. Pagination sizes are transport windows, not
+total result caps. A paid subscription invite can be observed; these
+operations do not purchase subscriptions.
+
+Specialized Community/monoforum membership, forum topic workflows, remaining
+chat settings and invite importer history/cleanup are still tracked in
+Issue #22.
 
 In the trusted local Terminal account editor, choose Full Management,
 Custom Access, Read Only, or restore the existing registered-peer mode.

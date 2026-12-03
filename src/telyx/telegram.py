@@ -25,7 +25,9 @@ from .peers import (peer_id, peer_fields, peer_namespace, matches_context,
                     sent_by_actor, owned_outgoing, iter_dialog_identities, describe_peer, ResolvedNativePeer)
 from .native_membership import read_membership, read_invite, membership_request, change_membership, join_invite
 from .native_account import read_profile, update_profile, read_contacts, contact_reference, change_contact
-from .native_participants import read_participant, list_participants, subject_reference, change_admin
+from .native_participants import read_participant, list_participants, subject_reference, change_admin, change_participant
+from .native_chats import read_chat, change_chat, prepare_creation
+from .native_invites import pending_requests, decide_request, exported_invites, change_exported_invite
 from .message_content import (native_entities, projected_entities, redact_projected_links,
                               reply_context, verify_text, verify_content)
 
@@ -289,7 +291,11 @@ def provider_error(exc, *, membership_effect=False, profile_effect=False, contac
                        errors.RightForbiddenError, errors.AdminRankInvalidError,
                        errors.AdminRankEmojiNotAllowedError, errors.UserAdminInvalidError,
                        errors.ChatAdminInviteRequiredError, errors.AdminsTooMuchError,
-                       errors.UserIdInvalidError, errors.UserPrivacyRestrictedError)
+                       errors.UserIdInvalidError, errors.UserPrivacyRestrictedError,
+                       errors.ChatTitleEmptyError, errors.UsersTooFewError,
+                       errors.UserRestrictedError, errors.BannedRightsInvalidError,
+                       errors.ParticipantIdInvalidError, errors.UserNotMutualContactError,
+                       errors.UserChannelsTooMuchError, errors.HideRequesterMissingError)
     if profile_effect:
         definitive += (errors.FirstNameInvalidError, errors.AboutTooLongError)
     if contact_effect:
@@ -603,19 +609,62 @@ class TelegramAccount:
         return await list_participants(client, entity, actor, req.offset, req.limit,
                                        req.mode, req.query, check)
 
-    async def prepare_participant_admin(self, req, check_authority):
+    async def participant_request_list(self, req):
+        client, entity, actor, check = await self.participant_context(req.target)
+        return await pending_requests(client, entity, actor, check, offset=req.offset, limit=req.limit)
+
+    async def invite_admin_read(self, method, req):
+        client,entity,actor,check=await self.participant_context(req.target)
+        subject=await subject_reference(client,req.admin_id,actor) if req.admin_id is not None else None
+        check()
+        result=await exported_invites(client,entity,actor,req,check,
+                                     find=method=="invite_admin_link",subject=subject)
+        if method=="invite_admin_link":
+            from .native_invites import invite_ref
+            return {"invite_ref":invite_ref(result),"selected_admin_id":req.admin_id,"link":result.link}
+        return result
+
+    async def prepare_invite_admin(self,method,req,authorize,*,progress):
+        client,entity,actor,check=await self.participant_context(req.target)
+        admin_id=getattr(req,"admin_id",None)
+        subject=await subject_reference(client,admin_id,actor) if admin_id is not None else None
+        check()
+        authorize()
+        async def invoke():
+            return await change_exported_invite(client,entity,actor,req,method,check,authorize,progress,subject)
+        return invoke
+
+    async def chat_inspect(self, req):
+        client, entity, actor, check = await self.participant_context(req.target)
+        return await read_chat(client,entity,actor,check)
+
+    async def prepare_chat_configure(self, req, authorize):
+        client, entity, actor, check = await self.participant_context(req.target)
+        async def invoke():
+            return await change_chat(client,entity,actor,req,check,authorize)
+        return invoke
+
+    async def prepare_participant(self, method, req, check_authority, *, progress):
         client, entity, actor, check = await self.participant_context(req.target)
         peer = describe_peer(entity, actor_id=actor)
         if peer.kind not in ("basic_group","supergroup","broadcast","gigagroup"):
             raise TelyxError("membership_semantics_unqualified")
-        if peer.namespace == "chat" and (req.rights is not None or req.rank is not None):
+        if method=="participant_admin_set" and peer.namespace=="chat" and (req.rights is not None or req.rank is not None):
             raise TelyxError("basic_group_admin_rights_unavailable")
+        if method=="participant_restrictions_set" and peer.namespace=="chat":
+            raise TelyxError("participant_restrictions_unavailable")
+        if method=="participant_invite" and peer.namespace!="chat" and req.history_limit:
+            raise TelyxError("channel_invite_history_limit_unavailable")
         subject = await subject_reference(client, req.participant_id, actor)
         check()
         check_authority()
         async def invoke():
-            return await change_admin(client,entity,actor,req.participant_id,subject,req,
-                                      check,check_authority)
+            if method=="participant_request_decide":
+                return await decide_request(client,entity,actor,req,subject,check,check_authority)
+            if method=="participant_admin_set":
+                return await change_admin(client,entity,actor,req.participant_id,subject,req,
+                                          check,check_authority)
+            return await change_participant(client,entity,actor,req,subject,method,check,check_authority,progress)
         return invoke
 
     async def account_context(self):
@@ -640,8 +689,15 @@ class TelegramAccount:
         check()
         return result
 
-    async def prepare_account(self, method, req, check_authority):
+    async def prepare_account(self, method, req, check_authority, *, progress=None):
         client, actor, check = await self.account_context()
+        if method == "chat_create":
+            create = await prepare_creation(client,actor,req,check,check_authority)
+            async def invoke():
+                return await create(progress)
+            return invoke, {"action":method,"kind":req.kind,
+                            "title_sha256":hashlib.sha256(req.title.encode()).hexdigest(),
+                            "initial_member_ids":req.initial_member_ids}
         if method == "account_profile_update":
             values = {name: getattr(req, name) for name in ("first_name","last_name","about")
                       if getattr(req, name) is not None}

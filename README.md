@@ -43,8 +43,10 @@ account grant and the same Core as the terminal. See
 [account and bot lifecycle](docs/LIFECYCLE.md). The comprehensive development
 candidate extends native peer discovery and stable association, ordinary
 channel/group membership workflows, private invitation inspection and join,
-account profile and known-user contact management, native participant and
-administrator management, native Forward/Copy, configurable AI access and
+account profile and known-user contact management, native group/channel/forum
+creation and title/description settings, participant/administrator rights,
+join-request decisions and private invite administration, native Forward/Copy,
+configurable AI access and
 verified resource references in scenarios. See the
 [terminal guide](docs/TERMINAL.md#use-the-menu) and
 [runtime guide](docs/RUNTIME.md#configured-authority-development-candidate)

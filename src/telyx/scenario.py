@@ -16,7 +16,7 @@ from pydantic import ConfigDict, Field, JsonValue, TypeAdapter, ValidationError,
 from .config import StrictModel, TelyxError
 from .diagnostic import exception_details, failure_log
 from .bot_api import contains_token, redact_json
-from .models import AccountScope, Scope, REQUESTS, CORE_METHODS, DURABLE_OPERATIONS, WaitArgs, MediaItem, decode_media_content, validation_issues
+from .models import AccountScope, Scope, REQUESTS, CORE_METHODS, DURABLE_OPERATIONS, PARTICIPANT_MUTATIONS, PARTICIPANT_ACTIONS, CHAT_ACTIONS, WaitArgs, MediaItem, decode_media_content, validation_issues
 from .store import digest, encode, now
 from .backend import BackendAssertion, assert_backend, hook_for
 from .predicates import Assertion
@@ -610,8 +610,7 @@ class ScenarioRunner:
         return encode([scope.network, scope.account, None])
 
     def check_related_result(self, scope, action, record, method):
-        if scope is None or (isinstance(scope,Scope) and action not in
-                             ("participant_read","participant_list","participant_admin_set")):
+        if scope is None or (isinstance(scope,Scope) and action not in PARTICIPANT_ACTIONS | CHAT_ACTIONS):
             return
         response = json.loads(record).get("response", {}) if record else {}
         self.core.authority.check_related_evidence(scope, method, action, response.get("result"),
@@ -727,8 +726,15 @@ class ScenarioRunner:
                         # before any earlier step causes an effect.
                         if step.action in ("peer_associate", "peer_resolve", "peer_history","contact_add","contact_remove") and type(step.args.get("marked_id")) is int:
                             self.core.authority.check(step.scope, step.action, marked_id=step.args["marked_id"])
-                        if step.action in ("participant_read","participant_admin_set") and type(step.args.get("participant_id")) is int:
+                        if step.action=="chat_create":
+                            self.core.authority.check_peer_result(step.scope,step.action,None)
+                            for identifier in step.args.get("initial_member_ids",[]) if isinstance(step.args.get("initial_member_ids",[]),list) else []:
+                                if type(identifier) is int:
+                                    self.core.authority.check(step.scope,step.action,marked_id=identifier)
+                        if (step.action=="participant_read" or step.action in PARTICIPANT_MUTATIONS) and type(step.args.get("participant_id")) is int:
                             self.core.authority.check(step.scope,step.action,marked_id=step.args["participant_id"])
+                        if step.action.startswith("invite_admin_") and type(step.args.get("admin_id")) is int:
+                            self.core.authority.check(step.scope,step.action,marked_id=step.args["admin_id"])
                     if step.action == "forward_messages" and isinstance(step.args.get("source_target"), str):
                         source = Scope(network=step.scope.network, account=step.scope.account,
                                        target=step.args["source_target"])

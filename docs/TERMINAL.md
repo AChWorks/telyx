@@ -370,10 +370,13 @@ service, Select active target and MCP Tunnel Management.
   subscription invitations do not trigger purchases. After verified join,
   the peer can be selected as a local association. **Inspect account
   operation** recovers the original account-scoped operation ID without
-  requiring a target. Profile, contact and participant/admin contracts
-  are available through CLI/API/MCP and the guided scenario builder;
-  dedicated direct-management menus, invite administration, approval
-  handling and specialized memberships remain in Issue #22.
+  requiring a target. Profile, contact, group/channel creation and
+  configuration, participant/admin management, invite administration and
+  request decision contracts are available through CLI/API/MCP and the
+  guided scenario builder. Explicit private invite link retrieval is a
+  direct method, not a retained scenario result. Dedicated direct-management
+  menus, specialized memberships and remaining chat settings are tracked in
+  Issue #22; this package does not claim those menus are implemented.
 - **Targets & bot lifecycle > Manage target registrations** adds existing
   bots or explicit group/channel peers, edits selectors, and removes local
   registrations. Group/channel registration and changed selectors are

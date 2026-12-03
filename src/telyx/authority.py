@@ -12,7 +12,7 @@ It is not a sandbox against arbitrary code running as the state owner.
 from contextvars import ContextVar
 
 from .config import TelyxError
-from .models import CORE_METHODS
+from .models import CORE_METHODS, PARTICIPANT_MUTATIONS, CHAT_MUTATIONS
 from .store import binding_scope
 
 caller = ContextVar("telyx_caller", default="delegated")
@@ -114,6 +114,16 @@ class EffectiveAuthority:
             peer = result.get("peer") or {}
             selected = peer.get("marked_id", intent.get("marked_id"))
             self.check_peer_result(req, method, selected)
+        if action and action.startswith("invite_admin_"):
+            selected=result.get("selected_admin_id",intent.get("admin_id"))
+            if selected is not None:
+                self.check(req,method,marked_id=selected)
+        if action == "chat_create":
+            for identifier in intent.get("initial_member_ids",[]):
+                self.check(req,method,marked_id=identifier)
+            self.check_peer_result(req,method,result.get("marked_id"))
+            for member in result.get("initial_members",[]):
+                self.check(req,method,marked_id=member["participant_id"])
         if action in ("contact_add","contact_remove") and type(intent.get("marked_id")) is int:
             self.check(req,method,marked_id=intent["marked_id"])
         for marked_id in ([result["marked_id"]] if type(result.get("marked_id")) is int else []):
@@ -121,11 +131,11 @@ class EffectiveAuthority:
         for peer in result.get("peers", []):
             if isinstance(peer, dict) and type(peer.get("marked_id")) is int:
                 self.check(req, method, marked_id=peer["marked_id"])
-        if action in ("participant_read","participant_admin_set"):
+        if action=="participant_read" or action in PARTICIPANT_MUTATIONS:
             subject = result.get("participant_id",intent.get("participant_id"))
             if subject is not None:
                 self.check(req, method, marked_id=subject)
-        if action == "participant_list":
+        if action in ("participant_list","participant_request_list"):
             for participant in result.get("participants",[]):
                 self.check(req,method,marked_id=participant["participant_id"])
 
@@ -133,7 +143,7 @@ class EffectiveAuthority:
         try:
             if intent.get("action") == "forward_messages":
                 self.check(req, method, target=intent["source_target"])
-            elif intent.get("action") == "participant_admin_set":
+            elif intent.get("action") in PARTICIPANT_MUTATIONS | CHAT_MUTATIONS:
                 self.check_related_evidence(req,method,intent["action"],None,intent)
             return True
         except TelyxError:
