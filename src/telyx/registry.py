@@ -4,8 +4,10 @@
 # Additional attribution terms: see NOTICE.
 
 """Live, narrowly scoped target provisioning by the existing Core owner."""
+import hashlib
 import os
 import re
+import sqlite3
 from pathlib import Path
 
 from .config import (TelyxError, TargetConfig, load_accounts, load_backend_hooks,
@@ -15,6 +17,7 @@ from .lifecycle import username_key, token_stage_path, absent
 from .operator_credentials import CredentialFiles
 from .models import REGISTRY_OPERATIONS
 from .store import binding_scope, digest
+from .diagnostic import exception_details
 
 REGISTRY_METHODS = REGISTRY_OPERATIONS | {"target_list", "target_reconcile"}
 LOCAL_OPERATIONS = REGISTRY_OPERATIONS
@@ -43,16 +46,20 @@ class TargetRegistry:
         if self.path.read_bytes() != self.expected:
             raise TelyxError("registry_changed")
 
-    def publish(self, req, entry):
-        # No await between durable publication and updating shared target
-        # dictionaries. Account/session objects and all other targets survive.
-        self.assert_current()
+    def candidate(self, req, entry):
         candidate = self.config.model_copy(deep=True)
         targets = candidate.accounts[req.account].targets
         if entry is None:
             del targets[req.target]
         else:
             targets[req.target] = entry
+        return candidate
+
+    def publish(self, req, entry):
+        # No await between durable publication and updating shared target
+        # dictionaries. Account/session objects and all other targets survive.
+        self.assert_current()
+        candidate = self.candidate(req, entry)
         loaded = load_accounts(self.core.state, candidate)
         hooks = load_backend_hooks(self.core.state, candidate)
         self.core.check_session_file(req.account)
@@ -83,6 +90,22 @@ class TargetRegistry:
             session.observation_failures.pop(req.target, None)
         self.core.backend_hooks = hooks
 
+    def removed_creation(self, req, scope):
+        record = self.core.journal.lookup(req.operation_id, scope)
+        intent = (record or {}).get("intent") or {}
+        if intent.get("action") != "bot_create" or not intent.get("provision_id"):
+            return None
+        target = self.core.accounts[req.account].targets.get(req.target)
+        if (target is not None and target.kind == "bot" and
+                username_key(target.username) == intent["username"] and
+                target.token_file == intent.get("credential", {}).get("destination")):
+            return None
+        self.core.guard_account(req)
+        current = self.core.journal.binding(binding_scope(req.network, req.account, "user"))
+        if current is None or (record.get("identity") or {}).get("user_id") != current[0]:
+            raise TelyxError("identity_configuration_changed")
+        return self.core.settle_operation_record(req.operation_id, record)
+
     def prior(self, req, scope, fingerprint=None):
         record = self.core.journal.lookup(req.operation_id, scope, fingerprint)
         if record is None or (record.get("intent") or {}).get("action") not in LOCAL_OPERATIONS:
@@ -94,97 +117,217 @@ class TargetRegistry:
             raise TelyxError("identity_configuration_changed")
         return record
 
-    def local_result(self, req, scope, record):
+    @staticmethod
+    def registry_digest(raw):
+        return hashlib.sha256(raw).hexdigest()
+
+    def registry_version(self):
+        info = private_stat(self.path)
+        return [info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size]
+
+    def transaction_state(self, transaction):
+        self.assert_current()
+        actual = self.registry_digest(self.expected)
+        if actual == transaction.get("after"):
+            return "committed"
+        if (actual == transaction.get("before") and
+                self.registry_version() == transaction.get("before_version")):
+            return "not_applied"
+        # Identical contents after a later atomic replacement do not prove
+        # that the original transaction was never committed.
+        return "conflict" if transaction else "unknown"
+
+    def creation_source(self, req, username, operation_id):
+        rows = self.core.journal.creation_records(
+            req.network, self.core.sessions[req.account].user_id, username,
+            operation_id=operation_id)
+        if len(rows) != 1 or not rows[0][1]["intent"].get("provision_id"):
+            raise TelyxError("credential_operation_required")
+        scope, record = rows[0]
+        association = record["intent"].get("credential", {})
+        path = Path(association.get("destination", ""))
+        if (not path.is_absolute() or association.get("staged") !=
+                str(token_stage_path(path, operation_id))):
+            raise TelyxError("identity_configuration_changed")
+        return scope, record, path
+
+    def entry_for(self, req, intent):
+        action = intent["action"]
+        if action == "target_remove":
+            return None
+        if action == "target_update":
+            return self.config.accounts[req.account].targets[req.target].model_copy(
+                update={"username": intent["username"]})
+        recovery_id = intent.get("recovery_operation_id")
+        if recovery_id is None:
+            path = CredentialFiles(self.core.state).planned_bot_token(req.operation_id)
+        else:
+            _, _, path = self.creation_source(req, intent["username"], recovery_id)
+        return TargetConfig(username=intent["username"], provision_id=req.operation_id,
+                            token_file=str(path))
+
+    def local_result(self, req, scope, record, *, retry=False):
         if (record["outcome"] not in ("pending", "outcome_unknown")
                 and req.operation_id not in self.core.unfinalized):
             return record
         intent = record["intent"]
-        target = self.core.accounts[req.account].targets.get(req.target)
-        # Reconcile only the exact local intent, never replay a remote effect.
-        confirmed = (intent["action"] in ("target_prepare", "target_update") and target is not None
-                     and target.provision_id == intent.get("provision_id", req.operation_id)
-                     and username_key(target.username) == intent["username"]) or (
-                     intent["action"] == "target_remove" and target is None)
-        if confirmed:
+        transaction = intent.get("registry_transaction") or {}
+        prior_failure = record.get("registry_failure")
+        if prior_failure is None and record.get("error", {}).get("kind") == "journal_write_failed":
+            prior_failure = record["error"]
+        if prior_failure is None and req.operation_id in self.core.unfinalized:
+            prior_failure = self.core.unfinalized[req.operation_id].get(
+                "registry_failure", self.core.unfinalized[req.operation_id]["error"])
+        failure = None
+        phase = "registry_precondition"
+        commit_state = "unknown"
+
+        def remember(exc):
+            nonlocal failure, prior_failure
+            failure = {"stage": phase, **(exc.details if isinstance(exc, TelyxError)
+                       else {"kind": "registry_storage_failed", **exception_details(exc)})}
+            if prior_failure is None:
+                prior_failure = failure
+
+        confirmed = record.get("progress") == "registry_committed"
+        if not confirmed:
             try:
-                self.assert_current()
-                sync_directory(self.path.parent)
-            except (OSError, TelyxError):
-                confirmed = False
-        result = ({"ok": True, "outcome": "confirmed", "operation_id": req.operation_id,
-                   "result": {"target": req.target, "provision_id": intent.get("provision_id", req.operation_id),
-                              "local_removed": intent["action"] == "target_remove"}}
-                  if confirmed else {"ok": False, "outcome": "outcome_unknown",
-                     "operation_id": req.operation_id, "error": {"kind": "registry_commit_unconfirmed"}})
-        # Keep historical identity/intent metadata, not stale outcome fields
-        # from an uncertain earlier local commit.
+                commit_state = self.transaction_state(transaction)
+                if commit_state == "not_applied" and retry:
+                    if not self.core.accounts[req.account].allow_provisioning:
+                        raise TelyxError("provisioning_not_authorized")
+                    phase = "registry_prepare"
+                    self.validate_intent(req, scope, intent)
+                    entry = self.entry_for(req, intent)
+                    if self.registry_digest(registry_bytes(self.candidate(req, entry))) != transaction["after"]:
+                        raise TelyxError("registry_transaction_conflict")
+                    if intent["action"] == "target_prepare" and not intent.get("recovery_operation_id"):
+                        phase = "credential_destination"
+                        CredentialFiles(self.core.state).prepare_bot_token(req.operation_id)
+                    phase = "registry_publish"
+                    self.publish(req, entry)
+            except (OSError, TelyxError, sqlite3.Error) as exc:
+                remember(exc)
+
+            # Inspect actual bytes again even after an exception: replacement
+            # may already have occurred. Do not replay a changed baseline.
+            try:
+                phase = "registry_readback"
+                commit_state = self.transaction_state(transaction)
+                if commit_state == "committed":
+                    phase = "registry_directory_sync"
+                    sync_directory(self.path.parent)
+                    # Record proof before finalization. A later intentional
+                    # registry edit cannot turn a confirmed commit into a retry.
+                    phase = "registry_commit_evidence"
+                    self.core.journal.progress(req.operation_id, "registry_committed", reconciliation=True)
+                    confirmed = True
+            except (OSError, TelyxError, sqlite3.Error) as exc:
+                commit_state = "unknown"
+                remember(exc)
+        if confirmed:
+            result = {"ok": True, "outcome": "confirmed", "operation_id": req.operation_id,
+                      "result": {"target": req.target,
+                                 "provision_id": intent.get("provision_id", req.operation_id),
+                                 "local_removed": intent["action"] == "target_remove"}}
+            if intent.get("recovery_operation_id"):
+                result["result"]["recovery_operation_id"] = intent["recovery_operation_id"]
+        else:
+            kind = {"not_applied": "registry_commit_not_applied",
+                    "conflict": "registry_transaction_conflict"}.get(commit_state, "registry_commit_unconfirmed")
+            result = {"ok": False, "outcome": "outcome_unknown", "operation_id": req.operation_id,
+                      "error": {"kind": kind, "commit_state": commit_state}}
+            if failure is not None or prior_failure is not None:
+                result["error"]["recovery_error"] = failure or prior_failure
+        if prior_failure is not None:
+            result["registry_failure"] = prior_failure
+        # Keep historical identity/intent, never stale outcome fields.
         metadata = {key: value for key, value in record.items()
-                    if key not in ("result", "error")}
+                    if key in ("identity", "identity_basis", "intent", "submitted_at")}
         final = self.core._finalize(req.operation_id, metadata, result)
-        if final.get("error", {}).get("kind") != "journal_write_failed":
+        if final.get("error", {}).get("kind") == "journal_write_failed":
+            if prior_failure is not None:
+                self.core.unfinalized[req.operation_id]["registry_failure"] = prior_failure
+                final["registry_failure"] = prior_failure
+        else:
             self.core.unfinalized.pop(req.operation_id, None)
         return final
+
+    def validate_intent(self, req, scope, intent):
+        account = self.core.accounts[req.account]
+        current = account.targets.get(req.target)
+        binding = self.core.journal.binding(binding_scope(req.network, req.account, ("target", req.target)))
+        if intent["action"] == "target_prepare":
+            if current is not None:
+                raise TelyxError("target_alias_exists")
+            username = intent["username"]
+            recovery_id = intent.get("recovery_operation_id")
+            prior = self.core.lifecycle.unresolved_creation(req, username, managed=True)
+            if prior is not None and prior[1]["intent"].get("provision_id") and (
+                    prior[1]["operation_id"] != recovery_id):
+                raise TelyxError("creation_requires_reconciliation",
+                                 operation_id=prior[1]["operation_id"])
+            if recovery_id:
+                original_scope, _, _ = self.creation_source(req, username, recovery_id)
+                if binding is not None and (original_scope != scope or
+                        binding[1] not in (None, digest(["bot_username", username]))):
+                    raise TelyxError("bot_identity_already_bound")
+            elif binding is not None:
+                raise TelyxError("bot_identity_already_bound")
+            return
+        if current is None or current.provision_id != intent["provision_id"]:
+            raise TelyxError("target_registration_changed")
+        self.core.require_idle_target(scope)
+        if intent["action"] == "target_update":
+            if current.bot_id is not None or not absent(Path(current.token_file)) or binding is not None:
+                raise TelyxError("bot_identity_already_bound")
+            self.core.lifecycle.check_prior_creation(req, current)
+        elif any(hook.account == req.account and hook.target == req.target
+                 for hook in self.config.backend_hooks.values()):
+            raise TelyxError("target_has_backend_hooks")
 
     async def change(self, method, req, session, scope):
         fingerprint = digest([method, req.model_dump()])
         record = self.prior(req, scope, fingerprint)
-        if record is not None:
-            return self.local_result(req, scope, record)
+        if record is not None and record["outcome"] not in ("pending", "outcome_unknown"):
+            if req.operation_id not in self.core.unfinalized:
+                return record
         account = self.core.accounts[req.account]
-        if not account.allow_provisioning:
+        if not account.allow_provisioning and record is None:
             raise TelyxError("provisioning_not_authorized")
         await session.account_identity()
         if not self.core.accepting:
             raise TelyxError("core_stopping")
         record = self.prior(req, scope, fingerprint)
         if record is not None:
-            return self.local_result(req, scope, record)
+            return self.local_result(req, scope, record, retry=True)
+        if not account.allow_provisioning:
+            raise TelyxError("provisioning_not_authorized")
         self.core.journal.require_new_id(req.operation_id)
         self.core.guard_account(req)
         self.assert_current()
-        current = account.targets.get(req.target)
+        intent = {"action": method}
         if method in ("target_prepare", "target_update"):
             username = username_key(req.username)
             if not re.fullmatch(r"[A-Za-z0-9_]+", username):
                 raise TelyxError("invalid_bot_username")
+            intent["username"] = username
         if method == "target_prepare":
-            if current is not None:
-                raise TelyxError("target_alias_exists")
-            if self.core.journal.binding(binding_scope(req.network, req.account, ("target", req.target))):
-                raise TelyxError("bot_identity_already_bound")
-            intent = {"action": method, "username": username}
+            prior = self.core.lifecycle.unresolved_creation(req, username, managed=True)
+            if prior is not None and prior[1]["intent"].get("provision_id"):
+                # Restore the exact original managed credential association
+                # instead of allocating a second destination for the effect.
+                intent["recovery_operation_id"] = prior[1]["operation_id"]
         else:
-            if current is None or current.provision_id != req.provision_id:
-                raise TelyxError("target_registration_changed")
-            self.core.require_idle_target(scope)
-            intent = {"action": method, "provision_id": req.provision_id}
-            if method == "target_update":
-                if current.bot_id is not None or not absent(Path(current.token_file)):
-                    raise TelyxError("bot_identity_already_bound")
-                if self.core.journal.binding(binding_scope(req.network, req.account, ("target", req.target))):
-                    raise TelyxError("bot_identity_already_bound")
-                # Any retained creation request may already have reached the
-                # provider. Keep that username/credential association intact.
-                self.core.lifecycle.check_prior_creation(req, Path(current.token_file))
-                intent["username"] = username
-            else:
-                # Backend hooks are operator-defined. Do not silently remove them.
-                if any(hook.account == req.account and hook.target == req.target
-                       for hook in self.config.backend_hooks.values()):
-                    raise TelyxError("target_has_backend_hooks")
+            intent["provision_id"] = req.provision_id
+        self.validate_intent(req, scope, intent)
+        entry = self.entry_for(req, intent)
+        intent["registry_transaction"] = {
+            "before": self.registry_digest(self.expected),
+            "before_version": self.registry_version(),
+            "after": self.registry_digest(registry_bytes(self.candidate(req, entry)))}
         _, record = self.core.journal.begin(req.operation_id, scope, fingerprint, intent, account_only=True)
-        try:
-            entry = None
-            if method == "target_prepare":
-                entry = TargetConfig(username=username, provision_id=req.operation_id,
-                                     token_file=CredentialFiles(self.core.state).secret_path("token_file"))
-            elif method == "target_update":
-                entry = self.config.accounts[req.account].targets[req.target].model_copy(update={"username": username})
-            self.publish(req, entry)
-        except (OSError, TelyxError):
-            # The exact registry and journal remain the recovery authority.
-            return self.local_result(req, scope, record)
-        return self.local_result(req, scope, record)
+        return self.local_result(req, scope, record, retry=True)
 
     def promote(self, req, bot_id):
         target = self.config.accounts[req.account].targets[req.target]
@@ -206,7 +349,25 @@ class TargetRegistry:
             return await self.reconcile_locked(req, session, scope, target)
 
     async def reconcile_locked(self, req, session, scope, target):
-        record = self.core.operation_result(req, scope)
+        # Normal rotation and existing same-scope operations retain their
+        # established lookup contract. A reattached creation can instead
+        # resolve the original operation across local aliases, using the
+        # verified provider account, username and exact private destination.
+        record = None
+        if target.provision_id:
+            rows = self.core.journal.creation_records(req.network, session.user_id,
+                username_key(target.username), operation_id=req.operation_id)
+            if rows and rows[0][1]["intent"].get("provision_id"):
+                original_scope, candidate = rows[0]
+                if original_scope != scope:
+                    _, candidate, original_path = self.creation_source(
+                        req, username_key(target.username), req.operation_id)
+                    if original_path != Path(target.token_file):
+                        raise TelyxError("identity_configuration_changed")
+                    self.core.guard_evidence(req)
+                    record = self.core.settle_operation_record(req.operation_id, candidate)
+        if record is None:
+            record = self.core.operation_result(req, scope)
         intent = (record or {}).get("intent") or {}
         action = intent.get("action")
         if action not in ("bot_create", "bot_rotate"):
@@ -231,7 +392,8 @@ class TargetRegistry:
         # durably recorded verification, not merely because a current token
         # happens to identify the requested username.
         verified_progress = "creation_verified" if action == "bot_create" else "rotation_verified"
-        if not staged and record.get("progress") != verified_progress:
+        if not staged and record.get("progress") not in (
+                verified_progress, "creation_reconciled" if action == "bot_create" else verified_progress):
             raise TelyxError("creation_credential_unavailable")
         token = read_token(source)
         expected = identity.get("bot_id")
@@ -267,6 +429,8 @@ class TargetRegistry:
         sync_directory(path.parent)
         if target.provision_id and target.bot_id is None:
             self.promote(req, bot["bot_id"])
+        if action == "bot_create":
+            self.core.journal.progress(req.operation_id, "creation_reconciled", reconciliation=True)
         return {"ok": True, "operation_id": req.operation_id,
                 "result": {**bot, "target": req.target, "reconciled": True,
                            "credential_basis": "current_verified",

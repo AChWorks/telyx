@@ -72,6 +72,8 @@ def lifecycle_intent(method, req, target, *, known_tokens=()):
               "credential": credential}
     if method == "bot_create":
         intent["name_sha256"] = digest(req.name)
+        if target.provision_id is not None:
+            intent["provision_id"] = target.provision_id
     if method == "bot_configure":
         intent.update(setting=req.setting,
                       language_code=redact(req.language_code, known_tokens=known_tokens),
@@ -378,6 +380,25 @@ class Lifecycle:
                         if type(value) is bool and key not in Features.model_fields)
             return redact_json(result, known_tokens=(token,))
 
+    def unresolved_creation(self, req, username, *, managed):
+        session = self.core.sessions[req.account]
+        for scope, record in self.core.journal.creation_records(
+                req.network, session.user_id, username_key(username)):
+            if record["operation_id"] == req.operation_id:
+                continue
+            if not managed and not record["intent"].get("provision_id"):
+                # Keep the existing operator-owned legacy lifecycle contract.
+                continue
+            if record.get("progress") == "creation_reconciled":
+                continue
+            # The actual create request is the username submission. A
+            # completed pre-username failure is not an uncertain creation.
+            if (record["outcome"] == "outcome_unknown" and
+                    record.get("progress") in (None, "create_command_intent", "create_name_intent")):
+                continue
+            return scope, record
+        return None
+
     def check_create(self, req, target, path):
         # A creation intent targets a preconfigured username, never an
         # arbitrary command or a previously bound, potentially different bot.
@@ -394,19 +415,14 @@ class Lifecycle:
             raise TelyxError("private_token_already_exists")
         if target.provision_id is not None:
             self.core.registry.assert_current()
-            self.check_prior_creation(req, path)
+        self.check_prior_creation(req, target)
 
-    def check_prior_creation(self, req, path):
-        # A new ID must not repeat an uncertain creation for the same intent.
-        scope = self.core.select(req)[1]
-        rows = self.core.journal.db.execute(
-            "SELECT id,intent FROM operations WHERE scope=? AND outcome IN ('pending','outcome_unknown')",
-            (scope,)).fetchall()
-        for op_id, raw in rows:
-            intent = json.loads(raw) if raw else {}
-            if (op_id != req.operation_id and intent.get("action") == "bot_create"
-                    and intent.get("credential", {}).get("destination") == str(path)):
-                raise TelyxError("creation_requires_reconciliation", operation_id=op_id)
+    def check_prior_creation(self, req, target):
+        prior = self.unresolved_creation(req, target.username,
+                                         managed=target.provision_id is not None)
+        if prior is not None:
+            raise TelyxError("creation_requires_reconciliation",
+                             operation_id=prior[1]["operation_id"])
 
     async def prepare(self, method, req, session):
         target = self.target(req)

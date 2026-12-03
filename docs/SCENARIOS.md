@@ -322,7 +322,10 @@ stable operation ID derived from run ID and step ID. If a remote result
 was recorded but scenario-step persistence failed, resume reconciles the
 same operation instead of sending again. File bytes are not duplicated into
 the operation or scenario journal; retain the original private definition
-and its exact payload for recovery. A completed download step retains only
+and its exact payload for recovery. The guided terminal publishes the
+immutable plan before execution and synchronizes its directory on both
+initial publication and exact-input reuse. A conflicting input or failed
+directory synchronization does not start the scenario. A completed download step retains only
 metadata, size and digest of the actual downloaded representation; terminal
 replay uses that evidence without downloading again. Use only appropriate test data.
 A pending mutation cannot advance

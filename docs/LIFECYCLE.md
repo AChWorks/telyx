@@ -69,7 +69,7 @@ when the account has zero targets. Through the same CLI/API/MCP contracts:
 
 | Method | Additional fields and effect |
 | --- | --- |
-| target_prepare | target alias, operation_id, intended username; creates a pending registration and private unused token destination |
+| target_prepare | target alias, operation_id, intended username; creates a pending registration with private token storage or reattaches a retained creation intent |
 | target_update | target, operation_id, provision_id, corrected username; changes a prepared intent before an uncertain/confirmed creation effect |
 | bot_create | target, operation_id, username, name; creates the dedicated bot and verifies its retained token before enabling interaction |
 | target_reconcile | target, original bot_create or bot_rotate operation_id, optional timeout_seconds; verifies retained credential state without repeating BotFather |
@@ -92,9 +92,34 @@ identity binding, atomic publication and exact local operation replay.
 Live target changes do not restart the Core or other sessions.
 A target in active operation/scenario use is not removed or edited
 mid-flight. Operator-defined backend hooks remain under local management.
-A local removal is not bot deletion; inspect/reconcile uncertain credential
-effects before removing their registration. Historical evidence is retained,
-and its usual account/target identity association still applies.
+A local removal is not bot deletion. An uncertain managed creation is
+associated with the verified Telegram user, network and canonical username,
+not just its registration alias or token destination. If that registration
+is removed, inspect its original operation with the original scope and ID.
+Preparing the same username under an authorized account for that same
+verified user and network returns `recovery_operation_id` and reattaches
+the original private destination, even under a different alias. Use
+`target_reconcile` with the newly prepared scope and that original creation
+operation ID; do not dispatch a second creation. If neither retained token
+file exists, the uncertainty requires private operator inspection of the
+original BotFather interaction, not another creation request. The original
+outcome remains historical after reconciliation.
+
+For local registry changes, `registry_commit_not_applied` means the original
+registry file and contents are unchanged. Retry the same method with the
+original arguments and operation ID (for example, send the original JSON
+to `telyx --state /private/telyx call target_prepare` on stdin). The Core
+revalidates authorization and current preconditions before finishing the
+local transaction. The `operation` method only inspects/reconciles
+persisted state; it does not retry an unapplied mutation.
+`registry_transaction_conflict` indicates that the original baseline
+cannot be established; inspect the current registry before deciding on
+a new intent. `registry_commit_unconfirmed` indicates unresolved storage
+or durability evidence. The original observed failure is retained in
+`registry_failure` when available, even after successful recovery. Once
+the exact committed state is verified and durably recorded, subsequent
+intentional registry edits do not cause historical operations to reapply.
+These recovery paths do not dispatch Telegram effects.
 
 ## Bot configuration and lifecycle
 

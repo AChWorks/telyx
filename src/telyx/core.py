@@ -334,6 +334,9 @@ class Core:
                 record = self.registry.prior(req, scope)
                 if record is not None:
                     return self.registry.local_result(req, scope, record)
+                record = self.registry.removed_creation(req, scope)
+                if record is not None:
+                    return record
             session, scope = self.select(req)
             stage = method
             target = self.accounts[req.account].targets[req.target]
@@ -466,6 +469,11 @@ class Core:
             target = self.accounts[req.account].targets[req.target]
             if target.kind != "bot" or intent["username"] != username_key(target.username):
                 raise TelyxError("identity_configuration_changed")
+        return self.settle_operation_record(op_id, record)
+
+    def settle_operation_record(self, op_id, record):
+        # Authorization/scope must be verified by the caller. Reuse terminal
+        # journal recovery when a credential intent is explicitly reattached.
         if op_id in self.unfinalized:
             unknown = self.unfinalized[op_id]
             try:

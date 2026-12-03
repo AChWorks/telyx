@@ -65,6 +65,8 @@ ERRORS = {
     "creation_credential_unavailable": "No private token from the original creation is available. Inspect the original operation and the provider dialog locally.",
     "retention_preview_changed": "Eligible evidence or retention policy changed after the preview. Preview again before applying cleanup.",
     "registry_commit_unconfirmed": "The registry change could not be confirmed. Inspect the original operation and current target list before a new intent.",
+    "registry_commit_not_applied": "The original local change was not committed. Retry the same target method and operation ID with its original arguments; do not create a new intent.",
+    "registry_transaction_conflict": "The registry changed after the original intent. Inspect the current registration and original operation; no stale change was applied.",
     "invalid_bot_username": "Enter the intended bot username using letters, digits and underscores.",
     "unknown_target": "This target is not configured for the selected account. Select or configure a target.",
     "button_identity_changed": "The button no longer matches the observed message or identity. Refresh chat history and choose the current button.",

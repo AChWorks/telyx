@@ -16,6 +16,7 @@ from .config import (APIConfig, TelyxError, atomic_write, load_api_config,
 from .diagnostic import exception_details
 from .recovery import sync_directory
 from .terminal import Back
+from .values import digest
 
 
 class CredentialFiles:
@@ -80,6 +81,21 @@ class CredentialFiles:
         except OSError as exc:
             raise TelyxError("credential_storage_failed", **exception_details(exc)) from None
         return str(path)
+
+    def planned_bot_token(self, operation_id):
+        # Reserve the *name* in the journal before any filesystem allocation.
+        # Exact replay uses the same private destination, not another directory.
+        return self.state / "credentials" / "bot-tokens" / (
+            "bot-" + digest(["target_prepare", operation_id])) / "token"
+
+    def prepare_bot_token(self, operation_id):
+        path = self.planned_bot_token(operation_id)
+        root = self.group("bot-tokens", create=True)
+        private_directory(path.parent)
+        sync_directory(root)
+        if path.exists() or path.is_symlink():
+            raise TelyxError("private_token_already_exists")
+        return path
 
     def secret_path(self, field, value=None):
         if field == "token_file":

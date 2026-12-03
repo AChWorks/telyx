@@ -102,11 +102,13 @@ class ScenarioFiles:
                 os.fsync(stream.fileno())
             try:
                 os.link(raw, path, follow_symlinks=False)
-                sync_directory(root)
             except FileExistsError:
                 existing = ScenarioRun.model_validate(read_private_json(path))
                 if existing.run_id != plan.run_id or plan_fingerprint(existing) != plan_fingerprint(plan):
                     raise TelyxError("scenario_identity_conflict") from None
+            # An existing exact link may be the result of a previously
+            # interrupted directory fsync. Establish durability on both paths.
+            sync_directory(root)
         finally:
             Path(raw).unlink(missing_ok=True)
         return path

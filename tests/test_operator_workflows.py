@@ -4,13 +4,19 @@
 # Additional attribution terms: see NOTICE.
 
 """Guided operator journeys; provider calls are synthetic at the native boundary."""
+import asyncio
 import base64
+import errno
 import hashlib
 import json
+import sqlite3
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from telyx.config import TelyxError
 from telyx.operator import Operator
@@ -20,8 +26,17 @@ from telyx.operator_management import ManagementMenu
 from telyx.operator_scenarios import ScenarioFiles, ScenarioMenu
 from telyx.operator_values import GuidedValues
 from telyx.terminal import Back
-from test_core import config, SCOPE
+from test_core import config, SCOPE, private_write
 from test_operator import scripted
+from test_media import CONTENT, document, message
+from telethon import types, errors
+from telyx.core import Core
+from telyx.local_api import PrivateSocket, api_app
+from telyx.operator_credentials import CredentialFiles
+from telyx.recovery import Recovery, sync_directory
+from telyx.scenario import SCENARIO_ACTIONS
+from telyx.provider_catalog import span_entity_kinds
+import uvicorn
 
 
 class WorkflowTests(unittest.TestCase):
@@ -57,6 +72,62 @@ class WorkflowTests(unittest.TestCase):
             with self.assertRaisesRegex(TelyxError,"network_mismatch"):
                 ManagementMenu(op).account()
         self.assertEqual((self.state/"config.json").read_bytes(),old)
+
+    def test_application_selection_reassignment_in_use_removal_and_failure(self):
+        files = CredentialFiles(self.state)
+        old = Path(files.create_application("Original",1,"synthetic-original-hash"))
+        data = json.loads((self.state/"config.json").read_text())
+        for account in data["accounts"].values():
+            account["api_file"] = str(old)
+        private_write(self.state/"config.json",data)
+        baseline = (self.state/"config.json").read_bytes()
+
+        op,output = self.operator("2\n3\n\n0\n")
+        with self.assertRaises(Back):
+            ManagementMenu(op).applications()
+        self.assertIn("Application is in use",output.getvalue())
+        self.assertTrue(old.exists())
+        self.assertEqual((self.state/"config.json").read_bytes(),baseline)
+
+        op,output = self.operator("2\n1\nReplacement\n2\n1\n")
+        with (patch.object(op.terminal,"secret",return_value="synthetic-replacement-hash"),
+              patch("telyx.config.publish_registry",side_effect=OSError(errno.ENOSPC,"synthetic"))):
+            with self.assertRaisesRegex(TelyxError,"credential_registration_unconfirmed") as error:
+                ManagementMenu(op).applications()
+        retained = Path(error.exception.details["retained_credential_path"])
+        self.assertTrue(retained.exists())
+        self.assertTrue(old.exists())
+        self.assertEqual((self.state/"config.json").read_bytes(),baseline)
+        self.assertNotIn("synthetic-replacement-hash",output.getvalue())
+
+        # Recover the already saved application through the actual account
+        # editor and reuse selector, without creating a second credential.
+        saved = list(files.applications()[0])
+        self.assertEqual(len(saved),2)
+        choice = saved.index(str(retained))+1
+        for account_index in (1,2):
+            op,_ = self.operator(f"{account_index}\n1\n2\n{choice}\n1\n")
+            ManagementMenu(op).account()
+        registry = json.loads((self.state/"config.json").read_text())
+        self.assertTrue(all(a["api_file"] == str(retained) for a in registry["accounts"].values()))
+        self.assertEqual(len(files.applications()[0]),2)
+        self.assertTrue(old.exists())
+        self.assertTrue(retained.exists())
+
+        # Exercise cancel and actual local removal, not only an in-use check.
+        choice = saved.index(str(old))+2
+        op,_ = self.operator(f"{choice}\n3\n2\n0\n")
+        with self.assertRaises(Back):
+            ManagementMenu(op).applications()
+        self.assertTrue(old.exists())
+        op,output = self.operator(f"{choice}\n3\n1\n\n0\n")
+        with self.assertRaises(Back):
+            ManagementMenu(op).applications()
+        self.assertIn("Unused application removed locally",output.getvalue())
+        self.assertFalse(old.exists())
+        self.assertTrue(retained.exists())
+        self.assertEqual(json.loads((self.state/"config.json").read_text()),registry)
+        self.assertEqual(retained.stat().st_mode & 0o777,0o600)
 
     def test_register_group_checks_identity_before_publication(self):
         op,_ = self.operator("1\n1\nroom\n-42\n\n1\n")
@@ -128,3 +199,234 @@ class WorkflowTests(unittest.TestCase):
             EvidenceMenu(op).export_artifact(ref)
         self.assertFalse((self.state/"exports"/"corrupt.bin").exists())
         self.assertFalse(list((self.state/"exports").glob(".export-*")))
+
+class ConnectedWorkflowTests(unittest.IsolatedAsyncioTestCase):
+    """Actual Terminal, Core, Unix HTTP and journal; only Telegram I/O is synthetic."""
+    async def asyncSetUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.state = Path(self.temp.name)
+        config(self.state)
+        self.client = AsyncMock(return_value=SimpleNamespace(test_mode=False))
+        self.client.is_connected = Mock(return_value=True)
+        self.client.add_event_handler = Mock()
+        self.client.get_me.return_value = types.User(id=101,bot=False)
+        self.client.get_entity.return_value = types.User(id=202,bot=True,username="synthetic_bot")
+        self.client.get_messages.return_value = []
+        self.native = patch("telyx.telegram.native_client",return_value=self.client)
+        self.native.start()
+        self.addCleanup(self.native.stop)
+        self.sequence = 100
+        self.uploads = []
+        self.client.send_message.side_effect = self.send
+        self.client.send_file.side_effect = self.upload
+        self.core = self.server = self.task = self.listener = None
+        await self.start()
+
+    async def send(self, peer, text, **kwargs):
+        self.assertEqual(peer.id,202)
+        self.sequence += 1
+        result = message(mid=self.sequence,text=text)
+        result.entities = kwargs.get("formatting_entities")
+        return result
+
+    async def upload(self, peer, stream, **kwargs):
+        self.assertEqual(peer.id,202)
+        content = stream.read()
+        self.uploads.append((stream.name,content,kwargs))
+        self.sequence += 1
+        result = message(document(types.DocumentAttributeFilename(file_name=stream.name),
+                                  size=len(content)),mid=self.sequence,text=kwargs["caption"])
+        result.entities = kwargs.get("formatting_entities")
+        return result
+
+    async def start(self):
+        self.core = Core(self.state)
+        self.listener = PrivateSocket(self.state/"api.sock")
+        self.server = uvicorn.Server(uvicorn.Config(api_app(self.core),lifespan="off",
+                                                   log_level="warning",access_log=False))
+        self.task = asyncio.create_task(self.server.serve(sockets=[self.listener.sock]))
+        async with asyncio.timeout(10):
+            while not self.server.started:
+                self.assertFalse(self.task.done())
+                await asyncio.sleep(.02)
+
+    async def stop(self):
+        if self.server is not None:
+            self.server.should_exit = True
+            await asyncio.wait_for(self.task,10)
+            self.listener.close()
+            self.server = self.task = self.listener = None
+        if self.core is not None:
+            await self.core.close()
+            self.core = None
+
+    async def asyncTearDown(self):
+        await self.stop()
+
+    def operator(self, values, *, scope=SCOPE):
+        terminal,output = scripted("\n".join(values)+"\n")
+        op = Operator(self.state,terminal)
+        if scope is not None:
+            op.scope = dict(scope)
+        return op,output
+
+    async def run_menu(self, values, *, scope=SCOPE):
+        op,output = self.operator(values,scope=scope)
+        self.assertEqual(await asyncio.to_thread(op.run),0)
+        return op,output.getvalue()
+
+    async def test_guided_formatted_content_media_and_failure_recovery(self):
+        bold = str(span_entity_kinds().index("MessageEntityBold")+1)
+        # First span splits the surrogate pair; the editor rejects it and
+        # then builds an exact valid native span through the existing schema.
+        op,out = await self.run_menu(["3","13","1","A\U0001f600B",
+            "1","1","2","1",bold,"1","1","1","2",bold,"2","","0","0"])
+        self.assertIn("Invalid formatting span",out)
+        self.assertIn("Completed successfully",out)
+        self.assertEqual(self.client.send_message.await_count,1)
+        entity = self.client.send_message.call_args.kwargs["formatting_entities"][0]
+        self.assertIsInstance(entity,types.MessageEntityBold)
+        self.assertEqual((entity.offset,entity.length),(1,2))
+        sent = await self.core.dispatch("operation",op.last_operation)
+        self.assertTrue(sent["ok"],sent)
+        self.assertEqual(sent["result"]["entities"],[{"kind":"MessageEntityBold","offset":1,"length":2}])
+        self.assertEqual(Recovery(self.state).records("operation"),([],0))
+
+        path = self.state/"fixture.bin"
+        path.write_bytes(CONTENT)
+        media = ["3","14","1",str(path),"File","2","1","1","0","4",bold,"2","2","1"]
+        # Cancelling at the final prompt may retain a staged artifact but must
+        # not send it. The same file can then be used through the real API.
+        await self.run_menu([*media,"2","0","0"])
+        self.assertFalse(self.uploads)
+        op,out = await self.run_menu([*media,"1","","0","0"])
+        self.assertIn("Completed successfully",out)
+        self.assertEqual(len(self.uploads),1)
+        filename,content,options = self.uploads[0]
+        self.assertEqual((filename,content),("fixture.bin",CONTENT))
+        self.assertTrue(options["force_document"])
+        self.assertEqual((options["formatting_entities"][0].offset,
+                          options["formatting_entities"][0].length),(0,4))
+        media_result = await self.core.dispatch("operation",op.last_operation)
+        self.assertTrue(media_result["ok"],media_result)
+        self.assertEqual(media_result["intent"]["content_sha256"],hashlib.sha256(CONTENT).hexdigest())
+        self.assertEqual(media_result["result"]["media"]["size"],len(CONTENT))
+
+        # Real terminal report on a provider rejection; no unknown retry.
+        self.client.send_message.side_effect = errors.ChatWriteForbiddenError(request=None)
+        op,out = await self.run_menu(["3","13","1","rejected","2","","0","0"])
+        self.assertIn("provider_rejected",out)
+        self.assertEqual((await self.core.dispatch("operation",op.last_operation))["outcome"],"provider_rejected")
+        self.assertEqual(Recovery(self.state).records("operation"),([],0))
+        async def mismatched(peer, stream, **kwargs):
+            result = await self.upload(peer,stream,**kwargs)
+            wrong = message(result.media, mid=result.id, peer=999, text=result.raw_text)
+            wrong.entities = result.entities
+            return wrong
+        self.client.send_file.side_effect = mismatched
+        op,out = await self.run_menu([*media,"1","","0","0"])
+        self.assertIn("unconfirmed_media_send_result",out)
+        self.assertEqual((await self.core.dispatch("operation",op.last_operation))["outcome"],"outcome_unknown")
+        entries,_ = Recovery(self.state).records("operation")
+        self.assertEqual(len(entries),1)
+        self.assertEqual(entries[0][1]["operation_id"],op.last_operation["operation_id"])
+        self.assertEqual(len(self.uploads),2)
+
+    async def test_guided_author_execute_interrupt_and_exact_restart_recovery(self):
+        send_index = str(sorted(SCENARIO_ACTIONS).index("send")+1)
+        assert_index = str(sorted(SCENARIO_ACTIONS).index("assert")+1)
+        # Complete a guided plan, with an actual typed reference to the
+        # response of a previous native send. Fail only the step-state write.
+        inputs = ["4","3","Connected journey","1",send_index,"first","1","scenario text","3",
+                  "1",assert_index,"check","2","1","1","result","1","text","3",
+                  "1","1","1","scenario text","2","4","","1","","0"]
+        with patch.object(self.core.scenarios.store,"finish_step",side_effect=OSError(errno.EIO,"synthetic")):
+            _,out = await self.run_menu(inputs)
+        self.assertIn("interrupted",out)
+        self.assertEqual(self.client.send_message.await_count,1)
+        files = ScenarioFiles(self.state)
+        retained = files.records("scenario-run-plans")
+        self.assertEqual(len(retained),1)
+        path,payload = retained[0]
+        run_id = payload["run_id"]
+        self.assertEqual(payload["steps"][1]["args"]["actual"],{"$ref":"first","path":["result","text"]})
+        before = path.read_bytes()
+        self.assertEqual((await self.core.dispatch("scenario_status",{"run_id":run_id}))["status"],"interrupted")
+        self.assertEqual(len(Recovery(self.state).records("scenario")[0]),1)
+        await self.stop()
+        await self.start()
+        _,out = await self.run_menu(["4","6","1","","1","","0"])
+        self.assertIn("Completed successfully",out)
+        result = await self.core.dispatch("scenario_status",{"run_id":run_id})
+        self.assertEqual(result["status"],"passed",result)
+        self.assertEqual(self.client.send_message.await_count,1)
+        self.assertEqual(path.read_bytes(),before)
+        self.assertEqual(Recovery(self.state).records("scenario"),([],0))
+
+    async def test_retained_run_requires_directory_durability_on_both_paths(self):
+        payload = {"run_id":"retained", "steps":[{"id":"send","action":"send",
+                    "scope":SCOPE,"args":{"text":"durable"}}]}
+        root = self.state/"scenario-run-plans"
+        op,_ = self.operator([""])
+        menu = ScenarioMenu(op)
+        real_sync = sync_directory
+        sync_attempts = []
+        def failed_sync(path):
+            if path == root:
+                sync_attempts.append(path)
+                raise OSError(errno.EIO,"synthetic")
+            return real_sync(path)
+        with patch("telyx.operator_scenarios.sync_directory",side_effect=failed_sync):
+            with self.assertRaises(OSError):
+                await asyncio.to_thread(menu.execute,payload)
+            paths = list(root.glob("*.json"))
+            self.assertEqual(len(paths),1)
+            before = paths[0].read_bytes()
+            with self.assertRaisesRegex(TelyxError,"scenario_identity_conflict"):
+                await asyncio.to_thread(menu.execute,{**payload,"steps":[{"id":"other","action":"fixture","args":{"value":1}}]})
+            with self.assertRaises(OSError):
+                await asyncio.to_thread(menu.execute,payload)
+        self.assertEqual(len(sync_attempts),2)
+        self.assertFalse(self.client.send_message.await_count)
+        self.assertEqual(paths[0].read_bytes(),before)
+        self.assertIsNone(self.core.scenarios.store.run("retained"))
+        await self.stop()
+        await self.start()
+        op,_ = self.operator([""])
+        result = await asyncio.to_thread(ScenarioMenu(op).execute,payload)
+        self.assertTrue(result["ok"],result)
+        self.assertEqual(paths[0].read_bytes(),before)
+        self.assertEqual(self.client.send_message.await_count,1)
+
+    async def test_evidence_browsing_export_retention_cancel_and_apply(self):
+        old = await self.core.dispatch("send",{**SCOPE,"operation_id":"old","text":"old fixture"})
+        self.assertTrue(old["ok"],old)
+        fresh = await self.core.dispatch("send",{**SCOPE,"operation_id":"fresh","text":"fresh fixture"})
+        self.assertTrue(fresh["ok"],fresh)
+        self.client.send_message.side_effect = OSError(errno.ECONNRESET,"synthetic")
+        unknown = await self.core.dispatch("send",{**SCOPE,"operation_id":"unknown","text":"unknown fixture"})
+        self.assertEqual(unknown["outcome"],"outcome_unknown")
+        stamp = (datetime.now(timezone.utc)-timedelta(days=120)).isoformat()
+        with self.core.journal.db as db:
+            db.execute("UPDATE operations SET updated_at=? WHERE id IN ('old','unknown')",(stamp,))
+        # Browse the real retained operation list, inspect and export the
+        # selected entry using the guided private export workflow.
+        _,out = await self.run_menu(["5","2","","","1","","2","operation.json","","0","0"])
+        exported = json.loads((self.state/"exports"/"operation.json").read_text())
+        self.assertIn(exported["operation_id"],{"old","unknown"})
+        self.assertIn("Private export saved",out)
+        await self.stop()
+        before = (self.state/"config.json").read_bytes()
+        _,out = await self.run_menu(["5","6","2","1","","2","0","0"],scope=None)
+        self.assertIn("Retention preview",out)
+        with closing(sqlite3.connect(self.state/"journal.sqlite3")) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM operations").fetchone()[0],3)
+        _,out = await self.run_menu(["5","6","2","1","","1","","0","0"],scope=None)
+        self.assertIn("Retention cleanup",out)
+        with closing(sqlite3.connect(self.state/"journal.sqlite3")) as db:
+            self.assertEqual(set(db.execute("SELECT id FROM operations").fetchall()),{("fresh",),("unknown",)})
+            self.assertEqual(db.execute("PRAGMA integrity_check").fetchone()[0],"ok")
+        self.assertEqual((self.state/"config.json").read_bytes(),before)
+        self.assertTrue((self.state/"alice.session").exists())
+        self.assertTrue((self.state/"exports"/"operation.json").exists())

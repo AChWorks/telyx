@@ -4,6 +4,7 @@
 # Additional attribution terms: see NOTICE.
 
 import asyncio
+import errno
 import json
 from pathlib import Path
 from unittest.mock import patch
@@ -146,6 +147,229 @@ class RegistryTests(LifecycleFixture):
         self.assertFalse(stage.exists())
         self.assertEqual(self.provider.actions, actions)
         self.assertTrue((await self.call("bot_inspect"))["ok"])
+
+    async def restart(self):
+        await self.core.close()
+        self.core = self.make_core()
+
+    async def test_uncertain_creation_recovery_survives_removed_alias_and_restart(self):
+        self.assertTrue((await self.prepare_target())["ok"])
+        original = Path(self.core.accounts["alice"].targets["probe"].token_file)
+        # Native create and private stage succeeded; identity readback lost.
+        with patch.object(self.core.lifecycle, "verified_bot", side_effect=OSError(errno.EIO, "synthetic")):
+            unknown = await self.call("bot_create", "create", username="synthetic_bot", name="Synthetic")
+        self.assertEqual(unknown["progress"], "created_token_staged")
+        stage = token_stage_path(original, "create")
+        self.assertTrue(stage.exists())
+        self.assertFalse(original.exists())
+        self.assertIsNone(self.core.journal.binding(
+            json.dumps(["main", "alice", ["target", "probe"]], separators=(",", ":"))))
+        self.assertTrue((await self.call("target_remove", "remove", provision_id="prepare"))["ok"])
+        self.assertEqual(await self.call("operation", "create"), unknown)
+        await self.restart()
+        restored = await self.call("target_prepare", "restore", target="replacement", username="@SYNTHETIC_BOT")
+        self.assertTrue(restored["ok"], restored)
+        self.assertEqual(restored["result"]["recovery_operation_id"], "create")
+        self.assertEqual(Path(self.core.accounts["alice"].targets["replacement"].token_file), original)
+        actions = list(self.provider.actions)
+        duplicate = await self.call("bot_create", "second", target="replacement",
+                                    username="synthetic_bot", name="Synthetic")
+        self.assertEqual(duplicate["error"]["kind"], "creation_requires_reconciliation")
+        self.assertEqual(duplicate["error"]["operation_id"], "create")
+        self.assertEqual(self.provider.actions, actions)
+        recovered = await self.call("target_reconcile", "create", target="replacement")
+        self.assertTrue(recovered["ok"], recovered)
+        self.assertEqual(self.provider.actions, actions)
+        self.assertTrue(original.exists())
+        self.assertFalse(stage.exists())
+        self.assertTrue((await self.call("bot_inspect", target="replacement"))["ok"])
+        await self.restart()
+        self.assertTrue((await self.call("target_reconcile", "create", target="replacement"))["ok"])
+        self.assertEqual(self.provider.actions, actions)
+        self.assertEqual((await self.call("operation", "create"))["outcome"], "outcome_unknown")
+
+    async def test_creation_lost_acknowledgement_preserves_intent_without_token(self):
+        self.assertTrue((await self.prepare_target())["ok"])
+        original = self.core.accounts["alice"].targets["probe"].token_file
+        self.provider.overrides["username"] = "synthetic lost acknowledgement"
+        unknown = await self.call("bot_create", "create", username="synthetic_bot", name="Synthetic")
+        self.assertEqual(unknown["progress"], "create_username_intent")
+        self.assertIn("synthetic_bot", self.provider.bots)
+        self.assertTrue((await self.call("target_remove", "remove", provision_id="prepare"))["ok"])
+        await self.restart()
+        restored = await self.call("target_prepare", "restore", target="replacement", username="synthetic_bot")
+        self.assertEqual(restored["result"]["recovery_operation_id"], "create")
+        self.assertEqual(self.core.accounts["alice"].targets["replacement"].token_file, original)
+        actions = list(self.provider.actions)
+        result = await self.call("target_reconcile", "create", target="replacement")
+        self.assertEqual(result["error"]["kind"], "creation_credential_unavailable")
+        result = await self.call("bot_create", "new", target="replacement", username="synthetic_bot", name="Synthetic")
+        self.assertEqual(result["error"]["kind"], "creation_requires_reconciliation")
+        self.assertEqual(self.provider.actions, actions)
+        # A different real identity and network do not inherit this intent.
+        await self.core.close()
+        cfg = json.loads((self.state/"config.json").read_text())
+        cfg["accounts"]["bob"]["allow_provisioning"] = True
+        cfg["accounts"]["bob"]["targets"] = {}
+        private_write(self.state/"config.json", cfg)
+        self.core = self.make_core()
+        self.core.sessions["bob"].user_id = 102
+        independent = await self.call("target_prepare", "independent-user", account="bob",
+                                      username="synthetic_bot")
+        self.assertTrue(independent["ok"], independent)
+        self.assertNotIn("recovery_operation_id", independent["result"])
+        self.assertNotEqual(self.core.accounts["bob"].targets["probe"].token_file, original)
+        denied = await self.call("target_reconcile", "create", account="bob")
+        self.assertEqual(denied["error"]["kind"], "operation_identity_conflict")
+        await self.core.close()
+        cfg = json.loads((self.state/"config.json").read_text())
+        cfg["accounts"]["bob"]["targets"] = {}
+        cfg["accounts"]["bob"]["network"] = "test"
+        private_write(self.state/"config.json", cfg)
+        self.core = self.make_core()
+        independent = await self.call("target_prepare", "independent-test", account="bob", network="test",
+                                      target="probe", username="synthetic_bot")
+        self.assertTrue(independent["ok"], independent)
+        self.assertNotIn("recovery_operation_id", independent["result"])
+        self.assertNotEqual(self.core.accounts["bob"].targets["probe"].token_file, original)
+        denied = await self.call("target_reconcile", "create", account="bob", network="test")
+        self.assertEqual(denied["error"]["kind"], "operation_identity_conflict")
+        # Unrelated bot on the original account remains usable.
+        self.assertTrue((await self.call("target_prepare", "unrelated", target="other", username="other_bot"))["ok"])
+        self.provider.overrides.clear()
+        self.assertTrue((await self.call("bot_create", "unrelated-create", target="other",
+                                         username="other_bot", name="Other"))["ok"])
+
+    async def test_creation_recovery_uses_verified_user_not_account_alias(self):
+        self.assertTrue((await self.prepare_target())["ok"])
+        original = self.core.accounts["alice"].targets["probe"].token_file
+        with patch.object(self.core.lifecycle, "verified_bot", side_effect=OSError(errno.EIO, "synthetic")):
+            failed = await self.call("bot_create", "create", username="synthetic_bot", name="Synthetic")
+        self.assertEqual(failed["progress"], "created_token_staged")
+        self.assertTrue((await self.call("target_remove", "remove", provision_id="prepare"))["ok"])
+        await self.core.close()
+        cfg = json.loads((self.state/"config.json").read_text())
+        cfg["accounts"]["bob"]["allow_provisioning"] = True
+        cfg["accounts"]["bob"]["targets"] = {}
+        private_write(self.state/"config.json", cfg)
+        self.core = self.make_core()
+        restored = await self.call("target_prepare", "restore", account="bob",
+                                   target="replacement", username="synthetic_bot")
+        self.assertTrue(restored["ok"], restored)
+        self.assertEqual(restored["result"]["recovery_operation_id"], "create")
+        self.assertEqual(self.core.accounts["bob"].targets["replacement"].token_file, original)
+        actions = list(self.provider.actions)
+        recovered = await self.call("target_reconcile", "create", account="bob", target="replacement")
+        self.assertTrue(recovered["ok"], recovered)
+        self.assertEqual(self.provider.actions, actions)
+
+    async def test_creation_verified_before_publication_can_restore_original_alias(self):
+        self.assertTrue((await self.prepare_target())["ok"])
+        path = self.core.accounts["alice"].targets["probe"].token_file
+        with patch.object(self.core.registry, "promote", side_effect=OSError(errno.EIO, "synthetic")):
+            unknown = await self.call("bot_create", "create", username="synthetic_bot", name="Synthetic")
+        self.assertEqual(unknown["progress"], "creation_verified")
+        self.assertTrue(Path(path).exists())
+        self.assertTrue((await self.call("target_remove", "remove", provision_id="prepare"))["ok"])
+        await self.restart()
+        restored = await self.call("target_prepare", "restore", username="synthetic_bot")
+        self.assertTrue(restored["ok"], restored)
+        self.assertEqual(restored["result"]["recovery_operation_id"], "create")
+        self.assertEqual(self.core.accounts["alice"].targets["probe"].token_file, path)
+        actions = list(self.provider.actions)
+        self.assertTrue((await self.call("target_reconcile", "create"))["ok"])
+        self.assertEqual(self.provider.actions, actions)
+
+    async def test_local_prepare_before_allocation_and_publication_exact_retry(self):
+        from telyx.operator_credentials import CredentialFiles
+        for target, operation, failing in (
+                ("probe", "allocate", "telyx.operator_credentials.CredentialFiles.prepare_bot_token"),
+                ("other", "publish", "telyx.registry.publish_registry")):
+            with self.subTest(stage=operation):
+                before = (self.state/"config.json").read_bytes()
+                path = CredentialFiles(self.state).planned_bot_token(operation)
+                with patch(failing, side_effect=OSError(errno.ENOSPC, "synthetic")):
+                    failed = await self.call("target_prepare", operation, target=target,
+                                             username=target+"_bot")
+                self.assertEqual(failed["error"]["kind"], "registry_commit_not_applied", failed)
+                self.assertEqual(failed["registry_failure"]["errno"], errno.ENOSPC)
+                self.assertEqual((self.state/"config.json").read_bytes(), before)
+                self.assertNotIn(target, self.core.accounts["alice"].targets)
+                # Inspection is readback only, not another local effect.
+                self.assertEqual(await self.call("operation", operation, target=target), failed)
+                await self.restart()
+                retry = await self.call("target_prepare", operation, target=target,
+                                        username=target+"_bot")
+                self.assertTrue(retry["ok"], retry)
+                self.assertEqual(retry["registry_failure"], failed["registry_failure"])
+                self.assertEqual(self.core.accounts["alice"].targets[target].token_file, str(path))
+                self.assertFalse(path.exists())
+                self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
+                self.assertEqual(await self.call("operation", operation, target=target), retry)
+        self.assertEqual(len(list((self.state/"credentials"/"bot-tokens").iterdir())), 2)
+        self.assertFalse(self.provider.actions)
+
+    async def test_local_publication_after_replace_before_sync_and_restart(self):
+        from telyx.config import atomic_write, registry_bytes
+        def replaced(state, candidate):
+            atomic_write(state/"config.json", registry_bytes(candidate))
+            raise OSError(errno.EIO, "synthetic directory sync failure")
+        with (patch("telyx.registry.publish_registry", side_effect=replaced),
+              patch("telyx.registry.sync_directory", side_effect=OSError(errno.EIO, "synthetic"))):
+            failed = await self.prepare_target()
+        self.assertEqual(failed["error"]["kind"], "registry_commit_unconfirmed", failed)
+        self.assertEqual(failed["registry_failure"]["stage"], "registry_publish")
+        self.assertIn("probe", self.core.accounts["alice"].targets)
+        before = (self.state/"config.json").read_bytes()
+        await self.restart()
+        result = await self.prepare_target()
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["progress"], "registry_committed")
+        self.assertEqual(result["registry_failure"], failed["registry_failure"])
+        self.assertEqual((self.state/"config.json").read_bytes(), before)
+        self.assertFalse(self.provider.actions)
+
+    async def test_local_update_remove_replay_and_conflicting_registry(self):
+        self.assertTrue((await self.prepare_target())["ok"])
+        for method, op, args in (
+            ("target_update","update",{"provision_id":"prepare","username":"updated_bot"}),
+            ("target_remove","remove",{"provision_id":"prepare"})):
+            with self.subTest(method=method):
+                before = (self.state/"config.json").read_bytes()
+                with patch("telyx.registry.publish_registry", side_effect=OSError(errno.EIO,"synthetic")):
+                    failed = await self.call(method,op,**args)
+                self.assertEqual(failed["error"]["commit_state"],"not_applied")
+                self.assertEqual((self.state/"config.json").read_bytes(),before)
+                await self.restart()
+                result = await self.call(method,op,**args)
+                self.assertTrue(result["ok"],result)
+                self.assertEqual(result["registry_failure"],failed["registry_failure"])
+        self.assertNotIn("probe",self.core.accounts["alice"].targets)
+        with patch("telyx.registry.publish_registry",side_effect=OSError(errno.EIO,"synthetic")):
+            failed = await self.call("target_prepare","old",username="old_bot")
+        self.assertEqual(failed["error"]["commit_state"],"not_applied")
+        self.assertTrue((await self.call("target_prepare","new",username="new_bot"))["ok"])
+        self.assertTrue((await self.call("target_remove","remove-new",provision_id="new"))["ok"])
+        # The content can be identical again after a deliberate edit, but
+        # its original file-version precondition is no longer true.
+        await self.restart()
+        conflict = await self.call("target_prepare","old",username="old_bot")
+        self.assertEqual(conflict["error"]["kind"],"registry_transaction_conflict",conflict)
+        self.assertNotIn("probe",self.core.accounts["alice"].targets)
+        self.assertFalse(self.provider.actions)
+
+    async def test_local_finalization_failure_preserves_commit_through_later_removal(self):
+        with patch.object(self.core.journal,"finish",side_effect=OSError(errno.EIO,"synthetic")):
+            first = await self.prepare_target()
+        self.assertEqual(first["error"]["kind"],"journal_write_failed")
+        self.assertTrue((await self.call("target_remove","remove",provision_id="prepare"))["ok"])
+        await self.restart()
+        result = await self.prepare_target()
+        self.assertTrue(result["ok"],result)
+        self.assertEqual(result["progress"],"registry_committed")
+        self.assertEqual(result["registry_failure"], first["error"])
+        self.assertNotIn("probe",self.core.accounts["alice"].targets)
+        self.assertFalse(self.provider.actions)
 
     async def test_cli_and_mcp_provisioning_use_same_core_and_journal(self):
         import sys
