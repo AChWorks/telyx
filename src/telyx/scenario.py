@@ -11,7 +11,7 @@ import json
 import math
 from typing import Literal, get_args, get_origin
 
-from pydantic import ConfigDict, Field, JsonValue, TypeAdapter, ValidationError, field_validator, model_validator, model_serializer
+from pydantic import Field, JsonValue, TypeAdapter, ValidationError, field_validator, model_validator, model_serializer
 
 from .config import StrictModel, TelyxError
 from .diagnostic import exception_details, failure_log
@@ -54,12 +54,21 @@ class Step(StrictModel):
     scope: Scope | PeerScopeReference | AccountScope | str | None = None
     args: dict[str, JsonValue] = Field(default_factory=dict)
     expect_error: ExpectedFailure | None = None
+    phase: Literal["setup","main","compensation","teardown"] = "main"
+    parallel_group: str | None = Field(default=None,min_length=1)
+    when: dict[str,JsonValue] | None = Field(default=None,
+        description="An Assertion comparison against literals or earlier step results; false skips the step.")
 
     @model_serializer(mode="wrap")
     def compatible_shape(self, handler):
         value = handler(self)
         if self.expect_error is None:
             value.pop("expect_error", None)
+        if self.phase=="main":
+            value.pop("phase",None)
+        for key in ("parallel_group","when"):
+            if value[key] is None:
+                value.pop(key,None)
         return value
 
     @field_validator("action")
@@ -87,7 +96,7 @@ class Fixture(StrictModel):
 
 class ScenarioList(StrictModel):
     scope: Scope | AccountScope | None = None
-    status: Literal["passed", "failed", "running", "interrupted"] | None = None
+    status: Literal["passed", "failed", "running", "interrupted", "cancelled"] | None = None
     offset: int = Field(default=0, ge=0)
     limit: int = Field(default=50, gt=0)
 
@@ -98,10 +107,27 @@ class ScenarioRun(ScenarioStatus):
 
     @model_validator(mode="after")
     def validate_plan(self):
-        known = set()
-        prior_steps = {}
+        known=set()
+        prior_steps={}
+        phases=("setup","main","compensation","teardown")
+        phase=0
+        group=None
+        closed_groups=set()
+        batch_ids=set()
         for step in self.steps:
-            if step.id in known:
+            index=phases.index(step.phase)
+            if index<phase:
+                raise ValueError("scenario phases must be in setup/main/compensation/teardown order")
+            if step.parallel_group!=group or index!=phase or group is None:
+                if group is not None:
+                    closed_groups.add(group)
+                known.update(batch_ids)
+                batch_ids=set()
+                group=step.parallel_group
+                if group in closed_groups:
+                    raise ValueError("parallel group must be contiguous in one phase")
+            phase=index
+            if step.id in known or step.id in batch_ids:
                 raise ValueError("duplicate step id")
             if isinstance(step.scope, str):
                 if step.scope not in self.scopes:
@@ -115,7 +141,7 @@ class ScenarioRun(ScenarioStatus):
                 if isinstance(step.scope, PeerScopeReference):
                     source = prior_steps.get(step.scope.target_from)
                     if (account_only or spec is None or source is None
-                            or source.action != "peer_associate"
+                            or source.action != "peer_associate" or step.scope.target_from not in known
                             or source.scope.network != step.scope.network
                             or source.scope.account != step.scope.account):
                         raise ValueError("dynamic peer scope must refer to an earlier association on the same account and network")
@@ -133,8 +159,49 @@ class ScenarioRun(ScenarioStatus):
                 Fixture.model_validate(step.args)
             else:
                 check_references(step.args, known)
-            known.add(step.id)
+            if step.when is not None:
+                check_references(step.when,known)
+                validate_condition(step.when)
+            batch_ids.add(step.id)
             prior_steps[step.id] = step
+        return self
+
+
+class MatrixCase(ScenarioStatus):
+    scopes: dict[str,Scope | AccountScope] = Field(default_factory=dict)
+    fixtures: dict[str,JsonValue] = Field(default_factory=dict)
+
+
+class ScenarioMatrix(StrictModel):
+    """Expand one template into ordinary independently journaled runs."""
+    scopes: dict[str,Scope | AccountScope] = Field(default_factory=dict)
+    steps: list[Step] = Field(min_length=1)
+    cases: list[MatrixCase] = Field(min_length=1)
+    parallel: bool = False
+
+    def plans(self):
+        ids=[case.run_id for case in self.cases]
+        if len(set(ids))!=len(ids):
+            raise ValueError("matrix run IDs must be distinct")
+        fixture_ids={step.id for step in self.steps if step.action=="fixture"}
+        aliases={step.scope for step in self.steps if isinstance(step.scope,str)}
+        if set(self.scopes)-aliases:
+            raise ValueError("unused matrix scope alias")
+        plans=[]
+        for case in self.cases:
+            if set(case.fixtures)-fixture_ids or set(case.scopes)-aliases:
+                raise ValueError("unknown matrix fixture or scope override")
+            steps=[step.model_dump(mode="json") for step in self.steps]
+            for step in steps:
+                if step["id"] in case.fixtures:
+                    step["args"]={"value":case.fixtures[step["id"]]}
+            plans.append(ScenarioRun.model_validate({"run_id":case.run_id,
+                "scopes":{k:v.model_dump() for k,v in {**self.scopes,**case.scopes}.items()},"steps":steps}))
+        return plans
+
+    @model_validator(mode="after")
+    def valid_cases(self):
+        self.plans()
         return self
 
 
@@ -193,6 +260,24 @@ def resolve(value, results):
     if isinstance(value, list):
         return [resolve(item, results) for item in value]
     return value
+
+
+def validate_condition(value):
+    literals=dict(value)
+    if "actual" in literals:
+        literals["actual"]=reference_placeholder(literals["actual"],None)
+        if not is_reference_free(literals["actual"]):
+            literals["actual"]=None
+    if "equals" in literals and not is_reference_free(literals["equals"]):
+        literals["equals"]=None
+    if "predicate" in literals:
+        literals["predicate"]=predicate_literals(literals["predicate"])
+    Assertion.model_validate(literals)
+
+
+def structured_plan(plan):
+    return any(step.phase!="main" or step.parallel_group is not None or step.when is not None
+               for step in plan.steps)
 
 
 def plan_fingerprint(plan):
@@ -335,7 +420,7 @@ def validate_media_items(value,*,minimum=2):
                 continue
             field = MediaItem.model_fields[key]
             literal = entity_literals(value) if key == "entities" else artifact_literals(value) if key == "artifact" else value
-            TypeAdapter(field.rebuild_annotation(), config=ConfigDict(strict=True)).validate_python(literal)
+            TypeAdapter(field.rebuild_annotation()).validate_python(literal,strict=True)
             if key == "content_base64" and value is not None:
                 try:
                     decode_media_content(value)
@@ -486,7 +571,7 @@ def validate_literals(step, run_id):
                                 and len(literal)>constraint.max_length)):
                         raise TelyxError("invalid_request")
             else:
-                TypeAdapter(field.rebuild_annotation(), config=ConfigDict(strict=True)).validate_python(literal)
+                TypeAdapter(field.rebuild_annotation()).validate_python(literal,strict=True)
             if step.action == "send_media" and key == "content_base64" and value is not None:
                 try:
                     decode_media_content(value)
@@ -519,6 +604,13 @@ class ScenarioStore:
                     PRIMARY KEY (run_id, position)
                 )
             """)
+            columns={row[1] for row in self.db.execute("PRAGMA table_info(scenario_runs)")}
+            if "cancel_requested" not in columns:
+                self.db.execute("ALTER TABLE scenario_runs ADD COLUMN cancel_requested INTEGER NOT NULL DEFAULT 0")
+            if "control_scopes" not in columns:
+                self.db.execute("ALTER TABLE scenario_runs ADD COLUMN control_scopes TEXT")
+            if "control_owner" not in columns:
+                self.db.execute("ALTER TABLE scenario_runs ADD COLUMN control_owner TEXT")
             self.db.execute("UPDATE scenario_runs SET status='interrupted',error=? WHERE status='running'",
                             (encode({"kind": "core_restart"}),))
 
@@ -533,14 +625,33 @@ class ScenarioStore:
             raise TelyxError("scenario_identity_conflict")
         return row, fingerprint
 
+    @staticmethod
+    def control_manifest(plan):
+        scopes=set()
+        for step in plan.steps:
+            if isinstance(step.scope,Scope):
+                scopes.add(encode(step.scope.model_dump()))
+            elif step.scope is not None:
+                scopes.add(encode({"network":step.scope.network,"account":step.scope.account}))
+            if step.scope is not None and step.action in ("forward_messages","invite_join_reference"):
+                account=step.args.get("source_account",step.scope.account)
+                target=step.args.get("source_target")
+                if isinstance(account,str) and isinstance(target,str):
+                    scopes.add(encode({"network":step.scope.network,"account":account,"target":target}))
+            if step.scope is not None and step.action=="folder_invite_join_reference" and isinstance(step.args.get("source_account"),str):
+                scopes.add(encode({"network":step.scope.network,"account":step.args["source_account"]}))
+        return encode(sorted(scopes))
+
     def reserve(self, plan, bindings=None, *, checked=None):
         row, fingerprint = self.check_plan(plan) if checked is None else checked
         bindings = bindings or {}
         if row is None:
             with self.db:
-                self.db.execute("INSERT INTO scenario_runs VALUES (?,?,?,?,?)",
+                from .authority import is_operator
+                self.db.execute("INSERT INTO scenario_runs(id,fingerprint,created_at,status,error,control_scopes,control_owner) VALUES (?,?,?,?,?,?,?)",
                                 (plan.run_id, fingerprint, now(), "interrupted",
-                                 encode({"kind": "not_started"})))
+                                 encode({"kind": "not_started"}),self.control_manifest(plan),
+                                 "operator" if is_operator() else "delegated"))
                 if bindings:
                     self.db.execute("INSERT INTO scenario_hook_bindings VALUES (?,?)",
                                     (plan.run_id, encode(bindings)))
@@ -550,6 +661,11 @@ class ScenarioStore:
             saved = json.loads(record[0]) if record else {}
             if any(saved.get(step) != value for step, value in bindings.items()):
                 raise TelyxError("backend_hook_configuration_changed")
+        if row is not None and row[2]=="interrupted":
+            from .authority import is_operator
+            with self.db:
+                self.db.execute("UPDATE scenario_runs SET control_scopes=?,control_owner=? WHERE id=? AND status='interrupted'",
+                                (self.control_manifest(plan),"operator" if is_operator() else "delegated",plan.run_id))
         return self.run(plan.run_id)
 
     def list_rows(self, req):
@@ -579,6 +695,30 @@ class ScenarioStore:
         return [stored_scope(row[0]) for row in self.db.execute(
             "SELECT DISTINCT scope FROM scenario_steps WHERE run_id=? AND scope IS NOT NULL",
             (run_id,))]
+
+    def control_scopes(self,run_id):
+        row=self.db.execute("SELECT control_scopes FROM scenario_runs WHERE id=?",(run_id,)).fetchone()
+        return [stored_scope(value) for value in json.loads(row[0])] if row and row[0] is not None else None
+
+    def control_owner(self,run_id):
+        row=self.db.execute("SELECT control_owner FROM scenario_runs WHERE id=?",(run_id,)).fetchone()
+        return row[0] if row else None
+
+    def has_operation(self,run_id,step_id):
+        return self.db.execute("SELECT 1 FROM operations WHERE id=?",(operation_id(run_id,step_id),)).fetchone() is not None
+
+    def cancel_requested(self,run_id):
+        row=self.db.execute("SELECT cancel_requested FROM scenario_runs WHERE id=?",(run_id,)).fetchone()
+        return bool(row and row[0])
+
+    def request_cancel(self,run_id):
+        with self.db:
+            self.db.execute("UPDATE scenario_runs SET cancel_requested=1 WHERE id=? AND status IN ('running','interrupted')",(run_id,))
+
+    def settle(self,run_id,status,error=None):
+        with self.db:
+            self.db.execute("UPDATE scenario_runs SET status=?,error=? WHERE id=? AND status='running'",
+                            (status,encode(error) if error else None,run_id))
 
     def running(self, run_id):
         with self.db:
@@ -623,6 +763,7 @@ class ScenarioRunner:
         self.core = core
         self.store = ScenarioStore(core.journal.db)
         self.tasks = {}
+        self.cancel_signals = {}
 
     def checked_scope(self, scope, method="scenario_status"):
         self.core.authority.check(scope, method)
@@ -728,14 +869,39 @@ class ScenarioRunner:
                   "status": row[2], "created_at": row[1], "steps": steps}
         if row[3] is not None:
             result["error"] = json.loads(row[3])
+        if self.store.cancel_requested(run_id):
+            result["cancel_requested"]=True
         return redact_json(result)
 
-    async def run(self, plan):
+    def cancel(self,run_id):
+        row=self.store.run(run_id)
+        if row is None:
+            self.core.journal.require_new_id(run_id)
+            raise TelyxError("unknown_scenario")
+        scopes=self.store.control_scopes(run_id)
+        from .authority import is_operator
+        if row[2] in ("running","interrupted") and not is_operator():
+            if scopes is None or self.store.control_owner(run_id) is None:
+                raise TelyxError("scenario_control_scope_unavailable")
+            if self.store.control_owner(run_id)=="operator":
+                raise TelyxError("operator_required")
+        for scope in scopes or self.store.scopes(run_id):
+            self.checked_scope(scope,"scenario_cancel")
+        self.status(run_id,method="scenario_cancel")
+        self.store.request_cancel(run_id)
+        if run_id in self.cancel_signals:
+            self.cancel_signals[run_id].set()
+        return redact_json({"ok":True,"result":{"run_id":run_id,
+                "cancel_requested":self.store.cancel_requested(run_id),
+                "status":self.store.run(run_id)[2],
+                "basis":"cooperative_scenario_boundary"}})
+
+    def preflight(self,plan):
         checked = self.store.check_plan(plan)
         if checked[0] is None:
             self.core.journal.require_new_id(plan.run_id)
         current = self.status(plan.run_id, method="scenario_run") if checked[0] is not None else None
-        replay = current is not None and current["status"] in ("passed", "failed", "running")
+        replay = current is not None and current["status"] in ("passed", "failed", "running", "cancelled")
         completed = ({step_id for _, step_id, _, _, _, record in self.store.rows(plan.run_id)
                       if record is not None} if current is not None and not replay else set())
         # Always validate scope selectors. Historical terminal evidence and
@@ -761,7 +927,7 @@ class ScenarioRunner:
                                     if type(identifier) is int:
                                         self.core.authority.check(step.scope,step.action,marked_id=identifier)
                         if step.action in BOT_ACTOR_METHODS:
-                            for field in ("chat_id","user_id","managed_bot_id"):
+                            for field in ("chat_id","source_chat_id","user_id","sender_id","managed_bot_id"):
                                 identifier=step.args.get(field)
                                 if type(identifier) is int:
                                     self.core.authority.check(step.scope,step.action,marked_id=identifier)
@@ -821,6 +987,8 @@ class ScenarioRunner:
                     fixtures[step.id] = {"ok": True, "result": step.args["value"]}
                 elif not replay and step.id not in completed:
                     validate_literals(step, plan.run_id)
+                    if step.when is not None and references_available(step.when,fixtures):
+                        Assertion.model_validate(resolve(step.when,fixtures))
                     if fixtures and not is_reference_free(step.args) and references_available(step.args, fixtures):
                         validate_resolved_arguments(step, plan.run_id, resolve(step.args, fixtures))
             except ValidationError as exc:
@@ -834,7 +1002,7 @@ class ScenarioRunner:
                 kind = details.pop("kind")
                 raise TelyxError(kind, **details) from None
         if replay:
-            return current
+            return checked,current,True,{}
         bindings = {}
         for index, step in enumerate(plan.steps):
             if step.action == "backend_assert" and step.id not in completed:
@@ -846,6 +1014,37 @@ class ScenarioRunner:
                     details = dict(exc.details)
                     raise TelyxError(details.pop("kind"), **details, stage="scenario_preflight",
                                      step_index=index, action=step.action) from None
+        return checked,current,False,bindings
+
+    async def matrix(self,req):
+        plans=req.plans()
+        # Validate every case before any case submits an effect.
+        for plan in plans:
+            self.preflight(plan)
+        async def case_run(plan):
+            try:
+                return await self.run(plan)
+            except TelyxError as exc:
+                # A concurrent authority/registry change can affect a case
+                # after preflight. Keep its explicit ID and other outcomes.
+                return {"ok":False,"error":exc.details}
+        if req.parallel:
+            responses=await asyncio.gather(*(case_run(plan) for plan in plans))
+        else:
+            responses=[]
+            for plan in plans:
+                responses.append(await case_run(plan))
+        rows=[{"run_id":plan.run_id,"status":response.get("status","rejected"),
+               "response":response} for plan,response in zip(plans,responses)]
+        ok=all(row["status"]=="passed" and row["response"]["ok"] for row in rows)
+        return redact_json({"ok":ok,"result":{"cases":rows,"parallel":req.parallel,
+                           "basis":"independent_scenario_runs"},
+                           **({} if ok else {"error":{"kind":"scenario_matrix_incomplete"}})})
+
+    async def run(self, plan):
+        checked,current,replay,bindings=self.preflight(plan)
+        if replay:
+            return current
         # Bind all unfinished source selections before executing any effect.
         self.store.reserve(plan, bindings, checked=checked)
         self.store.running(plan.run_id)
@@ -859,120 +1058,220 @@ class ScenarioRunner:
                     and isinstance(step.args.get("source_account"),str))
         for key in keys:
             self.core.hold_scope(key)
+        signal=asyncio.Event()
+        if self.store.cancel_requested(plan.run_id):
+            signal.set()
+        self.cancel_signals[plan.run_id]=signal
         task = asyncio.create_task(self.execute(plan))
         self.tasks[plan.run_id] = task
         def finished(done):
             if self.tasks.get(plan.run_id) is done:
                 self.tasks.pop(plan.run_id, None)
+                self.cancel_signals.pop(plan.run_id,None)
             for key in keys:
                 self.core.release_scope(key)
         task.add_done_callback(finished)
         return await asyncio.shield(task)
 
-    async def execute(self, plan):
-        results = {}
+    async def execute(self,plan):
+        structured=structured_plan(plan)
+        results={};records={}
         try:
-            for _, step_id, _, _, _, record in self.store.rows(plan.run_id):
-                if record is not None:
-                    response = json.loads(record)["response"]
-                    results[step_id] = response
-            for position, step in enumerate(plan.steps):
-                if step.id in results:
-                    continue
+            started={}
+            for pos,step_id,_,scope_json,_,raw in self.store.rows(plan.run_id):
+                started[step_id]=stored_scope(scope_json)
+                if raw is not None:
+                    record=json.loads(raw)
+                    records[step_id]=record
+                    results[step_id]=record["response"]
+            def failed(record):
+                return record.get("disposition")!="skipped" and not record.get("expectation",{}).get(
+                    "matched",bool(record["response"].get("ok")))
+            def uncertain(record):
+                return record["response"].get("outcome") in ("outcome_unknown","local_effect_unknown","pending")
+            pos=0
+            while pos<len(plan.steps):
                 if not self.core.accepting:
                     raise asyncio.CancelledError()
-                dynamic = isinstance(step.scope, PeerScopeReference)
-                if dynamic:
-                    step = step.model_copy(update={"scope": self.resolve_peer_scope(step.scope, results)})
-                stamp = self.store.start_step(plan.run_id, position, step)
-                attempt_start = asyncio.get_running_loop().time()
-                key = None
-                if dynamic:
-                    key = encode([step.scope.network, step.scope.account, step.scope.target])
-                    self.core.hold_scope(key)
+                first=plan.steps[pos]
+                end=pos+1
+                if first.parallel_group is not None:
+                    while end<len(plan.steps) and plan.steps[end].parallel_group==first.parallel_group:
+                        end+=1
+                batch=[(i,plan.steps[i]) for i in range(pos,end) if plan.steps[i].id not in records]
+                if not batch:
+                    pos=end
+                    continue
+                # Reconcile already submitted siblings before settling the
+                # batch, even if a sibling had failed or cancellation arrived.
+                unresolved=any(uncertain(record) for record in records.values())
+                cancelled=self.store.cancel_requested(plan.run_id)
+                prior_failed=any(failed(records[step.id]) for step in plan.steps[:pos] if step.id in records)
+                reason=None
+                if not structured:
+                    if unresolved or prior_failed:
+                        self.store.settle(plan.run_id,"failed")
+                        return self.status(plan.run_id,method="scenario_run")
+                    if cancelled and not any(self.store.has_operation(plan.run_id,step.id) for _,step in batch):
+                        self.store.settle(plan.run_id,"cancelled",{"kind":"scenario_cancelled"})
+                        return self.status(plan.run_id,method="scenario_run")
+                if unresolved:
+                    reason="prior_effect_unsettled"
+                elif first.phase in ("setup","main") and (prior_failed or cancelled):
+                    reason="cancel_requested" if cancelled else "prior_step_failed"
+                elif first.phase=="compensation" and not (prior_failed or cancelled):
+                    reason="compensation_not_needed"
+                # Every parallel member sees the same prior-batch snapshot.
+                # No child can read a sibling's not-yet-committed result.
+                prior={step.id:results[step.id] for step in plan.steps[:pos] if step.id in results}
+                if unresolved:
+                    # Do not start additional steps after an uncertain
+                    # external effect. Only recover a retained submitted ID.
+                    batch=[(i,step) for i,step in batch if self.store.has_operation(plan.run_id,step.id)]
+                    if not batch:
+                        self.store.settle(plan.run_id,"failed",{"kind":"scenario_effect_unsettled"})
+                        return self.status(plan.run_id,method="scenario_run")
+                tasks=[]
+                for i,step in batch:
+                    recovering=self.store.has_operation(plan.run_id,step.id)
+                    tasks.append(asyncio.create_task(self.execute_record(plan.run_id,i,step,prior,
+                        None if recovering else reason,started_scope=started.get(step.id),
+                        recovering=recovering,structured=structured)))
                 try:
-                    args = step.args if step.action == "fixture" else resolve(step.args, results)
-                    response = await self.execute_step(plan.run_id, step, args, stamp)
-                except TelyxError as exc:
-                    response = {"ok": False, "error": exc.details}
-                except ValidationError as exc:
-                    response = {"ok": False, "error": {
-                        "kind": "invalid_scenario_step", "stage": "scenario_step_validation",
-                        "issues": validation_issues(exc, step_model(step.action))}}
-                except (ValueError, TypeError, OverflowError) as exc:
-                    response = {"ok": False, "error": {
-                        "kind": "invalid_scenario_step", "stage": "scenario_step_execution",
-                        **exception_details(exc)}}
+                    completed=await asyncio.gather(*tasks,return_exceptions=True)
                 finally:
-                    if key is not None:
-                        self.core.release_scope(key)
-                if (response.get("error", {}).get("kind") == "core_stopping"
-                        and "outcome" not in response):
-                    self.store.interrupt(plan.run_id, "core_stopping")
-                    return self.status(plan.run_id, method="scenario_run")
-                if response.get("outcome") == "pending":
-                    # A previously interrupted scenario may encounter an active
-                    # mutation. Preserve its ID and allow explicit reconciliation.
-                    self.store.interrupt(plan.run_id, "operation_pending")
-                    return self.status(plan.run_id, method="scenario_run")
-                scope = step.scope.model_dump() if step.scope else None
-                identity = None
-                if step.scope:
-                    scoped_peer = isinstance(step.scope, Scope)
-                    key = encode([step.scope.network, step.scope.account,
-                                  step.scope.target if scoped_peer else None])
-                    identity = self.core.journal.recorded_identity(key, account_only=not scoped_peer)
-                record = {"id": step.id, "action": step.action, "scope": scope,
-                          "started_at": stamp, "completed_at": now(),
-                          "attempt_duration_ms": round(1000 * (asyncio.get_running_loop().time() - attempt_start)),
-                          "identity": identity,
-                          "identity_basis": "historical" if identity else "unavailable",
-                          "response": response}
-                passed = bool(response.get("ok"))
-                if step.expect_error is not None:
-                    passed = step.expect_error.matches(response)
-                    record["expectation"] = {"expected_error": step.expect_error.model_dump(exclude_none=True),
-                                             "matched": passed}
-                status = ("failed" if not passed else
-                          "passed" if position == len(plan.steps) - 1 else "running")
-                self.store.finish_step(plan.run_id, position, record, status)
-                results[step.id] = response
-                if status == "failed":
-                    break
-            return self.status(plan.run_id, method="scenario_run")
+                    # Core shutdown can cancel reads/waits. Core owns any
+                    # already dispatched mutations and drains them separately.
+                    for task in tasks:
+                        if not task.done():
+                            task.cancel()
+                    if tasks:
+                        await asyncio.gather(*tasks,return_exceptions=True)
+                for (_,step),record in zip(batch,completed):
+                    if isinstance(record,BaseException):
+                        raise record
+                    if isinstance(record,str):
+                        self.store.interrupt(plan.run_id,record)
+                        return self.status(plan.run_id,method="scenario_run")
+                    records[step.id]=record
+                    results[step.id]=record["response"]
+                pos=end
+            if any(uncertain(record) for record in records.values()):
+                self.store.settle(plan.run_id,"failed",{"kind":"scenario_effect_unsettled"} if structured else None)
+            elif any(failed(record) for record in records.values()):
+                self.store.settle(plan.run_id,"failed")
+            elif self.store.cancel_requested(plan.run_id):
+                self.store.settle(plan.run_id,"cancelled",{"kind":"scenario_cancelled"})
+            else:
+                self.store.settle(plan.run_id,"passed")
+            return self.status(plan.run_id,method="scenario_run")
         except asyncio.CancelledError:
             try:
-                self.store.interrupt(plan.run_id, "core_stopping")
+                self.store.interrupt(plan.run_id,"core_stopping")
             except Exception:
                 # Startup recovery handles a durable running row.
                 pass
             raise
         except TelyxError as exc:
-            # Identity/association errors must not expose historical data
-            # for an incompatible identity.
             try:
-                self.store.interrupt(plan.run_id, "identity_or_state_error")
+                self.store.interrupt(plan.run_id,"identity_or_state_error")
             except Exception:
                 pass
-            return {"ok": False, "run_id": plan.run_id, "error": exc.details}
+            return {"ok":False,"run_id":plan.run_id,"error":exc.details}
         except Exception as exc:
-            # A failed step-state write never justifies another remote effect.
-            # Resume the same plan/ID; the core's operation journal owns replay.
-            details = {"stage": "scenario_execute", **exception_details(exc)}
-            failure_log("scenario_interrupted", {"kind": "scenario_execution_interrupted", **details},
-                        correlation=plan.run_id)
+            details={"stage":"scenario_execute",**exception_details(exc)}
+            failure_log("scenario_interrupted",{"kind":"scenario_execution_interrupted",**details},correlation=plan.run_id)
             try:
-                self.store.interrupt(plan.run_id, "scenario_execution_interrupted", **details)
-                return self.status(plan.run_id, method="scenario_run")
+                self.store.interrupt(plan.run_id,"scenario_execution_interrupted",**details)
+                return self.status(plan.run_id,method="scenario_run")
             except TelyxError as exc:
-                return {"ok": False, "run_id": plan.run_id, "error": exc.details}
+                return {"ok":False,"run_id":plan.run_id,"error":exc.details}
             except Exception as recovery:
-                return {"ok": False, "run_id": plan.run_id,
-                        "status": "outcome_unknown",
-                        "error": {"kind": "scenario_journal_unavailable", **details,
-                                  "recovery_error": exception_details(recovery)}}
+                return {"ok":False,"run_id":plan.run_id,"status":"outcome_unknown",
+                        "error":{"kind":"scenario_journal_unavailable",**details,
+                                 "recovery_error":exception_details(recovery)}}
 
-    async def execute_step(self, run_id, step, args, stamp):
+    async def execute_record(self,run_id,position,step,results,reason,*,started_scope=None,recovering=False,structured=True):
+        # Evaluate the condition before resolving effect arguments or a
+        # resource that was intentionally not created on this path.
+        error=None
+        if reason is None and step.when is not None and not recovering:
+            try:
+                condition=Assertion.model_validate(resolve(step.when,results))
+                if not condition.compare(condition.actual)["ok"]:
+                    reason="condition_false"
+            except (TelyxError,ValidationError,ValueError,KeyError) as exc:
+                error={"kind":"scenario_condition_unresolved",
+                       **({"cause":exc.details["kind"]} if isinstance(exc,TelyxError) else {})}
+        dynamic=isinstance(step.scope,PeerScopeReference)
+        if dynamic:
+            # A skipped branch has no resolved remote identity. Persist the
+            # declared account scope rather than invent a target association.
+            if reason is not None or error is not None:
+                step=step.model_copy(update={"scope":started_scope or AccountScope(network=step.scope.network,account=step.scope.account)})
+            else:
+                try:
+                    step=step.model_copy(update={"scope":self.resolve_peer_scope(step.scope,results)})
+                except TelyxError as exc:
+                    if not structured:
+                        raise
+                    error=exc.details
+                    step=step.model_copy(update={"scope":started_scope or AccountScope(network=step.scope.network,account=step.scope.account)})
+        stamp=self.store.start_step(run_id,position,step)
+        start=asyncio.get_running_loop().time()
+        key=None
+        if isinstance(step.scope,Scope):
+            key=encode([step.scope.network,step.scope.account,step.scope.target])
+            self.core.hold_scope(key)
+        try:
+            if reason is not None:
+                response={"ok":False,"error":{"kind":"step_skipped","reason":reason}}
+            elif error is not None:
+                response={"ok":False,"error":error}
+            else:
+                args=step.args if step.action=="fixture" else resolve(step.args,results)
+                response=await self.execute_step(run_id,step,args,stamp,
+                    cancellable=step.phase in ("setup","main"))
+        except TelyxError as exc:
+            response={"ok":False,"error":exc.details}
+        except ValidationError as exc:
+            response={"ok":False,"error":{"kind":"invalid_scenario_step","stage":"scenario_step_validation",
+                      "issues":validation_issues(exc,step_model(step.action))}}
+        except (ValueError,TypeError,OverflowError,KeyError) as exc:
+            response={"ok":False,"error":{"kind":"invalid_scenario_step","stage":"scenario_step_execution",
+                      **exception_details(exc)}}
+        finally:
+            if key is not None:
+                self.core.release_scope(key)
+        if response.get("outcome")=="pending":
+            return "operation_pending"
+        if response.get("error",{}).get("kind")=="core_stopping" and "outcome" not in response:
+            return "core_stopping"
+        if response.get("error",{}).get("kind")=="scenario_wait_cancelled":
+            reason="cancel_requested"
+        scope=step.scope.model_dump() if step.scope else None
+        identity=None
+        if step.scope:
+            peer=isinstance(step.scope,Scope)
+            key=encode([step.scope.network,step.scope.account,step.scope.target if peer else None])
+            identity=self.core.journal.recorded_identity(key,account_only=not peer)
+        record={"id":step.id,"action":step.action,"scope":scope,
+                "started_at":stamp,"completed_at":now(),
+                "attempt_duration_ms":round(1000*(asyncio.get_running_loop().time()-start)),
+                "identity":identity,"identity_basis":"historical" if identity else "unavailable","response":response}
+        if structured:
+            record["phase"]=step.phase
+        if step.parallel_group is not None:
+            record["parallel_group"]=step.parallel_group
+        if reason is not None:
+            record["disposition"]="skipped"
+        elif step.expect_error is not None:
+            record["expectation"]={"expected_error":step.expect_error.model_dump(exclude_none=True),
+                                   "matched":step.expect_error.matches(response)}
+        self.store.finish_step(run_id,position,record,"running")
+        return record
+
+    async def execute_step(self, run_id, step, args, stamp, *, cancellable=True):
         if step.action == "fixture":
             return {"ok": True, "result": Fixture.model_validate(args).value}
         if step.action == "assert":
@@ -985,7 +1284,21 @@ class ScenarioRunner:
         if step.action in ("checkpoint","account_checkpoint"):
             return await self.core.observations.checkpoint(step.scope)
         if step.action in ("wait_event","account_wait_event"):
-            return await self.core.observations.wait(step.scope, wait_args(args), stamp=stamp)
+            signal=self.cancel_signals.get(run_id) if cancellable else None
+            if signal is None:
+                return await self.core.observations.wait(step.scope,wait_args(args),stamp=stamp)
+            waiting=asyncio.create_task(self.core.observations.wait(step.scope,wait_args(args),stamp=stamp))
+            cancelled=asyncio.create_task(signal.wait())
+            try:
+                done,_=await asyncio.wait((waiting,cancelled),return_when=asyncio.FIRST_COMPLETED)
+                if waiting in done:
+                    return waiting.result()
+                return {"ok":False,"error":{"kind":"scenario_wait_cancelled"}}
+            finally:
+                for task in (waiting,cancelled):
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(waiting,cancelled,return_exceptions=True)
         payload = {**scope, **args}
         if step.action == "download_media":
             # Durable assertion evidence needs the hash and byte count, not

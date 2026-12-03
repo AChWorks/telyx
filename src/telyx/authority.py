@@ -193,7 +193,7 @@ class EffectiveAuthority:
         if action and action.startswith(("bot_actor_","managed_bot_access_")):
             for mid in set(intent.get("affected_peer_ids",[]))|set(result.get("affected_peer_ids",[]))|set((progress or {}).get("affected_peer_ids",[])):
                 self.check(req,method,marked_id=mid)
-        if action=="bot_create" and intent.get("manager_bot_id") is not None:
+        if action in ("bot_create","bot_rotate") and intent.get("manager_bot_id") is not None:
             self.check(req,method,marked_id=intent["manager_bot_id"])
         if action=="business_peer_read":
             for mid in (result.get("peer_id"),result.get("bot_id")):

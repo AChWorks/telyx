@@ -1,0 +1,212 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (c) 2026 AChWorks contributors.
+# Original project: https://github.com/AChWorks/telyx
+# Additional attribution terms: see NOTICE.
+
+import asyncio
+import tempfile
+import unittest
+from pathlib import Path
+
+from telyx.config import AccountAccess
+from telyx.core import Core
+from telyx.scenario import ScenarioRun, operation_id
+from test_core import config, SCOPE
+from test_scenario import JourneySession, ref, step
+
+SECOND={"network":"test","account":"bob","target":"other"}
+
+
+def phase(item,name,**extra):
+    return {**item,"phase":name,**extra}
+
+
+class CompositionTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.temp=tempfile.TemporaryDirectory()
+        self.state=Path(self.temp.name)
+        config(self.state)
+        self.core=Core(self.state,adapter=JourneySession)
+        self.alice=self.core.sessions["alice"]
+        self.bob=self.core.sessions["bob"]
+
+    async def asyncTearDown(self):
+        for session in self.core.sessions.values():
+            session.release.set()
+        await self.core.close()
+        self.temp.cleanup()
+
+    async def call(self,m,**args):
+        return await self.core.dispatch(m,args)
+
+    async def test_phases_conditions_and_cleanup_after_assertion_failure(self):
+        plan={"run_id":"composed","steps":[
+            phase(step("prepare","send",{"text":"setup"}),"setup"),
+            step("skip","send",{"text":"not sent"})|{"when":{"actual":False,"equals":True}},
+            step("fail","assert",{"actual":ref("prepare","result","message_id"),"equals":99}),
+            step("unreached","send",{"text":"never"}),
+            phase(step("undo","send",{"text":"explicit compensation"}),"compensation",
+                  when={"actual":ref("prepare","ok"),"equals":True}),
+            phase(step("cleanup","send",{"text":"explicit teardown"}),"teardown"),
+        ]}
+        result=await self.call("scenario_run",**plan)
+        self.assertEqual(result["status"],"failed",result)
+        self.assertEqual([r["id"] for r in result["steps"]],
+                         ["prepare","skip","fail","unreached","undo","cleanup"])
+        self.assertEqual(result["steps"][1]["disposition"],"skipped")
+        self.assertEqual(result["steps"][3]["response"]["error"]["reason"],"prior_step_failed")
+        self.assertEqual(self.alice.sent,[operation_id("composed",i) for i in ("prepare","undo","cleanup")])
+        self.assertEqual(await self.call("scenario_run",**plan),result)
+        self.assertEqual(await self.call("scenario_status",run_id=plan["run_id"]),result)
+
+    async def test_success_skips_compensation_and_teardown_is_executed(self):
+        plan={"run_id":"success","steps":[
+            phase(step("setup","assert",{"actual":1,"equals":1}),"setup"),
+            step("main","send",{"text":"normal"}),
+            phase(step("undo","send",{"text":"undo"}),"compensation"),
+            phase(step("cleanup","send",{"text":"cleanup"}),"teardown"),
+        ]}
+        result=await self.call("scenario_run",**plan)
+        self.assertTrue(result["ok"],result)
+        self.assertEqual(result["steps"][2]["response"]["error"]["reason"],"compensation_not_needed")
+        self.assertEqual(self.alice.sent,[operation_id("success",i) for i in ("main","cleanup")])
+
+    async def test_independent_parallel_batch_and_dependency_validation(self):
+        self.alice.release.clear()
+        self.bob.release.clear()
+        plan={"run_id":"parallel","steps":[
+            step("one","send",{"text":"main"})|{"parallel_group":"both"},
+            step("two","send",{"text":"test"},SECOND)|{"parallel_group":"both"},
+            step("assert","assert",{"actual":ref("two","result","text"),"equals":"test"}),
+        ]}
+        task=asyncio.create_task(self.call("scenario_run",**plan))
+        await asyncio.wait_for(asyncio.gather(self.alice.entered.wait(),self.bob.entered.wait()),2)
+        state=await self.call("scenario_status",run_id="parallel")
+        self.assertEqual(state["status"],"running")
+        self.assertEqual(len(state["steps"]),2)
+        self.alice.release.set();self.bob.release.set()
+        result=await task
+        self.assertTrue(result["ok"],result)
+        self.assertEqual([r["id"] for r in result["steps"]],["one","two","assert"])
+        self.assertEqual(await self.call("scenario_run",**plan),result)
+        bad={"run_id":"invalid-parallel","steps":[
+            step("one","send",{"text":"x"})|{"parallel_group":"both"},
+            step("two","send",{"text":ref("one","result","text")},SECOND)|{"parallel_group":"both"},
+        ]}
+        self.assertFalse((await self.call("scenario_run",**bad))["ok"])
+        self.assertEqual(len(self.alice.sent),1)
+
+    async def test_cancel_during_parallel_wait_drains_effect_and_runs_cleanup(self):
+        self.alice.release.clear()
+        plan={"run_id":"cancel","steps":[
+            step("effect","send",{"text":"effect"})|{"parallel_group":"work"},
+            step("wait","wait_event",{"after":0,"match":{"kind":"never"},"timeout_seconds":600},SECOND)|{"parallel_group":"work"},
+            step("later","send",{"text":"never"}),
+            phase(step("cleanup","send",{"text":"cleanup"},SECOND),"teardown"),
+        ]}
+        running=asyncio.create_task(self.call("scenario_run",**plan))
+        await asyncio.wait_for(self.alice.entered.wait(),2)
+        request=await self.call("scenario_cancel",run_id="cancel")
+        self.assertTrue(request["ok"],request)
+        self.assertTrue(request["result"]["cancel_requested"])
+        self.assertFalse(running.done())
+        self.alice.release.set()
+        result=await asyncio.wait_for(running,2)
+        self.assertEqual(result["status"],"cancelled",result)
+        self.assertEqual(result["steps"][1]["response"]["error"]["kind"],"scenario_wait_cancelled")
+        self.assertEqual(result["steps"][2]["disposition"],"skipped")
+        self.assertEqual(self.alice.sent,[operation_id("cancel","effect")])
+        self.assertEqual(self.bob.sent,[operation_id("cancel","cleanup")])
+        self.assertEqual(await self.call("scenario_run",**plan),result)
+
+    async def test_unknown_effect_blocks_implicit_compensation_and_teardown(self):
+        self.alice.failure=TimeoutError()
+        plan={"run_id":"uncertain","steps":[
+            phase(step("create","send",{"text":"fixture"}),"setup"),
+            phase(step("undo","send",{"text":"unsafe guess"},SECOND),"compensation"),
+            phase(step("cleanup","send",{"text":"cleanup"},SECOND),"teardown"),
+        ]}
+        result=await self.call("scenario_run",**plan)
+        self.assertEqual(result["status"],"failed")
+        self.assertEqual(result["error"]["kind"],"scenario_effect_unsettled")
+        self.assertEqual(result["steps"][0]["response"]["outcome"],"outcome_unknown")
+        self.assertEqual(self.bob.sent,[])
+        self.assertEqual(await self.call("scenario_run",**plan),result)
+
+    async def test_interrupted_parallel_effect_reconciles_before_cancel_cleanup(self):
+        self.alice.release.clear()
+        self.bob.release.clear()
+        plan={"run_id":"recover-batch","steps":[
+            step("one","send",{"text":"main"})|{"parallel_group":"both"},
+            step("two","send",{"text":"test"},SECOND)|{"parallel_group":"both"},
+            phase(step("cleanup","send",{"text":"cleanup"},SECOND),"teardown"),
+        ]}
+        caller=asyncio.create_task(self.call("scenario_run",**plan))
+        await asyncio.wait_for(asyncio.gather(self.alice.entered.wait(),self.bob.entered.wait()),2)
+        await self.core.scenarios.close()
+        with self.assertRaises(asyncio.CancelledError):
+            await caller
+        self.alice.release.set();self.bob.release.set()
+        await asyncio.gather(*list(self.core.mutations.values()))
+        self.assertEqual(len(self.alice.sent),1)
+        self.assertEqual(len(self.bob.sent),1)
+        request=await self.call("scenario_cancel",run_id=plan["run_id"])
+        self.assertTrue(request["ok"],request)
+        await self.core.close()
+        self.core=Core(self.state,adapter=JourneySession)
+        result=await self.call("scenario_run",**plan)
+        self.assertEqual(result["status"],"cancelled",result)
+        self.assertEqual([r["response"]["outcome"] for r in result["steps"]],["confirmed"]*3)
+        self.assertEqual(self.core.sessions["alice"].sent,[])
+        self.assertEqual(self.core.sessions["bob"].sent,[operation_id(plan["run_id"],"cleanup")])
+
+    async def test_cancel_checks_future_scope_and_operator_origin(self):
+        self.alice.release.clear()
+        plan={"run_id":"authority-cancel","steps":[step("one","send",{"text":"x"}),
+            phase(step("future","send",{"text":"cleanup"},SECOND),"teardown")]}
+        task=asyncio.create_task(self.core.dispatch("scenario_run",plan,trusted_caller="operator"))
+        await asyncio.wait_for(self.alice.entered.wait(),2)
+        denied=await self.call("scenario_cancel",run_id=plan["run_id"])
+        self.assertEqual(denied["error"]["kind"],"operator_required")
+        self.alice.release.set()
+        self.assertTrue((await task)["ok"])
+        self.alice.entered.clear();self.alice.release.clear()
+        plan["run_id"]="future-scope"
+        task=asyncio.create_task(self.call("scenario_run",**plan))
+        await asyncio.wait_for(self.alice.entered.wait(),2)
+        self.core.accounts["bob"].ai_access=AccountAccess(mode="custom_access",methods=["scenario_status","send"])
+        denied=await self.call("scenario_cancel",run_id=plan["run_id"])
+        self.assertEqual(denied["error"]["kind"],"authority_method_denied")
+        self.core.accounts["bob"].ai_access=None
+        self.alice.release.set()
+        self.assertTrue((await task)["ok"])
+
+    async def test_matrix_parameters_parallel_and_exact_replay(self):
+        plan={"steps":[{"id":"input","action":"fixture","args":{"value":"default"}},
+            {"id":"send","action":"send","scope":"destination","args":{"text":ref("input","result")}}],
+            "cases":[{"run_id":"case-main","scopes":{"destination":SCOPE},"fixtures":{"input":"main"}},
+                     {"run_id":"case-test","scopes":{"destination":SECOND},"fixtures":{"input":"test"}}],
+            "parallel":True}
+        self.alice.release.clear();self.bob.release.clear()
+        task=asyncio.create_task(self.call("scenario_matrix_run",**plan))
+        await asyncio.wait_for(asyncio.gather(self.alice.entered.wait(),self.bob.entered.wait()),2)
+        self.alice.release.set();self.bob.release.set()
+        result=await task
+        self.assertTrue(result["ok"],result)
+        self.assertEqual([r["run_id"] for r in result["result"]["cases"]],["case-main","case-test"])
+        self.assertEqual(await self.call("scenario_matrix_run",**plan),result)
+        self.assertEqual(self.alice.sent,[operation_id("case-main","send")])
+        self.assertEqual(self.bob.sent,[operation_id("case-test","send")])
+        plan["cases"][0]["fixtures"]["input"]="different"
+        denied=await self.call("scenario_matrix_run",**plan)
+        self.assertEqual(denied["error"]["kind"],"scenario_identity_conflict")
+
+    async def test_matrix_preflights_every_case(self):
+        plan={"steps":[{"id":"input","action":"fixture","args":{"value":"default"}},
+            {"id":"send","action":"send","scope":"destination","args":{"text":ref("input","result")}}],
+            "cases":[{"run_id":"valid-case","scopes":{"destination":SCOPE}},
+                     {"run_id":"bad-case","scopes":{"destination":{"network":"test","account":"absent","target":"other"}}}]}
+        result=await self.call("scenario_matrix_run",**plan)
+        self.assertFalse(result["ok"],result)
+        self.assertEqual(self.alice.sent,[])
+        self.assertIsNone(self.core.scenarios.store.run("valid-case"))

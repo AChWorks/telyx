@@ -1495,6 +1495,159 @@ class BotActorAnswerCallback(BotOperation,BotActorChat):
     show_alert: bool = False
 
 
+class BotActorMessage(BotOperation,BotActorChat):
+    message_id: int = Field(gt=0)
+    business_connection_id: str | None = Field(default=None,min_length=1)
+
+
+class BotActorTransfer(BotOperation,BotActorChat):
+    source_chat_id: int
+    message_ids: list[Annotated[int,Field(gt=0)]] = Field(min_length=1,max_length=100)
+    mode: Literal["forward","copy"] = "forward"
+    topic_id: int | None = Field(default=None,gt=0)
+    silent: bool | None = None
+    protect_content: bool | None = None
+
+    @field_validator("source_chat_id")
+    @classmethod
+    def valid_source(cls,value):
+        return BotActorChat.valid_chat(value)
+
+    @field_validator("message_ids")
+    @classmethod
+    def native_order(cls,value):
+        if value!=sorted(set(value)):
+            raise ValueError("native batch message IDs must be strictly increasing")
+        return value
+
+
+class BotActorCaption(BotActorMessage):
+    caption: str
+    entities: list[FormattingEntity] | None = None
+    inline_keyboard: list[list[BotInlineButton]] | None = None
+
+    @model_validator(mode="after")
+    def entity_ranges(self):
+        validate_text_spans(self.caption,self.entities)
+        return self
+
+
+class BotActorKeyboard(BotActorMessage):
+    inline_keyboard: list[list[BotInlineButton]]
+
+
+class BotActorPoll(BotOperation,BotActorRoute):
+    question: TextContent
+    answers: list[TextContent] = Field(min_length=1,max_length=12)
+    anonymous: bool = True
+    multiple_choice: bool = False
+    quiz: bool = False
+    correct_answers: list[int] | None = None
+    explanation: TextContent | None = None
+    open_period: int | None = Field(default=None,gt=0)
+    close_date: int | None = Field(default=None,gt=0)
+    reply_to: int | None = Field(default=None,gt=0)
+    inline_keyboard: list[list[BotInlineButton]] | None = None
+
+    @model_validator(mode="after")
+    def validate_quiz(self):
+        if self.quiz!=bool(self.correct_answers):
+            raise ValueError("a quiz requires explicit correct answer indices; ordinary polls do not")
+        if self.correct_answers is not None and (
+                self.correct_answers!=sorted(set(self.correct_answers)) or
+                any(not 0<=i<len(self.answers) for i in self.correct_answers)):
+            raise ValueError("select increasing distinct correct answer indices")
+        if self.explanation is not None and not self.quiz:
+            raise ValueError("explanation belongs to a quiz")
+        if self.open_period is not None and self.close_date is not None:
+            raise ValueError("select open period or close date")
+        return self
+
+
+class BotActorPollStop(BotActorMessage):
+    poll_id: str | None = Field(default=None,min_length=1)
+    inline_keyboard: list[list[BotInlineButton]] | None = None
+
+
+class BotActorPin(BotActorMessage):
+    pinned: bool
+    silent: bool | None = None
+
+
+class BotActorReaction(BotOperation,BotActorChat):
+    message_id: int = Field(gt=0)
+    reactions: list[ChatReactionChoice]
+    big: bool = False
+
+    @model_validator(mode="after")
+    def distinct_reactions(self):
+        keys=[(r.kind,r.emoji,r.document_id) for r in self.reactions]
+        if len(keys)!=len(set(keys)):
+            raise ValueError("select distinct native reactions")
+        return self
+
+
+class BotActorChatAction(BotOperation,BotActorRoute):
+    action: Literal["typing","upload_photo","record_video","upload_video","record_voice","upload_voice",
+                    "upload_document","choose_sticker","find_location","record_video_note","upload_video_note"]
+
+
+class BotActorBusinessMessage(BotOperation,BotActorChat):
+    message_id: int = Field(gt=0)
+    business_connection_id: str = Field(min_length=1)
+
+
+class BotActorBusinessDelete(BotActorBusinessMessage):
+    source_update_key: str | None = Field(default=None,pattern=r"^[0-9a-f]{64}$")
+    source_operation_id: str | None = Field(default=None,min_length=1)
+
+    @model_validator(mode="after")
+    def exact_source(self):
+        if (self.source_update_key is None)==(self.source_operation_id is None):
+            raise ValueError("provide one retained native update or confirmed send reference")
+        return self
+
+
+class BotInlineArticle(TextContent):
+    id: str = Field(min_length=1)
+    title: str = Field(min_length=1)
+    description: str | None = None
+
+    @field_validator("id")
+    @classmethod
+    def native_id(cls,value):
+        if len(value.encode("utf-8"))>64:
+            raise ValueError("native inline result ID must be 1-64 UTF-8 bytes")
+        return value
+
+
+class BotActorInlineAnswer(BotOperation):
+    sender_id: int = Field(gt=0)
+    query_id: str = Field(min_length=1)
+    update_key: str | None = Field(default=None,pattern=r"^[0-9a-f]{64}$")
+    articles: list[BotInlineArticle] = Field(max_length=50)
+    cache_time: int | None = Field(default=None,ge=0)
+    is_personal: bool | None = None
+    next_offset: str | None = None
+
+    @model_validator(mode="after")
+    def exact_results(self):
+        if len({article.id for article in self.articles})!=len(self.articles):
+            raise ValueError("provide distinct native inline result IDs")
+        if self.next_offset is not None and len(self.next_offset.encode("utf-8"))>64:
+            raise ValueError("native next offset must not exceed 64 UTF-8 bytes")
+        return self
+
+
+class BotActorInlineCallback(BotOperation):
+    sender_id: int = Field(gt=0)
+    callback_query_id: str = Field(min_length=1)
+    inline_message_id: str = Field(min_length=1)
+    update_key: str | None = Field(default=None,pattern=r"^[0-9a-f]{64}$")
+    text: str | None = None
+    show_alert: bool = False
+
+
 class ManagedBotAccessRead(BotActorRead):
     managed_bot_id: int = Field(gt=0)
 
@@ -1524,6 +1677,18 @@ class BotCreate(BotOperation):
         if result.get("manager_target") is None:
             result.pop("manager_target", None)
         return result
+
+
+class BotRotate(BotOperation):
+    manager_target: str | None = Field(default=None,min_length=1,
+        description="Configured manager bot in the same account; omit for BotFather rotation.")
+
+    @model_serializer(mode="wrap")
+    def legacy_shape(self,handler):
+        value=handler(self)
+        if self.manager_target is None:
+            value.pop("manager_target",None)
+        return value
 
 
 class BotInspect(Scope, SettingSelectors):
@@ -2136,12 +2301,24 @@ CORE_METHODS = {
     "bot_actor_edit": MethodContract(BotActorEdit, "Edit the exact bot/Business chat message; verify native acknowledgement.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
     "bot_actor_delete": MethodContract(BotActorDelete, "Delete an explicitly selected message using native Bot API rights and acknowledgement.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
     "bot_actor_answer_callback": MethodContract(BotActorAnswerCallback, "Answer an observed native callback in the exact chat/message; verify its identity before effect.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
+    "bot_actor_transfer": MethodContract(BotActorTransfer, "Native forward/copy exact source messages to a selected chat/topic; report partial batch and origin evidence.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
+    "bot_actor_caption_set": MethodContract(BotActorCaption, "Edit the exact native message caption and optional keyboard as bot or Business actor.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
+    "bot_actor_keyboard_set": MethodContract(BotActorKeyboard, "Replace or clear the exact bot/Business message inline keyboard without changing text or media.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
+    "bot_actor_poll_send": MethodContract(BotActorPoll, "Send a native regular poll or quiz with typed options and verify acknowledgement.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
+    "bot_actor_poll_stop": MethodContract(BotActorPollStop, "Stop the exact native bot/Business poll and verify returned closed poll.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
+    "bot_actor_pin_set": MethodContract(BotActorPin, "Pin or unpin the exact message using native bot or Business actor rights.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
+    "bot_actor_reaction_set": MethodContract(BotActorReaction, "Replace or clear native ordinary/custom bot reactions; no paid reaction.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
+    "bot_actor_chat_action": MethodContract(BotActorChatAction, "Send an explicit native typing/upload/recording action in a selected chat/topic.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
+    "bot_actor_business_message_read": MethodContract(BotActorBusinessMessage, "Mark the exact incoming message read on behalf of a verified Business connection.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
+    "bot_actor_business_message_delete": MethodContract(BotActorBusinessDelete, "Delete the exact Business message bound to the specified chat by retained native update or send evidence.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
+    "bot_actor_inline_answer": MethodContract(BotActorInlineAnswer, "Answer an exact observed inline query with typed text articles; no automatic update acknowledgement.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
+    "bot_actor_inline_callback": MethodContract(BotActorInlineCallback, "Answer an exact observed inline-message callback for the verified sender.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
     "managed_bot_access_read": MethodContract(ManagedBotAccessRead, "Read the exact managed bot's native access settings through its manager bot.", scenario=True, token_reference=True, account_wide=True),
     "managed_bot_access_set": MethodContract(ManagedBotAccessSet, "Explicitly replace the selected managed bot's native access settings; verify actual readback.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
     "bot_inspect": MethodContract(BotInspect, "Verify the dedicated bot identity and read legacy or selected native settings.", token_reference=True),
     "bot_create": MethodContract(BotCreate, "Create the configured dedicated bot via BotFather or native Managed Bots; retain its token privately.", "bot_mutation", token_reference=True),
     "bot_configure": MethodContract(BotConfigure, "Change one typed dedicated-bot setting and verify actual readback; webhook effects are explicit.", "bot_mutation", token_reference=True),
-    "bot_rotate": MethodContract(BotOperation, "Rotate an authorized dedicated bot token, verify the same bot and old-token rejection.", "bot_mutation", token_reference=True),
+    "bot_rotate": MethodContract(BotRotate, "Rotate an authorized dedicated bot token via BotFather or native Managed Bots, verify the same bot and old-token rejection.", "bot_mutation", token_reference=True),
     "bot_delete": MethodContract(BotOperation, "Irreversibly delete only the explicitly authorized dedicated bot after exact target confirmation.", "bot_mutation", token_reference=True),
     "identity": MethodContract(Scope, "Connect/reuse the selected session and verify the actual user and configured bot/group/channel identity.", scenario=True),
     "membership_read": MethodContract(Scope, "Read actual selected-account membership and role in a configured group or channel; unknown is not absence.", scenario=True),

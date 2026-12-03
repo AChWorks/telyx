@@ -12,7 +12,7 @@ from pydantic import ValidationError
 
 from .config import FileLease, TelyxError, private_directory, private_stat, read_private_json, atomic_write
 from .operator_values import GuidedValues
-from .scenario import ScenarioRun, SCENARIO_ACTIONS, ARGUMENTS, step_model, validate_literals, plan_fingerprint
+from .scenario import ScenarioRun, ScenarioMatrix, SCENARIO_ACTIONS, ARGUMENTS, step_model, validate_literals, plan_fingerprint
 from .store import digest
 from .bot_api import contains_token, redact_json
 from .recovery import sync_directory
@@ -157,6 +157,18 @@ class ScenarioMenu:
 
     def execute(self, payload, *, retain=True):
         op, t = self.op, self.t
+        if "cases" in payload:
+            try:
+                matrix=ScenarioMatrix.model_validate(payload)
+            except ValidationError as exc:
+                raise TelyxError("invalid_scenario_plan",issues=validation_issues(exc,ScenarioMatrix)) from None
+            plans=matrix.plans()
+            for plan in plans:
+                self.files.retain_run(plan.model_dump(mode="json"))
+            t.line("Matrix case inputs retained for exact individual recovery.","muted")
+            result=op.call("scenario_matrix_run",payload)
+            op.report(result)
+            return result
         try:
             ScenarioRun.model_validate(payload)
         except ValidationError as exc:

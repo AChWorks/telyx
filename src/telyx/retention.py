@@ -46,7 +46,7 @@ def plan_journal(db, policy, stamp):
         records = steps.get(run_id, [])
         linked = {operation_id(run_id, step_id) for step_id, action, *_ in records
                   if action in DURABLE_OPERATIONS}
-        unsettled = (status not in ("passed", "failed")
+        unsettled = (status not in ("passed", "failed", "cancelled")
                      or any(record[2] for record in records)
                      or any(ops[op] not in ("confirmed", "provider_rejected")
                             for op in linked if op in ops)

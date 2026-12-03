@@ -36,6 +36,7 @@ class BotActorTests(LifecycleFixture):
         self.business_owner=405
         self.business_enabled=True
         self.native_id=30
+        self.transfer_partial=False
         original=self.provider.api
         def make_api(token,network,timeout):
             fallback=original(token,network,timeout)
@@ -99,6 +100,53 @@ class BotActorTests(LifecycleFixture):
                     else:
                         row["location"]={key:params[key] for key in ("latitude","longitude","horizontal_accuracy") if key in params}
                     return row
+                if method in ("forwardMessage","copyMessage","forwardMessages","copyMessages"):
+                    source=params.get("message_ids",[params.get("message_id")])
+                    if self.transfer_partial and len(source)>1:
+                        source=source[:-1]
+                    rows=[]
+                    for mid in source:
+                        original=self.messages[(params["from_chat_id"],mid)]
+                        self.native_id+=1
+                        value=copy.deepcopy(original)
+                        value.update(message_id=self.native_id,chat={"id":params["chat_id"],"type":"private"},**{"from":{"id":self.mid}})
+                        if method.startswith("forward"):
+                            value["forward_origin"]={"type":"user","sender_user":{"id":self.mid},"date":1}
+                        if "message_thread_id" in params:
+                            value["message_thread_id"]=params["message_thread_id"]
+                        self.messages[(params["chat_id"],self.native_id)]=copy.deepcopy(value)
+                        rows.append(value if method=="forwardMessage" else {"message_id":self.native_id})
+                    return rows[0] if method in ("forwardMessage","copyMessage") else rows
+                if method=="sendPoll":
+                    self.native_id+=1
+                    poll={"id":"poll-"+str(self.native_id),"question":params["question"],
+                          "options":[{**item,"voter_count":0} for item in params["options"]],
+                          "is_closed":False,"is_anonymous":params["is_anonymous"],
+                          "allows_multiple_answers":params["allows_multiple_answers"],"type":params["type"],
+                          "total_voter_count":0}
+                    for key in ("correct_option_ids","explanation","explanation_entities","question_entities","open_period","close_date"):
+                        if key in params:
+                            poll[key]=params[key]
+                    value={"message_id":self.native_id,"chat":{"id":params["chat_id"],"type":"private"},
+                           "from":{"id":self.mid},"poll":poll}
+                    if "reply_markup" in params:
+                        value["reply_markup"]=params["reply_markup"]
+                    self.messages[(params["chat_id"],self.native_id)]=copy.deepcopy(value)
+                    return value
+                if method=="stopPoll":
+                    poll=self.messages[(params["chat_id"],params["message_id"])]["poll"]
+                    poll["is_closed"]=True
+                    return copy.deepcopy(poll)
+                if method in ("editMessageCaption","editMessageReplyMarkup"):
+                    value=self.messages[(params["chat_id"],params["message_id"])]
+                    if method=="editMessageCaption":
+                        value.update(caption=params["caption"],caption_entities=params.get("caption_entities",[]))
+                    if "reply_markup" in params:
+                        value["reply_markup"]=params["reply_markup"]
+                    return copy.deepcopy(value)
+                if method in ("pinChatMessage","unpinChatMessage","setMessageReaction","sendChatAction",
+                              "readBusinessMessage","deleteBusinessMessages","answerInlineQuery"):
+                    return True
                 if method=="deleteMessage":
                     self.messages.pop((params["chat_id"],params["message_id"]),None)
                     return True
@@ -128,6 +176,7 @@ class BotActorTests(LifecycleFixture):
                     row["caption_entities"]=params["caption_entities"]
                 if "reply_markup" in params:
                     row["reply_markup"]=params["reply_markup"]
+                self.messages[(params["chat_id"],self.native_id)]=copy.deepcopy(row)
                 if self.bad_reply:
                     row["chat"]["id"]=999
                 return row
@@ -427,5 +476,93 @@ class BotActorTests(LifecycleFixture):
         self.assertEqual(await self.core.dispatch("scenario_run",plan),result)
         self.assertEqual(self.offset_calls,[6])
 
+
+
+    async def test_transfer_partial_and_source_authority(self):
+        one=await self.good("bot_actor_send","source1",chat_id=101,text="Source")
+        two=await self.good("bot_actor_send","source2",chat_id=101,text="Source 2")
+        mid=one["message_id"]
+        args={"source_chat_id":101,"chat_id":405,"message_ids":[mid]}
+        result=await self.call("bot_actor_transfer","forward",**args)
+        self.assertTrue(result["ok"],result)
+        self.assertTrue(result["result"]["origin_observed"])
+        self.assertEqual(result["result"]["forward_origin"]["sender_id"],self.mid)
+        self.assertEqual(await self.call("bot_actor_transfer","forward",**args),result)
+        self.assertEqual(self.count("forwardMessage"),1)
+        copied=await self.good("bot_actor_transfer","copy",**args,mode="copy")
+        self.assertTrue(copied["source_mapping_verified"])
+        self.transfer_partial=True
+        bulk=await self.good("bot_actor_transfer","bulk",source_chat_id=101,chat_id=405,
+                             message_ids=[mid,two["message_id"]])
+        self.assertFalse(bulk["complete"])
+        self.assertEqual(bulk["delivered_count"],1)
+        self.assertFalse(bulk["source_mapping_verified"])
+        self.account.ai_access=AccountAccess(mode="custom_access",methods=["bot_actor_transfer"],peer_ids=[self.mid,405])
+        denied=await self.call("bot_actor_transfer","denied-transfer",**args)
+        self.assertEqual(denied["error"]["kind"],"authority_peer_denied")
+        self.assertEqual(self.count("forwardMessage"),1)
+
+    async def test_poll_context_quiz_and_message_actions(self):
+        sent=await self.good("bot_actor_poll_send","poll",chat_id=101,
+                             question={"text":"Quiz?"},answers=[{"text":"A"},{"text":"B"}],
+                             quiz=True,correct_answers=[1],anonymous=False)
+        poll=sent["poll"]
+        mid=sent["message_id"]
+        self.assertEqual(poll["correct_option_ids"],[1])
+        self.assertFalse(poll["is_closed"])
+        self.assertTrue((await self.good("bot_actor_poll_stop","stop",chat_id=101,
+                                         message_id=mid,poll_id=poll["poll_id"]))["poll"]["is_closed"])
+        await self.good("bot_actor_pin_set","pin",chat_id=101,message_id=mid,pinned=True,silent=True)
+        await self.good("bot_actor_pin_set","unpin",chat_id=101,message_id=mid,pinned=False)
+        await self.good("bot_actor_reaction_set","react",chat_id=101,message_id=mid,reactions=[])
+        await self.good("bot_actor_chat_action","typing",chat_id=101,action="typing")
+        self.updates=[
+            {"update_id":1,"poll_answer":{"poll_id":poll["poll_id"],"user":{"id":101},"option_ids":[1]}},
+            {"update_id":2,"poll_answer":{"poll_id":"unrelated","user":{"id":101},"option_ids":[0]}},
+        ]
+        self.account.ai_access=AccountAccess(mode="custom_access",methods=["bot_actor_updates_peek"],peer_ids=[self.mid,101])
+        page=await self.good("bot_actor_updates_peek")
+        self.assertTrue(page["peer_selection_partial"])
+        self.assertEqual([u["update_id"] for u in page["updates"]],[1])
+        self.assertEqual(page["updates"][0]["option_ids"],[1])
+
+    async def test_caption_keyboard_and_business_evidence(self):
+        sent=await self.good("bot_actor_send","text-for-edit",chat_id=101,text="test")
+        mid=sent["message_id"]
+        edited=await self.good("bot_actor_caption_set","caption",chat_id=101,message_id=mid,
+                               caption="Changed",inline_keyboard=[[{"text":"A","callback_data":"a"}]])
+        self.assertEqual(edited["caption"],"Changed")
+        await self.good("bot_actor_keyboard_set","keyboard",chat_id=101,message_id=mid,inline_keyboard=[])
+        business=await self.good("bot_actor_send","business-message",chat_id=101,text="Business",
+                                 business_connection_id="biz")
+        args={"message_id":business["message_id"],"business_connection_id":"biz","source_operation_id":"business-message"}
+        denied=await self.call("bot_actor_business_message_delete","wrong-chat",chat_id=407,**args)
+        self.assertEqual(denied["error"]["kind"],"bot_actor_business_message_unconfirmed")
+        self.assertEqual(self.count("deleteBusinessMessages"),0)
+        await self.good("bot_actor_business_message_read","read-business",chat_id=101,
+                        message_id=business["message_id"],business_connection_id="biz")
+        done=await self.call("bot_actor_business_message_delete","delete-business",chat_id=101,**args)
+        self.assertTrue(done["ok"],done)
+        self.assertEqual(await self.call("bot_actor_business_message_delete","delete-business",chat_id=101,**args),done)
+        self.assertEqual(self.count("deleteBusinessMessages"),1)
+
+    async def test_inline_exact_observation_and_replay(self):
+        self.updates=[
+            {"update_id":1,"inline_query":{"id":"query-1","from":{"id":101},"query":"find","offset":""}},
+            {"update_id":2,"callback_query":{"id":"callback-inline","from":{"id":101},"inline_message_id":"inline-1","data":"click"}},
+        ]
+        page=await self.good("bot_actor_updates_capture")
+        await self.good("bot_actor_updates_ack","ack-inline",update_keys=page["update_keys"])
+        args={"query_id":"query-1","sender_id":101,"update_key":page["update_keys"][0],
+              "articles":[{"id":"result","title":"Fixture","text":"Answer"}]}
+        wrong=await self.call("bot_actor_inline_answer","inline-wrong",**{**args,"sender_id":405})
+        self.assertEqual(wrong["error"]["kind"],"bot_actor_inline_query_not_observed")
+        done=await self.call("bot_actor_inline_answer","inline-answer",**args)
+        self.assertTrue(done["ok"],done)
+        self.assertEqual(await self.call("bot_actor_inline_answer","inline-answer",**args),done)
+        self.assertEqual(self.count("answerInlineQuery"),1)
+        cb=await self.good("bot_actor_inline_callback","inline-callback",sender_id=101,
+                           callback_query_id="callback-inline",inline_message_id="inline-1",update_key=page["update_keys"][1])
+        self.assertTrue(cb["callback_answered"])
 
 del LifecycleFixture

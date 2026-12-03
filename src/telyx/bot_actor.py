@@ -155,6 +155,56 @@ def message_projection(value):
                 "width","height","duration") if key in item}
     if media:
         row["media"]=media
+    if isinstance(value.get("forward_origin"),dict):
+        row["forward_origin"]=origin_projection(value["forward_origin"])
+    if isinstance(value.get("poll"),dict):
+        row["poll"]=poll_projection(value["poll"])
+    return row
+
+
+def origin_projection(value):
+    kind=value.get("type")
+    row={"kind":kind,"date":value.get("date")}
+    if kind=="user":
+        row["sender_id"]=user_id(value.get("sender_user"))
+    elif kind=="hidden_user":
+        row["sender_name"]=value.get("sender_user_name")
+    elif kind=="chat":
+        row["sender_chat_id"]=chat_projection(value.get("sender_chat"))["chat_id"]
+    elif kind=="channel":
+        row["source_chat_id"]=chat_projection(value.get("chat"))["chat_id"]
+        row["source_message_id"]=require_id(value.get("message_id"))
+    else:
+        row["metadata_only"]=True
+    if isinstance(value.get("author_signature"),str):
+        row["author_signature"]=value["author_signature"]
+    return row
+
+
+def poll_projection(value):
+    if (not isinstance(value,dict) or not isinstance(value.get("id"),str) or not value["id"]
+            or not isinstance(value.get("question"),str) or not isinstance(value.get("options"),list)
+            or any(type(value.get(key)) is not bool for key in
+                ("is_closed","is_anonymous","allows_multiple_answers"))
+            or value.get("type") not in ("regular","quiz")):
+        raise TelyxError("bot_actor_poll_unconfirmed")
+    options=[]
+    for option in value["options"]:
+        if not isinstance(option,dict) or not isinstance(option.get("text"),str):
+            raise TelyxError("bot_actor_poll_unconfirmed")
+        entry={"text":option["text"]}
+        if type(option.get("voter_count")) is int:
+            entry["voter_count"]=option["voter_count"]
+        if isinstance(option.get("text_entities"),list):
+            entry["text_entities"]=option["text_entities"]
+        options.append(entry)
+    row={"poll_id":value["id"],"question":value["question"],"options":options,
+         "is_closed":value["is_closed"],"is_anonymous":value["is_anonymous"],
+         "allows_multiple_answers":value["allows_multiple_answers"],"type":value["type"]}
+    for key in ("total_voter_count","correct_option_ids","correct_option_id","open_period",
+                "close_date","explanation","explanation_entities","question_entities"):
+        if key in value:
+            row[key]=value[key]
     return row
 
 
@@ -300,6 +350,21 @@ def update_projection(update):
         if kind=="deleted_business_messages":
             row["business_connection_id"]=value.get("business_connection_id")
             row["message_ids"]=[require_id(mid) for mid in value.get("message_ids",[])]
+    elif kind=="poll":
+        row["poll"]=poll_projection(value)
+    elif kind=="poll_answer":
+        if not isinstance(value.get("poll_id"),str) or not isinstance(value.get("option_ids"),list):
+            raise TelyxError("bot_actor_poll_answer_unconfirmed")
+        row["poll_id"]=value["poll_id"]
+        row["option_ids"]=[require_id(i+1)-1 for i in value["option_ids"] if type(i) is int]
+        if len(row["option_ids"])!=len(value["option_ids"]):
+            raise TelyxError("bot_actor_poll_answer_unconfirmed")
+        if value.get("user") is not None:
+            row["sender_id"]=user_id(value["user"])
+            related.add(row["sender_id"])
+        if value.get("voter_chat") is not None:
+            row["voter_chat_id"]=chat_projection(value["voter_chat"])["chat_id"]
+            related.add(row["voter_chat_id"])
     elif kind in ("inline_query","chosen_inline_result"):
         row["sender_id"]=user_id(value.get("from"))
         related.add(row["sender_id"])
@@ -332,7 +397,8 @@ class BotActor:
             self.core.authority.check(req,method,marked_id=mid)
 
     def input_ids(self,req):
-        return [mid for mid in (getattr(req,"chat_id",None),getattr(req,"user_id",None),
+        return [mid for mid in (getattr(req,"chat_id",None),getattr(req,"source_chat_id",None),
+                                getattr(req,"user_id",None),getattr(req,"sender_id",None),
                                 getattr(req,"managed_bot_id",None),*getattr(req,"added_user_ids",[]))
                 if mid is not None]
 
@@ -358,6 +424,17 @@ class BotActor:
                 raise TelyxError("bot_actor_updates_unconfirmed")
             seen.add(row["update_id"])
             try:
+                if row["kind"] in ("poll","poll_answer"):
+                    poll_id=row.get("poll_id") or row.get("poll",{}).get("poll_id")
+                    context=self.core.journal.bot_poll_context(encode([req.network,req.account,req.target]),poll_id)
+                    if context is None:
+                        self.core.authority.check_peer_result(req,method,None)
+                        # Unbound poll evidence must not become peer-scoped
+                        # merely because the voter happens to be granted.
+                        row["related_peer_ids"]=[]
+                        row["poll_context_unverified"]=True
+                    else:
+                        row["related_peer_ids"]=sorted(set(row["related_peer_ids"])|set(context))
                 self.authorize(req,method,*row["related_peer_ids"])
                 if not row["related_peer_ids"]:
                     self.core.authority.check_peer_result(req,method,None)
@@ -432,6 +509,37 @@ class BotActor:
     def project(result,token):
         return redact_json(redact_projected_links(result),known_tokens=(token,))
 
+    async def observed(self,req,method,api,scope):
+        if getattr(req,"update_key",None) is not None:
+            record=self.core.journal.bot_update(scope,req.update_key)
+            return [record["update"]] if record is not None else []
+        return (await self.updates(req,method,api))["updates"]
+
+    def business_message_evidence(self,req,method,scope):
+        if req.source_update_key is not None:
+            record=self.core.journal.bot_update(scope,req.source_update_key)
+            update=(record or {}).get("update",{})
+            row=update.get("message",{})
+            affected=update.get("related_peer_ids",[])
+            if update.get("kind") not in ("business_message","edited_business_message"):
+                raise TelyxError("bot_actor_business_message_unconfirmed",effect_dispatched=False)
+        else:
+            record=self.core.journal.lookup(req.source_operation_id,scope)
+            row=(record or {}).get("result") or {}
+            intent=(record or {}).get("intent") or {}
+            if (record is None or record.get("outcome")!="confirmed"
+                    or record.get("identity")!=self.core.journal.recorded_identity(scope,verified=True)
+                    or intent.get("action") not in ("bot_actor_send","bot_actor_send_media","bot_actor_send_payload",
+                        "bot_actor_poll_send","bot_actor_edit","bot_actor_caption_set","bot_actor_keyboard_set")):
+                raise TelyxError("bot_actor_business_message_unconfirmed",effect_dispatched=False)
+            self.core.authority.check_related_evidence(req,method,intent["action"],row,intent,record.get("progress"))
+            affected=row.get("affected_peer_ids",[])
+        if (row.get("business_connection_id")!=req.business_connection_id or row.get("chat_id")!=req.chat_id
+                or row.get("message_id")!=req.message_id):
+            raise TelyxError("bot_actor_business_message_unconfirmed",effect_dispatched=False)
+        self.authorize(req,method,*affected)
+        return affected
+
     async def prepare(self,method,req,session):
         self.authorize(req,method,*self.input_ids(req))
         await session.connect()
@@ -472,18 +580,29 @@ class BotActor:
                 if method=="managed_bot_access_set":
                     before=access_projection(await api.call("getManagedBotAccessSettings",user_id=req.managed_bot_id))
                     affected.update(before["added_user_ids"])
+                if method=="bot_actor_business_message_delete":
+                    affected.update(self.business_message_evidence(req,method,scope))
                 if method=="bot_actor_answer_callback":
-                    if req.update_key is not None:
-                        record=self.core.journal.bot_update(scope,req.update_key)
-                        candidates=[record["update"]] if record is not None else []
-                    else:
-                        candidates=(await self.updates(req,method,api))["updates"]
+                    candidates=await self.observed(req,method,api,scope)
                     matches=[row for row in candidates if row["kind"]=="callback_query"
                              and row.get("callback_query_id")==req.callback_query_id
                              and row.get("message",{}).get("chat_id")==req.chat_id
                              and row.get("message",{}).get("message_id")==req.message_id]
                     if len(matches)!=1:
                         raise TelyxError("bot_actor_callback_not_observed")
+                    affected.update(matches[0]["related_peer_ids"])
+                if method in ("bot_actor_inline_answer","bot_actor_inline_callback"):
+                    candidates=await self.observed(req,method,api,scope)
+                    if method=="bot_actor_inline_answer":
+                        matches=[row for row in candidates if row["kind"]=="inline_query"
+                                 and row.get("id")==req.query_id and row.get("sender_id")==req.sender_id]
+                    else:
+                        matches=[row for row in candidates if row["kind"]=="callback_query"
+                                 and row.get("callback_query_id")==req.callback_query_id
+                                 and row.get("inline_message_id")==req.inline_message_id
+                                 and row.get("sender_id")==req.sender_id]
+                    if len(matches)!=1:
+                        raise TelyxError("bot_actor_inline_query_not_observed",effect_dispatched=False)
                     affected.update(matches[0]["related_peer_ids"])
                 if method=="bot_actor_updates_ack":
                     # Revalidate the native prefix under the same actor lock.
@@ -554,6 +673,169 @@ class BotActor:
         return params
 
     async def effect(self,method,req,api,actor,business,entities,keyboard):
+        basis="native_bot_api_acknowledgement"
+        if method=="bot_actor_transfer":
+            params=self.send_arguments(req,None,None)
+            params["from_chat_id"]=req.source_chat_id
+            if req.silent is not None:
+                params["disable_notification"]=req.silent
+            if req.protect_content is not None:
+                params["protect_content"]=req.protect_content
+            single=len(req.message_ids)==1
+            native=("forwardMessage" if req.mode=="forward" else "copyMessage")+("" if single else "s")
+            if single:
+                params["message_id"]=req.message_ids[0]
+            else:
+                params["message_ids"]=req.message_ids
+            value=await api.call(native,**params)
+            if single and req.mode=="forward":
+                row=verify_route(value,req,actor["bot_id"],None)
+                return {**row,"source_chat_id":req.source_chat_id,"source_message_ids":req.message_ids,
+                        "mode":req.mode,"delivered_count":1,"complete":True,
+                        "origin_observed":"forward_origin" in row,"basis":"native_bot_api_message_acknowledgement"}
+            values=[value] if single else value
+            if not isinstance(values,list) or len(values)>len(req.message_ids):
+                raise TelyxError("bot_actor_transfer_unconfirmed")
+            ids=[]
+            for row in values:
+                if not isinstance(row,dict):
+                    raise TelyxError("bot_actor_transfer_unconfirmed")
+                ids.append(require_id(row.get("message_id"),"bot_actor_transfer_unconfirmed"))
+            if len(set(ids))!=len(ids):
+                raise TelyxError("bot_actor_transfer_unconfirmed")
+            return {"chat_id":req.chat_id,"source_chat_id":req.source_chat_id,
+                    "source_message_ids":req.message_ids,"message_ids":ids,"mode":req.mode,
+                    "delivered_count":len(ids),"complete":len(ids)==len(req.message_ids),
+                    "source_mapping_verified":single and bool(ids),"origin_observed":False,
+                    "basis":"native_bot_api_message_id_acknowledgement"}
+        if method in ("bot_actor_caption_set","bot_actor_keyboard_set"):
+            params={**self.send_arguments(req,business,keyboard),"message_id":req.message_id}
+            if method=="bot_actor_caption_set":
+                params["caption"]=req.caption
+                if entities is not None:
+                    params["caption_entities"]=entities
+            value=await api.call("editMessageCaption" if method=="bot_actor_caption_set" else "editMessageReplyMarkup",**params)
+            row=verify_route(value,req,actor["bot_id"],business)
+            if method=="bot_actor_caption_set" and row.get("caption","")!=req.caption:
+                raise TelyxError("bot_actor_caption_unconfirmed")
+            verify_format(row,entities,keyboard,field="caption_entities")
+            return {**row,"basis":"native_bot_api_message_acknowledgement"}
+        if method=="bot_actor_poll_send":
+            params=self.send_arguments(req,business,keyboard)
+            params.update(question=req.question.text,options=[{"text":item.text,
+                **({"text_entities":text_entities(item.entities)} if item.entities is not None else {})}
+                for item in req.answers],is_anonymous=req.anonymous,
+                allows_multiple_answers=req.multiple_choice,type="quiz" if req.quiz else "regular")
+            if req.question.entities is not None:
+                params["question_entities"]=text_entities(req.question.entities)
+            if req.correct_answers is not None:
+                params["correct_option_ids"]=req.correct_answers
+            if req.explanation is not None:
+                params["explanation"]=req.explanation.text
+                if req.explanation.entities is not None:
+                    params["explanation_entities"]=text_entities(req.explanation.entities)
+            for key in ("open_period","close_date"):
+                if getattr(req,key) is not None:
+                    params[key]=getattr(req,key)
+            value=await api.call("sendPoll",**params)
+            row=verify_route(value,req,actor["bot_id"],business)
+            poll=row.get("poll")
+            if (poll is None or poll["question"]!=req.question.text
+                    or [item["text"] for item in poll["options"]]!=[item.text for item in req.answers]
+                    or poll["type"]!=params["type"] or poll["is_anonymous"]!=req.anonymous
+                    or poll["allows_multiple_answers"]!=req.multiple_choice):
+                raise TelyxError("bot_actor_poll_unconfirmed")
+            if req.correct_answers is not None:
+                correct=poll.get("correct_option_ids")
+                if correct is None and type(poll.get("correct_option_id")) is int:
+                    correct=[poll["correct_option_id"]]
+                if correct!=req.correct_answers:
+                    raise TelyxError("bot_actor_poll_quiz_unconfirmed")
+            verify_format({"entities":poll.get("question_entities",[])},text_entities(req.question.entities),None)
+            for actual,expected in zip(poll["options"],req.answers):
+                verify_format({"entities":actual.get("text_entities",[])},text_entities(expected.entities),None)
+            for key in ("open_period","close_date"):
+                if getattr(req,key) is not None and poll.get(key)!=getattr(req,key):
+                    raise TelyxError("bot_actor_poll_schedule_unconfirmed")
+            if req.explanation is not None and poll.get("explanation")!=req.explanation.text:
+                raise TelyxError("bot_actor_poll_explanation_unconfirmed")
+            if req.explanation is not None:
+                verify_format({"entities":poll.get("explanation_entities",[])},
+                    text_entities(req.explanation.entities),None)
+            verify_format(row,None,keyboard)
+            return {**row,"basis":"native_bot_api_message_acknowledgement"}
+        if method=="bot_actor_poll_stop":
+            params={**self.send_arguments(req,business,keyboard),"message_id":req.message_id}
+            poll=poll_projection(await api.call("stopPoll",**params))
+            if not poll["is_closed"] or (req.poll_id is not None and poll["poll_id"]!=req.poll_id):
+                raise TelyxError("bot_actor_poll_close_unconfirmed")
+            return {"chat_id":req.chat_id,"message_id":req.message_id,"poll":poll,
+                    **({"business_connection_id":req.business_connection_id} if business is not None else {}),
+                    "basis":"native_bot_api_poll_acknowledgement"}
+        if method=="bot_actor_inline_answer":
+            articles=[]
+            for item in req.articles:
+                content={"message_text":item.text}
+                if item.entities is not None:
+                    content["entities"]=text_entities(item.entities)
+                article={"type":"article","id":item.id,"title":item.title,"input_message_content":content}
+                if item.description is not None:
+                    article["description"]=item.description
+                articles.append(article)
+            params={"inline_query_id":req.query_id,"results":articles}
+            for key in ("cache_time","is_personal","next_offset"):
+                if getattr(req,key) is not None:
+                    params[key]=getattr(req,key)
+            if await api.call("answerInlineQuery",**params) is not True:
+                raise TelyxError("bot_actor_inline_answer_unconfirmed")
+            return {"sender_id":req.sender_id,"query_id":req.query_id,"result_ids":[item.id for item in req.articles],
+                    "answered":True,"basis":basis}
+        if method=="bot_actor_inline_callback":
+            params={"callback_query_id":req.callback_query_id,"show_alert":req.show_alert}
+            if req.text is not None:
+                params["text"]=req.text
+            if await api.call("answerCallbackQuery",**params) is not True:
+                raise TelyxError("bot_actor_callback_unconfirmed")
+            return {"sender_id":req.sender_id,"inline_message_id":req.inline_message_id,
+                    "callback_answered":True,"basis":basis}
+        if method in ("bot_actor_pin_set","bot_actor_reaction_set","bot_actor_chat_action",
+                      "bot_actor_business_message_read","bot_actor_business_message_delete"):
+            params=self.send_arguments(req,business,None)
+            result={"chat_id":req.chat_id,"basis":basis}
+            if business is not None:
+                result["business_connection_id"]=req.business_connection_id
+            if hasattr(req,"message_id"):
+                params["message_id"]=req.message_id
+                result["message_id"]=req.message_id
+            if method=="bot_actor_pin_set":
+                native="pinChatMessage" if req.pinned else "unpinChatMessage"
+                if req.pinned and req.silent is not None:
+                    params["disable_notification"]=req.silent
+                result["pinned"]=req.pinned
+            elif method=="bot_actor_reaction_set":
+                native="setMessageReaction"
+                params["reaction"]=[{"type":"emoji","emoji":item.emoji} if item.kind=="emoji" else
+                                    {"type":"custom_emoji","custom_emoji_id":str(item.document_id)} for item in req.reactions]
+                params["is_big"]=req.big
+                result["reactions"]=params["reaction"]
+            elif method=="bot_actor_chat_action":
+                native="sendChatAction"
+                params["action"]=req.action
+                result["action"]=req.action
+                if req.topic_id is not None:
+                    result["topic_id"]=req.topic_id
+            elif method=="bot_actor_business_message_read":
+                native="readBusinessMessage"
+                result["read"]=True
+            else:
+                native="deleteBusinessMessages"
+                # This native method has no chat selector; the exact
+                # connection/chat/message relation was proven before effect.
+                params={"business_connection_id":req.business_connection_id,"message_ids":[req.message_id]}
+                result["deleted"]=True
+            if await api.call(native,**params) is not True:
+                raise TelyxError("bot_actor_effect_unconfirmed")
+            return result
         if method=="bot_actor_send_payload":
             params=self.send_arguments(req,business,keyboard)
             data=req.payload.model_dump(exclude_none=True,exclude={"kind"})

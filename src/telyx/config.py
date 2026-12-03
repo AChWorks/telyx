@@ -214,7 +214,7 @@ def validate_registry(value) -> Config:
         from .models import CORE_METHODS
         from .peers import peer_namespace
         supported = set(CORE_METHODS) | {"scenario_run", "scenario_status",
-                                         "scenario_list", "backend_assert", "status"}
+                                         "scenario_list", "scenario_cancel", "backend_assert", "status"}
         for account in config.accounts.values():
             grant = account.ai_access
             if grant is not None and grant.mode == "custom_access":

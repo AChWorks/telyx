@@ -472,6 +472,30 @@ class Journal:
             return None
         return {"seq":row[0],**historical_message(json.loads(row[1]))}
 
+    def bot_poll_context(self,scope,poll_id):
+        identity=encode(self.recorded_identity(scope,verified=True))
+        rows=self.db.execute("""
+            SELECT json_extract(response,'$.result.chat_id'),
+                   json_extract(response,'$.result.affected_peer_ids')
+              FROM operations WHERE scope=? AND identity=? AND outcome='confirmed'
+                AND json_extract(intent,'$.action')='bot_actor_poll_send'
+                AND json_extract(response,'$.result.poll.poll_id')=?
+            UNION ALL
+            SELECT json_extract(payload,'$.update.message.chat_id'),
+                   json_extract(payload,'$.related_peer_ids')
+              FROM events WHERE scope=? AND identity=?
+                AND json_extract(payload,'$.kind')='bot_update'
+                AND json_extract(payload,'$.update.message.poll.poll_id')=?
+        """,(scope,identity,poll_id,scope,identity,poll_id)).fetchall()
+        chats={row[0] for row in rows if type(row[0]) is int}
+        if len(chats)!=1:
+            return None
+        related=set(chats)
+        for _,value in rows:
+            if value:
+                related.update(mid for mid in json.loads(value) if type(mid) is int)
+        return sorted(related)
+
     def capture_bot_updates(self,scope,rows):
         identity=encode(self.recorded_identity(scope,verified=True))
         results=[]

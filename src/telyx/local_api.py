@@ -187,6 +187,29 @@ def verify_response(method, payload, status, value):
     if method == "target_reconcile" and (value["ok"] or "operation_id" in value):
         if value.get("operation_id") != payload.get("operation_id") or not isinstance(value.get("operation_id"), str):
             raise ResponseMismatch("operation_id_mismatch")
+    if method=="scenario_matrix_run" and (value["ok"] or "result" in value):
+        from .bot_api import redact
+        cases=payload.get("cases")
+        rows=(value.get("result") or {}).get("cases") if isinstance(value.get("result"),dict) else None
+        if not isinstance(cases,list) or not isinstance(rows,list) or len(cases)!=len(rows):
+            raise ResponseMismatch("scenario_matrix_cases_mismatch")
+        for case,row in zip(cases,rows):
+            expected=case.get("run_id") if isinstance(case,dict) else None
+            if (not isinstance(expected,str) or not isinstance(row,dict)
+                    or row.get("run_id") not in (expected,redact(expected))
+                    or not isinstance(row.get("response"),dict)
+                    or row["status"]!=row["response"].get("status","rejected")):
+                raise ResponseMismatch("scenario_matrix_case_mismatch")
+        if value["ok"]!=all(row["status"]=="passed" and row["response"].get("ok") is True for row in rows):
+            raise ResponseMismatch("scenario_matrix_outcome_mismatch")
+    if method=="scenario_cancel" and value["ok"]:
+        from .bot_api import redact
+        result=value.get("result")
+        expected=payload.get("run_id")
+        if (not isinstance(expected,str) or not isinstance(result,dict)
+                or result.get("run_id") not in (expected,redact(expected))
+                or type(result.get("cancel_requested")) is not bool):
+            raise ResponseMismatch("scenario_cancel_mismatch")
     if method in ("scenario_run", "scenario_status"):
         recorded = value["ok"] or "status" in value or "run_id" in value
         if recorded:
@@ -244,11 +267,13 @@ async def request(state, method, payload=None, *, operator=False):
         value = {"ok": False, "error": error}
         if unknown:
             value.update(outcome="outcome_unknown", operation_id=fields.get("operation_id"))
-        if not unknown and (method == "operator_access_set" or
+        if not unknown and (method in ("operator_access_set","scenario_cancel") or
                             method in CORE_METHODS and CORE_METHODS[method].effect == "local_write"):
             value.update(outcome="local_effect_unknown")
             if method == "target_reconcile":
                 value["operation_id"] = fields.get("operation_id")
         if method == "scenario_run":
             value.update(status="outcome_unknown", run_id=fields.get("run_id"))
+        if method=="scenario_matrix_run":
+            value.update(status="outcome_unknown",case_run_ids=[case.get("run_id") for case in fields.get("cases",[]) if isinstance(case,dict)] if isinstance(fields.get("cases"),list) else [])
         return value

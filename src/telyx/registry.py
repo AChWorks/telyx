@@ -476,6 +476,27 @@ class TargetRegistry:
                 managed_progress={"bot_id":child_id}
             finally:
                 self.core.release_scope(manager_key)
+        if (action=="bot_rotate" and intent.get("manager_target") and absent(stage)
+                and isinstance(managed_progress,dict)
+                and managed_progress.get("stage") in ("managed_rotate_intent","managed_replacement_staged")):
+            if absent(path):
+                raise TelyxError("creation_credential_unavailable")
+            old=read_token(path)
+            if digest(old)!=intent.get("old_credential_sha256"):
+                raise TelyxError("private_token_changed")
+            manager_scope=Scope(network=req.network,account=req.account,target=intent["manager_target"])
+            _,manager_key=self.core.select(manager_scope)
+            self.core.hold_scope(manager_key)
+            try:
+                expected=identity.get("bot_id")
+                if expected is None or managed_progress.get("bot_id")!=expected:
+                    raise TelyxError("managed_bot_relationship_unconfirmed")
+                await self.core.lifecycle.managed_rotation_stage(req,session,intent["manager_target"],
+                    intent["manager_bot_id"],expected,stage,old,
+                    lambda value:self.core.journal.progress(req.operation_id,value,reconciliation=True),
+                    replace=False,method="target_reconcile")
+            finally:
+                self.core.release_scope(manager_key)
         staged = not absent(stage)
         previous = None if absent(path) else read_token(path)
         source = stage if staged else path
@@ -494,6 +515,11 @@ class TargetRegistry:
                 (managed_progress.get("bot_id") if isinstance(managed_progress,dict) else None) or expected)
             self.core.authority.check(req,"target_reconcile",marked_id=expected)
         if action == "bot_rotate":
+            if intent.get("manager_target"):
+                self.core.authority.check(req,"target_reconcile",marked_id=intent["manager_bot_id"])
+                await self.core.lifecycle.managed_child(req,session,intent["manager_bot_id"],expected)
+                if staged and (previous is None or (previous!=token and digest(previous)!=intent.get("old_credential_sha256"))):
+                    raise TelyxError("private_token_changed")
             if expected is None:
                 raise TelyxError("identity_verification_required")
             if staged and previous is not None and previous != token:

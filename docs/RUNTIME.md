@@ -1394,6 +1394,12 @@ or member rights, and explicitly select a Business connection when required.
 | bot_actor_send_media | native document/photo/audio/video/animation/voice/video note/sticker from verified scoped artifact or inline bytes; source digest and actual returned media identity |
 | bot_actor_send / bot_actor_edit | exact destination, text/entities, optional callback/URL keyboard and Business connection; send supports native topic and reply selectors |
 | bot_actor_delete | delete exact ordinary Bot API chat/message, native acknowledgement |
+| bot_actor_transfer | native Forward/Copy, explicit source and destination, ordered native IDs, actual delivered count; incomplete batch does not invent source mapping |
+| bot_actor_caption_set / bot_actor_keyboard_set | edit exact caption/entities or replace/clear inline keyboard, optionally on a Business connection |
+| bot_actor_poll_send / bot_actor_poll_stop | native poll/quiz and close, returned poll identity, options, flags and closure; explicit timer when selected |
+| bot_actor_pin_set / bot_actor_reaction_set / bot_actor_chat_action | exact pin/unpin, ordinary/custom reaction replacement or native ephemeral chat action; no paid reaction |
+| bot_actor_business_message_read / bot_actor_business_message_delete | native read acknowledgement or deletion; deletion requires exact retained update/send evidence linking connection, chat and message |
+| bot_actor_inline_answer / bot_actor_inline_callback | answer an exact observed inline query with typed articles, or inline callback; current observation or retained update key |
 | bot_actor_answer_callback | answer an exact observed callback query in the selected chat/message, optionally using a retained update key after acknowledgement |
 | bot_actor_business_read | native Business connection identity, owner, enabled state and rights |
 | managed_bot_access_read / managed_bot_access_set | actual manager-side access settings and verified replacement |
@@ -1422,7 +1428,11 @@ the current queue, not a blind offset retry. The caller must own polling;
 Telyx cannot exclude an independent external consumer. Webhooks and
 subscriptions are not implicitly changed. Neither capture nor ack is a
 guarantee of exhaustive provider delivery. A retained callback key is
-subject to actual provider expiry and current scope/authority.
+subject to actual provider expiry and current scope/authority. Poll
+updates and votes have a native poll ID; when a custom peer selection is
+active, associate that ID with confirmed poll creation or retained message
+evidence before returning the update. Unbound poll evidence remains
+available to unrestricted authorized actors without inventing its chat.
 
 Bot actor media uses the acting bot's artifact scope (destination topics
 are not artifact namespace selectors). Telegram acknowledges the returned

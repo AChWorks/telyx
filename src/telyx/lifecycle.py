@@ -507,6 +507,50 @@ class Lifecycle:
             progress({"stage":"managed_token_staged","manager_bot_id":manager_id,"bot_id":child_id})
             return token,child_id
 
+    async def managed_rotation_stage(self,req,session,alias,manager_id,child_id,stage,old,progress,*,replace,method):
+        manager=req.model_copy(update={"target":alias})
+        self.core.select(manager)
+        if alias==req.target or self.target(manager).kind!="bot" or username_key(self.target(manager).username)==username_key(self.target(req).username):
+            raise TelyxError("managed_bot_manager_conflict")
+        _,manager_lock=self.locks(manager,session)
+        async with manager_lock:
+            manager,api,entity=await self.managed_manager(req,session,alias,method,manager_id)
+            await self.managed_child(req,session,manager_id,child_id)
+            self.core.authority.check(req,method,marked_id=child_id)
+            self.core.authority.check(manager,method,marked_id=manager_id)
+            self.core.guard_evidence(manager)
+            path=self.token_path(req)
+            if not absent(stage) or read_token(path)!=old:
+                raise TelyxError("private_token_changed")
+            if replace:
+                current=await api.call("getManagedBotToken",user_id=child_id)
+                if current!=old:
+                    raise TelyxError("managed_bot_current_token_changed",effect_dispatched=False)
+                self.core.authority.check(req,method,marked_id=child_id)
+                self.core.authority.check(manager,method,marked_id=manager_id)
+                self.core.guard_evidence(manager)
+                if read_token(path)!=old or not absent(stage):
+                    raise TelyxError("private_token_changed")
+                progress({"stage":"managed_rotate_intent","manager_bot_id":manager_id,"bot_id":child_id})
+                try:
+                    token=await api.call("replaceManagedBotToken",user_id=child_id)
+                except TelyxError as exc:
+                    if exc.details["kind"]=="provider_rejected":
+                        raise ConfigurationRejected(**exc.details) from None
+                    raise
+            else:
+                # Non-rotating recovery after an uncertain replacement.
+                token=await api.call("getManagedBotToken",user_id=child_id)
+            if not isinstance(token,str) or not TOKEN_PATTERN.fullmatch(token):
+                raise TelyxError("unconfirmed_token_format")
+            if token==old:
+                raise TelyxError("managed_rotation_not_confirmed")
+            # Retain the returned credential before independent getMe and
+            # old-token rejection, exactly as ordinary BotFather rotation.
+            stage_token(stage,token)
+            progress({"stage":"managed_replacement_staged","manager_bot_id":manager_id,"bot_id":child_id})
+            return token
+
     async def prepare(self, method, req, session):
         target = self.target(req)
         path = self.token_path(req)
@@ -522,6 +566,10 @@ class Lifecycle:
         else:
             token, api, bot = await self.existing(req, session)
             known_tokens = (token,)
+            if method=="bot_rotate" and req.manager_target is not None:
+                _,_,manager=await self.managed_manager(req,session,req.manager_target,method)
+                manager_id=manager.id
+                await self.managed_child(req,session,manager_id,bot["bot_id"])
             if method == "bot_configure" and req.setting == "features":
                 if req.value.keys() - Features.model_fields.keys():
                     current = await self.read_setting(api, "features", {}, req=req, bot=bot)
@@ -543,6 +591,8 @@ class Lifecycle:
         intent = lifecycle_intent(method, req, target, known_tokens=known_tokens)
         if manager_id is not None:
             intent.update(manager_target=req.manager_target,manager_bot_id=manager_id)
+            if method=="bot_rotate":
+                intent["old_credential_sha256"]=digest(token)
 
         def progress(value):
             self.core.journal.progress(req.operation_id, value)
@@ -566,8 +616,15 @@ class Lifecycle:
                     raise TelyxError("staged_token_requires_reconciliation")
                 child_id=None
                 if manager_id is not None:
-                    token,child_id=await self.managed_stage(req,session,req.manager_target,
-                        manager_id,stage,progress,create=True)
+                    if method=="bot_create":
+                        token,child_id=await self.managed_stage(req,session,req.manager_target,
+                            manager_id,stage,progress,create=True)
+                    else:
+                        if digest(old)!=intent["old_credential_sha256"]:
+                            raise TelyxError("private_token_changed")
+                        child_id=bot["bot_id"]
+                        token=await self.managed_rotation_stage(req,session,req.manager_target,
+                            manager_id,child_id,stage,old,progress,replace=True,method=method)
                 else:
                     client = session.client
                     bf = await resolve_botfather(client, req.network)
@@ -614,7 +671,9 @@ class Lifecycle:
                 if method == "bot_create" and target.provision_id is not None:
                     self.core.registry.promote(req, fresh["bot_id"])
                 return {**fresh, "token_retained": True, "credential_basis": "historical",
-                        **({"manager_bot_id":manager_id,"creation_flow":"managed_bot"} if manager_id is not None else {})}
+                        **({"manager_bot_id":manager_id,
+                            ("creation_flow" if method=="bot_create" else "rotation_flow"):"managed_bot"}
+                           if manager_id is not None else {})}
         return invoke, intent
 
     async def configure(self, req, api, bot, user_id, progress, known_tokens, *, webhook_secret=None, upload=None):

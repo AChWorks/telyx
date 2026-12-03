@@ -345,6 +345,12 @@ output. If the creation response or token retrieval was interrupted, use
 manager must match the recorded intent before retrieving the token; do not
 send another creation request. A confirmed prior remote effect remains
 historical, and successful reconciliation is separately recorded. The
-existing owner-authorized BotFather rotation/deletion flow remains separate;
-manager-side token replacement and real client creation requests require
-further qualification. See [native Managed Bots](https://core.telegram.org/api/bots/managed-bots).
+existing owner-authorized BotFather rotation/deletion flow remains separate.
+Use `bot_rotate` with the explicit `manager_target` to replace a managed
+child credential using its native manager. The Core verifies manager,
+child identity, native relationship and current credential, stages the
+replacement privately, checks the new identity and rejection of the old
+credential before replacing the local file. On an uncertain response,
+`target_reconcile` uses the non-rotating native getter and verifies the
+same original intent instead of repeating replacement. No token is
+returned. Native client creation requests remain separately qualified. See [native Managed Bots](https://core.telegram.org/api/bots/managed-bots).

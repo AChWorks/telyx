@@ -25,7 +25,7 @@ from telyx.core import Core
 from telyx.models import REQUESTS
 from telyx.lifecycle import lifecycle_intent
 from telyx.store import binding_scope, digest, encode
-from telyx.scenario import ScenarioRun, ScenarioStatus, ScenarioList
+from telyx.scenario import ScenarioRun, ScenarioStatus, ScenarioList, ScenarioMatrix
 from test_core import config, private_write, FakeSession, SCOPE
 from test_backend import configure_hook, assertion, plan as backend_plan
 from qualification.probe_bot import publish_evidence
@@ -135,7 +135,7 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                                   "telyx_membership_read", "telyx_dialog_read", "telyx_dialog_configure", "telyx_dialog_read_history", "telyx_dialog_draft_set", "telyx_chat_inspect", "telyx_chat_configure", "telyx_chat_reactions_set", "telyx_chat_convert", "telyx_chat_links", "telyx_chat_discussion_set", "telyx_chat_direct_messages_read", "telyx_chat_direct_messages_set", "telyx_monoforum_list", "telyx_monoforum_read", "telyx_monoforum_history", "telyx_monoforum_read_history", "telyx_monoforum_draft_set", "telyx_monoforum_unread_set", "telyx_community_list", "telyx_community_inspect", "telyx_community_create", "telyx_community_configure", "telyx_community_participant_ban_set", "telyx_community_requests_decide", "telyx_community_collapsed_set", "telyx_community_link_requests", "telyx_community_link_set", "telyx_community_request_decide", "telyx_community_participant_chats", "telyx_topic_list", "telyx_topic_read", "telyx_topic_create", "telyx_topic_edit", "telyx_topic_pin", "telyx_topic_delete", "telyx_topic_notifications_set", "telyx_topic_draft_set", "telyx_topic_read_history", "telyx_invite_admin_owners", "telyx_invite_admin_importers", "telyx_invite_admin_delete", "telyx_invite_admin_clear_revoked", "telyx_invite_admin_list", "telyx_invite_admin_link", "telyx_invite_admin_create", "telyx_invite_admin_edit", "telyx_invite_admin_revoke", "telyx_participant_read", "telyx_participant_list", "telyx_participant_request_list", "telyx_participant_request_decide", "telyx_participant_admin_set", "telyx_participant_invite", "telyx_participant_remove", "telyx_participant_restrictions_set", "telyx_membership_join", "telyx_membership_leave", "telyx_forward_messages", "telyx_edit_message", "telyx_delete_message", "telyx_send_album", "telyx_send_payload", "telyx_artifact_put", "telyx_artifact_info",
                                   "telyx_artifact_read", "telyx_artifact_list", "telyx_artifact_delete",
                                   "telyx_download_artifact", "telyx_operation_list", "telyx_event_search",
-                                  "telyx_scenario_run", "telyx_scenario_status", "telyx_scenario_list",
+                                  "telyx_scenario_run", "telyx_scenario_status", "telyx_scenario_list", "telyx_scenario_cancel", "telyx_scenario_matrix_run",
                                   "telyx_checkpoint", "telyx_wait_event", "telyx_diagnostics", "telyx_observation_recover", "telyx_account_checkpoint", "telyx_account_wait_event", "telyx_account_events", "telyx_account_event_search", "telyx_account_diagnostics", "telyx_account_observation_recover",
                                   "telyx_account_identity", "telyx_folder_list", "telyx_folder_set", "telyx_folder_delete", "telyx_folder_order", "telyx_folder_tags_set", "telyx_folder_invites_list", "telyx_folder_invite_link", "telyx_folder_invite_inspect", "telyx_folder_invite_export", "telyx_folder_invite_edit", "telyx_folder_invite_delete", "telyx_folder_invite_join", "telyx_folder_invite_join_reference", "telyx_folder_updates_read", "telyx_folder_updates_join", "telyx_folder_updates_hide", "telyx_folder_leave_suggestions", "telyx_folder_leave", "telyx_block_list", "telyx_block_read", "telyx_block_set", "telyx_chat_create", "telyx_account_authorizations_list", "telyx_account_authorization_set", "telyx_account_authorization_revoke", "telyx_account_security_read", "telyx_account_privacy_read", "telyx_account_privacy_set", "telyx_account_global_privacy_read", "telyx_account_global_privacy_set", "telyx_account_notification_read", "telyx_account_notification_set", "telyx_account_preference_read", "telyx_account_preference_set", "telyx_account_usernames_read", "telyx_account_username_check", "telyx_account_username_set", "telyx_account_username_toggle", "telyx_account_username_order", "telyx_close_friends_read", "telyx_close_friends_set", "telyx_account_profile", "telyx_account_profile_update", "telyx_contacts_list", "telyx_contact_add", "telyx_contact_remove", "telyx_invite_inspect", "telyx_invite_join", "telyx_invite_join_reference", "telyx_account_operation", "telyx_account_operation_list", "telyx_peer_history", "telyx_peer_discover", "telyx_peer_resolve", "telyx_peer_associate", "telyx_target_list", "telyx_target_prepare", "telyx_target_update", "telyx_target_remove", "telyx_target_reconcile", "telyx_bot_inspect", "telyx_bot_create",
                                   "telyx_bot_configure", "telyx_bot_rotate", "telyx_bot_delete",
@@ -152,6 +152,10 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                                   "telyx_bot_actor_business_read", "telyx_bot_actor_updates_peek",
                                   "telyx_bot_actor_updates_capture", "telyx_bot_actor_updates_ack",
                                   "telyx_bot_actor_send_payload", "telyx_bot_actor_send_media",
+                                  "telyx_bot_actor_transfer", "telyx_bot_actor_caption_set", "telyx_bot_actor_keyboard_set",
+                                  "telyx_bot_actor_poll_send", "telyx_bot_actor_poll_stop", "telyx_bot_actor_pin_set",
+                                  "telyx_bot_actor_reaction_set", "telyx_bot_actor_chat_action", "telyx_bot_actor_business_message_read",
+                                  "telyx_bot_actor_business_message_delete", "telyx_bot_actor_inline_answer", "telyx_bot_actor_inline_callback",
                                   "telyx_bot_actor_send", "telyx_bot_actor_edit", "telyx_bot_actor_delete",
                                   "telyx_bot_actor_answer_callback", "telyx_managed_bot_access_read", "telyx_managed_bot_access_set",
                                   "telyx_business_connected_bots_list", "telyx_business_connection_set",
@@ -166,7 +170,7 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                                   "telyx_business_intro_set", "telyx_business_greeting_set", "telyx_business_away_set",
                                   "telyx_account_emoji_status_list", "telyx_account_emoji_status_set",
                                   "telyx_account_personal_channels_list", "telyx_account_personal_channel_set"})
-                models = {**REQUESTS, "scenario_run": ScenarioRun, "scenario_status": ScenarioStatus, "scenario_list": ScenarioList}
+                models = {**REQUESTS, "scenario_run": ScenarioRun, "scenario_status": ScenarioStatus, "scenario_list": ScenarioList, "scenario_cancel": ScenarioStatus, "scenario_matrix_run": ScenarioMatrix}
                 for tool in tools.tools:
                     method = tool.name.removeprefix("telyx_")
                     self.assertEqual(tool.output_schema, {"type": "object", "additionalProperties": True})

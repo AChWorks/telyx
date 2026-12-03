@@ -373,6 +373,14 @@ class ManagementMenu:
             return scope, username
         raise Back()
 
+    def manager_target(self,scope):
+        account=self.op.read_registry()[0]["accounts"][scope["account"]]
+        managers=[alias for alias,entry in account["targets"].items()
+                  if alias!=scope["target"] and entry.get("token_file") and entry.get("kind","bot")=="bot"]
+        if not managers:
+            raise TelyxError("managed_bot_manager_target_required")
+        return managers[self.t.choice(managers,prompt="Select the configured manager bot")]
+
     def create_bot(self, *, managed=False):
         op, t = self.op, self.t
         action = t.choice(["Create from prepared target", "Prepare and create new dedicated bot"])
@@ -387,11 +395,6 @@ class ManagementMenu:
         name = t.ask("New bot display name", nonempty)
         extra={}
         if managed:
-            account=op.read_registry()[0]["accounts"][scope["account"]]
-            managers=[alias for alias,entry in account["targets"].items()
-                      if alias!=scope["target"] and entry.get("token_file") and entry.get("kind","bot")=="bot"]
-            if not managers:
-                raise TelyxError("managed_bot_manager_target_required")
-            extra["manager_target"]=managers[t.choice(managers,prompt="Select the configured manager bot")]
+            extra["manager_target"]=self.manager_target(scope)
         if t.choice(["Create " + username + " on " + scope["network"], "Cancel"]) == 0:
             op.perform("bot_create", {"username":username,"name":name,**extra})

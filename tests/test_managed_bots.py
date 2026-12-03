@@ -10,7 +10,7 @@ from telethon import functions, types
 from telyx.bot_api import read_token
 from telyx.config import AccountAccess, TelyxError
 from telyx.store import encode
-from test_lifecycle import LifecycleFixture
+from test_lifecycle import LifecycleFixture, synthetic_token
 
 
 class ManagedNative:
@@ -56,6 +56,8 @@ class ManagedBotTests(LifecycleFixture):
         self.core.sessions["alice"].client=self.native
         self.core.accounts["alice"].ai_access=AccountAccess(mode="full_management")
         self.get_tokens=0
+        self.rotate_calls=0
+        self.rotation_lost=False
         self.token_failure=False
         original=self.provider.api
         def make_api(token,network,timeout):
@@ -68,6 +70,16 @@ class ManagedBotTests(LifecycleFixture):
                         raise TelyxError("provider_rejected",provider_code=503)
                     return next(t for t,name in self.provider.tokens.items()
                                 if self.provider.bots[name]==params["user_id"])
+                if method=="replaceManagedBotToken":
+                    self.assertEqual(token,self.manager_token)
+                    self.rotate_calls+=1
+                    old=next(t for t,name in self.provider.tokens.items() if self.provider.bots[name]==params["user_id"])
+                    name=self.provider.tokens.pop(old)
+                    new=synthetic_token(params["user_id"],"z")
+                    self.provider.tokens[new]=name
+                    if self.rotation_lost:
+                        raise TimeoutError()
+                    return new
                 return await fallback.call(method,**params)
             return SimpleNamespace(call=call)
         self.core.lifecycle.api=make_api
@@ -128,5 +140,40 @@ class ManagedBotTests(LifecycleFixture):
         denied=await self.call("bot_create","denied",**self.args)
         self.assertFalse(denied["ok"],denied)
         self.assertEqual(self.native.creates,0)
+
+    async def test_managed_rotation_private_same_identity_replay(self):
+        created=await self.call("bot_create","create",**self.args)
+        self.assertTrue(created["ok"],created)
+        old=read_token(self.state/"probe.token")
+        result=await self.call("bot_rotate","rotate",manager_target="other")
+        self.assertTrue(result["ok"],result)
+        self.assertEqual(result["result"]["rotation_flow"],"managed_bot")
+        self.assertEqual(result["result"]["bot_id"],created["result"]["bot_id"])
+        self.assertNotIn(old,self.provider.tokens)
+        new=read_token(self.state/"probe.token")
+        self.assertNotEqual(new,old)
+        self.assertEqual(await self.call("bot_rotate","rotate",manager_target="other"),result)
+        self.assertEqual(self.rotate_calls,1)
+        history=encode(self.core.journal.db.execute("SELECT response,intent FROM operations").fetchall())
+        self.assertNotIn(old,history)
+        self.assertNotIn(new,history)
+
+    async def test_managed_rotation_lost_response_reconciles_without_replacing_again(self):
+        self.assertTrue((await self.call("bot_create","create",**self.args))["ok"])
+        old=read_token(self.state/"probe.token")
+        self.rotation_lost=True
+        result=await self.call("bot_rotate","lost-rotation",manager_target="other")
+        self.assertEqual(result["outcome"],"outcome_unknown",result)
+        self.assertEqual(result["progress"]["stage"],"managed_rotate_intent")
+        self.assertEqual(read_token(self.state/"probe.token"),old)
+        self.native.relationship=self.manager_id+1
+        denied=await self.call("target_reconcile","lost-rotation")
+        self.assertEqual(denied["error"]["kind"],"managed_bot_relationship_unconfirmed",denied)
+        self.native.relationship=self.manager_id
+        recovered=await self.call("target_reconcile","lost-rotation")
+        self.assertTrue(recovered["ok"],recovered)
+        self.assertEqual(recovered["result"]["original_outcome"],"outcome_unknown")
+        self.assertNotEqual(read_token(self.state/"probe.token"),old)
+        self.assertEqual(self.rotate_calls,1)
 
 del LifecycleFixture

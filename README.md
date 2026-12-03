@@ -55,7 +55,7 @@ cross-account invite-reference joins, native Forward/Copy, normalized account an
 exact topic and user-thread attachment and callback context, native search/polls/scheduled messages,
 free suggested posts and native price observations, Business connection and peer-state management,
 text/contact/location Quick Replies, native Managed Bot provisioning and recovery, explicit Bot API actor text/contact/location/media operations, durable update capture and explicit queue acknowledgement, Business connection sends/edits, configurable AI access and
-verified resource references in scenarios. See the
+verified resource references, conditional phases, parallel groups, parameterized matrices, explicit compensation/teardown and cooperative cancellation in scenarios. Native Bot API actor forwarding/copying, poll/quiz, caption/keyboard editing, message actions, inline answers, Business message operations and manager-side credential replacement extend the same Core. See the
 [terminal guide](docs/TERMINAL.md#use-the-menu) and
 [runtime guide](docs/RUNTIME.md#configured-authority-development-candidate)
 for implemented contracts and [Issue #22](https://github.com/AChWorks/telyx/issues/22)

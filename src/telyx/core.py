@@ -33,7 +33,7 @@ from .native_participants import InviteNotAccepted
 from .peers import identity_peer
 from .store import Journal, binding_scope, digest, encode
 from .telegram import TelegramAccount, provider_error
-from .scenario import ScenarioRunner, ScenarioRun, ScenarioStatus, ScenarioList
+from .scenario import ScenarioRunner, ScenarioRun, ScenarioStatus, ScenarioList, ScenarioMatrix
 from .observations import Observations
 from .surface import describe_methods, runtime_identity
 from .lifecycle import ConfigurationRejected, Lifecycle, username_key
@@ -176,7 +176,9 @@ def operation_fingerprints(method, req):
     # were floats. Recognize only this historical equivalent, without changing
     # the rest of the request or rewriting an existing journal record.
     equivalent = None
-    if method in LIFECYCLE_MUTATIONS and payload["timeout_seconds"] == 30.0:
+    if method=="bot_actor_answer_callback" and req.update_key is None:
+        equivalent=digest([method,{k:v for k,v in payload.items() if k!="update_key"}])
+    elif method in LIFECYCLE_MUTATIONS and payload["timeout_seconds"] == 30.0:
         equivalent = digest([method, {**payload, "timeout_seconds": 30}])
     elif method == "send" and req.reply_to is None and req.entities is None:
         equivalent = digest([method, {k: v for k, v in payload.items() if k not in ("reply_to", "entities")}])
@@ -378,7 +380,7 @@ class Core:
         keys = set()
         if isinstance(payload, dict) and all(isinstance(payload.get(k), str) for k in ("network", "account", "target")):
             keys.add(encode([payload[k] for k in ("network", "account", "target")]))
-            if method=="bot_create" and isinstance(payload.get("manager_target"),str):
+            if method in ("bot_create","bot_rotate") and isinstance(payload.get("manager_target"),str):
                 keys.add(encode([payload["network"],payload["account"],payload["manager_target"]]))
             if method == "forward_messages" and isinstance(payload.get("source_target"), str):
                 keys.add(encode([payload["network"], payload["account"], payload["source_target"]]))
@@ -426,11 +428,21 @@ class Core:
                 plan = model.model_validate(payload)
                 stage = "scenario_run"
                 return await self.scenarios.run(plan)
+            if method=="scenario_matrix_run":
+                model=ScenarioMatrix
+                req=model.model_validate(payload)
+                stage="scenario_matrix"
+                return await self.scenarios.matrix(req)
             if method == "scenario_status":
                 model = ScenarioStatus
                 plan = model.model_validate(payload)
                 stage = "scenario_status"
                 return self.scenarios.status(plan.run_id)
+            if method=="scenario_cancel":
+                model=ScenarioStatus
+                req=model.model_validate(payload)
+                stage="scenario_cancel"
+                return self.scenarios.cancel(req.run_id)
             if method == "scenario_list":
                 model = ScenarioList
                 req = model.model_validate(payload)
@@ -1029,7 +1041,7 @@ class Core:
         guard = self.guard_account if account_only else self.guard_evidence
         source_method=method
         source_session=None
-        if method=="bot_create" and req.manager_target is not None:
+        if method in ("bot_create","bot_rotate") and req.manager_target is not None:
             source_scope=Scope(network=req.network,account=req.account,target=req.manager_target)
             _,source_key=self.select(source_scope)
             self.authority.check(source_scope,method)

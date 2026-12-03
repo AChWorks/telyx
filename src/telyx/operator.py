@@ -1055,12 +1055,13 @@ class Operator:
                 elif action=="configure":
                     settings.configure()
                 else:
-                    t.line(f"{'Rotate token for' if action=='rotate' else 'Permanently delete'}: {scope['target']}","warning")
+                    t.line(f"{'Rotate token for' if action in ('rotate','rotate_managed') else 'Permanently delete'}: {scope['target']}","warning")
                     t.line(f"Account: {scope['account']} / Network: {scope['network']}","warning")
                     if t.ask("Type the exact target alias to confirm")!=scope["target"]:
                         self.notice=("Target confirmation did not match. Nothing was changed.","warning")
                         return
-                    self.perform("bot_rotate" if action=="rotate" else "bot_delete",{})
+                    extra={"manager_target":management.manager_target(scope)} if action=="rotate_managed" else {}
+                    self.perform("bot_rotate" if action in ("rotate","rotate_managed") else "bot_delete",extra)
         def owned():
             menu.execute("account_owned_bots_list",self.account_scope(),label="Owned native bots")
         def actor_operations():
@@ -1093,7 +1094,8 @@ class Operator:
                     menu.group("Lifecycle",lambda:self.scope or {},(("Create dedicated bot",management.create_bot),
                         ("Rotate dedicated bot token",lambda:selected_action("rotate")),
                         ("Delete dedicated bot",lambda:selected_action("delete")),
-                        ("Manage prepared target / reconcile creation",management.targets),("Create managed bot",lambda:management.create_bot(managed=True))))
+                        ("Manage prepared target / reconcile creation",management.targets),("Create managed bot",lambda:management.create_bot(managed=True)),
+                        ("Rotate managed bot token",lambda:selected_action("rotate_managed"))))
             except Back:
                 continue
             except TelyxError as exc:
@@ -1272,7 +1274,7 @@ class Operator:
         t = self.terminal
         action = t.choice(["Execute or recover plan from JSON file", "Inspect saved run",
                            "Build reusable scenario", "Saved scenario definitions",
-                           "Browse recorded runs", "Recover exact saved plan"])
+                           "Browse recorded runs", "Recover exact saved plan", "Request cooperative cancellation"])
         if action == 0:
             self.ready()
             path = Path(t.ask("Scenario JSON path")).expanduser()
@@ -1292,6 +1294,12 @@ class Operator:
                 self.inspect_recovery(entry)
             else:
                 self.report(self.call("scenario_status", {"run_id": t.ask("Run ID")}))
+        elif action==6:
+            self.ready()
+            run_id=t.ask("Exact run ID")
+            self.report(self.call("scenario_status",{"run_id":run_id}))
+            if t.choice(["Request cancellation; drain in-flight work", "Back"])==0:
+                self.report(self.call("scenario_cancel",{"run_id":run_id}))
         else:
             (menu.author,menu.plans,menu.saved_runs,menu.recover)[action - 2]()
 

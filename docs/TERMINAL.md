@@ -522,7 +522,9 @@ Use **Targets & bot lifecycle > Integrations > Bot actor operations** to
 verify an actor, inspect chat/member/Business state, observe pending updates
 without acknowledgement, capture scoped Journal observations, explicitly
 acknowledge a captured queue prefix, send text/contact/location/media,
-edit/delete exact messages, answer observed callbacks or inspect/modify
+edit/delete exact messages, forward/copy, edit captions/keyboards, send
+and close polls, pin/react, send chat actions, answer observed inline
+queries/callbacks, manage verified Business messages or inspect/modify
 managed-bot access. Queue acknowledgement is a native effect: use it only
 for a polling workflow you own, after inspecting the captured projections.
 It does not take over or change existing webhooks or subscriptions. The acting bot appears in the
@@ -531,3 +533,9 @@ arguments. **Lifecycle > Create managed bot** reuses the prepared-target
 workflow and selects a configured manager bot in the same account. Use
 existing operation recovery for an uncertain creation, not another create
 request. No credentials are displayed.
+
+**Lifecycle > Rotate managed bot token** requires the exact target alias
+and an existing configured manager. Recover an uncertain replacement
+with the original operation ID. **Scenarios > Request cooperative
+cancellation** requests a stop at a safe runner boundary; see
+[composed plans](SCENARIOS.md#composed-plans) for cleanup and recovery.

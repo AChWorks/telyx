@@ -174,6 +174,54 @@ wait step never performs deletion or synthesizes an event when a message is
 absent from history. Media metadata can be referenced and
 asserted like other result values.
 
+## Composed plans
+
+The same runner supports optional step fields `phase`, `parallel_group`
+and `when` in imported JSON. Default phase is `main`. Order phases as
+`setup`, `main`, `compensation`, `teardown`; any can be omitted.
+A false `when` assertion skips that step without resolving its effect
+arguments; use the same `actual` and `equals` or `predicate` syntax as
+an assert, including references to earlier results. A skipped step is
+reported distinctly and is not an effect or a failed assertion.
+
+Consecutive steps with the same explicit `parallel_group` run concurrently
+within a single phase. A group has no dependency between its members:
+references must select completed earlier groups/steps, not siblings.
+Use sequential groups for dependent effects; the Core's account and actor
+locks still serialize operations sharing a native session/actor. The
+runner drains each group, retaining per-step outcomes in plan order.
+
+A definite failure stops new setup/main work and invokes the explicitly
+declared compensation phase, then teardown. Teardown also runs after
+success or cooperative cancellation; compensation is skipped on success.
+Cleanup must name its exact intended resources and use conditions to avoid
+acting on skipped or failed setup. Unknown/pending external effects are
+not automatically compensated: reconcile already submitted operations
+before further work. This is not a transactional rollback. A failed main
+step remains a failed run even if compensation succeeds.
+
+Call `scenario_cancel` with the exact run ID to persist a cooperative
+stop request. This does not interrupt a dispatched Telegram effect.
+Read-only event waits can stop promptly; already-started groups drain,
+then declared compensation/teardown runs if effects are settled. A
+cancelled run is terminal and is not replayed as a new execution.
+After an interruption, provide the original plan and run ID to recover
+any outstanding effect/cleanup, including a recorded cancellation.
+The operator or an appropriately scoped delegate controls the run.
+
+### Parameterized matrix
+
+Use `scenario_matrix_run` with one `steps` template, optional shared named
+`scopes`, explicit `cases` (each with its own distinct stable `run_id`,
+optional named scope overrides, and `fixtures` mapping fixture step IDs
+to replacement JSON values), and optional `parallel: true`. Each case is
+expanded and preflighted before any case begins. Cases are independent,
+use the same scenario-run authority, journal and operation IDs, and retain
+separate outcomes. There is no second matrix journal, implicit retry,
+automatic Cartesian expansion or cross-case rollback. A repeated request
+uses the same case IDs; inspect/recover/cancel individual runs as needed.
+Import the same JSON through the Terminal to retain each expanded input.
+
 ## Typed predicates
 
 The same declarative evaluator serves assertions, backend evidence and
@@ -524,7 +572,11 @@ Use `bot_actor_identity`, `bot_actor_chat_read`, `bot_actor_member_read`,
 `bot_actor_updates_peek`, `bot_actor_updates_capture`, `bot_actor_updates_ack`,
 `bot_actor_send`, `bot_actor_send_payload`, `bot_actor_send_media`, `bot_actor_edit`,
 `bot_actor_delete`, `bot_actor_answer_callback`,
-`bot_actor_business_read`, `managed_bot_access_read` and
+`bot_actor_business_read`, `bot_actor_transfer`, `bot_actor_caption_set`,
+`bot_actor_keyboard_set`, `bot_actor_poll_send`, `bot_actor_poll_stop`,
+`bot_actor_pin_set`, `bot_actor_reaction_set`, `bot_actor_chat_action`,
+`bot_actor_business_message_read`, `bot_actor_business_message_delete`,
+`bot_actor_inline_answer`, `bot_actor_inline_callback`, `managed_bot_access_read` and
 `managed_bot_access_set` in typed scenarios. The scope selects the acting
 bot; destination IDs are explicit action arguments. Reference the returned
 Bot API message ID for later bot-side edits or deletion. User-session
