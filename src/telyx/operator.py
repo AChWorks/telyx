@@ -68,6 +68,14 @@ ERRORS = {
     "registry_commit_not_applied": "The original local change was not committed. Retry the same target method and operation ID with its original arguments; do not create a new intent.",
     "registry_transaction_conflict": "The registry changed after the original intent. Inspect the current registration and original operation; no stale change was applied.",
     "invalid_bot_username": "Enter the intended bot username using letters, digits and underscores.",
+    "authority_method_denied": "The configured AI access does not permit this method. The local operator can inspect the access settings.",
+    "authority_peer_denied": "The verified peer is outside the configured AI access.",
+    "account_management_grant_required": "This account has no account-wide AI grant. Configure its access in Accounts & sessions.",
+    "peer_association_unavailable": "Telegram did not return a complete usable identity. Resolve this peer again or use an authorized dialog.",
+    "membership_semantics_unqualified": "This peer type does not use the supported ordinary membership operation.",
+    "basic_group_invite_required": "A basic group requires a native invitation. Ordinary channel join is not applicable.",
+    "membership_readback_unavailable": "The request may have reached Telegram. Inspect the original operation and current membership before retrying.",
+    "operator_required": "Use the trusted local operator surface for this setting.",
     "unknown_target": "This target is not configured for the selected account. Select or configure a target.",
     "button_identity_changed": "The button no longer matches the observed message or identity. Refresh chat history and choose the current button.",
     "button_not_found": "The button is no longer present. Refresh history before selecting another button.",
@@ -199,7 +207,7 @@ def describe(result):
                      error["retained_credential_path"])
     if error.get("issues"):
         lines.append("Invalid fields: " + json.dumps(error["issues"], ensure_ascii=False))
-    if result.get("outcome") in ("pending", "outcome_unknown"):
+    if result.get("outcome") in ("pending", "outcome_unknown", "local_effect_unknown"):
         lines.append("Result is not confirmed. Inspect this operation before any new attempt.")
     if result.get("status") in ("running", "interrupted", "outcome_unknown"):
         lines.append("Inspect the run and recover with its exact original plan and run ID.")
@@ -295,7 +303,7 @@ class Operator:
         t = self.terminal
         t.line(f"Telyx  {self.version}  |  {section}", "title")
         if t.size().lines >= 18:
-            t.line("Telegram development and testing toolkit", "muted")
+            t.line("Telegram management, development & testing toolkit", "muted")
         t.line("github.com/AChWorks/telyx", "muted")
         core_label = ("Running (menu-owned)" if self.owned is not None and self.owned.poll() is None
                       else "Running (existing service)") if self.running else "Stopped / unavailable"
@@ -315,9 +323,14 @@ class Operator:
 
     def report(self, result, title="Result"):
         role = ("success" if result.get("ok") else
-                "warning" if result.get("outcome") in ("pending", "outcome_unknown") else "error")
+                "warning" if result.get("outcome") in ("pending", "outcome_unknown", "local_effect_unknown") else "error")
         if result.get("ok"):
-            summary = ["Completed successfully."]
+            state = result.get("result")
+            pending_approval = isinstance(state, dict) and state.get("state") == "pending_approval"
+            summary = (["Join request submitted. Membership is awaiting approval."] if pending_approval
+                       else ["Completed successfully."])
+            if pending_approval:
+                role = "warning"
             for key in ("outcome", "status", "operation_id", "run_id"):
                 if key in result:
                     summary.append(f"{key.replace('_', ' ').capitalize()}: {result[key]}")
@@ -862,6 +875,10 @@ class Operator:
             except TelyxError as exc:
                 self.report({"ok": False, "error": exc.details})
 
+    def peers(self):
+        from .operator_peers import PeerMenu
+        PeerMenu(self).run()
+
     def bots(self):
         from .operator_settings import BotSettingsMenu
         t = self.terminal
@@ -1303,13 +1320,13 @@ class Operator:
                 try:
                     action = t.choice(["Accounts & sessions", "Targets & bot lifecycle", "Interactive chat",
                                        "Scenarios", "Evidence & retention", "Diagnostics",
-                                       "Core service", "Select active target", "MCP Tunnel Management"],
+                                       "Core service", "Select active target", "MCP Tunnel Management", "Peers & membership"],
                                       back="Exit", redraw=lambda: self.header("Main menu"))
                 except Back:
                     return 0
                 try:
                     (self.accounts, self.bots, self.chat, self.scenarios, self.evidence, self.diagnostics,
-                     self.service, self.select_target, self.tunnel_menu)[action]()
+                     self.service, self.select_target, self.tunnel_menu, self.peers)[action]()
                 except Back:
                     continue
                 except TelyxError as exc:

@@ -170,8 +170,14 @@ class ManagementMenu:
         alias, account = self.select_account(baseline)
         t.line(f"Account: {alias} ({account['network']})", "title")
         t.line("Dedicated bot provisioning: " + ("Granted" if account.get("allow_provisioning") else "Not granted"))
+        grant = account.get("ai_access")
+        t.line("AI access: " + (grant["mode"].replace("_", " ").title() if grant
+                                 else "Existing registered peers (legacy)"))
         action = t.choice(["Change API application", "Adopt replacement authorized session",
-                           "Change dedicated bot provisioning grant"])
+                           "Change dedicated bot provisioning grant", "Configure AI access"])
+        if action == 3:
+            self.access(alias, account, baseline)
+            return
         updates = {}
         if action == 0:
             updates["api_file"] = op.choose_api_file(baseline[0]["accounts"])
@@ -188,6 +194,78 @@ class ManagementMenu:
             return
         op.edit_registry(lambda data: data["accounts"][alias].update(updates), baseline=baseline,
                          verify=self.verify_registration(alias) if action == 1 else None)
+
+    def access(self, alias, account, baseline):
+        from .surface import PUBLIC_METHODS
+        from .config import AccountAccess
+        op, t = self.op, self.t
+        scope = {"network": account["network"], "account": alias}
+        previous = account.get("ai_access")
+        t.line("The local operator remains separate from delegated AI access.", "muted")
+        choice = t.choice(["Full Management - all supported delegated methods on this account",
+                           "Custom Access - choose methods and peers",
+                           "Read Only - no delegated write or mutation",
+                           "Existing registered peers - remove account-wide grant"])
+        if choice == 3:
+            grant = None
+        elif choice != 1:
+            grant = {"mode": "full_management" if choice == 0 else "read_only"}
+        else:
+            methods = sorted(set(PUBLIC_METHODS) | {"backend_assert"})
+            selected = set(previous.get("methods") or []) if previous else set()
+            def redraw():
+                t.clear()
+                t.line(f"Custom methods | {alias} / {account['network']}", "title")
+                t.line(f"{len(selected)} of {len(methods)} selected", "muted")
+            while True:
+                redraw()
+                index = t.choice(["Done", "Select all", "Clear selection"] +
+                                 [f"[{'x' if m in selected else ' '}] {m}" for m in methods],
+                                 redraw=redraw)
+                if index == 0:
+                    break
+                if index == 1:
+                    selected = set(methods)
+                elif index == 2:
+                    selected.clear()
+                else:
+                    method = methods[index - 3]
+                    selected.symmetric_difference_update({method})
+            def parse_ids(value):
+                try:
+                    ids = [int(part.strip()) for part in value.split(",") if part.strip()]
+                except ValueError:
+                    raise ValueError("Enter comma-separated signed Telegram peer IDs.") from None
+                if 0 in ids or len(ids) != len(set(ids)):
+                    raise ValueError("Use distinct nonzero marked peer IDs.")
+                return ids
+            t.line("Choose which native identities the selected methods may access.")
+            peers = None
+            if t.choice(["All peers on this account", "Specific peer IDs only"]) == 1:
+                current = previous.get("peer_ids") if previous else None
+                if current is not None:
+                    t.line("Current IDs: " + ", ".join(map(str, current)), "muted")
+                peers = t.ask("Marked peer IDs, comma separated (blank = none)",
+                              parse_ids, allow_empty=True, cancel=False)
+            grant = {"mode": "custom_access", "methods": sorted(selected), "peer_ids": peers}
+        normalized = AccountAccess.model_validate(grant).model_dump(exclude_none=True) if grant is not None else None
+        t.line(f"Account: {alias} / {account['network']}", "title")
+        t.line("Requested: " + (normalized["mode"].replace("_", " ").title() if normalized else
+                                 "Existing registered peers (legacy)"))
+        if grant and grant["mode"] == "custom_access":
+            t.line("Methods: " + (", ".join(grant["methods"]) or "None"))
+            t.line("Peers: " + ("All" if grant["peer_ids"] is None else
+                               ", ".join(map(str, grant["peer_ids"])) or "None"))
+        t.line("Already submitted Telegram operations are not undone by an access change.", "muted")
+        if t.choice(["Save access", "Cancel"]) != 0:
+            return
+        op.snapshot()
+        if op.running:
+            op.report(op.call("operator_access_set", {**scope, "expected": previous, "grant": grant}),
+                      "AI access")
+        else:
+            op.edit_registry(lambda data: data["accounts"][alias].update(ai_access=grant), baseline=baseline)
+        op.snapshot()
 
     def targets(self):
         op, t = self.op, self.t
@@ -214,7 +292,7 @@ class ManagementMenu:
             alias, account = self.select_account(baseline)
             names = list(account["targets"])
             target = names[t.choice([f"{name} | {account['targets'][name].get('kind','bot')} | "
-                                     f"{account['targets'][name].get('username') or account['targets'][name].get('peer_id')}"
+                                     f"{account['targets'][name].get('username') or account['targets'][name].get('peer_id') or account['targets'][name].get('bot_id')}"
                                      for name in names], prompt="Select local registration")]
             entry = account["targets"][target]
             scope = {"network":account["network"],"account":alias,"target":target}

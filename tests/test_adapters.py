@@ -132,12 +132,12 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual({tool.name for tool in tools.tools},
                                  {"telyx_status", "telyx_capabilities", "telyx_identity", "telyx_history",
                                   "telyx_events", "telyx_operation", "telyx_send", "telyx_send_media", "telyx_download_media", "telyx_click",
-                                  "telyx_membership_read", "telyx_forward_messages", "telyx_edit_message", "telyx_delete_message", "telyx_send_album", "telyx_send_payload", "telyx_artifact_put", "telyx_artifact_info",
+                                  "telyx_membership_read", "telyx_membership_join", "telyx_membership_leave", "telyx_forward_messages", "telyx_edit_message", "telyx_delete_message", "telyx_send_album", "telyx_send_payload", "telyx_artifact_put", "telyx_artifact_info",
                                   "telyx_artifact_read", "telyx_artifact_list", "telyx_artifact_delete",
                                   "telyx_download_artifact", "telyx_operation_list", "telyx_event_search",
                                   "telyx_scenario_run", "telyx_scenario_status", "telyx_scenario_list",
                                   "telyx_checkpoint", "telyx_wait_event", "telyx_diagnostics",
-                                  "telyx_account_identity", "telyx_peer_discover", "telyx_target_list", "telyx_target_prepare", "telyx_target_update", "telyx_target_remove", "telyx_target_reconcile", "telyx_bot_inspect", "telyx_bot_create",
+                                  "telyx_account_identity", "telyx_peer_discover", "telyx_peer_resolve", "telyx_peer_associate", "telyx_target_list", "telyx_target_prepare", "telyx_target_update", "telyx_target_remove", "telyx_target_reconcile", "telyx_bot_inspect", "telyx_bot_create",
                                   "telyx_bot_configure", "telyx_bot_rotate", "telyx_bot_delete"})
                 models = {**REQUESTS, "scenario_run": ScenarioRun, "scenario_status": ScenarioStatus, "scenario_list": ScenarioList}
                 for tool in tools.tools:

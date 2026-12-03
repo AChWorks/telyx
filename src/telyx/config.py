@@ -82,7 +82,7 @@ Network = Literal["main", "test"]
 
 
 class TargetConfig(StrictModel):
-    kind: Literal["bot","group","channel","user","self"] = "bot"
+    kind: Literal["bot","group","channel","user","self","community","monoforum"] = "bot"
     username: str | None = Field(default=None, min_length=1)
     peer_id: int | None = None
     bot_id: int | None = Field(default=None, gt=0)
@@ -95,8 +95,10 @@ class TargetConfig(StrictModel):
         if self.provision_id is not None and (self.kind != "bot" or self.token_file is None):
             raise ValueError("provisioned target requires a managed bot token destination")
         if self.kind == "bot":
-            if self.username is None or self.peer_id is not None:
-                raise ValueError("bot target requires username, not a group/channel peer ID")
+            if self.peer_id is not None or (self.username is None and
+                    (self.bot_id is None or any(v is not None for v in
+                     (self.token_file, self.webhook_secret_file, self.provision_id)))):
+                raise ValueError("bot target requires a username or a verified ID-only association without credentials")
         else:
             if self.peer_id is None or any(value is not None for value in
                                            (self.bot_id,self.token_file,self.webhook_secret_file)):

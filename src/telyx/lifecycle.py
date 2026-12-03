@@ -32,7 +32,7 @@ from .bot_settings import (SETTINGS, LEGACY_SETTINGS, setting_params, setter_par
 
 
 def username_key(value):
-    return value.lstrip("@").casefold()
+    return (value or "").lstrip("@").casefold()
 
 
 async def resolve_botfather(client, network):

@@ -244,7 +244,8 @@ async def request(state, method, payload=None, *, operator=False):
         value = {"ok": False, "error": error}
         if unknown:
             value.update(outcome="outcome_unknown", operation_id=fields.get("operation_id"))
-        if not unknown and method in CORE_METHODS and CORE_METHODS[method].effect == "local_write":
+        if not unknown and (method == "operator_access_set" or
+                            method in CORE_METHODS and CORE_METHODS[method].effect == "local_write"):
             value.update(outcome="local_effect_unknown")
             if method == "target_reconcile":
                 value["operation_id"] = fields.get("operation_id")

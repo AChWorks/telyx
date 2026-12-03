@@ -348,7 +348,23 @@ service, Select active target and MCP Tunnel Management.
   credentials are preserved. **Edit account / provisioning authority**
   changes the selected account's API application, verifies a replacement
   authorized session before publishing it, and grants/revokes dedicated
-  AI-assisted bot provisioning. See [lifecycle](LIFECYCLE.md#ai-assisted-dedicated-target-provisioning).
+  AI-assisted bot provisioning. **Configure AI access** selects Full
+  Management, Custom Access (methods and native marked peer IDs), Read Only
+  or existing registered-peer access. Review the selected account and grant
+  before saving. A running Core applies this local access change without
+  restarting its session; previously submitted effects are not cancelled.
+  No change is made when cancelled. See [lifecycle](LIFECYCLE.md#ai-assisted-dedicated-target-provisioning).
+- **Peers & membership** selects an enrolled account, browses or searches
+  actual dialogs, and resolves an exact marked ID or public username.
+  Native result pages and terminal display pages are distinct; partial
+  provider results are labeled. Selecting a verified peer automatically
+  reuses or creates its local association and makes it the active target;
+  this does not change remote membership. **Selected peer membership**
+  verifies identity, reads own role/membership, joins an ordinary
+  channel/supergroup or leaves a group/channel. Pending approval and
+  uncertain provider outcomes are shown separately. The original operation
+  ID is retained for recovery. Private invite import, participant
+  administration and specialized memberships remain in Issue #22.
 - **Targets & bot lifecycle > Manage target registrations** adds existing
   bots or explicit group/channel peers, edits selectors, and removes local
   registrations. Group/channel registration and changed selectors are

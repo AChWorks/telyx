@@ -14,12 +14,13 @@ import sqlite3
 from collections import Counter
 from dataclasses import asdict
 from pathlib import Path
+from weakref import WeakValueDictionary
 
 from pydantic import ValidationError
 
 from .config import (FileLease, TelyxError, load_accounts, load_backend_hooks,
                      load_config, state_directory, private_stat)
-from .models import REQUESTS, LIFECYCLE_MUTATIONS, MUTATIONS, Scope, validation_issues
+from .models import REQUESTS, LIFECYCLE_MUTATIONS, MUTATIONS, Scope, AccountAccessChange, validation_issues
 from .bot_api import redact
 from .diagnostic import exception_details, failure_log
 from .artifacts import ArtifactStore, ArtifactRef, disk_io
@@ -32,7 +33,7 @@ from .observations import Observations
 from .surface import describe_methods, runtime_identity
 from .lifecycle import ConfigurationRejected, Lifecycle, username_key
 from .registry import TargetRegistry, REGISTRY_METHODS
-from .authority import EffectiveAuthority, caller
+from .authority import EffectiveAuthority, caller, is_operator
 
 
 def binding_config(account, kind, session_file):
@@ -40,6 +41,8 @@ def binding_config(account, kind, session_file):
         return digest(["session", str(account.session), *session_file])
     target = account.targets[kind[1]]
     if target.kind == "bot":
+        if target.username is None:
+            return digest(["native_bot", target.bot_id])
         return digest(["bot_username", target.username.lstrip("@").casefold()])
     return digest(["native_peer", target.kind, target.peer_id])
 
@@ -74,6 +77,8 @@ def operation_intent(method, req):
         elif req.reply_to is not None:
             intent["reply_to"] = req.reply_to
         return intent
+    if method in ("membership_join", "membership_leave"):
+        return {"action":method}
     if method == "forward_messages":
         return {"action":method, "source_target":req.source_target,
                 "message_ids":req.message_ids, "mode":req.mode}
@@ -135,6 +140,7 @@ class Core:
         self.sessions = {}
         self.session_files = {}
         self.mutations = {}
+        self._membership_locks = WeakValueDictionary()
         self.scope_activity = Counter()
         self.unfinalized = {}
         self.accepting = True
@@ -314,6 +320,19 @@ class Core:
                 raise TelyxError("core_stopping", stage="shutdown")
             if method == "status":
                 return self.status()
+            if method == "operator_access_set":
+                if not is_operator():
+                    raise TelyxError("operator_required")
+                model = AccountAccessChange
+                req = model.model_validate(payload)
+                stage = "registry_access"
+                self.select_account(req)
+                try:
+                    return self.registry.set_access(req)
+                except OSError as exc:
+                    return {"ok": False, "outcome": "local_effect_unknown",
+                            "error": {"kind": "registry_commit_unconfirmed",
+                                      **exception_details(exc)}}
             if method == "scenario_run":
                 model = ScenarioRun
                 plan = model.model_validate(payload)
@@ -361,6 +380,10 @@ class Core:
                 stage = "peer_discover"
                 peers = []
                 complete = True
+                cursor_found = req.after is None
+                if req.after is not None:
+                    self.authority.check(req, method, marked_id=req.after)
+                query = req.query.casefold() if req.query else None
                 try:
                     async for identity in session.iter_peer_identities(folder=req.folder):
                         try:
@@ -369,6 +392,16 @@ class Core:
                             if exc.details["kind"] != "authority_peer_denied":
                                 raise
                             continue
+                        if not cursor_found:
+                            if identity.marked_id == req.after:
+                                cursor_found = True
+                            continue
+                        if query is not None:
+                            values = (str(identity.marked_id), identity.kind,
+                                      getattr(identity, "label", None),
+                                      getattr(identity, "username", None))
+                            if not any(query in value.casefold() for value in values if value):
+                                continue
                         if req.limit is not None and len(peers) >= req.limit:
                             complete = False
                             break
@@ -379,12 +412,41 @@ class Core:
                     # Preserve verified partial results without disclosing a
                     # failed, potentially out-of-grant provider peer reference.
                     self.guard_account(req)
+                    self.authority.check(req, method)
+                    for peer in peers:
+                        self.authority.check(req, method, marked_id=peer["marked_id"])
                     complete = False
                     return {"ok": True, "result": {"peers": peers, "complete": complete,
                         "reason": exc.details["reason"], "basis": "native_dialogs_partial"}}
                 self.guard_account(req)
+                self.authority.check(req, method)
+                for peer in peers:
+                    self.authority.check(req, method, marked_id=peer["marked_id"])
+                if not cursor_found:
+                    return {"ok": True, "result": {"peers": [], "complete": False,
+                        "reason": "cursor_unavailable", "basis": "native_dialogs_partial"}}
                 return {"ok": True, "result": {"peers": peers, "complete": complete,
+                    "next_after": peers[-1]["marked_id"] if not complete and peers else None,
                     "basis": "native_dialogs"}}
+            if method in ("peer_resolve", "peer_associate"):
+                session = self.select_account(req)
+                if req.marked_id is not None:
+                    self.authority.check(req, method, marked_id=req.marked_id)
+                stage = method
+                resolved = await session.resolve_native_peer(marked_id=req.marked_id, username=getattr(req, "username", None))
+                identity = resolved.identity
+                self.authority.check(req, method, marked_id=identity.marked_id)
+                self.guard_account(req)
+                if method == "peer_resolve":
+                    return {"ok": True, "result": {**asdict(identity), "username": resolved.primary_username}}
+                if not self.accepting:
+                    raise TelyxError("core_stopping")
+                try:
+                    return self.registry.associate(req, resolved)
+                except (OSError, sqlite3.Error) as exc:
+                    return {"ok": False, "outcome": "local_effect_unknown",
+                            "error": {"kind": "registry_commit_unconfirmed",
+                                      **exception_details(exc)}}
             if method in REGISTRY_METHODS:
                 session = self.select_account(req)
                 if method == "target_list":
@@ -611,7 +673,9 @@ class Core:
                 if source_scope is not None:
                     self.guard_evidence(source_scope)
                     intent["source_identity"] = self.journal.recorded_identity(source_key, verified=True)
-                if target.kind == "bot" and username_key(target.username) == "botfather":
+                resolved = getattr(session, "targets", {}).get(req.target)
+                if target.kind == "bot" and "botfather" in (
+                        username_key(target.username), username_key(getattr(resolved, "username", None))):
                     # A normal call to the same chat must not interleave with
                     # the stateful provider dialog. Recheck its button after waiting.
                     async def invoke():
@@ -628,12 +692,26 @@ class Core:
             raise
         if not self.accepting:
             raise TelyxError("core_stopping")
+        self.authority.check(req, method)
+        if source_scope is not None:
+            self.authority.check(source_scope, method)
         self.guard_evidence(req)
         created, record = self.journal.begin(req.operation_id, scope, fingerprint,
                                              intent, account_only=method == "bot_create",
                                              equivalent_fingerprint=equivalent)
         if not created:
             return self.operation_result(req, scope, fingerprint, equivalent_fingerprint=equivalent, access_method=method)
+        if method in ("membership_join", "membership_leave"):
+            # Different session aliases may represent the same provider actor.
+            # Serialize the membership transition by verified native identity.
+            identity = self.journal.recorded_identity(scope, verified=True)
+            key = (req.network, identity["user_id"], identity_peer(identity))
+            lock = self._membership_locks.setdefault(key, asyncio.Lock())
+            async def serialized(invoke=invoke, lock=lock):
+                async with lock:
+                    self.guard_evidence(req)
+                    return await invoke()
+            invoke = serialized
         held = {scope} if source_key is None else {scope, source_key}
         for key in held:
             self.hold_scope(key)
@@ -660,7 +738,8 @@ class Core:
         except TelyxError as exc:
             response["error"] = {"stage": "operation_effect", **exc.details}
         except Exception as exc:
-            error = {"stage": "operation_effect", **provider_error(exc)}
+            error = {"stage": "operation_effect", **provider_error(
+                exc, membership_effect=method in ("membership_join", "membership_leave"))}
             # A rejected later BotFather/album group says nothing conclusive
             # about earlier accepted effects in the same logical operation.
             response.update(outcome="outcome_unknown" if method in LIFECYCLE_MUTATIONS or method == "send_album"

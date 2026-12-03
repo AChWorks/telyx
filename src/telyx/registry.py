@@ -11,11 +11,11 @@ import sqlite3
 from pathlib import Path
 
 from .config import (TelyxError, TargetConfig, load_accounts, load_backend_hooks,
-                     publish_registry, registry_bytes, private_stat)
+                     publish_registry, registry_bytes, private_stat, validate_registry)
 from .bot_api import read_token, sync_directory
 from .lifecycle import username_key, token_stage_path, absent
 from .operator_credentials import CredentialFiles
-from .models import REGISTRY_OPERATIONS
+from .models import REGISTRY_OPERATIONS, Scope
 from .store import binding_scope, digest
 from .diagnostic import exception_details
 
@@ -41,6 +41,85 @@ class TargetRegistry:
                          "managed_token": target.token_file is not None}
                         for alias, target in account.targets.items()
                         if self.core.authority.visible(req, alias)]}}
+
+    def associate(self, req, resolved):
+        identity = resolved.identity
+        # The provider resolution and effective grant were checked by Core.
+        # No await here: reuse/publish against the exact live registry snapshot.
+        self.assert_current()
+        if identity.representation != "full":
+            raise TelyxError("peer_association_unavailable", representation=identity.representation)
+        kind = {"basic_group":"group", "supergroup":"group", "gigagroup":"group",
+                "broadcast":"channel"}.get(identity.kind, identity.kind)
+        if kind not in ("bot", "user", "self", "group", "channel", "community", "monoforum"):
+            raise TelyxError("peer_association_unavailable")
+        account = self.core.accounts[req.account]
+        def result(alias, created):
+            return {"ok": True, "result": {"network": req.network, "account": req.account,
+                    "target": alias, "marked_id": identity.marked_id,
+                    "kind": identity.kind, "created": created}}
+        # Keep existing valid stable associations and their evidence. Never
+        # trust a username-only unverified entry or repoint an alias.
+        for alias, target in account.targets.items():
+            pin = target.bot_id if target.kind == "bot" else target.peer_id
+            row = self.core.journal.binding(binding_scope(req.network, req.account, ("target", alias)))
+            if pin is None and row is not None:
+                pin = row[0]
+            if (pin == identity.marked_id and target.kind == kind
+                    and (row is None or row[0] == pin)):
+                # A fresh exact provider identity can reverify an invalidated
+                # matching binding. Never repoint an alias with a different
+                # historical peer, even if the current selector was edited.
+                selector = username_key(target.username)
+                if not selector or (selector == username_key(resolved.primary_username)
+                                    if kind == "bot" else selector in resolved.active_usernames):
+                    sync_directory(self.path.parent)
+                    self.core.sessions[req.account].bind(("target", alias), pin)
+                    return result(alias, False)
+        base = f"peer:{identity.marked_id}"
+        alias, suffix = base, 1
+        while (alias in account.targets or self.core.journal.binding(
+                binding_scope(req.network, req.account, ("target", alias))) is not None):
+            suffix += 1
+            alias = f"{base}:{suffix}"
+        entry = (TargetConfig(kind="bot", bot_id=identity.marked_id) if kind == "bot"
+                 else TargetConfig(kind=kind, peer_id=identity.marked_id))
+        scope = Scope(network=req.network, account=req.account, target=alias)
+        self.publish(scope, entry)
+        self.core.sessions[req.account].bind(("target", alias), identity.marked_id)
+        return result(alias, True)
+
+    def set_access(self, req):
+        """Operator-only compare-and-set; keep the existing session owner."""
+        self.assert_current()
+        self.core.check_session_file(req.account)
+        current = self.config.accounts[req.account].ai_access
+        def result(changed):
+            grant = self.config.accounts[req.account].ai_access
+            return {"ok": True, "result": {
+                "network": req.network, "account": req.account,
+                "ai_access": grant.model_dump(exclude_none=True) if grant else None,
+                "changed": changed, "basis": "local_registry"}}
+        if current == req.grant:
+            sync_directory(self.path.parent)
+            return result(False)
+        if current != req.expected:
+            raise TelyxError("registry_changed")
+        candidate = self.config.model_copy(deep=True)
+        candidate.accounts[req.account].ai_access = req.grant
+        candidate = validate_registry(candidate.registry_data())
+        def install():
+            self.config = candidate
+            self.expected = registry_bytes(candidate)
+            self.core.accounts[req.account].ai_access = candidate.accounts[req.account].ai_access
+        try:
+            publish_registry(self.core.state, candidate)
+        except OSError:
+            if self.path.read_bytes() == registry_bytes(candidate):
+                install()
+            raise
+        install()
+        return result(True)
 
     def assert_current(self):
         private_stat(self.path)
@@ -297,6 +376,7 @@ class TargetRegistry:
         if not account.allow_provisioning and record is None:
             raise TelyxError("provisioning_not_authorized")
         await session.account_identity()
+        self.core.authority.check(req, method)
         if not self.core.accepting:
             raise TelyxError("core_stopping")
         record = self.prior(req, scope, fingerprint)
@@ -339,6 +419,8 @@ class TargetRegistry:
         target = self.core.accounts[req.account].targets[req.target]
         if target.kind != "bot":
             raise TelyxError("bot_target_required")
+        if target.token_file is None:
+            raise TelyxError("private_token_file_required")
         if target.provision_id and not target.bot_id and not self.core.accounts[req.account].allow_provisioning:
             raise TelyxError("provisioning_not_authorized")
         self.assert_current()

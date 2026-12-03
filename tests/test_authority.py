@@ -62,6 +62,28 @@ class AuthorityTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse((self.state / "operator.sock").exists())
         self.assertFalse((self.state / "api.sock").exists())
 
+    async def test_live_grant_compare_and_set_never_delegated(self):
+        self.start({"mode":"full_management"})
+        core = self.core
+        scope = {"network":"main","account":"alice"}
+        original = core.sessions["alice"]
+        request = {**scope,"expected":{"mode":"full_management"},"grant":{"mode":"read_only"}}
+        self.assertEqual((await core.dispatch("operator_access_set",request))["error"]["kind"],"operator_required")
+        changed = await core.dispatch("operator_access_set",request,trusted_caller="operator")
+        self.assertTrue(changed["ok"], changed)
+        self.assertTrue(changed["result"]["changed"])
+        self.assertIs(core.sessions["alice"],original)
+        self.assertEqual((await core.dispatch("send",send()))["error"]["kind"],"authority_method_denied")
+        again = await core.dispatch("operator_access_set",request,trusted_caller="operator")
+        self.assertFalse(again["result"]["changed"])
+        stale = await core.dispatch("operator_access_set",{**request,"grant":None},trusted_caller="operator")
+        self.assertEqual(stale["error"]["kind"],"registry_changed")
+        self.assertEqual(json.loads((self.state/"config.json").read_text())["accounts"]["alice"]["ai_access"],
+                         {"mode":"read_only"})
+        self.assertEqual(original.sent,[])
+        self.assertNotIn("operator_access_set",
+                         [action["method"] for action in (await core.dispatch("capabilities",{}))["result"]["actions"]])
+
     async def test_read_only_does_not_execute_scenario_mutation(self):
         self.start({"mode":"read_only"})
         plan = {"run_id":"denied", "steps":[{"id":"read","action":"history","scope":SCOPE,"args":{}},

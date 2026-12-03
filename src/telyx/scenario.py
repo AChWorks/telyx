@@ -11,12 +11,12 @@ import json
 import math
 from typing import Literal
 
-from pydantic import ConfigDict, Field, JsonValue, TypeAdapter, ValidationError, field_validator, model_validator
+from pydantic import ConfigDict, Field, JsonValue, TypeAdapter, ValidationError, field_validator, model_validator, model_serializer
 
 from .config import StrictModel, TelyxError
 from .diagnostic import exception_details, failure_log
 from .bot_api import contains_token, redact_json
-from .models import Scope, REQUESTS, CORE_METHODS, DURABLE_OPERATIONS, WaitArgs, MediaItem, decode_media_content, validation_issues
+from .models import AccountScope, Scope, REQUESTS, CORE_METHODS, DURABLE_OPERATIONS, WaitArgs, MediaItem, decode_media_content, validation_issues
 from .store import digest, encode, now
 from .backend import BackendAssertion, assert_backend, hook_for
 from .predicates import Assertion
@@ -27,11 +27,40 @@ from .values import MISSING, select_path
 SCENARIO_ACTIONS = frozenset(name for name, spec in CORE_METHODS.items() if spec.scenario) | {"assert", "backend_assert", "fixture"}
 
 
+class PeerScopeReference(AccountScope):
+    """An exact scope returned by an earlier verified peer association."""
+    target_from: str = Field(min_length=1)
+
+
+class ExpectedFailure(StrictModel):
+    kind: str = Field(min_length=1)
+    provider_error: str | None = Field(default=None, min_length=1)
+
+    def matches(self, response):
+        # Unknown or pending remote/local effects can never pass a negative
+        # test, even if the caller expected that particular failure code.
+        error = response.get("error") or {}
+        return (response.get("ok") is False
+                and response.get("outcome") in (None, "provider_rejected")
+                and error.get("kind") not in ("outcome_unknown", "registry_commit_unconfirmed",
+                                              "journal_write_failed", "interrupted_operation")
+                and error.get("kind") == self.kind
+                and (self.provider_error is None or error.get("provider_error") == self.provider_error))
+
+
 class Step(StrictModel):
     id: str = Field(min_length=1)
     action: str = Field(json_schema_extra={"enum": sorted(SCENARIO_ACTIONS)})
-    scope: Scope | str | None = None
+    scope: Scope | PeerScopeReference | AccountScope | str | None = None
     args: dict[str, JsonValue] = Field(default_factory=dict)
+    expect_error: ExpectedFailure | None = None
+
+    @model_serializer(mode="wrap")
+    def compatible_shape(self, handler):
+        value = handler(self)
+        if self.expect_error is None:
+            value.pop("expect_error", None)
+        return value
 
     @field_validator("action")
     @classmethod
@@ -57,19 +86,20 @@ class Fixture(StrictModel):
 
 
 class ScenarioList(StrictModel):
-    scope: Scope | None = None
+    scope: Scope | AccountScope | None = None
     status: Literal["passed", "failed", "running", "interrupted"] | None = None
     offset: int = Field(default=0, ge=0)
     limit: int = Field(default=50, gt=0)
 
 
 class ScenarioRun(ScenarioStatus):
-    scopes: dict[str, Scope] = Field(default_factory=dict)
+    scopes: dict[str, Scope | AccountScope] = Field(default_factory=dict)
     steps: list[Step] = Field(min_length=1)
 
     @model_validator(mode="after")
     def validate_plan(self):
         known = set()
+        prior_steps = {}
         for step in self.steps:
             if step.id in known:
                 raise ValueError("duplicate step id")
@@ -79,6 +109,18 @@ class ScenarioRun(ScenarioStatus):
                 step.scope = self.scopes[step.scope]
             if (step.action in ("assert", "fixture")) != (step.scope is None):
                 raise ValueError("scoped actions require an explicit scope")
+            if step.scope is not None:
+                spec = CORE_METHODS.get(step.action)
+                account_only = spec is not None and not issubclass(spec.model, Scope)
+                if isinstance(step.scope, PeerScopeReference):
+                    source = prior_steps.get(step.scope.target_from)
+                    if (account_only or spec is None or source is None
+                            or source.action != "peer_associate"
+                            or source.scope.network != step.scope.network
+                            or source.scope.account != step.scope.account):
+                        raise ValueError("dynamic peer scope must refer to an earlier association on the same account and network")
+                elif account_only == isinstance(step.scope, Scope):
+                    raise ValueError("action requires its declared account or peer scope")
             required, optional = ARGUMENTS[step.action]
             if not required <= step.args.keys() or step.args.keys() - required - optional:
                 raise ValueError("incorrect step arguments")
@@ -92,6 +134,7 @@ class ScenarioRun(ScenarioStatus):
             else:
                 check_references(step.args, known)
             known.add(step.id)
+            prior_steps[step.id] = step
         return self
 
 
@@ -310,6 +353,20 @@ def references_available(value, results):
     return True
 
 
+def validation_scope(step):
+    if isinstance(step.scope, PeerScopeReference):
+        return {"network":step.scope.network, "account":step.scope.account,
+                "target":"dynamic_reference"}
+    return step.scope.model_dump()
+
+
+def stored_scope(value):
+    if value is None:
+        return None
+    data = json.loads(value)
+    return (Scope if "target" in data else AccountScope).model_validate(data)
+
+
 def validate_resolved_arguments(step, run_id, args):
     # Used for inputs whose literal fixture references are already known.
     # The inserted value is data even if it contains a reserved-looking key.
@@ -322,7 +379,7 @@ def validate_resolved_arguments(step, run_id, args):
     elif step.action == "wait_event":
         wait_args(args)
     elif step.action in CORE_METHODS:
-        payload = {**step.scope.model_dump(), **args}
+        payload = {**validation_scope(step), **args}
         if step.action in DURABLE_OPERATIONS:
             payload["operation_id"] = operation_id(run_id, step.id)
         REQUESTS[step.action].model_validate(payload)
@@ -388,7 +445,7 @@ def validate_literals(step, run_id):
             if (keys["callback_key"] is None) == (keys["button_key"] is None):
                 raise TelyxError("invalid_request")
         if is_reference_free(step.args):
-            payload = {**step.scope.model_dump(), **step.args}
+            payload = {**validation_scope(step), **step.args}
             if step.action in DURABLE_OPERATIONS:
                 payload["operation_id"] = operation_id(run_id, step.id)
             model.model_validate(payload)
@@ -477,9 +534,13 @@ class ScenarioStore:
         if req.status is not None:
             filters.append("r.status=?")
             parameters.append(req.status)
-        if req.scope is not None:
+        if isinstance(req.scope, Scope):
             filters.append("EXISTS (SELECT 1 FROM scenario_steps s WHERE s.run_id=r.id AND s.scope=?)")
             parameters.append(encode(req.scope.model_dump()))
+        elif req.scope is not None:
+            filters.append("EXISTS (SELECT 1 FROM scenario_steps s WHERE s.run_id=r.id "
+                           "AND json_extract(s.scope,'$.network')=? AND json_extract(s.scope,'$.account')=?)")
+            parameters.extend((req.scope.network, req.scope.account))
         where = " WHERE " + " AND ".join(filters) if filters else ""
         # SQL structure comes exclusively from the fixed filters above; all
         # operator-provided values remain parameters.
@@ -492,7 +553,7 @@ class ScenarioStore:
         return self.db.execute(query, (*parameters, req.limit, req.offset)).fetchall()
 
     def scopes(self, run_id):
-        return [Scope.model_validate_json(row[0]) for row in self.db.execute(
+        return [stored_scope(row[0]) for row in self.db.execute(
             "SELECT DISTINCT scope FROM scenario_steps WHERE run_id=? AND scope IS NOT NULL",
             (run_id,))]
 
@@ -517,9 +578,12 @@ class ScenarioStore:
                 "INSERT OR IGNORE INTO scenario_steps VALUES (?,?,?,?,?,?,NULL)",
                 (run_id, position, step.id, step.action,
                  encode(step.scope.model_dump()) if step.scope else None, stamp))
-        return self.db.execute(
-            "SELECT started_at FROM scenario_steps WHERE run_id=? AND position=?",
-            (run_id, position)).fetchone()[0]
+        started, scope = self.db.execute(
+            "SELECT started_at,scope FROM scenario_steps WHERE run_id=? AND position=?",
+            (run_id, position)).fetchone()
+        if scope != (encode(step.scope.model_dump()) if step.scope else None):
+            raise TelyxError("scenario_scope_changed")
+        return started
 
     def finish_step(self, run_id, position, record, status):
         with self.db:
@@ -539,7 +603,45 @@ class ScenarioRunner:
 
     def checked_scope(self, scope, method="scenario_status"):
         self.core.authority.check(scope, method)
-        return self.core.observations.checked_scope(scope)
+        if isinstance(scope, Scope):
+            return self.core.observations.checked_scope(scope)
+        self.core.select_account(scope)
+        self.core.guard_account(scope)
+        return encode([scope.network, scope.account, None])
+
+    def check_account_result(self, scope, action, record, method):
+        if scope is None or isinstance(scope, Scope):
+            return
+        spec = CORE_METHODS.get(action)
+        account = self.core.accounts[scope.account]
+        # Revoking opt-in management restores the historical registered-peer
+        # authority; old account-wide results must not reopen that access.
+        if spec is not None and spec.account_wide and account.ai_access is None:
+            self.core.authority.check(scope, action)
+        response = json.loads(record).get("response", {}) if record else {}
+        result = response.get("result") or {}
+        if not isinstance(result, dict):
+            return
+        marked_ids = ([result["marked_id"]] if type(result.get("marked_id")) is int else [])
+        marked_ids += [item["marked_id"] for item in result.get("peers", [])
+                       if isinstance(item, dict) and type(item.get("marked_id")) is int]
+        for marked_id in marked_ids:
+            self.core.authority.check(scope, method, marked_id=marked_id)
+
+    def resolve_peer_scope(self, scope, results):
+        if not isinstance(scope, PeerScopeReference):
+            return scope
+        source = results.get(scope.target_from) or {}
+        value = source.get("result") or {}
+        if (source.get("ok") is not True or value.get("network") != scope.network
+                or value.get("account") != scope.account or type(value.get("marked_id")) is not int
+                or not isinstance(value.get("target"), str)):
+            raise TelyxError("scenario_peer_reference_unverified")
+        actual = Scope(network=scope.network, account=scope.account, target=value["target"])
+        self.checked_scope(actual, "scenario_run")
+        if self.core.authority.known_peer(actual, actual.target) != value["marked_id"]:
+            raise TelyxError("scenario_peer_reference_changed")
+        return actual
 
     def check_forward_scope(self, scope, action, record, method):
         if scope is None or action != "forward_messages":
@@ -563,8 +665,9 @@ class ScenarioRunner:
                 for scope in self.store.scopes(run_id):
                     self.checked_scope(scope, "scenario_list")
                 for _, _, action, scope_json, _, record in self.store.rows(run_id):
-                    scope = Scope.model_validate_json(scope_json) if scope_json else None
+                    scope = stored_scope(scope_json)
                     self.check_forward_scope(scope, action, record, "scenario_list")
+                    self.check_account_result(scope, action, record, "scenario_list")
             except TelyxError:
                 # Don't expose a reconfigured/removed identity's run ID or
                 # details through a new discovery surface.
@@ -589,7 +692,7 @@ class ScenarioRunner:
             row = self.store.run(run_id)
         steps = []
         for _, step_id, action, scope_json, stamp, record in self.store.rows(run_id):
-            scope = Scope.model_validate_json(scope_json) if scope_json else None
+            scope = stored_scope(scope_json)
             if scope:
                 self.checked_scope(scope, method)
             if record is None:
@@ -602,6 +705,7 @@ class ScenarioRunner:
             else:
                 item = json.loads(record)
                 self.check_forward_scope(scope, action, record, method)
+                self.check_account_result(scope, action, record, method)
                 steps.append(item)
         result = {"ok": row[2] == "passed", "run_id": run_id,
                   "status": row[2], "created_at": row[1], "steps": steps}
@@ -624,9 +728,16 @@ class ScenarioRunner:
             try:
                 if step.scope:
                     self.core.authority.check(step.scope, "scenario_run")
-                    self.core.select(step.scope)
+                    if isinstance(step.scope, Scope):
+                        self.core.select(step.scope)
+                    else:
+                        self.core.select_account(step.scope)
                     if not replay and step.id not in completed:
                         self.core.authority.check(step.scope, step.action)
+                        # Known account peer selectors can be authorized now,
+                        # before any earlier step causes an effect.
+                        if step.action in ("peer_associate", "peer_resolve") and type(step.args.get("marked_id")) is int:
+                            self.core.authority.check(step.scope, step.action, marked_id=step.args["marked_id"])
                     if step.action == "forward_messages" and isinstance(step.args.get("source_target"), str):
                         source = Scope(network=step.scope.network, account=step.scope.account,
                                        target=step.args["source_target"])
@@ -665,7 +776,7 @@ class ScenarioRunner:
         self.store.reserve(plan, bindings, checked=checked)
         self.store.running(plan.run_id)
         keys = {encode([step.scope.network, step.scope.account, step.scope.target])
-                for step in plan.steps if step.scope is not None}
+                for step in plan.steps if isinstance(step.scope, Scope)}
         keys.update(encode([step.scope.network, step.scope.account, step.args["source_target"]])
                     for step in plan.steps if step.action == "forward_messages"
                     and isinstance(step.args.get("source_target"), str))
@@ -693,8 +804,15 @@ class ScenarioRunner:
                     continue
                 if not self.core.accepting:
                     raise asyncio.CancelledError()
+                dynamic = isinstance(step.scope, PeerScopeReference)
+                if dynamic:
+                    step = step.model_copy(update={"scope": self.resolve_peer_scope(step.scope, results)})
                 stamp = self.store.start_step(plan.run_id, position, step)
                 attempt_start = asyncio.get_running_loop().time()
+                key = None
+                if dynamic:
+                    key = encode([step.scope.network, step.scope.account, step.scope.target])
+                    self.core.hold_scope(key)
                 try:
                     args = step.args if step.action == "fixture" else resolve(step.args, results)
                     response = await self.execute_step(plan.run_id, step, args, stamp)
@@ -708,6 +826,9 @@ class ScenarioRunner:
                     response = {"ok": False, "error": {
                         "kind": "invalid_scenario_step", "stage": "scenario_step_execution",
                         **exception_details(exc)}}
+                finally:
+                    if key is not None:
+                        self.core.release_scope(key)
                 if (response.get("error", {}).get("kind") == "core_stopping"
                         and "outcome" not in response):
                     self.store.interrupt(plan.run_id, "core_stopping")
@@ -720,15 +841,22 @@ class ScenarioRunner:
                 scope = step.scope.model_dump() if step.scope else None
                 identity = None
                 if step.scope:
-                    key = encode([step.scope.network, step.scope.account, step.scope.target])
-                    identity = self.core.journal.recorded_identity(key)
+                    scoped_peer = isinstance(step.scope, Scope)
+                    key = encode([step.scope.network, step.scope.account,
+                                  step.scope.target if scoped_peer else None])
+                    identity = self.core.journal.recorded_identity(key, account_only=not scoped_peer)
                 record = {"id": step.id, "action": step.action, "scope": scope,
                           "started_at": stamp, "completed_at": now(),
                           "attempt_duration_ms": round(1000 * (asyncio.get_running_loop().time() - attempt_start)),
                           "identity": identity,
                           "identity_basis": "historical" if identity else "unavailable",
                           "response": response}
-                status = ("failed" if not response.get("ok") else
+                passed = bool(response.get("ok"))
+                if step.expect_error is not None:
+                    passed = step.expect_error.matches(response)
+                    record["expectation"] = {"expected_error": step.expect_error.model_dump(exclude_none=True),
+                                             "matched": passed}
+                status = ("failed" if not passed else
                           "passed" if position == len(plan.steps) - 1 else "running")
                 self.store.finish_step(plan.run_id, position, record, status)
                 results[step.id] = response

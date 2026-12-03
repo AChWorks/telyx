@@ -22,8 +22,8 @@ from .bot_api import redact, redact_json
 from .store import encode, now
 from .native_payload import native_media, payload_metadata, verify_payload
 from .peers import (peer_id, peer_fields, peer_namespace, matches_context,
-                    sent_by_actor, owned_outgoing, iter_dialog_identities)
-from .native_membership import read_membership, read_invite
+                    sent_by_actor, owned_outgoing, iter_dialog_identities, describe_peer, ResolvedNativePeer)
+from .native_membership import read_membership, read_invite, membership_request, change_membership
 from .message_content import (native_entities, projected_entities, redact_projected_links,
                               reply_context, verify_text, verify_content)
 
@@ -206,7 +206,7 @@ def forward_metadata(header):
     return result
 
 
-def serialize_message(message, network, user_id, chat_id):
+def serialize_message(message, network, user_id, chat_id, *, peer_kind=None):
     buttons = []
     for r, row in enumerate(button_rows(message)):
         items = []
@@ -228,6 +228,9 @@ def serialize_message(message, network, user_id, chat_id):
         "edit_date": message.edit_date.isoformat() if message.edit_date else None,
         "buttons": buttons, "has_media": bool(message.media),
     }
+    if peer_kind in ("user", "self"):
+        result.update(peer_fields(chat_id, peer_kind))
+        result["sender_id"] = message.sender_id
     if chat_id < 0:
         result["sender_id"] = message.sender_id
         result["peer_namespace"] = peer_namespace(chat_id)
@@ -262,7 +265,7 @@ def serialize_message(message, network, user_id, chat_id):
     return projected
 
 
-def provider_error(exc):
+def provider_error(exc, *, membership_effect=False):
     # Explicit provider rejection is distinct from timeout/unknown delivery.
     # A callback timeout is NOT proof that the bot did nothing.
     definitive = (
@@ -271,6 +274,16 @@ def provider_error(exc):
         errors.ButtonDataInvalidError, errors.UserIsBlockedError, errors.MessageTooLongError,
         errors.MessageEmptyError, errors.ChatForwardsRestrictedError,
     )
+    if membership_effect:
+        # These are explicit single native membership-request rejections.
+        # Readback failures after submission are wrapped as uncertain before
+        # reaching this classifier.
+        definitive += (errors.ChannelPrivateError, errors.ChatAdminRequiredError,
+                       errors.ChannelsTooMuchError, errors.ChannelInvalidError,
+                       errors.UserBannedInChannelError, errors.UserNotParticipantError,
+                       errors.ChatIdInvalidError, errors.UserCreatorError,
+                       errors.InviteHashExpiredError, errors.InviteHashInvalidError,
+                       errors.InviteHashEmptyError, errors.UsersTooMuchError)
     error = {"kind": "provider_rejected" if isinstance(exc, definitive) else "outcome_unknown",
              "provider_error": type(exc).__name__, **exception_details(exc)}
     if isinstance(exc, errors.RPCError):
@@ -441,7 +454,8 @@ class TelegramAccount:
         for alias, bot in self.targets.items():
             if event.chat_id == peer_id(bot):
                 try:
-                    payload = serialize_message(event.message, self.account.network, self.user_id, peer_id(bot))
+                    payload = serialize_message(event.message, self.account.network, self.user_id, peer_id(bot),
+                                                peer_kind=describe_peer(bot, actor_id=self.user_id).kind)
                     self.observe(alias, {"kind": kind, **payload})
                 except Exception as exc:
                     # A failed local observation is not proof of a missing
@@ -487,11 +501,11 @@ class TelegramAccount:
             if config.provision_id and not config.bot_id:
                 raise TelyxError("target_provisioning_pending")
             if config.kind == "bot":
-                entity = await self.client.get_entity(config.username)
+                entity = await self.client.get_entity(config.username or config.bot_id)
                 if not isinstance(entity, types.User) or not entity.bot:
                     self.invalidate(("target", target))
                     raise TelyxError("bot_identity_required")
-                if (entity.username or "").casefold() != config.username.lstrip("@").casefold():
+                if config.username is not None and (entity.username or "").casefold() != config.username.lstrip("@").casefold():
                     self.invalidate(("target", target))
                     raise TelyxError("bot_username_mismatch")
             else:
@@ -524,6 +538,34 @@ class TelegramAccount:
                                                      check_context=check_context):
             yield identity
 
+    async def resolve_native_peer(self, *, marked_id=None, username=None):
+        await self.connect()
+        client, actor = self.client, self.user_id
+        if marked_id is not None:
+            # Resolve in the selected account's native entity/session context.
+            entity = await client.get_entity(marked_id)
+            if peer_id(entity) != marked_id:
+                raise TelyxError("peer_identity_mismatch")
+        else:
+            response = await client(functions.contacts.ResolveUsernameRequest(username.lstrip("@")))
+            if not isinstance(response, types.contacts.ResolvedPeer):
+                raise TelyxError("peer_resolution_unconfirmed")
+            actual_id = peer_id(response.peer)
+            matches = [item for item in (*response.users, *response.chats)
+                       if peer_id(item) == actual_id]
+            if len(matches) != 1:
+                raise TelyxError("peer_resolution_unconfirmed")
+            entity = matches[0]
+        primary = getattr(entity, "username", None)
+        names = tuple(dict.fromkeys(name.casefold() for name in (
+            primary, *(item.username for item in (getattr(entity, "usernames", None) or [])
+                       if item.active)) if name))
+        if username is not None and username.lstrip("@").casefold() not in names:
+            raise TelyxError("peer_identity_mismatch")
+        if self.client is not client or self.user_id != actor:
+            raise TelyxError("account_identity_changed")
+        return ResolvedNativePeer(describe_peer(entity, actor_id=actor), primary, names)
+
     async def read_registered_membership(self, target):
         # Use the same verified
         # session owner and registered peer binding as existing workflows.
@@ -550,7 +592,8 @@ class TelegramAccount:
         actual = [m for m in messages if isinstance(m, types.Message)]
         if any(m.chat_id != peer_id(bot) or m.id <= 0 for m in actual):
             raise TelyxError("history_message_mismatch")
-        return [serialize_message(m, self.account.network, self.user_id, peer_id(bot))
+        return [serialize_message(m, self.account.network, self.user_id, peer_id(bot),
+                                  peer_kind=describe_peer(bot, actor_id=self.user_id).kind)
                 for m in actual]
 
     async def scoped_message(self, client, bot, message_id, error_kind, *, outgoing=None, recorded_send=False):
@@ -690,7 +733,8 @@ class TelegramAccount:
                     _media_metadata(message.media) == _media_metadata(original.media))
                 # Native transforms can be provider-specific. Report the
                 # observed difference, not fabricated fidelity.
-                result = serialize_message(message, self.account.network, actor, destination_id)
+                result = serialize_message(message, self.account.network, actor, destination_id,
+                                           peer_kind=describe_peer(destination, actor_id=actor).kind)
                 original_group = getattr(original, "grouped_id", None)
                 destination_group = getattr(message, "grouped_id", None)
                 if original_group is not None:
@@ -714,6 +758,16 @@ class TelegramAccount:
     async def prepare(self, action, req):
         client, bot = await self.resolve(req.target)
         chat_id = peer_id(bot)
+        kind = describe_peer(bot, actor_id=self.user_id).kind
+        if action in ("membership_join", "membership_leave"):
+            actor = self.user_id
+            request = membership_request(bot, actor, action)
+            def check_context():
+                if self.client is not client or self.user_id != actor or self.targets.get(req.target) is not bot:
+                    raise TelyxError("membership_context_changed")
+            async def invoke():
+                return await change_membership(client, bot, actor, action, request, check_context)
+            return invoke
         if action == "forward_messages":
             return await self.prepare_forward(client, bot, req)
         if action in ("send", "edit_message"):
@@ -743,7 +797,7 @@ class TelegramAccount:
                     context = reply_context(message, chat_id)
                     if (message.reply_to_msg_id != req.reply_to or context is None or not context["same_chat"]):
                         raise TelyxError("unconfirmed_reply_result")
-                return serialize_message(message, self.account.network, self.user_id, chat_id)
+                return serialize_message(message, self.account.network, self.user_id, chat_id, peer_kind=kind)
             return invoke
         if action == "delete_message":
             if peer_namespace(chat_id) == "channel" and not req.revoke:
@@ -804,7 +858,7 @@ class TelegramAccount:
                     context = reply_context(message, chat_id)
                     if message.reply_to_msg_id != req.reply_to or context is None or not context["same_chat"]:
                         raise TelyxError("unconfirmed_reply_result")
-                result = serialize_message(message, self.account.network, self.user_id, chat_id)
+                result = serialize_message(message, self.account.network, self.user_id, chat_id, peer_kind=kind)
                 if req.button is not None:
                     result["button_message_id"] = req.button.message_id
                 return {**result, **verification}
@@ -845,13 +899,13 @@ class TelegramAccount:
                         message = await client.send_file(bot, streams[0], **options)
                         verified_media_message(message, req, req, self.user_id, chat_id,
                                                "unconfirmed_media_send_result")
-                        return serialize_message(message, self.account.network, self.user_id, chat_id)
+                        return serialize_message(message, self.account.network, self.user_id, chat_id, peer_kind=kind)
                     messages = await client.send_file(bot, streams, **options)
                 if not isinstance(messages, (list, tuple)) or len(messages) != len(items):
                     raise TelyxError("unconfirmed_album_result")
                 for message, item in zip(messages, items):
                     verified_media_message(message, item, req, self.user_id, chat_id, "unconfirmed_album_result")
-                return {"messages": [serialize_message(message, self.account.network, self.user_id, chat_id)
+                return {"messages": [serialize_message(message, self.account.network, self.user_id, chat_id, peer_kind=kind)
                                      for message in messages],
                         "groups": media_groups(messages)}
             return invoke
@@ -876,7 +930,7 @@ class TelegramAccount:
                         or sent.id <= 0 or not sent_by_actor(sent,self.user_id,chat_id)
                         or sent.raw_text != button.text):
                     raise TelyxError("unconfirmed_reply_button_result")
-                return {**serialize_message(sent, self.account.network, self.user_id, chat_id),
+                return {**serialize_message(sent, self.account.network, self.user_id, chat_id, peer_kind=kind),
                         "button_action": "reply_text", "button_message_id": message.id}
             return invoke_reply_button
         if not isinstance(button.type, types.InlineButtonTypeCallback):

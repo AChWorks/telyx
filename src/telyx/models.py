@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 from pydantic import Field, JsonValue, PrivateAttr, field_validator, model_validator, model_serializer
-from .config import StrictModel, Network, TelyxError
+from .config import StrictModel, Network, TelyxError, AccountAccess
 from .diagnostic import validation_issues
 from .artifacts import ArtifactRef, NamedStream, disk_io, hash_stream
 from .native_payload import NativePayload, PayloadButton
@@ -27,6 +27,11 @@ from .bot_settings import (BotCommand, SETTINGS, SettingSelectors, known_setting
 class AccountScope(StrictModel):
     network: Network
     account: str = Field(min_length=1)
+
+
+class AccountAccessChange(AccountScope):
+    expected: AccountAccess | None
+    grant: AccountAccess | None
 
 
 class Scope(AccountScope):
@@ -43,6 +48,43 @@ class Capabilities(StrictModel):
 class PeerDiscovery(AccountScope):
     limit: int | None = Field(default=None, gt=0)
     folder: int | None = Field(default=None, ge=0)
+    after: int | None = None
+    query: str | None = Field(default=None, min_length=1)
+
+    @field_validator("after")
+    @classmethod
+    def valid_cursor(cls, value):
+        if value == 0:
+            raise ValueError("invalid marked peer cursor")
+        return value
+
+
+class PeerSelector(AccountScope):
+    marked_id: int | None = None
+    username: str | None = Field(default=None, min_length=1)
+
+    @model_validator(mode="after")
+    def exact_selector(self):
+        if (self.marked_id is None) == (self.username is None):
+            raise ValueError("provide exactly one marked peer ID or public username")
+        if self.marked_id == 0:
+            raise ValueError("marked peer ID cannot be zero")
+        if self.username is not None:
+            import re
+            if not re.fullmatch(r"@?[A-Za-z0-9_]+", self.username):
+                raise ValueError("provide a public username, not a phone number or URL")
+        return self
+
+
+class PeerAssociation(AccountScope):
+    marked_id: int
+
+    @field_validator("marked_id")
+    @classmethod
+    def valid_peer(cls, value):
+        if value == 0:
+            raise ValueError("marked peer ID cannot be zero")
+        return value
 
 
 class History(Scope):
@@ -390,7 +432,7 @@ class BotConfigure(BotOperation, SettingSelectors):
 class MethodContract:
     model: type[StrictModel] | None
     description: str
-    effect: Literal["read", "local_write", "message_mutation", "bot_mutation", "scenario"] = "read"
+    effect: Literal["read", "local_write", "message_mutation", "bot_mutation", "membership_mutation", "scenario"] = "read"
     scenario: bool = False
     scenario_omit: tuple[str, ...] = ()
     token_reference: bool = False
@@ -401,8 +443,10 @@ class MethodContract:
 # reconciliation and scenario eligibility consume the same explicit contract.
 CORE_METHODS = {
     "capabilities": MethodContract(Capabilities, "Discover local runtime identity and supported method contracts; optional selected scope or schema, no Telegram call."),
-    "account_identity": MethodContract(AccountScope, "Connect/reuse and verify the selected enrolled account without a bot target."),
-    "peer_discover": MethodContract(PeerDiscovery, "Enumerate native dialogs of the selected account, with optional folder and result limit; actual provider identity, no implicit registration or membership.", account_wide=True),
+    "account_identity": MethodContract(AccountScope, "Connect/reuse and verify the selected enrolled account without a bot target.", scenario=True),
+    "peer_discover": MethodContract(PeerDiscovery, "Enumerate native dialogs of the selected account; optional folder, search, result limit and marked-peer continuation. Actual provider identity, no implicit registration or membership.", scenario=True, account_wide=True),
+    "peer_resolve": MethodContract(PeerSelector, "Resolve one exact marked peer ID or public username on the selected account; no local association.", scenario=True, account_wide=True),
+    "peer_associate": MethodContract(PeerAssociation, "Verify the exact marked peer ID and reuse or create its stable local association for subsequent scoped operations; no remote mutation. Safe to repeat.", "local_write", scenario=True, account_wide=True),
     "target_list": MethodContract(AccountScope, "List configured target identities and dedicated provisioning grant; no credential paths or contents."),
     "target_prepare": MethodContract(TargetPrepare, "Prepare a new dedicated bot intent under an operator-granted account; allocate private token storage automatically. Use a stable operation ID.", "local_write"),
     "target_update": MethodContract(TargetUpdate, "Correct a prepared dedicated bot username before any creation effect; use the exact provision ID and a stable operation ID.", "local_write"),
@@ -415,6 +459,8 @@ CORE_METHODS = {
     "bot_delete": MethodContract(BotOperation, "Irreversibly delete only the explicitly authorized dedicated bot after exact target confirmation.", "bot_mutation", token_reference=True),
     "identity": MethodContract(Scope, "Connect/reuse the selected session and verify the actual user and configured bot/group/channel identity.", scenario=True),
     "membership_read": MethodContract(Scope, "Read actual selected-account membership and role in a configured group or channel; unknown is not absence.", scenario=True),
+    "membership_join": MethodContract(Operation, "Join an exact verified channel or supergroup; distinguish membership from a submitted approval request, with durable operation identity.", "membership_mutation", scenario=True, account_wide=True),
+    "membership_leave": MethodContract(Operation, "Leave an exact verified chat without deleting other members' history; verify membership readback and preserve uncertain outcomes.", "membership_mutation", scenario=True, account_wide=True),
     "history": MethodContract(History, "Read actual history of the configured peer, including observed keyboard identities.", scenario=True),
     "events": MethodContract(Events, "Read locally retained message/edit/correlated deletion observations after the event cursor."),
     "operation": MethodContract(Operation, "Inspect a durable operation outcome without performing a remote mutation."),
@@ -443,7 +489,8 @@ CORE_METHODS = {
 REQUESTS = {name: spec.model for name, spec in CORE_METHODS.items()}
 MESSAGE_MUTATIONS = frozenset(name for name, spec in CORE_METHODS.items() if spec.effect == "message_mutation")
 LIFECYCLE_MUTATIONS = frozenset(name for name, spec in CORE_METHODS.items() if spec.effect == "bot_mutation")
-MUTATIONS = LIFECYCLE_MUTATIONS | MESSAGE_MUTATIONS
+MEMBERSHIP_MUTATIONS = frozenset(name for name, spec in CORE_METHODS.items() if spec.effect == "membership_mutation")
+MUTATIONS = LIFECYCLE_MUTATIONS | MESSAGE_MUTATIONS | MEMBERSHIP_MUTATIONS
 
 REGISTRY_OPERATIONS = frozenset({"target_prepare", "target_update", "target_remove"})
 DURABLE_OPERATIONS = MUTATIONS | REGISTRY_OPERATIONS

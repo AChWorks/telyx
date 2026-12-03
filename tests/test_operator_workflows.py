@@ -73,6 +73,42 @@ class WorkflowTests(unittest.TestCase):
                 ManagementMenu(op).account()
         self.assertEqual((self.state/"config.json").read_bytes(),old)
 
+    def test_offline_grant_picker_and_cancel(self):
+        op,_ = self.operator("1\n4\n3\n1\n")
+        ManagementMenu(op).account()
+        data = json.loads((self.state/"config.json").read_text())
+        self.assertEqual(data["accounts"]["alice"]["ai_access"], {"mode":"read_only"})
+        op,_ = self.operator("1\n4\n1\n2\n")
+        ManagementMenu(op).account()
+        self.assertEqual(json.loads((self.state/"config.json").read_text()),data)
+
+    def test_peer_menu_pagination_selection_and_membership_pending(self):
+        from telyx.operator_peers import PeerMenu
+        first = {"marked_id":77,"kind":"user","label":"First"}
+        second = {"marked_id":-1000000000088,"kind":"broadcast","label":"Second"}
+        op,out = self.operator("2\n1\n\n")
+        account = {"network":"main","account":"alice"}
+        def call(method,payload=None):
+            if method == "peer_discover":
+                if payload.get("after") is None:
+                    return {"ok":True,"result":{"peers":[first],"complete":False,"next_after":77}}
+                self.assertEqual(payload["after"],77)
+                return {"ok":True,"result":{"peers":[second],"complete":True,"next_after":None}}
+            if method == "peer_associate":
+                self.assertEqual(payload["marked_id"],second["marked_id"])
+                return {"ok":True,"result":{"target":"peer:88"}}
+            raise AssertionError(method)
+        op.call = call
+        op.snapshot = Mock()
+        PeerMenu(op).browse(account)
+        self.assertEqual(op.scope,{**account,"target":"peer:88"})
+        self.assertIn("Next provider page",out.getvalue())
+        self.assertIn("membership was not changed",out.getvalue())
+        op,out = self.operator("\n")
+        op.report({"ok":True,"outcome":"confirmed","result":{"state":"pending_approval","is_member":None}})
+        self.assertIn("awaiting approval",out.getvalue())
+        self.assertNotIn("Completed successfully",out.getvalue())
+
     def test_application_selection_reassignment_in_use_removal_and_failure(self):
         files = CredentialFiles(self.state)
         old = Path(files.create_application("Original",1,"synthetic-original-hash"))
@@ -146,7 +182,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(account["targets"]["room"],{"kind":"group","peer_id":-42})
 
     def test_guided_scenario_values_references_and_exact_recovery(self):
-        op,_ = self.operator("9\nfixture1\n2\n42\n")
+        op,_ = self.operator(f"{sorted(SCENARIO_ACTIONS).index('fixture')+1}\nfixture1\n2\n42\n")
         step = ScenarioMenu(op).step([])
         self.assertEqual(step,{"id":"fixture1","action":"fixture","args":{"value":42}})
         # Guided JSON scalar and prior-step reference (no manual JSON).

@@ -151,12 +151,15 @@ JSON request/result. CLI and API operations:
 | --- | --- |
 | capabilities | optional scope object, method name, include_schema (default false), provider_types category; installed runtime, typed contracts and SDK discovery without a Telegram request |
 | target_list | explicit network/account; configured target metadata and dedicated provisioning grant |
-| peer_discover | explicit network/account, optional folder and limit; enumerate actual native dialogs under an opted-in grant |
+| peer_discover | explicit network/account, optional folder, limit, query and after; enumerate actual native dialogs under an opted-in grant |
+| peer_resolve | network/account, exactly one marked_id or public username; verify the native peer, no local change |
+| peer_associate | network/account, exact marked_id; reuse or create its stable local association, no provider mutation |
 | target_prepare, target_update, target_remove | live dedicated target registration transactions with stable operation IDs; see [lifecycle](LIFECYCLE.md#ai-assisted-dedicated-target-provisioning) |
 | target_reconcile | original creation/rotation operation ID; verify retained credentials without repeating a provider mutation |
 | identity | none; connects/reuses the session and resolves the selected peer |
 | history | optional positive limit, before_id |
 | membership_read | read the selected account's actual group/channel membership and role; unknown is not absence |
+| membership_join, membership_leave | operation_id; ordinary verified channel/supergroup join or channel/group leave; durable result and actual readback |
 | checkpoint | none; resolve the target and return the current scoped event cursor |
 | wait_event | after (exclusive cursor), match and/or predicate, finite nonnegative timeout_seconds |
 | diagnostics | none; read local session/cache, historical association, cursor and observation-failure evidence without connecting |
@@ -237,11 +240,37 @@ Dialog/Community pages. It filters selected peer IDs, returns `complete`
 explicitly and reports verified partial results when no valid native
 continuation can be established. An optional limit bounds the caller's
 requested results, not the total provider traversal. It does not join,
-register or imply access to a discovered peer. Public continuation tokens,
-automatic peer association, complete account-wide management, and guided
-Terminal grant editing/revocation remain in the comprehensive Issue #22
-development program; the presence of these configuration modes alone does
-not establish completion of that program. This draft does not expand existing
+register or imply access to a discovered peer. Search matches visible identity/name/username/type. Continue using the
+returned `next_after` marked identity with the same filter and account;
+the next request traverses the current provider dialogs, not a frozen
+snapshot. A missing cursor or unavailable native continuation is explicit
+incomplete evidence, not an empty complete page.
+
+Use `peer_resolve` for an exact ID or public username, then
+`peer_associate` with the verified numeric ID, including for a previously
+unregistered user, bot or chat. The existing registry reuses a matching
+identity or automatically assigns a stable local alias. Repeat that exact
+ID after an uncertain local response; no implicit join, credential
+allocation or provider mutation occurs. Private access hashes are never
+returned. ID-only bot associations are unmanaged and have no Bot API token.
+
+Ordinary channel/supergroup join and basic-group/channel leave use the
+native selected-account membership API with readback and durable operation
+IDs. An already-achieved state is a verified no-op; a submitted join request
+is `state: pending_approval` with unknown current membership, not a confirmed
+join. Inspect membership and the same operation after lost acknowledgement;
+do not repeat with a new operation ID merely because delivery is uncertain.
+Basic-group invite join, private invitation import/management and specialized
+Community/monoforum membership remain separate unfinished capabilities.
+
+In the trusted local Terminal account editor, choose Full Management,
+Custom Access, Read Only, or restore the existing registered-peer mode.
+The local operator may change grants against a current registry snapshot
+without restarting a running Core; the operator-only compare-and-set route
+is not an advertised delegated method. New delegated admissions and
+mutation preparation use the current grant; already submitted effects are
+not undone. The remaining complete account-wide management and real-network
+qualification are tracked in Issue #22, not implied by these contracts. This draft does not expand existing
 installed access. The existing dedicated-bot provisioning grant still
 governs dedicated-bot provisioning.
 

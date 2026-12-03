@@ -14,7 +14,9 @@ plans use the same runner. See [terminal workflows](TERMINAL.md#use-the-menu).
 
 Submit a JSON object with a stable, caller-chosen `run_id` and an ordered
 `steps` array. Each step has a unique `id`, an `action`, and `args`.
-Each Telegram-related step has an explicit `scope` (network, account, target).
+Each Telegram-related step has an explicit `scope`: account actions use
+network/account; peer actions use network/account/target or a verified
+earlier peer association as described below.
 The local assertion has no scope. Backend assertions also require
 an explicit scope matching the configured hook. Different steps may select
 different configured accounts or targets, including different explicit
@@ -24,10 +26,15 @@ Supported actions:
 
 | Action | Arguments and result |
 | --- | --- |
+| account_identity | Verify the selected enrolled account (account scope). |
+| peer_discover | Account scope, optional query, folder, limit and after; native visible dialog identities. |
+| peer_resolve | Account scope, exact marked_id or public username; verify one peer. |
+| peer_associate | Account scope, exact marked_id; associate or reuse a stable local peer. |
 | checkpoint | No arguments. Verify the selected identity, establish observation and return the latest local event sequence as `result.cursor`. |
 | identity | Same identity verification as the direct core method. |
 | history | Optional `limit`, `before_id`, same as the direct core method. |
 | membership_read | Read actual group/channel membership and role of the selected account. |
+| membership_join, membership_leave | Native ordinary membership change on a peer scope; runner derives its durable operation ID and preserves actual outcome. |
 | send | `text`, optional `reply_to`, `entities`; core returns the recorded send operation. |
 | forward_messages | Literal `source_target` in the destination account/network, ordered `message_ids`, optional `mode` (forward or copy); native acknowledgement and readback. |
 | edit_message | `message_id`, `text`, optional `entities`; exact outgoing message. |
@@ -43,7 +50,8 @@ Supported actions:
 | assert | `actual`, exactly one of `equals` or `predicate`. |
 | backend_assert | Literal `hook` alias; `correlation`, `path`, exactly one of `equals` or `predicate`; comparison of explicitly exported backend evidence. See [Backend assertion hooks](#backend-assertion-hooks). |
 
-Arguments may contain references to earlier successful step responses:
+Arguments may contain references to earlier step responses (including a matched
+expected error):
 `{"$ref":"step-id","path":["result","message_id"]}`.
 String path components select object keys; nonnegative integer components
 select array positions. A reference resolves to a JSON value, never to
@@ -62,6 +70,26 @@ before execution, including
 literal field validation; values dependent on previous results are validated
 when resolved. There is no arbitrary step-count or timeout cap imposed by
 the runner; actual storage, SDK and provider limits still apply.
+
+### Dynamic peers and negative tests
+
+A peer action may use a scope like
+`{"network":"main","account":"tester","target_from":"associate"}`,
+where the earlier named step is a successful `peer_associate` on that
+same network and account. Its result supplies an exact verified local
+alias and marked identity; the runner rechecks the association and grant
+before executing and retains the actual selected scope in the run.
+A fixture, unrelated account or arbitrary result object cannot supply a
+dynamic peer scope. Backend assertions and Forward/Copy source selectors
+retain their explicit scope requirements.
+
+A step can declare `"expect_error":{"kind":"provider_rejected","provider_error":"ChannelPrivateError"}`
+(the provider error class is optional). A matching definitive error passes
+that step, retains the real unsuccessful response and records the matched
+expectation. An unexpected success or nonmatching error fails the test.
+Pending and uncertain effects never satisfy an expected negative outcome;
+inspect the same operation and actual state. A confirmed request for
+membership approval is a successful request, not a completed join.
 
 Example (illustrative aliases and expected text; adapt to an authorized bot's
 actual behavior and use a new run ID for each new intended test):

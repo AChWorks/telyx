@@ -3,12 +3,12 @@
 # Original project: https://github.com/AChWorks/telyx
 # Additional attribution terms: see NOTICE.
 
-"""Private provider readback for membership and invite inspection.
+"""Typed native membership and invite operations.
 
-No authorization grant, registry entry or remote mutation is created here.
-Callers use the existing verified account/session owner and Core authorization. Results contain no access hashes or invite secret.
+Callers establish the verified account/session, peer authority and durable
+operation identity. Results contain no access hashes or private invite secret.
 """
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from typing import Literal
 
 from telethon import errors, functions, types, utils
@@ -170,6 +170,65 @@ async def read_membership(client, entity, actor_id):
         return result("not_member", False, "basic_group_full_participants")
     state, member = _basic_state(members[0], actor)
     return result(state, member, "basic_group_full_participants")
+
+
+def membership_request(entity, actor_id, action):
+    peer = describe_peer(entity, actor_id=actor_id)
+    if peer.namespace == "chat" and peer.kind == "basic_group":
+        if action == "membership_join":
+            raise TelyxError("basic_group_invite_required")
+        if not isinstance(entity, types.Chat) or entity.migrated_to is not None:
+            raise TelyxError("membership_peer_unavailable")
+        return functions.messages.DeleteChatUserRequest(
+            chat_id=entity.id, user_id=types.InputUserSelf(), revoke_history=False)
+    if peer.kind not in ("supergroup", "broadcast", "gigagroup"):
+        raise TelyxError("membership_semantics_unqualified")
+    try:
+        channel = utils.get_input_channel(utils.get_input_peer(entity))
+    except (ValueError, TypeError):
+        raise TelyxError("channel_reference_unavailable") from None
+    if peer_id(channel) != peer.marked_id:
+        raise TelyxError("membership_identity_mismatch")
+    method = (functions.channels.JoinChannelRequest if action == "membership_join"
+              else functions.channels.LeaveChannelRequest)
+    return method(channel)
+
+
+async def change_membership(client, entity, actor_id, action, request, check_context):
+    """Native mutation plus exact readback, under caller's durable intent.
+
+    Pending approval confirms only a submitted request. An unavailable
+    readback after submission is uncertain, never a false provider rejection.
+    """
+    desired = action == "membership_join"
+    check_context()
+    before = await read_membership(client, entity, actor_id)
+    check_context()
+    if before.is_member is desired:
+        return {**asdict(before), "transition": "already_in_requested_state"}
+    try:
+        await client(request)
+    except errors.InviteRequestSentError:
+        if not desired:
+            raise TelyxError("membership_effect_unconfirmed") from None
+        check_context()
+        return {"peer": asdict(before.peer), "user_id": actor_id,
+                "state": "pending_approval", "is_member": None,
+                "basis": "provider_invite_request_sent", "transition": "request_submitted"}
+    except (errors.UserAlreadyParticipantError, errors.UserNotParticipantError):
+        # Read authoritative membership rather than treating a rejection as
+        # proof of the desired state, including concurrent membership changes.
+        pass
+    try:
+        check_context()
+        after = await read_membership(client, entity, actor_id)
+        check_context()
+    except Exception as exc:
+        raise TelyxError("membership_readback_unavailable", error_type=type(exc).__name__) from None
+    if after.is_member is not desired:
+        raise TelyxError("membership_effect_unconfirmed", observed_state=after.state,
+                         basis=after.basis)
+    return {**asdict(after), "transition": "requested_state_verified"}
 
 
 @dataclass(frozen=True)

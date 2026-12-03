@@ -10,12 +10,13 @@ not distinguish a bot from a human. Only the actual native entity supplies
 that evidence. Never project access hashes or assume availability from a
 peer reference.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, asdict
 from typing import Literal
 
 from telethon import functions, types, utils
 
 from .config import TelyxError
+from .bot_api import redact
 
 
 PeerKind = Literal["user", "bot", "self", "basic_group", "supergroup",
@@ -30,6 +31,29 @@ class NativePeer:
     kind: PeerKind
     representation: Representation
     forum: bool = False
+
+
+@dataclass(frozen=True)
+class NativeDialog(NativePeer):
+    label: str | None = None
+    username: str | None = None
+
+
+def dialog_summary(identity, entity):
+    # A display-only label, not identity, authority or an input selector.
+    # Do not include phone numbers, access hashes or native session data.
+    label = getattr(entity, "title", None)
+    if not label and isinstance(entity, types.User):
+        label = " ".join(name for name in (entity.first_name, entity.last_name) if name)
+    return NativeDialog(**asdict(identity), label=redact(label) if label else None,
+                        username=getattr(entity, "username", None))
+
+
+@dataclass(frozen=True)
+class ResolvedNativePeer:
+    identity: NativePeer
+    primary_username: str | None
+    active_usernames: tuple[str, ...]
 
 
 # Accept native entity and peer references, not arbitrary objects with an
@@ -144,7 +168,7 @@ def _dialog_identity(dialog, reference, entity, actor_id):
     identity = describe_peer(entity, actor_id=actor_id)
     if identity.marked_id != peer_id(reference) or community != (identity.kind == "community"):
         raise TelyxError("native_dialog_identity_mismatch")
-    return identity
+    return dialog_summary(identity, entity)
 
 
 async def iter_dialog_identities(client, actor_id, *, limit=None, folder=None, check_context=None):
@@ -260,6 +284,9 @@ def peer_fields(marked_id, kind=None):
 
 def matches_context(config, entity, actor_id=None):
     if config.kind in ("user", "self"):
+        native = describe_peer(entity, actor_id=actor_id)
+        return native.kind == config.kind and native.marked_id == config.peer_id
+    if config.kind in ("community", "monoforum"):
         native = describe_peer(entity, actor_id=actor_id)
         return native.kind == config.kind and native.marked_id == config.peer_id
     if config.kind == "group":

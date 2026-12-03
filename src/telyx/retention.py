@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from .artifacts import ArtifactRef, ArtifactStore, NAME
 from .config import FileLease, RetentionConfig, TelyxError, load_config, private_stat
-from .models import MESSAGE_MUTATIONS
+from .models import DURABLE_OPERATIONS
 from .peers import identity_peer
 from .scenario import operation_id
 from .store import encode, digest
@@ -45,12 +45,12 @@ def plan_journal(db, policy, stamp):
     for run_id, status in runs:
         records = steps.get(run_id, [])
         linked = {operation_id(run_id, step_id) for step_id, action, *_ in records
-                  if action in MESSAGE_MUTATIONS}
+                  if action in DURABLE_OPERATIONS}
         unsettled = (status not in ("passed", "failed")
                      or any(record[2] for record in records)
                      or any(ops[op] not in ("confirmed", "provider_rejected")
                             for op in linked if op in ops)
-                     or any(record[4] in ("pending", "outcome_unknown") for record in records))
+                     or any(record[4] in ("pending", "outcome_unknown", "local_effect_unknown") for record in records))
         # created_at is not a completion time; an unknown completion is retained.
         completion = records[-1][3] if records else None
         if (not unsettled and run_cutoff is not None and completion is not None

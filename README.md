@@ -41,10 +41,13 @@ private credentials, and provides guided target, interaction, scenario and
 evidence workflows. AI-assisted dedicated bot provisioning uses an explicit
 account grant and the same Core as the terminal. See
 [account and bot lifecycle](docs/LIFECYCLE.md). The comprehensive development
-candidate extends typed peer identities, discovery, membership readback and
-native Forward/Copy, and introduces opt-in Core-level authority contracts;
-[the runtime guide](docs/RUNTIME.md) distinguishes implemented draft
-capabilities from remaining account-wide and Terminal qualification.
+candidate extends native peer discovery and stable association, ordinary
+channel/group membership workflows, native Forward/Copy, configurable AI
+access and verified resource references in scenarios. See the
+[terminal guide](docs/TERMINAL.md#use-the-menu) and
+[runtime guide](docs/RUNTIME.md#configured-authority-development-candidate)
+for implemented contracts and [Issue #22](https://github.com/AChWorks/telyx/issues/22)
+for the remaining comprehensive development and qualification.
 Python 3.11+ with venv/ensurepip
 is required; see [installer prerequisites and recovery](docs/TERMINAL.md#install-or-update)
 for details. A complete local source checkout can still run `bash install.sh`.

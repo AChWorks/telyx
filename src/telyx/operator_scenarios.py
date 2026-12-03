@@ -186,11 +186,27 @@ class ScenarioMenu:
         action = actions[t.choice(actions, prompt="Scenario action")]
         step_id = op.alias_input("Step ID", [s["id"] for s in prior])
         scope = None
+        from .models import CORE_METHODS, Scope
         if action not in ("assert","fixture"):
-            if op.scope and t.choice(["Use active target", "Select target for this step"]) == 0:
-                scope = dict(op.scope)
+            spec = CORE_METHODS.get(action)
+            if spec is not None and not issubclass(spec.model, Scope):
+                alias, account = op.select_account()
+                scope = {"network": account["network"], "account": alias}
             else:
-                scope = dict(op.select_target())
+                sources = [item for item in prior if item["action"] == "peer_associate"
+                           and isinstance(item.get("scope"), dict)]
+                if sources and action != "backend_assert":
+                    mode = t.choice(["Use configured target", "Use a prior peer association"])
+                else:
+                    mode = 0
+                if mode == 1:
+                    source = sources[t.choice([f"{item['id']} | {item['scope']['account']} / {item['scope']['network']}"
+                                               for item in sources])]
+                    scope = {**source["scope"], "target_from": source["id"]}
+                elif op.scope and t.choice(["Use active target", "Select target for this step"]) == 0:
+                    scope = dict(op.scope)
+                else:
+                    scope = dict(op.select_target())
         model = step_model(action)
         schema = model.model_json_schema()
         required, optional = ARGUMENTS[action]
@@ -204,7 +220,7 @@ class ScenarioMenu:
             finally:
                 op.scope = old
         editor = GuidedValues(t,schema,references=[s["id"] for s in prior] if action != "fixture" else (),
-                              artifact=stage if scope else None)
+                              artifact=stage if scope and "target" in scope else None)
         args = editor.fields(names, required, title=f"{action} optional fields")
         step = {"id":step_id,"action":action,"args":args}
         if scope is not None:
@@ -238,11 +254,21 @@ class ScenarioMenu:
                 continue
             if action == 1:
                 index = t.choice([f"{s['id']} | {s['action']}" for s in steps])
-                edit = t.choice(["Replace step", "Remove step", "Cancel"])
+                edit = t.choice(["Replace step", "Remove step", "Cancel", "Set expected error / success"])
                 if edit == 2:
                     continue
                 try:
-                    updated = steps[:index] + ([self.step(steps[:index])] if edit == 0 else []) + steps[index+1:]
+                    if edit == 3:
+                        step = dict(steps[index])
+                        if t.choice(["Expect success", "Expect an exact error"]) == 0:
+                            step.pop("expect_error", None)
+                        else:
+                            kind = t.ask("Expected Telyx error kind", nonempty)
+                            provider = t.ask("Provider error class (optional)", allow_empty=True, cancel=False).strip()
+                            step["expect_error"] = {"kind": kind, **({"provider_error": provider} if provider else {})}
+                        updated = steps[:index] + [step] + steps[index+1:]
+                    else:
+                        updated = steps[:index] + ([self.step(steps[:index])] if edit == 0 else []) + steps[index+1:]
                     if updated:
                         validate_plan({"run_id":"draft","steps":updated})
                     steps = updated
