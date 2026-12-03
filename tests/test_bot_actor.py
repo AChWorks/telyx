@@ -39,7 +39,7 @@ class BotActorTests(LifecycleFixture):
                 if method==self.reject:
                     raise TelyxError("provider_rejected",provider_code=400)
                 if method=="getChat":
-                    return {"id":params["chat_id"],"type":"private","first_name":"Fixture"}
+                    return {"id":params["chat_id"],"type":"private","first_name":"Fixture","username":"destination_fixture"}
                 if method=="getChatMember":
                     return {"user":{"id":params["user_id"]},"status":"administrator","can_delete_messages":True}
                 if method=="getBusinessConnection":
@@ -101,7 +101,10 @@ class BotActorTests(LifecycleFixture):
     async def test_actor_text_keyboard_reply_edit_delete_and_replay(self):
         bot=await self.good("bot_actor_identity")
         self.assertEqual(bot["bot_id"],self.mid)
-        await self.good("bot_actor_chat_read",chat_id=101)
+        chat=await self.good("bot_actor_chat_read",chat_id=101)
+        self.assertEqual(chat["username"],"synthetic_bot")
+        self.assertEqual(chat["chat_username"],"destination_fixture")
+        self.assertEqual(chat["chat_first_name"],"Fixture")
         member=await self.good("bot_actor_member_read",chat_id=101,user_id=self.mid)
         self.assertTrue(member["rights"]["can_delete_messages"])
         args={"chat_id":101,"text":"Fixture","entities":[{"kind":"MessageEntityBold","offset":0,"length":7}],

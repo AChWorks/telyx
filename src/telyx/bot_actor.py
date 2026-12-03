@@ -45,7 +45,7 @@ def chat_projection(value,expected=None):
     result={"chat_id":mid,"chat_type":value["type"]}
     for key in ("title","username","first_name","last_name","is_forum","is_direct_messages"):
         if key in value:
-            result[key]=value[key]
+            result["chat_"+key]=value[key]
     return result
 
 
