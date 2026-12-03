@@ -5,6 +5,7 @@
 
 """Actual Core, typed Native creation/configuration and durable recovery."""
 import asyncio
+import copy
 import unittest
 
 from telethon import errors, functions, types
@@ -49,6 +50,20 @@ class ChatManagementTests(unittest.IsolatedAsyncioTestCase):
 
     async def account_call(self,method,**kwargs):
         return await self.core.dispatch(method,{**ACCOUNT,**kwargs})
+
+    async def test_full_chat_identical_duplicate_vs_conflict(self):
+        self.grant()
+        duplicate=copy.deepcopy(CHANNEL)
+        reply=channel_full(CHANNEL,"Fixture")
+        reply.chats.extend([duplicate,OTHER_CHANNEL])
+        self.client.return_value=reply
+        accepted=await self.call("channel","chat_inspect")
+        self.assertTrue(accepted["ok"],accepted)
+        duplicate.title="Conflicting snapshot"
+        rejected=await self.call("channel","chat_inspect")
+        self.assertFalse(rejected["ok"],rejected)
+        self.assertEqual(rejected["error"]["kind"],"chat_readback_identity_mismatch")
+        self.assertEqual(rejected["error"]["reason"],"peer_vector_identity")
 
     def creation_fixture(self,kind, *, mode="normal"):
         calls=[]

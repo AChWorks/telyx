@@ -31,7 +31,18 @@ def chat_context(entity, actor, *, allow_monoforum=False):
     return peer, utils.get_input_peer(entity), channel
 
 
-async def full_chat(client, entity, actor, check, *, allow_monoforum=False):
+def exact_chat_record(chats, marked_id):
+    matches = [item for item in chats if peer_id(item) == marked_id]
+    # Telegram may repeat the very same TL record for linked channel/monoforum
+    # responses. Accept only identical duplicates, never conflicting snapshots.
+    if not matches or any(type(row) is not type(matches[0]) or row.to_dict()!=matches[0].to_dict()
+                          for row in matches[1:]):
+        raise TelyxError("chat_readback_identity_mismatch",reason="peer_vector_identity",
+                         matched_count=len(matches),native_types=[type(item).__name__ for item in matches])
+    return matches[0]
+
+
+async def full_chat(client, entity, actor, check, *, allow_monoforum=False, include_related=False):
     peer, _, channel = chat_context(entity, actor, allow_monoforum=allow_monoforum)
     request = (functions.channels.GetFullChannelRequest(channel) if channel is not None
                else functions.messages.GetFullChatRequest(entity.id))
@@ -44,16 +55,12 @@ async def full_chat(client, entity, actor, check, *, allow_monoforum=False):
     if not isinstance(native, expected) or native.id != entity.id:
         raise TelyxError("chat_readback_identity_mismatch",reason="full_chat_identity",
                          native_type=type(native).__name__,expected_marked_id=peer.marked_id)
-    matches = [item for item in response.chats if peer_id(item) == peer.marked_id]
-    if len(matches) != 1:
-        raise TelyxError("chat_readback_identity_mismatch",reason="peer_vector_identity",
-                         matched_count=len(matches),native_types=[type(item).__name__ for item in matches])
-    actual = matches[0]
+    actual = exact_chat_record(response.chats,peer.marked_id)
     current, _, _ = chat_context(actual, actor, allow_monoforum=allow_monoforum)
     if current.kind != peer.kind and not (peer.kind=="supergroup" and current.kind=="gigagroup"):
         raise TelyxError("chat_readback_identity_mismatch",reason="peer_kind_changed",
                          expected_kind=peer.kind,observed_kind=current.kind)
-    return current,actual,native
+    return (current,actual,native,response.chats) if include_related else (current,actual,native)
 
 
 def reaction_policy(native):

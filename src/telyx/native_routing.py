@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from telethon import types,utils
 
 from .config import TelyxError
-from .native_chats import full_chat
+from .native_chats import full_chat,exact_chat_record
 from .native_participants import subject_reference
 from .native_topics import topic_reply,message_topic
 from .native_monoforum import thread_message
@@ -60,14 +60,31 @@ class MessageRoute:
 
 
 async def monoforum_role(client,entity,actor,check):
-    peer,actual,_=await full_chat(client,entity,actor,check,allow_monoforum=True)
+    peer,actual,_,related=await full_chat(client,entity,actor,check,allow_monoforum=True,include_related=True)
     if peer.kind!="monoforum":
         raise TelyxError("monoforum_required")
-    admin=bool(actual.creator or actual.admin_rights is not None)
     parent=actual.linked_monoforum_id
-    if admin and (type(parent) is not int or parent<=0):
+    if type(parent) is not int or parent<=0:
         raise TelyxError("monoforum_parent_identity_unconfirmed")
-    return peer,utils.get_input_peer(actual),admin,peer_id(types.PeerChannel(parent)) if parent else None
+    parent_id=peer_id(types.PeerChannel(parent))
+    if any(peer_id(row)==parent_id for row in related):
+        broadcast=exact_chat_record(related,parent_id)
+        if describe_peer(broadcast,actor_id=actor).representation!="full":
+            broadcast=await client.get_entity(parent_id)
+            check()
+            _,broadcast,_=await full_chat(client,broadcast,actor,check)
+    else:
+        broadcast=await client.get_entity(parent_id)
+        check()
+        _,broadcast,_=await full_chat(client,broadcast,actor,check)
+    parent_peer=describe_peer(broadcast,actor_id=actor)
+    if (parent_peer.marked_id!=parent_id or parent_peer.kind!="broadcast"
+            or parent_peer.representation!="full" or broadcast.linked_monoforum_id!=actual.id
+            or not broadcast.broadcast_messages_allowed):
+        raise TelyxError("monoforum_parent_identity_unconfirmed")
+    # The role belongs to the broadcast, not its linked monoforum.
+    admin=bool(broadcast.creator or (broadcast.admin_rights and broadcast.admin_rights.manage_direct_messages))
+    return peer,utils.get_input_peer(actual),admin,parent_id
 
 
 async def monoforum_route(client,entity,actor,thread_id,check,authorize):

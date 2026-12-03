@@ -27,7 +27,11 @@ class MessageRouteTests(unittest.IsolatedAsyncioTestCase):
     async def mono_fixture(self,admin):
         self.core.accounts["alice"].ai_access=AccountAccess(mode="full_management")
         mono=types.Channel(901,"Private fixture",PHOTO,STAMP,megagroup=True,
-            monoforum=True,creator=admin,access_hash=22,linked_monoforum_id=CHANNEL.id)
+            monoforum=True,creator=False,access_hash=22,linked_monoforum_id=CHANNEL.id)
+        parent=copy.deepcopy(CHANNEL)
+        parent.creator=admin
+        parent.linked_monoforum_id=mono.id
+        parent.broadcast_messages_allowed=True
         mid=peer_id(mono)
         thread=HUMAN.id if admin else ACTOR
         subject=types.PeerUser(thread)
@@ -84,7 +88,9 @@ class MessageRouteTests(unittest.IsolatedAsyncioTestCase):
             bytes(req)
             if isinstance(req,functions.channels.GetFullChannelRequest):
                 self.assertEqual(peer_id(req.channel),mid)
-                return channel_full(mono,"fixture")
+                full=channel_full(copy.deepcopy(mono),"fixture")
+                full.chats.extend([copy.deepcopy(parent),copy.deepcopy(mono),copy.deepcopy(parent)])
+                return full
             if isinstance(req,functions.messages.GetSavedDialogsByIDRequest):
                 self.assertTrue(admin)
                 self.assertEqual(peer_id(req.parent_peer),mid)

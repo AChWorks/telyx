@@ -25,8 +25,9 @@ class MonoforumManagementTests(unittest.IsolatedAsyncioTestCase):
     async def fixture(self,mode="normal",count=105):
         self.core.accounts["alice"].ai_access=AccountAccess(mode="full_management")
         channel=copy.deepcopy(CHANNEL)
+        channel.creator=True
         mono=types.Channel(901,"Direct messages",PHOTO,STAMP,megagroup=True,
-                           monoforum=True,creator=True,access_hash=22,linked_monoforum_id=channel.id)
+                           monoforum=True,creator=False,access_hash=22,linked_monoforum_id=channel.id)
         mmid=peer_id(mono)
         users=[copy.deepcopy(HUMAN)]+[
             types.User(500+i,first_name="Fixture",access_hash=900+i) for i in range(count-1)]
@@ -59,9 +60,11 @@ class MonoforumManagementTests(unittest.IsolatedAsyncioTestCase):
                     raise ConnectionError()
                 full=channel_full(copy.deepcopy(target),"Fixture")
                 if target.id==mono.id:
+                    full.chats.extend([copy.deepcopy(channel),copy.deepcopy(target)])
                     full.full_chat.send_paid_messages_stars=state["price"]
                     if writes and mode=="wrong_parent":
-                        full.chats[0].linked_monoforum_id=channel.id+1
+                        for item in full.chats:
+                            if item.id==mono.id:item.linked_monoforum_id=channel.id+1
                 return full
             if isinstance(req,functions.channels.UpdatePaidMessagesPriceRequest):
                 self.assertEqual(peer_id(req.channel),peer_id(channel))
