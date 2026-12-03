@@ -53,8 +53,12 @@ BUSINESS = (
     ("Set / clear location","business_location_set"),("Set / clear introduction","business_intro_set"),
     ("Set / disable greeting","business_greeting_set"),("Set / disable away message","business_away_set"),
     ("Connected Business bots","business_connected_bots_list"),
+    ("Connect / configure / disconnect Business bot","business_connection_set"),
+    ("Read private chat Business bot state","business_peer_read"),
+    ("Pause / resume / disable chat Business bot","business_peer_set"),
     ("List Quick Replies","quick_reply_list"),("Read Quick Reply templates","quick_reply_read"),
-    ("Create / append text template","quick_reply_append"),("Edit template text","quick_reply_edit"),
+    ("Create / append text template","quick_reply_append"),
+    ("Append contact / location template","quick_reply_append_payload"),("Edit template text","quick_reply_edit"),
     ("Rename shortcut","quick_reply_rename"),("Order shortcuts","quick_reply_order"),
     ("Delete selected templates","quick_reply_delete_messages"),("Delete shortcut","quick_reply_delete"),
 )
@@ -97,6 +101,9 @@ INTERACTIONS = (
     ("Edit scheduled message","scheduled_edit"),("Cancel scheduled message","scheduled_cancel"),("Send scheduled message now","scheduled_send"),
     ("Read available Send As identities","chat_send_as_read"),("Set stored Send As default (entire chat)","chat_send_as_set"),
     ("Send Quick Reply to private peer (entire chat)","quick_reply_send"),
+    ("Read suggested post","suggested_post_read"),
+    ("Propose free channel post / counterproposal","suggested_post_propose_free"),
+    ("Approve / reject free suggested post","suggested_post_decide_free"),
 )
 DIALOG = (
     ("Read dialog state","dialog_read"),("Archive / pin / unread / notifications","dialog_configure"),
@@ -126,6 +133,9 @@ CONSEQUENCES = {
     "account_emoji_status_set":"Set the status; collectible status can replace profile palette/pattern.",
     "business_greeting_set":"Replace or disable the automatic greeting for the selected recipients.",
     "business_away_set":"Replace or disable the automatic away message for the selected recipients.",
+    "business_connection_set":"Replace the selected bot's native rights and recipients or disconnect it. Telegram may replace the previous connection.",
+    "business_peer_set":"Apply the requested connection state to the selected private chat.",
+    "suggested_post_decide_free":"Approval can publish or schedule the proposed content in the connected channel.",
 }
 
 
@@ -202,7 +212,7 @@ class TaskMenu:
                 targets=list(op.registry["accounts"][source_account]["targets"])
                 seed["source_target"]=targets[t.choice(targets,prompt="Select source peer")]
         t.line(spec.description,"muted")
-        editor=GuidedValues(t,schema,artifact=lambda path:op.stage_local_file(Path(path)))
+        editor=GuidedValues(t,schema,artifact=lambda path:op.stage_local_file(Path(path),context=context))
         args=editor.fields(names,set(schema.get("required",[])),initial=seed,title="Optional fields")
         # Validate the same request before execution without allocating an
         # operation ID or performing a provider call on invalid input.

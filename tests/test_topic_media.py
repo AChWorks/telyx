@@ -219,5 +219,47 @@ class TopicMediaTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("topic_id",req.model_dump())
             self.assertEqual(operation_fingerprints(method,req)[0],digest([method,req.model_dump()]))
 
+    async def test_exact_attachment_namespace_and_cross_topic_rejection(self):
+        messages,_,sends,_=self.fixture()
+        for m in messages.values():
+            m.media=document()
+        async def download(m,*,file,**kwargs):
+            if file is bytes:
+                return CONTENT
+            file.write(CONTENT)
+            return file
+        self.client.download_media.side_effect=download
+        for method in ("download_media","download_artifact"):
+            rejected=await self.call("supergroup",method,message_id=12,topic_id=2)
+            self.assertEqual(rejected["error"]["kind"],"media_message_context_mismatch",rejected)
+        self.client.download_media.assert_not_called()
+        direct=await self.call("supergroup","download_media",message_id=11,topic_id=2)
+        self.assertTrue(direct["ok"],direct)
+        self.assertEqual(direct["result"]["topic_id"],2)
+        self.assertEqual(direct["result"]["content_base64"],CONTENT64)
+        captured=await self.call("supergroup","download_artifact",message_id=11,topic_id=2)
+        self.assertTrue(captured["ok"],captured)
+        ref=captured["result"]["artifact"]
+        for fields in ({},{"topic_id":3}):
+            info=await self.call("supergroup","artifact_info",artifact=ref,**fields)
+            self.assertEqual(info["result"]["status"],"missing",info)
+        stored=await self.call("supergroup","artifact_read",artifact=ref,offset=0,length=len(CONTENT),topic_id=2)
+        self.assertEqual(stored["result"]["content_base64"],CONTENT64)
+        args={"filename":"fixture.bin","artifact":ref,"force_document":True}
+        rejected=await self.call("supergroup","send_media",operation_id="foreign-artifact",topic_id=3,**args)
+        self.assertEqual(rejected["error"]["kind"],"artifact_incomplete",rejected)
+        self.assertFalse(sends)
+        plan={"run_id":"exact-topic-artifact","steps":[
+            {"id":"capture","action":"download_artifact","scope":{"network":"main","account":"alice","target":"supergroup"},
+             "args":{"message_id":11,"topic_id":2}},
+            {"id":"send","action":"send_media","scope":{"network":"main","account":"alice","target":"supergroup"},
+             "args":{**args,"artifact":{"$ref":"capture","path":["result","artifact"]},"topic_id":2}}]}
+        result=await self.core.dispatch("scenario_run",plan)
+        self.assertTrue(result["ok"],result)
+        self.assertEqual(await self.core.dispatch("scenario_run",plan),result)
+        self.assertEqual(len(sends),1)
+        removed=await self.call("supergroup","artifact_delete",artifact=ref,topic_id=2)
+        self.assertTrue(removed["result"]["removed"])
+
 
 del ContextTests

@@ -84,11 +84,12 @@ class ContentMenu:
         message, button = items[t.choice([f"#{m['message_id']}  {b['text']} [{b.get('kind','callback')}]"
                                           for m,b in items], prompt="Choose observed button")]
         selected = {"message_id":message["message_id"],"row":button["row"],"column":button["column"]}
+        context=self.op.topic_arguments()
         kind = button.get("kind")
         if button.get("callback_key") and not button.get("requires_password"):
-            self.op.perform("click", {**selected,"callback_key":button["callback_key"]})
+            self.op.perform("click", {**selected,**context,"callback_key":button["callback_key"]})
         elif kind == "ButtonTypeDefault" and button.get("button_key"):
-            self.op.perform("click", {**selected,"button_key":button["button_key"]})
+            self.op.perform("click", {**selected,**context,"button_key":button["button_key"]})
         elif kind in ("ButtonTypeRequestPhone","ButtonTypeRequestGeoLocation") and button.get("button_key"):
             self.payload({**button,**selected})
         else:
@@ -103,7 +104,7 @@ class ContentMenu:
         t = self.t
         path = Path(t.ask("Local file path")).expanduser()
         caption = t.ask("Caption (optional)", allow_empty=True, cancel=False)
-        value = {"filename":path.name, "artifact":self.op.stage_local_file(path), "caption":caption}
+        value = {"filename":path.name, "artifact":self.op.stage_local_file(path,context=self.op.topic_arguments()), "caption":caption}
         if caption and t.choice(["Plain caption", "Formatted caption"]) == 1:
             value["entities"] = self.entities(caption)
         return value

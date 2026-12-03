@@ -17,6 +17,7 @@ from .bot_api import redact_json
 from .native_dialogs import notification_projection
 from .native_participants import rights_projection
 from .native_membership import _basic_state,_channel_state
+from .native_suggested import price_metadata,utc_date
 from .peers import peer_id
 
 
@@ -312,5 +313,19 @@ def normalize(update,actor):
                 fields["destination_marked_id"]=channel(action.channel_id)
             elif isinstance(action,types.MessageActionChannelMigrateFrom):
                 fields["source_marked_id"]=chat(action.chat_id)
+            elif isinstance(action,types.MessageActionSuggestedPostApproval):
+                fields["suggested_post_decision"]={"rejected":bool(action.rejected),
+                    "balance_too_low":bool(action.balance_too_low),
+                    "schedule_at":utc_date(action.schedule_date),"price":price_metadata(action.price),
+                    "has_reject_comment":action.reject_comment is not None}
+            elif isinstance(action,types.MessageActionSuggestedPostSuccess):
+                fields["suggested_post_success"]={"price":price_metadata(action.price)}
+            elif isinstance(action,types.MessageActionSuggestedPostRefund):
+                fields["suggested_post_refund"]={"payer_initiated":bool(action.payer_initiated)}
+            if isinstance(action,(types.MessageActionSuggestedPostApproval,types.MessageActionSuggestedPostSuccess,
+                                  types.MessageActionSuggestedPostRefund)):
+                reply=message.reply_to
+                if isinstance(reply,types.MessageReplyHeader) and reply.reply_to_peer_id is None:
+                    fields["proposal_message_id"]=reply.reply_to_msg_id
             # No raw service payload: e.g. payment, secure values or WebView data.
             yield row(marked,"service_message",**fields)

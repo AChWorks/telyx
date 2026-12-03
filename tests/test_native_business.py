@@ -102,7 +102,7 @@ class NativeBusinessTests(unittest.IsolatedAsyncioTestCase):
                 user.emoji_status=value
             elif isinstance(req,functions.account.UpdatePersonalChannelRequest):
                 full.personal_channel_id=req.channel.channel_id if isinstance(req.channel,types.InputChannel) else None
-            elif isinstance(req,functions.messages.SendMessageRequest):
+            elif isinstance(req,(functions.messages.SendMessageRequest,functions.messages.SendMediaRequest)):
                 selector=req.quick_reply_shortcut
                 if isinstance(selector,types.InputQuickReplyShortcutId):
                     sid=selector.shortcut_id
@@ -115,6 +115,15 @@ class NativeBusinessTests(unittest.IsolatedAsyncioTestCase):
                 mid=state["next"]
                 msg=types.Message(mid,types.PeerUser(101),date=STAMP,message=req.message,out=True,
                     quick_reply_shortcut_id=sid,entities=req.entities)
+                if isinstance(req,functions.messages.SendMediaRequest):
+                    media=req.media
+                    if isinstance(media,types.InputMediaContact):
+                        msg.media=types.MessageMediaContact(media.phone_number,media.first_name,media.last_name,media.vcard,0)
+                    elif isinstance(media,types.InputMediaGeoPoint):
+                        point=media.geo_point
+                        msg.media=types.MessageMediaGeo(types.GeoPoint(point.long,point.lat,0,accuracy_radius=point.accuracy_radius))
+                    else:
+                        raise AssertionError(type(media))
                 shortcuts[sid]["messages"][mid]=msg
                 return updates(types.UpdateMessageID(mid,req.random_id),types.UpdateQuickReplyMessage(copy.deepcopy(msg)))
             elif isinstance(req,functions.messages.EditMessageRequest):
@@ -181,6 +190,121 @@ class NativeBusinessTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("private fixture",str(bots))
         self.assertNotIn("access_hash",str(bots))
         self.assertNotIn(str(peer_id(OTHER_CHANNEL)),str(await self.account("account_extended_profile_read")))
+
+    async def test_connection_and_peer_lifecycle_with_native_readback(self):
+        self.fixture()
+        base=self.client.side_effect
+        bot=types.User(201,bot=True,bot_business=True,username="business_fixture",access_hash=7)
+        other=types.User(203,bot=True,bot_business=True,username="other_fixture",access_hash=8)
+        recipient=types.User(999,first_name="Fixture",access_hash=9)
+        existing=self.client.get_entity.side_effect
+        self.client.get_entity.side_effect=lambda mid:{201:bot,203:other,999:recipient}.get(mid) or existing(mid)
+        connections={}
+        paused=False
+        peer_bot=None
+        effects=[]
+        lost=False
+        async def provider(req):
+            nonlocal paused,peer_bot
+            if isinstance(req,functions.account.GetConnectedBotsRequest):
+                if lost and effects:
+                    raise ConnectionError()
+                return types.account.ConnectedBots(list(connections.values()),[bot,other])
+            if isinstance(req,functions.account.UpdateConnectedBotRequest):
+                effects.append(req)
+                bytes(req)
+                mid=req.bot.user_id
+                if req.deleted:
+                    connections.pop(mid,None)
+                else:
+                    # Telegram may replace a previous connection.
+                    r=req.recipients
+                    recipients=types.BusinessBotRecipients(**{k:getattr(r,k)
+                        for k in ("existing_chats","new_chats","contacts","non_contacts","exclude_selected")},
+                        users=[u.user_id for u in r.users or []],exclude_users=[u.user_id for u in r.exclude_users or []])
+                    connections.clear()
+                    connections[mid]=types.ConnectedBot(mid,recipients,req.rights)
+                return updates()
+            if isinstance(req,functions.messages.GetPeerSettingsRequest):
+                self.assertEqual(peer_id(req.peer),HUMAN.id)
+                return types.messages.PeerSettings(types.PeerSettings(business_bot_id=peer_bot,
+                    business_bot_paused=paused,business_bot_can_reply=not paused and peer_bot is not None,
+                    business_bot_manage_url="https://example.invalid/private"),[],[])
+            if isinstance(req,functions.account.ToggleConnectedBotPausedRequest):
+                self.assertEqual(peer_id(req.peer),HUMAN.id)
+                paused=req.paused
+                effects.append(req)
+                return True
+            if isinstance(req,functions.account.DisablePeerConnectedBotRequest):
+                self.assertEqual(peer_id(req.peer),HUMAN.id)
+                peer_bot=None
+                paused=False
+                effects.append(req)
+                return True
+            return await base(req)
+        self.client.side_effect=provider
+        value={"rights":{"reply":True,"read_messages":True},"recipients":{
+            "contacts":True,"recipient_peer_ids":[HUMAN.id],"excluded_peer_ids":[999]}}
+        args={**ACCOUNT,"operation_id":"connect","bot_id":201,"connection":value}
+        created=await self.core.dispatch("business_connection_set",args)
+        self.assertTrue(created["ok"],created)
+        self.assertTrue(created["result"]["connection"]["rights"]["read_messages"])
+        self.assertEqual(created["result"]["connection"]["recipients"]["excluded_peer_ids"],[999])
+        self.assertEqual(await self.core.dispatch("business_connection_set",args),created)
+        self.assertEqual(len(effects),1)
+        same=await self.account("business_connection_set",operation_id="same",bot_id=201,connection=value)
+        self.assertEqual(same["transition"],"already_in_requested_state")
+        self.assertEqual(len(effects),1)
+        self.core.accounts["alice"].ai_access=AccountAccess(mode="custom_access",
+            methods=["business_connection_set","account_operation"],peer_ids=[201,203,HUMAN.id])
+        denied=await self.core.dispatch("business_connection_set",{**ACCOUNT,
+            "operation_id":"remove-denied","bot_id":201,"connection":None})
+        self.assertEqual(denied["error"]["kind"],"authority_peer_denied",denied)
+        retained=await self.core.dispatch("account_operation",{**ACCOUNT,"operation_id":"connect"})
+        self.assertEqual(retained["error"]["kind"],"authority_peer_denied",retained)
+        self.assertEqual(len(effects),1)
+        self.core.accounts["alice"].ai_access=AccountAccess(mode="full_management")
+        replacement=await self.account("business_connection_set",operation_id="replace",bot_id=203,connection=value)
+        self.assertEqual(replacement["removed_bot_ids"],[201])
+        peer_bot=203
+        state=await self.account("business_peer_read",peer_id=HUMAN.id)
+        self.assertNotIn("private",str(state))
+        self.assertEqual(state["bot_id"],203)
+        for action,expected in (("pause",True),("resume",False)):
+            changed=await self.account("business_peer_set",operation_id=action,peer_id=HUMAN.id,action=action)
+            self.assertEqual(changed["paused"],expected)
+        disabled=await self.account("business_peer_set",operation_id="disable",peer_id=HUMAN.id,action="disable")
+        self.assertIsNone(disabled["bot_id"])
+        removed=await self.account("business_connection_set",operation_id="remove",bot_id=203,connection=None)
+        self.assertIsNone(removed["connection"])
+        self.assertEqual((await self.account("business_connected_bots_list"))["peers"],[])
+
+    async def test_connection_unknown_effect_and_scope_replay(self):
+        self.fixture()
+        native=self.client.side_effect
+        bot=types.User(201,bot=True,bot_business=True,access_hash=7)
+        resolver=self.client.get_entity.side_effect
+        self.client.get_entity.side_effect=lambda mid:bot if mid==201 else resolver(mid)
+        effects=[]
+        async def provider(req):
+            if isinstance(req,functions.account.GetConnectedBotsRequest):
+                if effects:
+                    raise ConnectionError("lost readback")
+                return types.account.ConnectedBots([],[])
+            if isinstance(req,functions.account.UpdateConnectedBotRequest):
+                effects.append(req)
+                bytes(req)
+                return updates()
+            return await native(req)
+        self.client.side_effect=provider
+        args={**ACCOUNT,"operation_id":"lost-connection","bot_id":201,
+              "connection":{"rights":{"reply":True},"recipients":{"recipient_peer_ids":[HUMAN.id]}}}
+        result=await self.core.dispatch("business_connection_set",args)
+        self.assertEqual(result["outcome"],"outcome_unknown",result)
+        self.assertEqual(result["progress"]["affected_peer_ids"],sorted([201,HUMAN.id]))
+        replay=await self.core.dispatch("business_connection_set",args)
+        self.assertEqual(replay,result)
+        self.assertEqual(len(effects),1)
 
     async def test_intro_automation_and_profile_controls(self):
         shortcuts,_,calls,state=self.fixture()
@@ -264,6 +388,33 @@ class NativeBusinessTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(shortcuts[sid]["messages"]),1)
         await self.account("quick_reply_delete",operation_id="delete",shortcut_id=sid)
         self.assertNotIn(sid,shortcuts)
+
+    async def test_rich_quick_reply_payload_creation_and_exact_delivery(self):
+        shortcuts,delivered,calls,_=self.fixture()
+        contact={"kind":"contact","first_name":"Synthetic fixture","phone_number":"12345"}
+        place={"kind":"location","latitude":1.0,"longitude":2.0}
+        args={**ACCOUNT,"operation_id":"rich-contact","shortcut":"rich","payload":contact}
+        first=await self.core.dispatch("quick_reply_append_payload",args)
+        self.assertTrue(first["ok"],first)
+        self.assertTrue(first["result"]["payload_verified"])
+        self.assertEqual(await self.core.dispatch("quick_reply_append_payload",args),first)
+        sid=first["result"]["shortcut_id"]
+        second=await self.account("quick_reply_append_payload",operation_id="rich-location",shortcut_id=sid,payload=place)
+        self.assertTrue(second["payload_verified"])
+        read=await self.account("quick_reply_read",shortcut_id=sid)
+        self.assertTrue(read["complete"])
+        self.assertEqual([m["payload"]["kind"] for m in read["messages"]],["contact","location"])
+        self.assertNotIn("12345",str(read))
+        sent=await self.call("human","quick_reply_send",operation_id="rich-deliver",shortcut_id=sid)
+        self.assertTrue(sent["ok"],sent)
+        self.assertEqual(len(delivered),2)
+        self.assertEqual(sum(isinstance(c,functions.messages.SendMediaRequest) for c in calls),2)
+        plan={"run_id":"rich-quick-reply","steps":[
+            step("fixture","fixture",{"value":{"phone":"12345"}},None),
+            step("template","quick_reply_append_payload",{"shortcut":"scenario_rich","payload":
+                {"kind":"contact","first_name":"Fixture","phone_number":ref("fixture","result","phone")}},ACCOUNT)]}
+        result=await self.core.dispatch("scenario_run",plan)
+        self.assertTrue(result["ok"],result)
 
     async def test_unknown_effect_and_wrong_shortcut_fail_closed(self):
         shortcuts,delivered,calls,state=self.fixture()

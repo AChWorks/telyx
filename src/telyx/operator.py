@@ -1095,7 +1095,7 @@ class Operator:
             except TelyxError as exc:
                 self.report({"ok":False,"error":exc.details})
 
-    def stage_local_file(self, path, *, validator=None):
+    def stage_local_file(self, path, *, validator=None, context=None):
         """Stage an explicitly selected regular file using the scoped artifact API."""
         try:
             fd = os.open(Path(path).expanduser(), os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
@@ -1111,7 +1111,7 @@ class Operator:
                     if not chunk and offset:
                         break
                     result = self.call("artifact_put", {
-                        **self.scope, "artifact": ref, "offset": offset,
+                        **self.scope, **(context or {}), "artifact": ref, "offset": offset,
                         "content_base64": base64.b64encode(chunk).decode("ascii"),
                     })
                     if not result.get("ok"):
@@ -1221,13 +1221,12 @@ class Operator:
             path = Path(t.ask("Local file path")).expanduser()
             caption = t.ask("Caption (optional)", allow_empty=True, cancel=False)
             document = t.choice(["Use provider media detection", "Send as document"]) == 1
-            artifact = self.stage_local_file(path)
+            artifact = self.stage_local_file(path,context=self.topic_arguments(scope))
             self.perform("send_media", {"filename": path.name, "artifact": artifact,
                                         "caption": caption, "force_document": document, **self.topic_arguments(scope)})
         elif action == 7:
             msg = t.ask("Attachment message ID", lambda s: integer(s, 1))
-            self.verify_topic_message(msg)
-            self.report(self.call("download_media", {**scope, "message_id": msg, "include_content": False}))
+            self.report(self.call("download_media", {**scope,**self.topic_arguments(scope), "message_id": msg, "include_content": False}))
         elif action in (9, 10, 11):
             msg = t.ask("Message ID in the selected chat", lambda s: integer(s, 1))
             if action == 9:

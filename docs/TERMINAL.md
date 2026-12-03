@@ -372,7 +372,8 @@ service, Select active target and MCP Tunnel Management.
   operation** recovers the original account-scoped operation ID without
   requiring a target. The **Accounts & sessions** task groups expose profile/preferences,
   privacy/security/session authorizations, contacts, Close Friends, blocklists,
-  folders/shared invitations, Business configuration and Quick Replies using
+  folders/shared invitations, Business configuration, connected bot/peer
+  state and rich contact/location Quick Replies using
   the same typed Core contracts. They work without a target when account-scoped.
   **Peers & membership** additionally exposes native creation, chat settings,
   participants, invite administration, forum topics, monoforum reads and
@@ -433,7 +434,12 @@ service, Select active target and MCP Tunnel Management.
   labels. Select a current observed inline callback or ordinary reply-keyboard
   button, or explicitly enter contact/location test data for a supported
   request button. Client-only buttons (for example URL and Mini App) display
-  their metadata rather than pretending to invoke a client. Send
+  their metadata rather than pretending to invoke a client. The selected
+  topic or user thread is also carried into attachment capture/read/staging,
+  artifact management and current keyboard actions. Native interactions
+  includes free suggested-post proposal/read/decision; the existing
+  confirmation distinguishes approval that can publish or schedule content.
+  Send
   text/slash commands verbatim, reply, edit/delete an exact outgoing message,
   construct native UTF-16 formatting spans, send media/album/voice/video
   notes, inspect an attachment digest, read events or wait with exact

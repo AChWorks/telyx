@@ -44,6 +44,7 @@ from .native_interactions import (owned_bots, interaction_context, exact_message
                                   create_poll, interaction_preflight, read_send_as, change_send_as, send_as_snapshot)
 from .native_monoforum import change_direct_messages, read_direct_messages, list_threads, read_thread, history_thread, read_thread_history, change_thread_state
 from .native_routing import message_route, monoforum_route
+from .native_suggested import suggested_metadata, free_proposal, suggestion_route, read_proposal, prepare_decision
 from .native_folders import list_folders, change_folder, PEER_LISTS
 from .native_shared_folders import read_shared_folder, change_shared_folder, SHARED_READS, SHARED_MUTATIONS, digest_slug
 from .native_blocklist import blocked_snapshot, read_block, change_block
@@ -263,6 +264,11 @@ def serialize_message(message, network, user_id, chat_id, *, peer_kind=None):
         result["peer_namespace"] = peer_namespace(chat_id)
         if getattr(message,"post",False):
             result["post"] = True
+    suggested=suggested_metadata(message)
+    if suggested is not None:
+        result["suggested_post"]=suggested
+    if getattr(message,"paid_suggested_post_stars",False) or getattr(message,"paid_suggested_post_ton",False):
+        result["paid_suggested_post_currency"]="XTR" if message.paid_suggested_post_stars else "TON"
     summary = _media_metadata(message.media)
     if summary is not None:
         result["media"] = summary
@@ -977,10 +983,12 @@ class TelegramAccount:
         client,actor,check=await self.account_context()
         return await owned_bots(client,actor,check)
 
-    async def interaction_read(self,method,req):
+    async def interaction_read(self,method,req,*,authorize=None):
         client,entity,actor,check=await self.participant_context(req.target)
         if method=="chat_send_as_read":
             return await read_send_as(client,entity,actor,check)
+        if method=="suggested_post_read":
+            return await read_proposal(client,entity,actor,req,check,authorize)
         peer,input_peer,subject=await interaction_context(client,entity,actor,req,check)
         project=lambda m:serialize_message(m,self.account.network,actor,peer.marked_id,peer_kind=peer.kind)
         if method=="message_search":
@@ -992,6 +1000,15 @@ class TelegramAccount:
 
     async def prepare_interaction(self,method,req,authorize,*,progress):
         client,entity,actor,check=await self.participant_context(req.target)
+        if method=="suggested_post_decide_free":
+            return await prepare_decision(client,entity,actor,req,check,authorize,progress)
+        if method=="suggested_post_propose_free":
+            route=await suggestion_route(client,entity,actor,req,check,authorize,for_read=False)
+            project=lambda m:serialize_message(m,self.account.network,actor,route.peer.marked_id,peer_kind=route.peer.kind)
+            async def invoke():
+                return await send_topic_message(client,entity,actor,req,check,authorize,progress,project,
+                                                suggested=free_proposal(req))
+            return invoke
         if method=="quick_reply_send":
             peer=describe_peer(entity,actor_id=actor)
             if peer.kind!="user" or peer.representation!="full":
@@ -1254,6 +1271,27 @@ class TelegramAccount:
     async def download_media(self, target, message_id, include_content, *, artifact_stream=None):
         client, bot = await self.resolve(target)
         message = await self.scoped_message(client, bot, message_id, "media_message_unavailable")
+        return await self._download_attachment(client,message,include_content,artifact_stream=artifact_stream)
+
+    async def attachment_context(self,req,authorize):
+        client,entity,actor,check=await self.participant_context(req.target)
+        route=await message_route(client,entity,actor,req,check,authorize,for_read=True)
+        route.authorize(authorize)
+        return route,client,entity,check
+
+    async def download_context_media(self,req,include_content,context,authorize,*,artifact_stream=None):
+        route,client,entity,check=context
+        message=await self.scoped_message(client,entity,req.message_id,"media_message_unavailable")
+        check()
+        if not route.belongs(message):
+            raise TelyxError("media_message_context_mismatch")
+        route.authorize(authorize)
+        result=await self._download_attachment(client,message,include_content,artifact_stream=artifact_stream)
+        check()
+        route.authorize(authorize)
+        return {**result,**route.fields()}
+
+    async def _download_attachment(self,client,message,include_content,*,artifact_stream=None):
         media = message.media
         document = isinstance(media, types.MessageMediaDocument) and isinstance(media.document, types.Document)
         photo = isinstance(media, types.MessageMediaPhoto) and isinstance(media.photo, types.Photo)
@@ -1278,7 +1316,7 @@ class TelegramAccount:
             size, sha256 = sink.size, sink.sha256.hexdigest()
         if (expected_size is not None and size != expected_size) or (photo and not size):
             raise TelyxError("unconfirmed_media_download")
-        result = {"message_id": message_id, "media": media_summary(media),
+        result = {"message_id": message.id, "media": media_summary(media),
                   "content_size": size, "content_sha256": sha256}
         if photo:
             result["photo_variant"] = options["thumb"]
@@ -1598,11 +1636,45 @@ class TelegramAccount:
             return invoke
         if action != "click":
             raise TelyxError("unknown_message_action")
-        message = await self.scoped_message(client, bot, req.message_id, "callback_message_mismatch", outgoing=False)
+        return await self.prepare_click(client,bot,req)
+
+    async def prepare_context_click(self,req,authorize,*,progress):
+        route,client,entity,check=await self.attachment_context(req,authorize)
+        invoke=await self.prepare_click(client,entity,req,route=route,check=check,
+                                        authorize=authorize,progress=progress)
+        return invoke,route.fields()
+
+    async def prepare_click(self,client,bot,req,*,route=None,check=lambda:None,authorize=lambda mid=None:None,progress=lambda value:None):
+        chat_id=peer_id(bot)
+        kind=describe_peer(bot,actor_id=self.user_id).kind
+        fields=route.fields() if route is not None else {}
+        async def selected():
+            message=await self.scoped_message(client,bot,req.message_id,"callback_message_mismatch",outgoing=False)
+            check()
+            if route is not None and not route.belongs(message):
+                raise TelyxError("callback_message_context_mismatch")
+            if route is not None:
+                route.authorize(authorize)
+            return message
+        message=await selected()
         rows = button_rows(message)
         if req.row >= len(rows) or req.column >= len(rows[req.row]):
             raise TelyxError("button_not_found")
         button = rows[req.row][req.column]
+        original_button=bytes(button)
+        original_markup=type(message.reply_markup)
+        async def recheck():
+            fresh=await selected()
+            current=button_rows(fresh)
+            if req.row>=len(current) or req.column>=len(current[req.row]):
+                raise TelyxError("button_not_found")
+            actual=current[req.row][req.column]
+            # Bind to the same native button type and exact current data;
+            # a stale observation must not invoke a changed button.
+            if bytes(actual)!=original_button or type(fresh.reply_markup) is not original_markup:
+                raise TelyxError("button_identity_changed")
+            if route is not None:
+                progress({"stage":"button_context_prepared","message_id":message.id,**fields})
         if req.button_key is not None:
             expected = button_key(self.account.network, self.user_id, chat_id,
                                   message.id, req.row, req.column, button)
@@ -1612,6 +1684,14 @@ class TelegramAccount:
                     and isinstance(button.type, types.ButtonTypeDefault)):
                 raise TelyxError("button_action_not_supported", button_kind=type(button.type).__name__)
             async def invoke_reply_button():
+                await recheck()
+                if route is not None:
+                    # A reply-keyboard text action sends a new message into
+                    # the exact observed conversation, not the general chat.
+                    send=SimpleNamespace(**fields,text=button.text,entities=None,reply_to=None)
+                    result=await send_topic_message(client,bot,route.actor,send,check,authorize,progress,
+                        lambda m:serialize_message(m,self.account.network,route.actor,chat_id,peer_kind=kind))
+                    return {**result,"button_action":"reply_text","button_message_id":message.id}
                 sent = await client.send_message(bot, button.text, parse_mode=None)
                 if (not isinstance(sent, types.Message) or sent.chat_id != chat_id
                         or sent.id <= 0 or not sent_by_actor(sent,self.user_id,chat_id)
@@ -1626,16 +1706,20 @@ class TelegramAccount:
                                     message.id, req.row, req.column, button)
         if expected_key != req.callback_key:
             raise TelyxError("button_identity_changed")
-        peer = await client.get_input_entity(bot)
+        peer = route.input_peer if route is not None else await client.get_input_entity(bot)
         async def invoke():
+            await recheck()
             # Unlike MessageButton.click(), the raw native request does not swallow
             # BotResponseTimeoutError. Retain an unknown outcome if not confirmed.
             result = await client(functions.messages.GetBotCallbackAnswerRequest(
                 peer=peer, msg_id=message.id, data=button.type.data))
             if not isinstance(result, types.messages.BotCallbackAnswer):
                 raise TelyxError("unconfirmed_callback_result")
+            check()
+            if route is not None:
+                route.authorize(authorize)
             return {"message_id": message.id, "callback_acknowledged": True,
-                    "alert": bool(result.alert), "message": redact(result.message)}
+                    "alert": bool(result.alert), "message": redact(result.message),**fields}
         return invoke
 
     async def close(self):

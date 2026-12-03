@@ -185,10 +185,14 @@ class EffectiveAuthority:
             if selected is not None:
                 self.check(req,method,marked_id=selected)
         if action in ("chat_discussion_set","account_privacy_set","close_friends_set", "account_authorization_set","account_authorization_revoke","business_greeting_set","business_away_set",
-                      "account_personal_channel_set") or (action and action.startswith(("folder_","community_"))):
+                      "account_personal_channel_set","business_connection_set","business_peer_set") or (action and action.startswith(("folder_","community_"))):
             for identifier in (set(intent.get("affected_peer_ids",[]))|set(result.get("affected_peer_ids",[]))|
                                set((progress or {}).get("affected_peer_ids",[]))):
                 self.check(req,method,marked_id=identifier)
+        if action=="business_peer_read":
+            for mid in (result.get("peer_id"),result.get("bot_id")):
+                if mid is not None:
+                    self.check(req,method,marked_id=mid)
         if action=="account_authorizations_list" and result.get("kind")=="web":
             for row in result.get("authorizations",[]):
                 self.check(req,method,marked_id=row["marked_id"])

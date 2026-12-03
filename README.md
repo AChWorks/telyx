@@ -52,7 +52,9 @@ invite administration, selected import/update/leave and cross-account reference
 joins, archive/read/notification/draft management, participant/administrator
 rights, join-request decisions, private invite administration/importer history/revoked-link cleanup and automatic
 cross-account invite-reference joins, native Forward/Copy, normalized account and peer updates, explicit SDK catch-up and durable scoped observations,
-configurable AI access and
+exact topic and user-thread attachment and callback context, native search/polls/scheduled messages,
+free suggested posts and native price observations, Business connection and peer-state management,
+text/contact/location Quick Replies, configurable AI access and
 verified resource references in scenarios. See the
 [terminal guide](docs/TERMINAL.md#use-the-menu) and
 [runtime guide](docs/RUNTIME.md#configured-authority-development-candidate)

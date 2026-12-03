@@ -161,7 +161,8 @@ def operation_intent(method, req):
     if method == "click":
         key = {"callback_key": req.callback_key} if req.callback_key is not None else {"button_key": req.button_key}
         return {"action": method, "message_id": req.message_id, "row": req.row,
-                "column": req.column, **key}
+                "column": req.column, **key,
+                **{k:getattr(req,k) for k in ("topic_id","thread_peer_id") if getattr(req,k) is not None}}
     raise TelyxError("unknown_message_action")
 
 
@@ -339,9 +340,33 @@ class Core:
     def artifacts(self, req, scope):
         self.guard_evidence(req)
         account = self.accounts[req.account]
-        key = digest([scope, binding_config(account, "user", self.session_files[req.account]),
-                      binding_config(account, ("target", req.target), self.session_files[req.account])])
-        return ArtifactStore(self.state, key)
+        parts = [scope, binding_config(account, "user", self.session_files[req.account]),
+                 binding_config(account, ("target", req.target), self.session_files[req.account])]
+        context = {k:getattr(req,k,None) for k in ("topic_id","thread_peer_id")
+                   if getattr(req,k,None) is not None}
+        if context:
+            parts.append(context)
+        return ArtifactStore(self.state, digest(parts))
+
+    def route_authorizer(self,req,method):
+        def authorize(mid=None):
+            self.guard_evidence(req)
+            self.authority.check(req,method)
+            for subject in (getattr(req,"thread_peer_id",None),mid):
+                if subject is not None:
+                    self.authority.check(req,method,marked_id=subject)
+        return authorize
+
+    async def artifact_scope(self,session,req,method):
+        # An explicit local namespace remains usable for retained evidence
+        # even when the provider or its topic is no longer available.
+        # Never address a monoforum's unscoped namespace: when omitted,
+        # resolve the ordinary participant's own native thread.
+        kind=self.accounts[req.account].targets[req.target].kind
+        if kind=="monoforum" and req.thread_peer_id is None:
+            context=await session.attachment_context(req,self.route_authorizer(req,method))
+            return req.model_copy(update={"thread_peer_id":context[0].thread_peer_id})
+        return req
 
     async def dispatch(self, method, payload, *, scenario_run_id=None, trusted_caller=None):
         # Only local transport code supplies trusted_caller, never an input
@@ -515,6 +540,8 @@ class Core:
                             result["peer_selection_partial"]=True
                         result["peers"]=visible
                 elif method in SETTINGS_READS:
+                    if method=="business_peer_read":
+                        self.authority.check(req,method,marked_id=req.peer_id)
                     result=await session.account_setting(method,req)
                     if method=="account_authorizations_list" and req.kind=="web":
                         visible=self.authority.filter_rows(req,method,result["authorizations"],"marked_id")
@@ -762,7 +789,8 @@ class Core:
                 self.guard_evidence(req)
                 return {"ok": True, "result": asdict(result)}
             if method in INTERACTION_READS:
-                result=await session.interaction_read(method,req)
+                result=await (session.interaction_read(method,req,authorize=self.route_authorizer(req,method))
+                              if method=="suggested_post_read" else session.interaction_read(method,req))
                 self.guard_evidence(req)
                 self.authority.check(req,method)
                 if method=="chat_send_as_read":
@@ -792,14 +820,24 @@ class Core:
                 self.journal.remember_history(scope, messages)
                 return {"ok": True, "result": messages}
             if method == "download_media":
-                result = await session.download_media(req.target, req.message_id, req.include_content)
+                if req.topic_id is not None or req.thread_peer_id is not None or target.kind=="monoforum":
+                    authorize=self.route_authorizer(req,method)
+                    context=await session.attachment_context(req,authorize)
+                    result=await session.download_context_media(req,req.include_content,context,authorize)
+                    context[0].authorize(authorize)
+                else:
+                    result = await session.download_media(req.target, req.message_id, req.include_content)
                 self.guard_evidence(req)
+                self.authority.check_related_evidence(req,method,method,result)
                 # Record only the verified message association, never file bytes.
                 self.journal.remember_history(scope, [result])
                 return {"ok": True, "result": result}
             if method.startswith("artifact_"):
+                artifact_req=await self.artifact_scope(session,req,method)
+                authorize=self.route_authorizer(artifact_req,method)
                 async with self._artifact_lock:
-                    store = self.artifacts(req, scope)
+                    authorize()
+                    store = self.artifacts(artifact_req, scope)
                     if method == "artifact_list":
                         result = await disk_io(store.list, req.after, req.limit, req.modified_before)
                     elif method == "artifact_info":
@@ -815,17 +853,29 @@ class Core:
                                   "eof": req.offset + len(chunk) == req.artifact.size}
                     else:
                         result = await disk_io(store.delete, req.artifact)
-                    self.guard_evidence(req)
+                    authorize()
                 return {"ok": True, "result": result}
             if method == "download_artifact":
-                store = self.artifacts(req, scope)
+                authorize=self.route_authorizer(req,method)
+                context=None
+                artifact_req=req
+                if req.topic_id is not None or req.thread_peer_id is not None or target.kind=="monoforum":
+                    context=await session.attachment_context(req,authorize)
+                    artifact_req=req.model_copy(update=context[0].fields())
+                authorize=self.route_authorizer(artifact_req,method)
+                store = self.artifacts(artifact_req, scope)
                 with store.capture() as stream:
-                    result = await session.download_media(req.target, req.message_id, False, artifact_stream=stream)
-                    self.guard_evidence(req)
+                    if context is None:
+                        result=await session.download_media(req.target,req.message_id,False,artifact_stream=stream)
+                    else:
+                        result=await session.download_context_media(req,False,context,authorize,artifact_stream=stream)
+                    authorize()
+                    self.authority.check_related_evidence(req,method,method,result)
                     ref = ArtifactRef(sha256=result["content_sha256"], size=result["content_size"])
                     async with self._artifact_lock:
-                        self.guard_evidence(req)
+                        authorize()
                         await disk_io(store.publish, stream, ref)
+                    authorize()
                 self.journal.remember_history(scope, [result])
                 return {"ok": True, "result": {**result, "artifact": ref.model_dump()}}
             if method == "operation_list":
@@ -994,9 +1044,18 @@ class Core:
             if method in ("send_media","send_album"):
                 items=[req] if method=="send_media" else req.files
                 if any(item.artifact is not None for item in items):
-                    store=self.artifacts(req,scope)
+                    artifact_req=await self.artifact_scope(session,req,method)
+                    self.route_authorizer(artifact_req,method)()
+                    store=self.artifacts(artifact_req,scope)
                     for item in items:
-                        item.attach_store(store)
+                        selected=store
+                        # Existing whole-forum staging is a legitimate source
+                        # for sends into any of its topics. Never search a
+                        # different topic or an unscoped monoforum namespace.
+                        if (item.artifact is not None and artifact_req.topic_id is not None
+                                and store.info(item.artifact)["status"]=="missing"):
+                            selected=self.artifacts(artifact_req.model_copy(update={"topic_id":None}),scope)
+                        item.attach_store(selected)
             if account_only:
                 def check_account_authority(marked_id):
                     guard(req)
@@ -1107,6 +1166,11 @@ class Core:
                 invoke = await session.prepare_participant(method, req, check_subject_authority,
                     progress=lambda value:self.journal.progress(req.operation_id,value))
                 intent = operation_intent(method, req)
+            elif method=="click" and (req.topic_id is not None or req.thread_peer_id is not None
+                    or self.accounts[req.account].targets[req.target].kind=="monoforum"):
+                invoke,fields=await session.prepare_context_click(req,self.route_authorizer(req,method),
+                    progress=lambda value:self.journal.progress(req.operation_id,value))
+                intent={**operation_intent(method,req),**fields}
             elif method in ("send","send_payload","send_media","send_album","edit_message","delete_message") and (
                     any(getattr(req,k,None) is not None for k in ("topic_id","thread_peer_id","send_as_id"))
                     or self.accounts[req.account].targets[req.target].kind=="monoforum"):

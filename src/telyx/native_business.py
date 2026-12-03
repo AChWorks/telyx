@@ -20,15 +20,16 @@ from .config import TelyxError
 from .message_content import native_entities,projected_entities,redact_projected_links,verify_text
 from .native_account import self_snapshot, contact_reference
 from .native_interactions import update_vector
+from .native_payload import native_media, payload_metadata, verify_payload
 from .peers import describe_peer,dialog_summary,peer_id
 
 
 BUSINESS_READS={"business_profile_read","business_connected_bots_list","account_extended_profile_read",
-                "quick_reply_list","quick_reply_read","account_emoji_status_list","account_personal_channels_list"}
+                "quick_reply_list","quick_reply_read","account_emoji_status_list","account_personal_channels_list","business_peer_read"}
 BUSINESS_MUTATIONS={"business_hours_set","business_location_set","account_birthday_set","quick_reply_append",
-                    "quick_reply_edit","quick_reply_rename","quick_reply_order","quick_reply_delete",
+                    "quick_reply_edit","quick_reply_append_payload","quick_reply_rename","quick_reply_order","quick_reply_delete",
                     "quick_reply_delete_messages","business_intro_set","business_greeting_set","business_away_set",
-                    "account_emoji_status_set","account_personal_channel_set"}
+                    "account_emoji_status_set","account_personal_channel_set","business_connection_set","business_peer_set"}
 RECIPIENT_FLAGS=("existing_chats","new_chats","contacts","non_contacts","exclude_selected")
 BOT_RIGHTS=("reply","read_messages","delete_sent_messages","delete_received_messages","edit_name",
             "edit_bio","edit_profile_photo","edit_username","view_gifts","sell_gifts","change_gift_settings",
@@ -206,6 +207,12 @@ async def emoji_status_list(client,req,check):
 
 
 def business_related_ids(method,req):
+    if method=="business_connection_set":
+        selected=req.connection
+        return sorted({req.bot_id}|(set(selected.recipients.recipient_peer_ids)|
+            set(selected.recipients.excluded_peer_ids) if selected is not None else set()))
+    if method=="business_peer_set":
+        return [req.peer_id]
     if method=="account_personal_channel_set":
         return [] if req.personal_channel_id is None else [req.personal_channel_id]
     if method in ("business_greeting_set","business_away_set"):
@@ -214,13 +221,17 @@ def business_related_ids(method,req):
     return []
 
 
-async def input_recipients(client,actor,value,check,authorize):
-    ids=value.recipient_peer_ids
+async def recipient_refs(client,actor,ids,check,authorize):
     users=[]
     for mid in ids:
         authorize(mid)
         users.append(types.InputUserSelf() if mid==actor else await contact_reference(client,actor,mid,check))
-    return types.InputBusinessRecipients(**{k:getattr(value,k) for k in RECIPIENT_FLAGS},users=users or None)
+    return users or None
+
+
+async def input_recipients(client,actor,value,check,authorize):
+    users=await recipient_refs(client,actor,value.recipient_peer_ids,check,authorize)
+    return types.InputBusinessRecipients(**{k:getattr(value,k) for k in RECIPIENT_FLAGS},users=users)
 
 
 def equivalent_recipients(actual,desired):
@@ -296,6 +307,7 @@ def template_projection(message):
                  "text":message.message or "","entities":projected_entities(message.entities,message.message or ""),
                  "has_media":message.media is not None and not isinstance(message.media,types.MessageMediaEmpty),
                  "media_kind":type(message.media).__name__ if message.media else None,
+                 **({"payload":payload_metadata(message.media)} if payload_metadata(message.media) is not None else {}),
                  "edit_date":message.edit_date.isoformat() if message.edit_date else None})
 
 
@@ -310,11 +322,149 @@ async def read_shortcut(client,actor,shortcut_id,check):
                  "complete":complete,"basis":"native_quick_reply"})
 
 
+async def business_peer_context(client,actor,mid,check):
+    user=await client.get_entity(mid)
+    check()
+    if (not isinstance(user,types.User) or user.deleted or user.min or
+            peer_id(user)!=mid):
+        raise TelyxError("business_peer_identity_unconfirmed")
+    return utils.get_input_peer(user)
+
+
+async def business_peer_state(client,mid,input_peer,check):
+    response=await client(functions.messages.GetPeerSettingsRequest(input_peer))
+    check()
+    if not isinstance(response,types.messages.PeerSettings) or not isinstance(response.settings,types.PeerSettings):
+        raise TelyxError("business_peer_settings_unconfirmed")
+    settings=response.settings
+    bot=settings.business_bot_id
+    if bot is not None and (type(bot) is not int or bot<=0):
+        raise TelyxError("business_connection_identity_unconfirmed")
+    return {"peer_id":mid,"bot_id":bot,"paused":bool(settings.business_bot_paused),
+            "can_reply":bool(settings.business_bot_can_reply),"basis":"native_peer_settings"}
+
+
+async def change_business_peer(client,actor,req,check,authorize,progress):
+    authorize(req.peer_id)
+    peer=await business_peer_context(client,actor,req.peer_id,check)
+    before=await business_peer_state(client,req.peer_id,peer,check)
+    bot=before["bot_id"]
+    if bot is not None:
+        authorize(bot)
+    affected=sorted({req.peer_id}|({bot} if bot is not None else set()))
+    if bot is None:
+        if req.action=="disable":
+            return {**before,"affected_peer_ids":affected,"transition":"already_in_requested_state"}
+        raise TelyxError("business_peer_connection_unavailable")
+    desired=req.action=="pause"
+    if req.action!="disable" and before["paused"]==desired:
+        return {**before,"affected_peer_ids":affected,"transition":"already_in_requested_state"}
+    request=(functions.account.DisablePeerConnectedBotRequest(peer) if req.action=="disable" else
+             functions.account.ToggleConnectedBotPausedRequest(peer,desired))
+    check()
+    for mid in affected:
+        authorize(mid)
+    progress({"stage":"business_peer_prepared","affected_peer_ids":affected})
+    response=await client(request)
+    try:
+        check()
+        if response is not True:
+            raise TelyxError("business_peer_acknowledgement_unconfirmed")
+        after=await business_peer_state(client,req.peer_id,peer,check)
+        if (req.action=="disable" and after["bot_id"] is not None) or (
+                req.action!="disable" and (after["bot_id"]!=bot or after["paused"]!=desired)):
+            raise TelyxError("business_peer_state_unconfirmed")
+        for mid in affected:
+            authorize(mid)
+        authorize(None)
+        return {**after,"affected_peer_ids":affected,"transition":"requested_state_verified"}
+    except Exception as exc:
+        raise TelyxError("business_peer_readback_unconfirmed",error_type=type(exc).__name__,
+                         reason=exc.details["kind"] if isinstance(exc,TelyxError) else "native_readback_failed") from None
+
+
+def connection_ids(row):
+    return {row["marked_id"]}|set(row["recipients"]["recipient_peer_ids"])|set(row["recipients"]["excluded_peer_ids"])
+
+
+def same_connection(actual,desired):
+    return (actual["rights"]==desired.rights.model_dump() and
+            equivalent_recipients(actual["recipients"],desired.recipients.model_dump()) and
+            set(actual["recipients"]["excluded_peer_ids"])==set(desired.recipients.excluded_peer_ids))
+
+
+async def change_connection(client,actor,req,check,authorize,progress):
+    before={row["marked_id"]:row for row in (await connected_bots(client,actor,check))["peers"]}
+    desired=req.connection
+    selected=before.get(req.bot_id)
+    affected=set(business_related_ids("business_connection_set",req))
+    already=(desired is None and selected is None) or (
+        desired is not None and selected is not None and same_connection(selected,desired))
+    # Connecting may replace an existing native connection. Check all
+    # identities that the provider can replace, including old selectors.
+    for row in (before.values() if desired is not None and not already else [selected] if selected else []):
+        affected.update(connection_ids(row))
+    for mid in sorted(affected):
+        authorize(mid)
+    if already:
+        return {"bot_id":req.bot_id,"connection":selected,"affected_peer_ids":sorted(affected),
+                "transition":"already_in_requested_state","basis":"native_connected_business_bots"}
+    bot=await client.get_entity(req.bot_id)
+    check()
+    if (not isinstance(bot,types.User) or not bot.bot or bot.min or bot.deleted or peer_id(bot)!=req.bot_id):
+        raise TelyxError("business_bot_identity_unconfirmed")
+    if desired is not None:
+        value=desired.recipients
+        recipients=types.InputBusinessBotRecipients(**{k:getattr(value,k) for k in RECIPIENT_FLAGS},
+            users=await recipient_refs(client,actor,value.recipient_peer_ids,check,authorize),
+            exclude_users=await recipient_refs(client,actor,value.excluded_peer_ids,check,authorize))
+        rights=types.BusinessBotRights(**desired.rights.model_dump())
+    else:
+        recipients=types.InputBusinessBotRecipients()
+        rights=None
+    request=functions.account.UpdateConnectedBotRequest(utils.get_input_user(bot),recipients,
+        deleted=desired is None,rights=rights)
+    check()
+    for mid in sorted(affected):
+        authorize(mid)
+    progress({"stage":"business_connection_prepared","affected_peer_ids":sorted(affected)})
+    response=await client(request)
+    try:
+        check()
+        if not isinstance(response,(types.Updates,types.UpdatesCombined,types.UpdateShort,types.UpdatesTooLong)):
+            raise TelyxError("business_connection_acknowledgement_unconfirmed")
+        after={row["marked_id"]:row for row in (await connected_bots(client,actor,check))["peers"]}
+        actual=after.get(req.bot_id)
+        if (desired is None and actual is not None) or (
+                desired is not None and (actual is None or not same_connection(actual,desired))):
+            raise TelyxError("business_connection_state_unconfirmed")
+        # Distinguish actual provider replacement from unrelated additions
+        # or modifications; never certify a changed unrelated connection.
+        for mid,row in after.items():
+            if mid!=req.bot_id and row!=before.get(mid):
+                raise TelyxError("business_connection_inventory_changed")
+        removed=sorted(set(before)-set(after))
+        if desired is None and set(removed)-{req.bot_id}:
+            raise TelyxError("business_connection_inventory_changed")
+        for mid in sorted(affected):
+            authorize(mid)
+        authorize(None)
+        return {"bot_id":req.bot_id,"connection":actual,"removed_bot_ids":removed,
+                "affected_peer_ids":sorted(affected),"transition":"requested_state_verified",
+                "basis":"native_connected_business_bots"}
+    except Exception as exc:
+        raise TelyxError("business_connection_readback_unconfirmed",error_type=type(exc).__name__,
+                         reason=exc.details["kind"] if isinstance(exc,TelyxError) else "native_readback_failed") from None
+
+
 async def read_business(client,actor,req,method,check):
     if method=="business_profile_read":
         return await business_profile(client,actor,check)
     if method=="business_connected_bots_list":
         return await connected_bots(client,actor,check)
+    if method=="business_peer_read":
+        peer=await business_peer_context(client,actor,req.peer_id,check)
+        return await business_peer_state(client,req.peer_id,peer,check)
     if method=="account_extended_profile_read":
         return await extended_profile(client,actor,check)
     if method=="account_emoji_status_list":
@@ -494,7 +644,8 @@ async def change_profile(client,actor,req,method,check,authorize,progress):
 async def change_shortcut(client,actor,req,method,check,authorize,progress):
     before=await shortcut_inventory(client,check)
     sid=getattr(req,"shortcut_id",None)
-    if method=="quick_reply_append":
+    append=method in ("quick_reply_append","quick_reply_append_payload")
+    if append:
         if sid is not None:
             if sid not in before:
                 raise TelyxError("quick_reply_shortcut_unavailable")
@@ -509,8 +660,13 @@ async def change_shortcut(client,actor,req,method,check,authorize,progress):
                 raise TelyxError("quick_reply_identity_mismatch")
             sid=matching[0] if matching else None
         old_ids=set(await shortcut_messages(client,actor,sid,check)) if sid is not None else set()
-        request=functions.messages.SendMessageRequest(types.InputPeerSelf(),req.text,entities=native_entities(req.entities),
-                                                       quick_reply_shortcut=selector,random_id=secrets.randbits(63) or 1)
+        random_id=secrets.randbits(63) or 1
+        if method=="quick_reply_append_payload":
+            request=functions.messages.SendMediaRequest(types.InputPeerSelf(),native_media(req.payload),"",
+                                                        quick_reply_shortcut=selector,random_id=random_id)
+        else:
+            request=functions.messages.SendMessageRequest(types.InputPeerSelf(),req.text,entities=native_entities(req.entities),
+                                                          quick_reply_shortcut=selector,random_id=random_id)
     elif method=="quick_reply_order":
         if set(req.order)!=set(before):
             raise TelyxError("quick_reply_order_inventory_mismatch")
@@ -551,8 +707,8 @@ async def change_shortcut(client,actor,req,method,check,authorize,progress):
         response=None
     try:
         check()
-        if method in ("quick_reply_append","quick_reply_edit"):
-            if method=="quick_reply_append":
+        if append or method=="quick_reply_edit":
+            if append:
                 candidates=[u.message for u in update_vector(response) if isinstance(u,types.UpdateQuickReplyMessage)
                             and isinstance(u.message,types.Message) and peer_id(u.message.peer_id)==actor
                             and u.message.quick_reply_shortcut_id is not None]
@@ -571,16 +727,22 @@ async def change_shortcut(client,actor,req,method,check,authorize,progress):
                 mid=req.shortcut_message_id
             progress({"stage":"quick_reply_acknowledged","shortcut_id":sid,"shortcut_message_id":mid})
             after=await shortcut_inventory(client,check)
-            if sid not in after or (method=="quick_reply_append" and req.shortcut is not None
+            if sid not in after or (append and req.shortcut is not None
                                     and after[sid]["shortcut"]!=req.shortcut):
                 raise TelyxError("quick_reply_identity_mismatch")
-            if method=="quick_reply_append" and after[sid]["count"]!=len(old_ids)+1:
+            if append and after[sid]["count"]!=len(old_ids)+1:
                 raise TelyxError("quick_reply_append_count_unconfirmed")
             selected=await shortcut_messages(client,actor,sid,check,[mid])
             if mid not in selected:
                 raise TelyxError("quick_reply_message_unconfirmed")
-            verify_text(selected[mid],req,error_kind="quick_reply_text_mismatch")
-            result={**after[sid],"template":template_projection(selected[mid]),"shortcut_message_id":mid}
+            verification={}
+            if method=="quick_reply_append_payload":
+                if selected[mid].raw_text:
+                    raise TelyxError("quick_reply_payload_text_mismatch")
+                verification=verify_payload(selected[mid].media,req.payload)
+            else:
+                verify_text(selected[mid],req,error_kind="quick_reply_text_mismatch")
+            result={**after[sid],"template":template_projection(selected[mid]),"shortcut_message_id":mid,**verification}
         else:
             if method in ("quick_reply_order","quick_reply_rename","quick_reply_delete") and response is not True:
                 raise TelyxError("quick_reply_acknowledgement_unconfirmed")
@@ -612,6 +774,10 @@ async def change_shortcut(client,actor,req,method,check,authorize,progress):
 
 
 async def change_business(client,actor,req,method,check,authorize,progress):
+    if method=="business_connection_set":
+        return await change_connection(client,actor,req,check,authorize,progress)
+    if method=="business_peer_set":
+        return await change_business_peer(client,actor,req,check,authorize,progress)
     if method.startswith("quick_reply_"):
         return await change_shortcut(client,actor,req,method,check,authorize,progress)
     return await change_profile(client,actor,req,method,check,authorize,progress)
@@ -620,7 +786,10 @@ async def change_business(client,actor,req,method,check,authorize,progress):
 def message_fidelity(message):
     # Compare native content semantics without retaining file references.
     media=message.media
-    if isinstance(media,types.MessageMediaDocument):
+    payload=payload_metadata(media)
+    if payload is not None:
+        media_value=("payload",payload)
+    elif isinstance(media,types.MessageMediaDocument):
         media_value=("document",getattr(media.document,"id",None))
     elif isinstance(media,types.MessageMediaPhoto):
         media_value=("photo",getattr(media.photo,"id",None))

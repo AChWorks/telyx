@@ -163,6 +163,15 @@ class NativeUpdateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rows[0]["participant_ids"],[HUMAN.id])
         self.assertEqual(rows[1]["service_action"],"MessageActionWebViewDataSentMe")
         self.assertNotIn("raw-private-webapp-payload",str(rows))
+        await self.emit(types.UpdateNewMessage(types.MessageService(11,peer,date=NOW,
+            action=types.MessageActionSuggestedPostApproval(rejected=True,reject_comment="private rejection",
+                price=types.StarsTonAmount(1000)),reply_to=types.MessageReplyHeader(reply_to_msg_id=7)),6,1))
+        event=(await self.peer_events("group"))[-1]
+        self.assertEqual(event["proposal_message_id"],7)
+        self.assertEqual(event["suggested_post_decision"]["price"],{"currency":"TON","nanograms":1000})
+        self.assertTrue(event["suggested_post_decision"]["has_reject_comment"])
+        self.assertNotIn("private rejection",str(event))
+
 
     async def test_explicit_recovery_is_queued_not_complete_and_preserves_cursor(self):
         await self.establish("channel")

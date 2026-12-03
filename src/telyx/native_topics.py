@@ -381,12 +381,14 @@ async def topic_reply_header(client,entity,marked_id,topic_id,reply_to,check):
         top_msg_id=topic_id if topic_id!=1 and reply_to!=topic_id else None)
 
 
-async def send_topic_message(client,entity,actor,req,check,authorize,progress,project,*,payload=False):
+async def send_topic_message(client,entity,actor,req,check,authorize,progress,project,*,payload=False,suggested=None):
     from .message_content import native_entities, verify_text, reply_context
     from .native_payload import native_media, verify_payload
     from .native_routing import message_route
     route=await message_route(client,entity,actor,req,check,authorize)
     peer,input_peer,reply=route.peer,route.input_peer,route.reply
+    if suggested is not None and peer.kind!="monoforum":
+        raise TelyxError("suggested_post_monoforum_required")
     prefix="forum" if route.topic_id is not None else "monoforum" if route.thread_peer_id is not None else "native"
     random_id=secrets.randbits(63) or 1
     if payload:
@@ -394,7 +396,8 @@ async def send_topic_message(client,entity,actor,req,check,authorize,progress,pr
             random_id=random_id,reply_to=reply,send_as=route.send_as)
     else:
         request=functions.messages.SendMessageRequest(input_peer,req.text,
-            random_id=random_id,reply_to=reply,entities=native_entities(req.entities),send_as=route.send_as)
+            random_id=random_id,reply_to=reply,entities=native_entities(req.entities),send_as=route.send_as,
+            suggested_post=suggested)
     route.authorize(authorize)
     if route.fields():
         progress({"stage":prefix+"_message_prepared",**route.fields()})
@@ -428,6 +431,9 @@ async def send_topic_message(client,entity,actor,req,check,authorize,progress,pr
                 verification["button_message_id"]=req.button.message_id
         else:
             verify_text(message,req,error_kind=prefix+"_send_content_mismatch")
+        if suggested is not None:
+            from .native_suggested import verify_proposal
+            verification["suggested_post"]=verify_proposal(message,suggested)
         if req.reply_to is not None:
             context=reply_context(message,peer.marked_id)
             if (message.reply_to_msg_id!=req.reply_to or context is None or

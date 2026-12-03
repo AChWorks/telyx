@@ -86,10 +86,10 @@ Supported actions:
 | send_media | `filename`, exactly one of `content_base64` or `artifact`, and optional caption/entities, document, voice/video, reply, topic_id and streaming options; same as the [runtime media method](RUNTIME.md#media-and-deletion-observations). |
 | send_album | Ordered `files` and optional topic_id and album options; same as the runtime media method. |
 | fixture | Local, unscoped literal JSON `value`; returns it as result for reuse by later references. |
-| download_media | `message_id`; read the actual attachment and retain metadata, size and SHA-256 (not the attachment bytes). Compare the returned digest/size with an expected value using `assert`. |
-| download_artifact | `message_id`; verified stored reference usable by a later scoped send; keep bytes until recovery is complete. |
+| download_media | `message_id`, optional `topic_id` or `thread_peer_id`; read the actual attachment and retain metadata, size and SHA-256 (not the attachment bytes). Compare the returned digest/size with an expected value using `assert`. |
+| download_artifact | `message_id`, optional `topic_id` or `thread_peer_id`; verified stored reference usable by a later scoped send; keep bytes until recovery is complete. |
 | send_payload | Explicit typed contact/location, optional exact request-button reference, reply_to and topic_id. |
-| click | `message_id`, `row`, `column`, exactly one `callback_key` or `button_key`; recorded action on the exact keyboard. |
+| click | `message_id`, `row`, `column`, exactly one `callback_key` or `button_key`, optional `topic_id` or `thread_peer_id`; recorded action on the exact keyboard. |
 | wait_event | `after` (exclusive event sequence), nonempty exact-field `match` and/or typed `predicate`, finite nonnegative `timeout_seconds`. Returns the first matching recorded event. |
 | assert | `actual`, exactly one of `equals` or `predicate`. |
 | backend_assert | Literal `hook` alias; `correlation`, `path`, exactly one of `equals` or `predicate`; comparison of explicitly exported backend evidence. See [Backend assertion hooks](#backend-assertion-hooks). |
@@ -501,8 +501,15 @@ prior results rather than guessing them. In a poll vote, an element of
 typed arrays still validate during preflight, and all resolved values validate
 again before any effect.
 
-Account-scoped Quick Reply creation yields `shortcut_id` and
-`shortcut_message_id`. A following peer-scoped `quick_reply_send` may use
+Account-scoped Quick Reply creation (formatted text or
+`quick_reply_append_payload` with native contact/location) yields `shortcut_id`
+and `shortcut_message_id`. Business connection and peer-state methods use
+the same durable scenario path, with related identities checked for live
+and retained evidence. Free suggested-post scenarios can propose, read and
+decide on the exact native user thread; use separate authorized actors and
+explicit operation inputs. A confirmed proposal decision is not evidence of
+publication or payment. Scoped artifact references need the same topic or
+thread fields on later storage/read/send steps. A following peer-scoped `quick_reply_send` may use
 these references, including a reference within the optional
 `shortcut_message_ids` array. Its result contains ordinary delivered
 `message_id` values separately. Delete the template in an explicit teardown

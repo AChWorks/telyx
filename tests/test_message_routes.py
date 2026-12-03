@@ -211,6 +211,150 @@ class MessageRouteTests(unittest.IsolatedAsyncioTestCase):
             functions.messages.GetSavedDialogsByIDRequest,functions.messages.GetSavedHistoryRequest,
             functions.messages.ReadSavedHistoryRequest)) for c in calls))
 
+
+    async def check_monoforum_artifact_authority(self,admin):
+        from test_media import CONTENT,document
+        from hashlib import sha256
+        alias,mid,thread,messages,_,_=await self.mono_fixture(admin)
+        for m in messages.values():
+            m.media=document()
+        async def download(m,*,file,**kwargs):
+            if file is bytes:
+                return CONTENT
+            file.write(CONTENT)
+            return file
+        self.client.download_media.side_effect=download
+        fields={"thread_peer_id":thread} if admin else {}
+        if admin:
+            rejected=await self.call(alias,"download_media",message_id=10)
+            self.assertFalse(rejected["ok"],rejected)
+        rejected=await self.call(alias,"download_artifact",message_id=11,**fields)
+        self.assertEqual(rejected["error"]["kind"],"media_message_context_mismatch",rejected)
+        self.client.download_media.assert_not_called()
+        value=await self.good(alias,"download_artifact",message_id=10,**fields)
+        self.assertEqual(value["thread_peer_id"],thread)
+        self.assertEqual(value["content_sha256"],sha256(CONTENT).hexdigest())
+        ref=value["artifact"]
+        self.assertEqual((await self.good(alias,"artifact_info",artifact=ref,**fields))["status"],"complete")
+        self.assertEqual((await self.good(alias,"artifact_info",artifact=ref,thread_peer_id=thread))["status"],"complete")
+        self.core.accounts["alice"].ai_access=AccountAccess(mode="custom_access",
+            methods=["download_artifact","artifact_info"],peer_ids=[mid])
+        denied=await self.call(alias,"artifact_info",artifact=ref,**fields)
+        self.assertEqual(denied["error"]["kind"],"authority_peer_denied",denied)
+        self.core.accounts["alice"].ai_access=AccountAccess(mode="full_management")
+        await self.good(alias,"artifact_delete",artifact=ref,thread_peer_id=thread)
+
+    async def test_admin_monoforum_artifact_authority(self):
+        await self.check_monoforum_artifact_authority(True)
+
+    async def test_user_monoforum_artifact_authority(self):
+        await self.check_monoforum_artifact_authority(False)
+
+    async def check_suggested_post_flow(self,admin):
+        alias,mid,thread,messages,calls,state=await self.mono_fixture(admin)
+        base=self.client.side_effect
+        decisions=[]
+        sends=[]
+        lost=False
+        wrong_comment_peer=False
+        async def provider(req):
+            if isinstance(req,functions.messages.SendMessageRequest):
+                response=await base(req)
+                if req.suggested_post is not None:
+                    sends.append(req)
+                    message=messages[state["next"]]
+                    message.suggested_post=copy.deepcopy(req.suggested_post)
+                return response
+            if isinstance(req,functions.messages.ToggleSuggestedPostApprovalRequest):
+                decisions.append(req)
+                bytes(req)
+                self.assertEqual(peer_id(req.peer),mid)
+                proposal=messages[req.msg_id].suggested_post
+                proposal.accepted=not req.reject
+                proposal.rejected=bool(req.reject)
+                if req.schedule_date is not None:
+                    proposal.schedule_date=req.schedule_date
+                if lost:
+                    raise ConnectionError("lost reply")
+                if req.reject_comment is not None:
+                    i=max(messages)+1
+                    service=types.MessageService(i,types.PeerChannel(901),date=STAMP,
+                        action=types.MessageActionSuggestedPostApproval(rejected=True,reject_comment=req.reject_comment),
+                        saved_peer_id=types.PeerUser(thread),
+                        reply_to=types.MessageReplyHeader(reply_to_msg_id=req.msg_id,
+                            reply_to_peer_id=types.PeerChannel(9999) if wrong_comment_peer else None),out=True)
+                    messages[i]=service
+                    return types.Updates([types.UpdateNewChannelMessage(service,1,1)],[],[],STAMP,1)
+                return types.Updates([],[],[],STAMP,1)
+            return await base(req)
+        self.client.side_effect=provider
+        p={"thread_peer_id":thread} if admin else {}
+        request={"operation_id":"free-proposal","text":"Synthetic suggested post",
+                 "schedule_at":"2027-01-01T01:00:00+01:00",**p}
+        result=await self.call(alias,"suggested_post_propose_free",**request)
+        self.assertTrue(result["ok"],result)
+        self.assertEqual(result["result"]["thread_peer_id"],thread)
+        self.assertEqual(result["result"]["suggested_post"],{"state":"pending","price":None,
+            "schedule_at":"2027-01-01T00:00:00+00:00"})
+        self.assertEqual(await self.call(alias,"suggested_post_propose_free",**request),result)
+        self.assertEqual(len(sends),1)
+        proposal_mid=result["result"]["message_id"]
+        selected=await self.good(alias,"suggested_post_read",message_id=proposal_mid,**p)
+        self.assertTrue(selected["outgoing"])
+        rejected=await self.call(alias,"suggested_post_decide_free",operation_id="outgoing",
+                                 message_id=proposal_mid,approve=True,**p)
+        self.assertEqual(rejected["error"]["kind"],"suggested_post_incoming_required",rejected)
+        messages[10].suggested_post=types.SuggestedPost(price=types.StarsAmount(123,0))
+        paid=await self.good(alias,"suggested_post_read",message_id=10,**p)
+        self.assertEqual(paid["suggested_post"]["price"],{"currency":"XTR","amount":123,"nanos":0})
+        denied=await self.call(alias,"suggested_post_decide_free",operation_id="paid",
+                               message_id=10,approve=True,**p)
+        self.assertEqual(denied["error"]["kind"],"suggested_post_paid_effect_not_in_free_method",denied)
+        messages[11].suggested_post=types.SuggestedPost()
+        denied=await self.call(alias,"suggested_post_decide_free",operation_id="foreign",
+                               message_id=11,approve=True,**p)
+        self.assertEqual(denied["error"]["kind"],"suggested_post_message_mismatch",denied)
+        self.assertEqual(decisions,[])
+        messages[10].suggested_post=types.SuggestedPost()
+        counter=await self.good(alias,"suggested_post_propose_free",operation_id="counterproposal",
+                                text="Counter",reply_to=10,**p)
+        self.assertEqual(counter["reply_to"],10)
+        decision={"operation_id":"approve","message_id":10,"approve":True,
+                  "schedule_at":"2027-01-01T00:00:00Z",**p}
+        accepted=await self.call(alias,"suggested_post_decide_free",**decision)
+        self.assertTrue(accepted["ok"],accepted)
+        self.assertEqual(accepted["result"]["suggested_post"]["state"],"accepted")
+        self.assertEqual(await self.call(alias,"suggested_post_decide_free",**decision),accepted)
+        self.assertEqual(len(decisions),1)
+        # Restore only this synthetic fixture to exercise the independent rejection path.
+        messages[10].suggested_post=types.SuggestedPost()
+        rejection=await self.good(alias,"suggested_post_decide_free",operation_id="reject",message_id=10,
+                                  approve=False,reject_comment="Synthetic note",**p)
+        self.assertTrue(rejection["reject_comment_verified"])
+        self.assertEqual(rejection["suggested_post"]["state"],"rejected")
+        self.assertNotIn("Synthetic note",str(rejection))
+        messages[10].suggested_post=types.SuggestedPost()
+        lost=True
+        args={"operation_id":"lost-decision","message_id":10,"approve":True,**p}
+        unknown=await self.call(alias,"suggested_post_decide_free",**args)
+        self.assertEqual(unknown["outcome"],"outcome_unknown",unknown)
+        self.assertEqual(unknown["progress"]["thread_peer_id"],thread)
+        self.assertEqual(await self.call(alias,"suggested_post_decide_free",**args),unknown)
+        self.assertEqual(len(decisions),3)
+        lost=False
+        wrong_comment_peer=True
+        messages[10].suggested_post=types.SuggestedPost()
+        bad=await self.call(alias,"suggested_post_decide_free",operation_id="wrong-comment-peer",
+                            message_id=10,approve=False,reject_comment="Synthetic note",**p)
+        self.assertEqual(bad["outcome"],"outcome_unknown",bad)
+        self.assertEqual(len(decisions),4)
+
+    async def test_admin_suggested_post_flow(self):
+        await self.check_suggested_post_flow(True)
+
+    async def test_user_suggested_post_flow(self):
+        await self.check_suggested_post_flow(False)
+
     async def test_explicit_sender_observes_provider_default_without_implicit_restore(self):
         self.core.accounts["alice"].ai_access=AccountAccess(mode="full_management")
         calls=[];messages={}

@@ -274,16 +274,16 @@ JSON request/result. CLI and API operations:
 | send_media | operation_id, filename, exactly one of content_base64 or artifact; optional caption, entities, force_document, reply_to, voice_note, video_note, supports_streaming, mime_type, expected_kind, topic_id |
 | send_album | operation_id, files (ordered media items with filename and content_base64 or artifact and optional caption/entities/expected_kind), optional force_document, reply_to, supports_streaming, topic_id |
 | send_payload | operation_id, typed contact or location payload; optional exact request-button reference, reply_to and topic_id |
-| download_media | message_id, optional include_content (default true); actual bytes or digest-only evidence |
-| download_artifact | message_id; native download to private content-addressed storage, metadata and artifact reference |
-| artifact_put | artifact reference, offset, content_base64 chunk; resume or replay exact bytes |
-| artifact_info | artifact reference; sealed/partial/missing status, received size |
-| artifact_read | artifact reference, optional offset/length; chunk, digest, next_offset, eof |
-| artifact_list | optional after, limit, modified_before; page of local artifact metadata |
-| artifact_delete | artifact reference; explicitly remove local bytes only |
+| download_media | message_id, optional include_content (default true), topic_id or thread_peer_id; actual bytes or digest-only evidence |
+| download_artifact | message_id, optional topic_id or thread_peer_id; exact native download to private scoped storage, metadata and artifact reference |
+| artifact_put | artifact reference, offset, content_base64 chunk, optional topic_id or thread_peer_id; resume or replay exact bytes |
+| artifact_info | artifact reference, optional topic_id or thread_peer_id; sealed/partial/missing status, received size |
+| artifact_read | artifact reference, optional offset/length and topic_id or thread_peer_id; chunk, digest, next_offset, eof |
+| artifact_list | optional after, limit, modified_before and topic_id or thread_peer_id; page of scoped local artifact metadata |
+| artifact_delete | artifact reference, optional topic_id or thread_peer_id; explicitly remove local bytes only |
 | event_search | after, limit, optional exact match and/or typed predicate; paginated historical observations |
 | operation_list | optional outcome, action, updated_before, offset/limit; durable operation summaries |
-| click | operation_id, message_id, row, column, exactly one current callback_key or button_key |
+| click | operation_id, message_id, row, column, exactly one current callback_key or button_key, optional topic_id or thread_peer_id |
 | operation | operation_id; inspect a previous result without sending |
 
 Previously resolved configured targets receive peer observations. Call identity
@@ -528,8 +528,13 @@ not issue an implicit save/restore RPC. Use chat_send_as_read to observe the
 stored default and chat_send_as_set for an intentional change; reactions and
 poll votes use that native default. Omitting send_as_id leaves sender
 selection to Telegram.
-Suggested posts, attachment/artifact and callback thread scoping and actual
-provider qualification remain tracked in Issue #22.
+Attachment download/capture and current keyboard actions use the same verified
+topic or user-thread route. Explicit topic/thread artifact namespaces remain
+distinct. An ordinary Monoforum participant's omitted thread resolves to
+that participant's own native thread; an administrator selects the exact
+user thread. Free suggested posts use the same Monoforum route; see the
+interaction contracts below. Actual provider and real-client qualification,
+paid effects and remaining rich content are tracked in Issue #22.
 
 Forum topic operations work with native group forums and supported private
 bot forums. Use topic_list and topic_read, then topic_create, topic_edit,
@@ -737,8 +742,15 @@ reassembled size and digest against the reference. artifact_info is a
 status/size check, not a fresh full-file hash. The chunk default and internal
 I/O buffer are not file-size quotas.
 
-Artifact namespaces depend on the configured account/session and peer
-association. Changing a session file or peer association can leave prior
+Artifact namespaces depend on the configured account/session, peer
+association and optional native topic or user thread. Keep the same context
+when listing, reading, deleting, staging or sending scoped artifacts.
+A whole-forum artifact intentionally staged without a topic can also be
+used for a send into that forum's topic when the exact scoped artifact is
+absent; a topic-captured artifact is not searched across other topics or
+the peer-wide namespace. Monoforum operations use the exact user-thread
+namespace (including inferred own thread for ordinary participants).
+Changing a session file or peer association can leave prior
 files in a different namespace; never assume a new identity owns old files.
 Use artifact_list with a caller-selected modified_before ISO-8601 timestamp
 and cursor to inspect cleanup candidates, then explicitly delete selected
@@ -1315,8 +1327,14 @@ not a safe invitation to repeat an effect with a new operation ID.
 | business_intro_set | Set/clear greeting-screen title and description; preserve current sticker unless explicitly removed |
 | business_greeting_set, business_away_set | Configure/disable using an existing Quick Reply shortcut ID, recipient rules and inactivity days or away schedule; verify own profile |
 | business_connected_bots_list | Exact connected bots, rights and recipient rules; no credentials; existing custom peer grants filter related identities |
+| business_connection_set | Exact bot_id, complete rights and included/excluded recipient rules, or null connection to disconnect; verify native inventory and actual replacement, including previous affected identities |
+| business_peer_read, business_peer_set | Exact private user peer_id; read current bot, paused and reply state, or pause/resume/disable with readback. No management URL is returned |
+| suggested_post_read | Exact Monoforum message_id and selected/inferred user thread; native pending/accepted/rejected status, schedule and price in Stars or TON |
+| suggested_post_propose_free | Formatted text, optional reply_to and schedule_at; free proposal or counterproposal, verified exact native thread and proposal readback |
+| suggested_post_decide_free | Exact incoming free proposal message_id, approve boolean, optional approval schedule_at or rejection comment; verify native state and requested comment evidence |
 | quick_reply_list, quick_reply_read | Native shortcut inventory and separate template message IDs; explicit completeness |
 | quick_reply_append, quick_reply_edit, quick_reply_rename, quick_reply_order | Create/append formatted text, edit selected template, rename and reorder shortcuts; authoritative native readback |
+| quick_reply_append_payload | Create or append a native contact/location template using the same shortcut selector and payload contract as native chat sends; verified payload metadata, no raw contact/location values |
 | quick_reply_delete_messages, quick_reply_delete | Delete selected templates or exact shortcut and verify absence |
 | quick_reply_send | Selected shortcut/all or explicit template IDs in a private user chat; correlate random IDs to ordinary delivered IDs; verify text/entities and supported media identity |
 
@@ -1325,10 +1343,14 @@ Telegram may send immediately when a schedule is less than ten seconds away;
 the queue operation rejects that distinct effect; normal send remains
 available. Scheduled content and Quick Reply template identifiers never
 become ordinary-message callback references or ordinary-message index entries.
-Quick Reply append/edit currently construct formatted text templates; existing
-native media metadata can be read and supported delivery fidelity verified.
-Other rich template construction and per-message alternate identity remain
-follow-up capabilities, not claimed by the stored-default contract.
+Quick Reply append/edit construct formatted text templates; append_payload
+constructs native contact/location templates and verifies payload fidelity.
+Existing native media metadata can be read and supported delivery fidelity
+verified. Document/photo/album and other rich template construction remain
+tracked in Issue #22. Suggested post approval confirms the proposal decision,
+not the eventual channel publication or settlement. Paid proposal prices and
+service observations are projected; financial effects remain outside the
+explicit free methods and require the existing consequential approval path.
 
 Business profile values and associated bot/recipient identities use the
 same current account and custom peer authority for direct reads and retained
@@ -1336,8 +1358,11 @@ scenario evidence. Weekly intervals are normalized as coverage of one native
 week, including wraparound. Clearing uses null. The native provider decides
 eligibility, rather than inferring it from Premium status alone. Greeting and away configuration verifies the current Quick Reply and the old
 and new explicit recipient IDs. Intro text changes preserve the existing
-sticker by default. Connected Business bot mutation/actor workflows and rich
-template construction remain separate work.
+sticker by default. Business connection changes use complete native rights
+and recipient selection; a provider replacement may remove another current
+connection. Related current and desired identities are checked before effects
+and rechecked for retained evidence. Actual connected Business bot actor
+execution and remaining rich template construction remain separate work.
 The new scheduled/Quick Reply raw observations retain resource IDs and
 safe metadata, not template or scheduled bodies. They are observations,
 not proof of complete provider delivery; use exact readback/recovery.

@@ -198,5 +198,42 @@ class TopicInteractions(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(calls)
         self.assertTrue((await self.call("supergroup","history",topic_id=2))["ok"])
 
+    async def test_exact_topic_callback_reply_keyboard_and_replay(self):
+        from telyx.telegram import serialize_message
+        messages,calls=self.fixture()
+        native=self.client.side_effect
+        button=types.KeyboardInlineButton(text="Confirm",type=types.InlineButtonTypeCallback(data=b"fixture"))
+        messages[10].reply_markup=types.ReplyInlineMarkup([types.KeyboardInlineButtonRow([button])])
+        callbacks=[]
+        async def provider(req):
+            if isinstance(req,functions.messages.GetBotCallbackAnswerRequest):
+                callbacks.append(req)
+                self.assertEqual(peer_id(req.peer),peer_id(SUPERGROUP))
+                self.assertEqual(req.msg_id,10)
+                self.assertEqual(req.data,b"fixture")
+                return types.messages.BotCallbackAnswer(cache_time=0,message="Confirmed")
+            return await native(req)
+        self.client.side_effect=provider
+        key=serialize_message(messages[10],"main",101,peer_id(SUPERGROUP))["buttons"][0][0]["callback_key"]
+        args={"message_id":10,"row":0,"column":0,"callback_key":key}
+        bad=await self.call("supergroup","click",operation_id="wrong-topic",topic_id=3,**args)
+        self.assertEqual(bad["error"]["kind"],"callback_message_context_mismatch",bad)
+        self.assertFalse(callbacks)
+        good=await self.call("supergroup","click",operation_id="topic-callback",topic_id=2,**args)
+        self.assertTrue(good["ok"],good)
+        self.assertEqual(good["result"]["topic_id"],2)
+        self.assertEqual(good["intent"]["topic_id"],2)
+        self.assertEqual(await self.call("supergroup","click",operation_id="topic-callback",topic_id=2,**args),good)
+        self.assertEqual(len(callbacks),1)
+        messages[10].reply_markup=types.ReplyKeyboardMarkup([types.KeyboardButtonRow([
+            types.KeyboardButton(text="Reply fixture",type=types.ButtonTypeDefault())])])
+        key=serialize_message(messages[10],"main",101,peer_id(SUPERGROUP))["buttons"][0][0]["button_key"]
+        reply=await self.call("supergroup","click",operation_id="topic-keyboard",topic_id=2,
+                              message_id=10,row=0,column=0,button_key=key)
+        self.assertTrue(reply["ok"],reply)
+        self.assertEqual(reply["result"]["topic_id"],2)
+        self.assertEqual(reply["result"]["text"],"Reply fixture")
+        self.assertEqual(reply["result"]["button_message_id"],10)
+
 
 del ContextTests

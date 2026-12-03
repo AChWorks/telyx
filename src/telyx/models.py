@@ -1251,12 +1251,12 @@ class SendAlbum(Operation, SendRouteFields):
         return result
 
 
-class DownloadMedia(Scope):
+class DownloadMedia(Scope, MessageRouteFields):
     message_id: int = Field(gt=0)
     include_content: bool = True
 
 
-class ScopedArtifact(Scope):
+class ScopedArtifact(Scope, MessageRouteFields):
     artifact: ArtifactRef
 
 
@@ -1291,7 +1291,7 @@ def utc_stamp(value):
     return parsed.astimezone(timezone.utc).isoformat(timespec="microseconds")
 
 
-class ArtifactList(Scope):
+class ArtifactList(Scope, MessageRouteFields):
     after: str = ""
     limit: int = Field(default=50, gt=0)
     modified_before: str | None = None
@@ -1302,7 +1302,7 @@ class ArtifactList(Scope):
         return utc_stamp(value)
 
 
-class DownloadArtifact(Scope):
+class DownloadArtifact(Scope, MessageRouteFields):
     message_id: int = Field(gt=0)
 
 
@@ -1342,7 +1342,7 @@ class EventSearch(Scope, AccountEventSearch):
     pass
 
 
-class Click(Operation):
+class Click(Operation, MessageRouteFields):
     message_id: int = Field(gt=0)
     row: int = Field(ge=0)
     column: int = Field(ge=0)
@@ -1354,6 +1354,14 @@ class Click(Operation):
         if (self.callback_key is None) == (self.button_key is None):
             raise ValueError("provide one button identity")
         return self
+
+    @model_serializer(mode="wrap")
+    def compatible_context(self,handler):
+        result=handler(self)
+        for key in ("topic_id","thread_peer_id"):
+            if result.get(key) is None:
+                result.pop(key,None)
+        return result
 
 
 class TargetPrepare(Operation):
@@ -1492,6 +1500,49 @@ class BusinessRecipientsValue(StrictModel):
         return value
 
 
+class BusinessBotRecipientsValue(BusinessRecipientsValue):
+    excluded_peer_ids: list[Annotated[int,Field(gt=0)]] = Field(default_factory=list)
+
+    _distinct_excluded=field_validator("excluded_peer_ids")(BusinessRecipientsValue.distinct_recipients)
+
+
+class BusinessBotRightsValue(StrictModel):
+    reply: bool = False
+    read_messages: bool = False
+    delete_sent_messages: bool = False
+    delete_received_messages: bool = False
+    edit_name: bool = False
+    edit_bio: bool = False
+    edit_profile_photo: bool = False
+    edit_username: bool = False
+    view_gifts: bool = False
+    sell_gifts: bool = False
+    change_gift_settings: bool = False
+    transfer_and_upgrade_gifts: bool = False
+    transfer_stars: bool = False
+    manage_stories: bool = False
+
+
+class BusinessConnectionValue(StrictModel):
+    rights: BusinessBotRightsValue
+    recipients: BusinessBotRecipientsValue
+
+
+class BusinessConnectionSet(AccountOperation):
+    bot_id: int = Field(gt=0)
+    connection: BusinessConnectionValue | None = Field(
+        description="Complete native rights and recipient selection; null disconnects this bot.")
+
+
+class BusinessPeerRead(AccountScope):
+    peer_id: int = Field(gt=0)
+
+
+class BusinessPeerSet(AccountOperation):
+    peer_id: int = Field(gt=0)
+    action: Literal["pause","resume","disable"]
+
+
 class BusinessGreetingValue(StrictModel):
     shortcut_id: int = Field(gt=0)
     recipients: BusinessRecipientsValue
@@ -1597,7 +1648,7 @@ class QuickReplyOperation(QuickReplySelection,AccountOperation):
     pass
 
 
-class QuickReplyAppend(AccountOperation,TextContent):
+class QuickReplyAppendSelection(AccountOperation):
     shortcut_id: int | None = Field(default=None,gt=0)
     shortcut: str | None = Field(default=None,min_length=1)
 
@@ -1606,6 +1657,14 @@ class QuickReplyAppend(AccountOperation,TextContent):
         if (self.shortcut_id is None)==(self.shortcut is None):
             raise ValueError("select a shortcut ID or a shortcut name")
         return self
+
+
+class QuickReplyAppend(QuickReplyAppendSelection,TextContent):
+    pass
+
+
+class QuickReplyAppendPayload(QuickReplyAppendSelection):
+    payload: NativePayload
 
 
 class QuickReplyEdit(QuickReplyOperation,TextContent):
@@ -1686,6 +1745,27 @@ class InteractionMessage(InteractionScope):
 
 class InteractionOperation(InteractionMessage, Operation):
     pass
+
+
+class SuggestedPostPropose(Send):
+    schedule_at: str | None = None
+
+    _timestamp=field_validator("schedule_at")(native_timestamp)
+
+
+class SuggestedPostDecide(InteractionOperation):
+    approve: bool
+    schedule_at: str | None = None
+    reject_comment: str | None = None
+
+    _timestamp=field_validator("schedule_at")(native_timestamp)
+
+    @model_validator(mode="after")
+    def decision_fields(self):
+        if (self.approve and self.reject_comment is not None) or (
+                not self.approve and self.schedule_at is not None):
+            raise ValueError("schedule belongs to approval; comment belongs to rejection")
+        return self
 
 
 class MessageReactionsSet(InteractionOperation):
@@ -1809,12 +1889,16 @@ CORE_METHODS = {
     "account_emoji_status_set": MethodContract(EmojiStatusSet, "Set or clear an explicit native document or collectible emoji status; verify actual profile.", "account_mutation", scenario=True, account_wide=True),
     "account_personal_channels_list": MethodContract(AccountScope, "List provider-eligible public personal channels for the selected profile.", scenario=True, account_wide=True),
     "account_personal_channel_set": MethodContract(PersonalChannelSet, "Associate or clear an exact eligible personal channel; verify profile readback.", "account_mutation", scenario=True, account_wide=True),
+    "business_connection_set": MethodContract(BusinessConnectionSet, "Connect, replace native rights/recipients, or disconnect the exact Business bot; verify inventory and any provider replacement.", "account_mutation", scenario=True, account_wide=True),
+    "business_peer_read": MethodContract(BusinessPeerRead, "Read native connected-bot state of the exact private chat without exposing its management URL.", scenario=True, account_wide=True),
+    "business_peer_set": MethodContract(BusinessPeerSet, "Pause, resume, or disable a connected Business bot in the exact private chat; verify native peer settings.", "account_mutation", scenario=True, account_wide=True),
     "business_connected_bots_list": MethodContract(AccountScope, "Read connected Business bots, native rights and recipient selectors without credentials.", scenario=True, account_wide=True),
     "account_extended_profile_read": MethodContract(AccountScope, "Read verified own birthday, Premium, emoji status and personal channel references; no session credentials.", scenario=True, account_wide=True),
     "account_birthday_set": MethodContract(BirthdaySet, "Set or clear own birthday (year optional), with actual provider readback.", "account_mutation", scenario=True, account_wide=True),
     "quick_reply_list": MethodContract(AccountScope, "List native Quick Reply shortcuts and count/top ID, separate from ordinary message identities.", scenario=True, account_wide=True),
     "quick_reply_read": MethodContract(QuickReplySelection, "Read exact native Quick Reply shortcut and its message namespace, safe content metadata and completeness.", scenario=True, account_wide=True),
     "quick_reply_append": MethodContract(QuickReplyAppend, "Create a named shortcut or append a formatted text message to a selected shortcut; verify exact native template ID.", "account_mutation", scenario=True, account_wide=True),
+    "quick_reply_append_payload": MethodContract(QuickReplyAppendPayload, "Create or append a native contact or location template in the selected Quick Reply namespace; return verified payload metadata, never private payload fields.", "account_mutation", scenario=True, account_wide=True),
     "quick_reply_edit": MethodContract(QuickReplyEdit, "Edit exact text/entities of a Quick Reply message in the selected shortcut namespace.", "account_mutation", scenario=True, account_wide=True),
     "quick_reply_rename": MethodContract(QuickReplyRename, "Rename one exact native shortcut and verify inventory.", "account_mutation", scenario=True, account_wide=True),
     "quick_reply_order": MethodContract(QuickReplyOrder, "Set native shortcut order using all currently existing shortcut IDs.", "account_mutation", scenario=True, account_wide=True),
@@ -1825,6 +1909,9 @@ CORE_METHODS = {
     "chat_send_as_set": MethodContract(ChatSendAsSet, "Set the native chat-level default send-as identity used for sends, reactions and votes; verify actual readback.", "message_mutation", scenario=True, account_wide=True),
     "account_owned_bots_list": MethodContract(AccountScope, "List actual bots owned by the verified account, active usernames and safe native identities; no tokens.", scenario=True, account_wide=True),
     "message_search": MethodContract(MessageSearch, "Search native selected peer, optional exact forum/monoforum thread and media filter; explicit continuation.", scenario=True, account_wide=True),
+    "suggested_post_read": MethodContract(InteractionMessage, "Read an exact native Monoforum proposal, including paid price metadata and current approval state.", scenario=True, account_wide=True),
+    "suggested_post_propose_free": MethodContract(SuggestedPostPropose, "Send a free formatted-text proposal or reply with a free counterproposal in a native channel direct-message thread; verify proposal readback.", "message_mutation", scenario=True, account_wide=True),
+    "suggested_post_decide_free": MethodContract(SuggestedPostDecide, "Approve or reject an exact free incoming native suggested post; verify proposal state. Paid effects remain outside this method.", "message_mutation", scenario=True, account_wide=True),
     "message_interaction_read": MethodContract(InteractionMessage, "Read actual exact message pin, reactions and poll state with native option references and partial-result evidence.", scenario=True, account_wide=True),
     "message_reactions_set": MethodContract(MessageReactionsSet, "Replace the selected native account context's ordinary/custom reactions, empty clears; verify actual readback; no paid reaction.", "message_mutation", scenario=True, account_wide=True),
     "message_pin_set": MethodContract(MessagePinSet, "Set pin state for one exact message with explicit native notification and one-sided options.", "message_mutation", scenario=True, account_wide=True),
@@ -2004,8 +2091,8 @@ PARTICIPANT_ACTIONS = PARTICIPANT_MUTATIONS | {"participant_read","participant_l
 CHAT_MUTATIONS = frozenset(
     name for name in MEMBERSHIP_MUTATIONS if name.startswith(("chat_","community_","monoforum_","invite_admin_","topic_","dialog_")))
 CHAT_ACTIONS = CHAT_MUTATIONS | {"chat_inspect","chat_links","chat_direct_messages_read","monoforum_list","monoforum_read","monoforum_history","community_inspect","community_link_requests","community_participant_chats","invite_admin_list","invite_admin_link","invite_admin_owners","invite_admin_importers","topic_list","topic_read","dialog_read"}
-INTERACTION_READS = frozenset({"message_search","message_interaction_read","scheduled_list","chat_send_as_read"})
-INTERACTION_MUTATIONS = frozenset({"quick_reply_send","chat_send_as_set","message_reactions_set","message_pin_set","poll_create","poll_vote","poll_close",
+INTERACTION_READS = frozenset({"message_search","message_interaction_read","scheduled_list","chat_send_as_read","suggested_post_read"})
+INTERACTION_MUTATIONS = frozenset({"suggested_post_propose_free","suggested_post_decide_free","quick_reply_send","chat_send_as_set","message_reactions_set","message_pin_set","poll_create","poll_vote","poll_close",
                                   "scheduled_create","scheduled_edit","scheduled_cancel","scheduled_send"})
 INTERACTION_ACTIONS = INTERACTION_READS | INTERACTION_MUTATIONS
 MUTATIONS = LIFECYCLE_MUTATIONS | MESSAGE_MUTATIONS | MEMBERSHIP_MUTATIONS | ACCOUNT_MUTATIONS

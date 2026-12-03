@@ -462,7 +462,7 @@ def validate_literals(step, run_id):
                 continue
             field = model.model_fields[key]
             literal = (entity_literals(value) if key == "entities" else artifact_literals(value) if key == "artifact"
-                       else native_payload_literals(value, key) if step.action == "send_payload" and key in ("payload","button") else value)
+                       else native_payload_literals(value, key) if step.action in ("send_payload","quick_reply_append_payload") and key in ("payload","button") else value)
             annotation=field.annotation
             alternatives=get_args(annotation)
             if get_origin(annotation) is not list and len(alternatives)==2 and type(None) in alternatives:
