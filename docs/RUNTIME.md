@@ -152,6 +152,10 @@ JSON request/result. CLI and API operations:
 | capabilities | optional scope object, method name, include_schema (default false), provider_types category; installed runtime, typed contracts and SDK discovery without a Telegram request |
 | account_profile | network/account; verified native own profile and Premium flag, without phone or credentials |
 | account_profile_update | network/account, operation_id and explicit first_name, last_name and/or about; omitted fields preserved |
+| account_authorizations_list | network/account, kind (session/web/passkey); native inventory, scoped authorization_ref, no raw selectors, IP addresses or credential data |
+| account_authorization_set | network/account, operation_id, session authorization_ref and explicit confirmed=true / encrypted_requests_disabled / call_requests_disabled patch; native readback |
+| account_authorization_revoke | network/account, operation_id, kind, exact authorization_ref; revoke one other session, web login or passkey and verify absence |
+| account_security_read | network/account; two-step verification and recovery status, no password, email address, hint or SRP material |
 | account_privacy_read | network/account, key; ordered native rule vector and exact marked peer exceptions, completeness |
 | account_privacy_set | network/account, operation_id, key, rules (complete ordered vector of kind and peer_ids where applicable); verified replacement, not a merge |
 | account_global_privacy_read, account_global_privacy_set | network/account; set adds operation_id and explicit native field patches (including nested disallowed_gifts and noncontact_peers_paid_stars) |
@@ -255,7 +259,12 @@ JSON request/result. CLI and API operations:
 | checkpoint | none; resolve the target and return the current scoped event cursor |
 | wait_event | after (exclusive cursor), match and/or predicate, finite nonnegative timeout_seconds |
 | diagnostics | none; read local session/cache, historical association, cursor and observation-failure evidence without connecting |
-| events | optional after (sequence cursor), positive limit |
+| events | optional after (sequence cursor), positive limit; local peer observations |
+| account_checkpoint | network/account; verify account and return local account event cursor |
+| account_events, account_event_search | network/account, after/limit; search additionally accepts match/predicate and returns continuation |
+| account_wait_event | network/account, after, match and/or predicate, timeout_seconds; wait in own-account stream |
+| observation_recover, account_observation_recover | selected peer or network/account respectively; request native SDK difference catch-up, return local cursor before/after and explicit incomplete status |
+| account_diagnostics | network/account; local connection, verified binding status, cursor and safe observation failures |
 | send | caller-generated operation_id, text, optional reply_to, entities and topic_id |
 | forward_messages | operation_id, source_target, ordered distinct message_ids, optional mode (forward or copy), source_topic_id and destination topic_id; exact native acknowledgement and destination readback |
 | edit_message | operation_id, message_id, text, optional entities; exact outgoing message |
@@ -275,15 +284,30 @@ JSON request/result. CLI and API operations:
 | click | operation_id, message_id, row, column, exactly one current callback_key or button_key |
 | operation | operation_id; inspect a previous result without sending |
 
-Only previously resolved configured targets are observed by the current live event
-handler. Call identity to establish observation; history and mutations also
-connect/resolve as needed. The journal records message/edit and correlated deletion observations with
-sequence cursors and the actual network/user/bot identity at recording; it is
-not a guaranteed complete Telegram event stream. Callback correlation keys
+Previously resolved configured targets receive peer observations. Call identity
+to establish observation; history and mutations also connect/resolve as needed.
+The same Event Journal stores normal message/edit/correlated deletion evidence,
+and an explicit native Raw observer for participant/role/rights changes, join
+requests, read pointers and contents, dialog pin/unread/folder, notifications,
+draft change, reaction/poll aggregates, typing, peer changes and service-message
+metadata. Topic and saved-peer thread identifiers are retained when native.
+Unscoped poll/read receipts are not guessed by numeric message/poll IDs.
+Ordinary messages are not duplicated by the Raw observer. Privacy updates,
+new authorization notices, own profile changes, account notification defaults,
+folder/order invalidations and exposed gap signals are recorded on a separate
+account scope in the same journal, without raw privacy exception lists, phone
+numbers, authorization hashes, invitation secrets or raw service payloads.
+Account observations use the selected enrolled actor, never another target.
+The same cursor, retention, predicate, timeout and durable scenario machinery
+serves both streams. Existing peer grants apply to explicit participant/thread
+and migration identities in returned events and retained scenario evidence.
+Event pages continue across filtered entries; a provider cursor is metadata,
+not the local sequence or a completeness claim.
+Callback correlation keys
 include the verified network, user, bot/chat, message ID, position, label and
 callback data. They are correlation values, not authorization tokens; obtain
 a fresh key from history when a previously observed keyboard is stale.
-After reconnect, use actual history to reconcile missing/uncertain events.
+After reconnect, use actual history and relevant authoritative state reads to reconcile missing/uncertain events. observation_recover/account_observation_recover explicitly request Telethon's native catch_up; the SDK queues a difference fetch, so the returned before/after local cursors and complete=false are not proof that all provider updates have arrived. Native gap signals are retained if delivered by the SDK; absence of such a signal does not establish a gap-free stream.
 An actual incompatible network, user or bot identity detected during
 verification invalidates its durable binding immediately, before any
 asynchronous cleanup. Historical evidence for that association requires
@@ -347,6 +371,21 @@ allocation or provider mutation occurs. Private access hashes are never
 returned. ID-only bot associations are unmanaged and have no Bot API token.
 
 Account settings use the authenticated selected actor and exact native readback.
+Session, Web Login and passkey inventories expose scoped authorization_ref
+values derived from native selectors in the selected account/network context.
+These references are selectors, not credentials or authority. A mutation
+resolves the reference again against the complete current native inventory.
+Session confirmation and call/encrypted-chat flags patch only requested fields.
+Exact other-session, web-login and passkey revocations verify removal using
+the original connection. Current-session logout is a distinct lifecycle
+that must reconcile local enrollment; revocation does not silently log out
+the active Core. Missing references do not establish a previously confirmed
+revocation: recover the original operation ID. Web Login related bot IDs use
+the existing peer grant on live reads, mutations and retained evidence.
+Two-step verification inspection projects configuration flags and pending reset
+date only, never password/SRP challenge data, hint or email pattern. Passkey
+enrollment/authentication, password/recovery change and current-session logout
+are separate remaining workflows; the provider's native restrictions apply.
 Privacy rules preserve rule-vector order; user exceptions use positive IDs and
 chat-participant exceptions use exact marked chat/channel IDs. Supported keys
 are status_timestamp, chat_invite, phone_call, phone_p2p, forwards,

@@ -127,7 +127,7 @@ class ScenarioRun(ScenarioStatus):
             if step.action in ("assert", "backend_assert"):
                 if len(step.args.keys() & {"equals", "predicate"}) != 1:
                     raise ValueError("provide exactly one comparison")
-            if step.action == "wait_event" and not step.args.keys() & {"match", "predicate"}:
+            if step.action in ("wait_event","account_wait_event") and not step.args.keys() & {"match", "predicate"}:
                 raise ValueError("provide a match or predicate")
             if step.action == "fixture":
                 Fixture.model_validate(step.args)
@@ -205,7 +205,7 @@ def operation_id(run_id, step_id):
 
 def step_model(action):
     return {"fixture": Fixture, "assert": Assertion, "backend_assert": BackendAssertion,
-            "wait_event": WaitArgs}.get(action) or REQUESTS[action]
+            "wait_event": WaitArgs,"account_wait_event":WaitArgs}.get(action) or REQUESTS[action]
 
 
 def wait_args(args):
@@ -376,7 +376,7 @@ def validate_resolved_arguments(step, run_id, args):
         BackendAssertion.model_validate(args)
         if contains_token(args):
             raise TelyxError("backend_sensitive_input")
-    elif step.action == "wait_event":
+    elif step.action in ("wait_event","account_wait_event"):
         wait_args(args)
     elif step.action in CORE_METHODS:
         payload = {**validation_scope(step), **args}
@@ -415,7 +415,7 @@ def validate_literals(step, run_id):
             literals["predicate"] = predicate_literals(literals["predicate"])
         Assertion.model_validate(literals)
         return
-    elif step.action == "wait_event":
+    elif step.action in ("wait_event","account_wait_event"):
         literals = dict(step.args)
         literals["after"] = reference_placeholder(literals["after"], 0)
         literals["timeout_seconds"] = reference_placeholder(literals["timeout_seconds"], 0)
@@ -610,9 +610,15 @@ class ScenarioRunner:
         return encode([scope.network, scope.account, None])
 
     def check_related_result(self, scope, action, record, method):
-        if scope is None or (isinstance(scope,Scope) and action not in PARTICIPANT_ACTIONS | CHAT_ACTIONS):
+        if scope is None:
             return
         response = json.loads(record).get("response", {}) if record else {}
+        if action in ("wait_event","account_wait_event"):
+            if response.get("ok") is True and isinstance(response.get("result"),dict):
+                self.core.authority.check_event(scope,method,response["result"])
+            return
+        if isinstance(scope,Scope) and action not in PARTICIPANT_ACTIONS | CHAT_ACTIONS:
+            return
         self.core.authority.check_related_evidence(scope, method, action, response.get("result"),
                                                   response.get("intent"),response.get("progress"))
 
@@ -944,9 +950,9 @@ class ScenarioRunner:
         if step.action == "backend_assert":
             return await assert_backend(self.core, step.scope, args)
         scope = step.scope.model_dump()
-        if step.action == "checkpoint":
+        if step.action in ("checkpoint","account_checkpoint"):
             return await self.core.observations.checkpoint(step.scope)
-        if step.action == "wait_event":
+        if step.action in ("wait_event","account_wait_event"):
             return await self.core.observations.wait(step.scope, wait_args(args), stamp=stamp)
         payload = {**scope, **args}
         if step.action == "download_media":

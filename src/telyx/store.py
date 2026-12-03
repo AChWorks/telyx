@@ -446,8 +446,8 @@ class Journal:
                                     (row[1], row[2], json.loads(row[3]).get("message_id")))
         return value
 
-    def observe(self, scope, payload):
-        identity = self.recorded_identity(scope, verified=True)
+    def observe(self, scope, payload, *, account_only=False):
+        identity = self.recorded_identity(scope, verified=True,account_only=account_only)
         with self.db:
             self.db.execute("INSERT INTO events(scope,payload,observed_at,identity) VALUES (?,?,?,?)",
                             (scope, encode(payload), now(), encode(identity)))

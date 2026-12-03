@@ -190,9 +190,13 @@ class History(Scope):
         return result
 
 
-class Events(Scope):
+class AccountEvents(AccountScope):
     after: int = Field(default=0, ge=0)
     limit: int = Field(default=100, gt=0)
+
+
+class Events(Scope, AccountEvents):
+    pass
 
 
 class WaitArgs(StrictModel):
@@ -217,6 +221,10 @@ class WaitArgs(StrictModel):
     def matches(self, event):
         return ((self.match is None or matches_fields(event, self.match)) and
                 (self.predicate is None or evaluate(self.predicate, event)))
+
+
+class AccountWaitEvent(AccountScope, WaitArgs):
+    pass
 
 
 class WaitEvent(Scope, WaitArgs):
@@ -510,6 +518,32 @@ def account_username(value):
     if name and not re.fullmatch(r"[A-Za-z0-9_]+",name):
         raise ValueError("provide a public username")
     return name
+
+
+AuthorizationKind = Literal["session","web","passkey"]
+
+
+class AuthorizationList(AccountScope):
+    kind: AuthorizationKind
+
+
+class AuthorizationRevoke(AccountOperation):
+    kind: AuthorizationKind
+    authorization_ref: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class AuthorizationSet(AccountOperation):
+    authorization_ref: str = Field(pattern=r"^[0-9a-f]{64}$")
+    confirmed: Literal[True] | None = None
+    encrypted_requests_disabled: bool | None = None
+    call_requests_disabled: bool | None = None
+
+    @model_validator(mode="after")
+    def explicit_patch(self):
+        if all(getattr(self,name) is None for name in
+               ("confirmed","encrypted_requests_disabled","call_requests_disabled")):
+            raise ValueError("provide an explicit authorization patch")
+        return self
 
 
 class UsernameCheck(AccountScope):
@@ -1221,7 +1255,7 @@ class OperationList(Scope, AccountOperationList):
     pass
 
 
-class EventSearch(Events):
+class AccountEventSearch(AccountEvents):
     match: dict[str, JsonValue] | None = None
     predicate: Predicate | None = None
 
@@ -1234,6 +1268,10 @@ class EventSearch(Events):
     def matches(self, event):
         return ((self.match is None or matches_fields(event, self.match)) and
                 (self.predicate is None or evaluate(self.predicate, event)))
+
+
+class EventSearch(Scope, AccountEventSearch):
+    pass
 
 
 class Click(Operation):
@@ -1353,6 +1391,10 @@ CORE_METHODS = {
     "block_list": MethodContract(BlockList, "List native main or Stories blocklist with actual pagination and permitted peer identities.", scenario=True, account_wide=True),
     "block_read": MethodContract(BlockRead, "Read one exact peer's membership in the selected account's main or Stories blocklist; unknown is not absence.", scenario=True, account_wide=True),
     "block_set": MethodContract(BlockSet, "Block or unblock one explicit peer in the selected main or Stories blocklist; verify actual readback.", "account_mutation", scenario=True, account_wide=True),
+    "account_authorizations_list": MethodContract(AuthorizationList, "Read native session, Web Login or passkey inventory with scoped references, never raw identifiers or credentials.", scenario=True, account_wide=True),
+    "account_authorization_set": MethodContract(AuthorizationSet, "Patch one exact session's native confirmation, encrypted-chat or call settings; verify readback.", "account_mutation", scenario=True, account_wide=True),
+    "account_authorization_revoke": MethodContract(AuthorizationRevoke, "Revoke one exact other session, Web Login or passkey; verify absence and retain original operation evidence. Current-session logout is a separate lifecycle.", "account_mutation", scenario=True, account_wide=True),
+    "account_security_read": MethodContract(AccountScope, "Read native two-step verification/recovery status without password, email address, hint or SRP material.", scenario=True, account_wide=True),
     "account_privacy_read": MethodContract(PrivacyRead, "Read ordered native rules and marked peer exceptions for one privacy key.", scenario=True, account_wide=True),
     "account_privacy_set": MethodContract(PrivacySet, "Replace one explicit native privacy key's ordered rule vector; verify readback and related peers.", "account_mutation", scenario=True, account_wide=True),
     "account_global_privacy_read": MethodContract(AccountScope, "Read account-wide native privacy settings, including entitlement flags and gift settings.", scenario=True, account_wide=True),
@@ -1450,7 +1492,14 @@ CORE_METHODS = {
     "membership_join": MethodContract(Operation, "Join an exact verified channel or supergroup; distinguish membership from a submitted approval request, with durable operation identity.", "membership_mutation", scenario=True, account_wide=True),
     "membership_leave": MethodContract(Operation, "Leave an exact verified chat without deleting other members' history; verify membership readback and preserve uncertain outcomes.", "membership_mutation", scenario=True, account_wide=True),
     "history": MethodContract(History, "Read actual history of the configured peer, including observed keyboard identities.", scenario=True),
-    "events": MethodContract(Events, "Read locally retained message/edit/correlated deletion observations after the event cursor."),
+    "account_events": MethodContract(AccountEvents, "Read locally retained own-account native update observations after the local cursor.", account_wide=True),
+    "account_event_search": MethodContract(AccountEventSearch, "Search own-account native update evidence with a continuation cursor.", account_wide=True),
+    "account_checkpoint": MethodContract(AccountScope, "Verify enrolled actor and capture the current local account event cursor.", scenario=True, account_wide=True),
+    "account_wait_event": MethodContract(AccountWaitEvent, "Wait for a matching own-account update on the existing journal and original observation budget.", scenario=True, account_wide=True),
+    "account_observation_recover": MethodContract(AccountScope, "Request native SDK difference catch-up; return local cursor and explicit incomplete status.", scenario=True, account_wide=True),
+    "account_diagnostics": MethodContract(AccountScope, "Inspect account-scoped local connection, event cursor and observation failures.", account_wide=True),
+    "observation_recover": MethodContract(Scope, "Request SDK difference catch-up after verifying the selected peer; not proof of complete delivery.", scenario=True),
+    "events": MethodContract(Events, "Read locally retained message/edit/delete and normalized native peer updates after the event cursor."),
     "operation": MethodContract(Operation, "Inspect a durable operation outcome without performing a remote mutation."),
     "checkpoint": MethodContract(Scope, "Resolve the bot and capture an event cursor before interactive test actions.", scenario=True),
     "wait_event": MethodContract(WaitEvent, "Wait for a scoped exact field match and/or typed JSON predicate; inspect timeout diagnostics.", scenario=True),

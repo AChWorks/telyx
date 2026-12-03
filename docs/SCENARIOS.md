@@ -28,6 +28,10 @@ Supported actions:
 | --- | --- |
 | account_identity | Verify the selected enrolled account (account scope). |
 | account_profile, account_profile_update | Read own native profile or patch explicit first_name/last_name/about fields (account scope). |
+| account_authorizations_list, account_authorization_set, account_authorization_revoke | Account scope; kind session/web/passkey for inventory/revoke, exact authorization_ref from inventory for session patch or exact selected revocation. |
+| account_security_read | Account scope; native two-step/recovery configuration flags without credentials. |
+| account_checkpoint, account_wait_event | Account scope; same local cursor and original wait budget as peer observation; own-account native update evidence. |
+| account_observation_recover, observation_recover | Account/peer scope respectively; request SDK difference catch-up, not a complete provider stream or verified mutation. |
 | account_privacy_read, account_privacy_set | Account scope; native key and exact ordered rules for replacement, including marked peer exceptions. |
 | account_global_privacy_read, account_global_privacy_set | Account scope; explicit native field patches including gift settings, preserve omitted fields. |
 | account_notification_read, account_notification_set | Account scope; category users/chats/broadcasts, explicit notification patch for set. |

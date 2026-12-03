@@ -370,7 +370,7 @@ service, Select active target and MCP Tunnel Management.
   subscription invitations do not trigger purchases. After verified join,
   the peer can be selected as a local association. **Inspect account
   operation** recovers the original account-scoped operation ID without
-  requiring a target. Profile, privacy, global preferences, notification defaults,
+  requiring a target. Profile, session/Web Login/passkey inventory and exact authorization management, two-step configuration status, privacy, global preferences, notification defaults,
   usernames, Close Friends, contact, group/channel creation, conversion,
   settings/reactions/discussion links, Community configuration/admin/moderation and
   link-request snapshots, channel direct-message
@@ -380,7 +380,7 @@ service, Select active target and MCP Tunnel Management.
   and reference-based imports, selected folder updates/leave, main/Stories
   blocklist management, participant/admin management, invite
   administration/importer history/revoked-link cleanup, automatic multi-account reference joins and request
-  decision contracts are available through CLI/API/MCP and the guided
+  decision contracts, normalized account/peer observations and SDK difference recovery are available through CLI/API/MCP and the guided
   scenario builder. Explicit private invite link retrieval is a
   direct method, not a retained scenario result. Dedicated direct-management
   menus, specialized memberships and remaining chat settings are tracked in

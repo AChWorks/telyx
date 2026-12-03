@@ -255,7 +255,7 @@ class InteractiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(value["error"]["kind"], "journal_unavailable")
         self.assertEqual(value["error"]["stage"], "events")
         self.assertEqual(value["error"]["error_type"], "OperationalError")
-        self.assertEqual(value["error"]["origin"]["module"], "telyx.core")
+        self.assertEqual(value["error"]["origin"]["module"], "telyx.observations")
         self.assertNotIn(secret, json.dumps(value))
 
     async def test_scenario_new_step_timing_and_immutable_replay(self):

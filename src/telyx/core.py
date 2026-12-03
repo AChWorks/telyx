@@ -20,7 +20,7 @@ from pydantic import ValidationError
 
 from .config import (FileLease, TelyxError, load_accounts, load_backend_hooks,
                      load_config, state_directory, private_stat)
-from .models import REQUESTS, LIFECYCLE_MUTATIONS, MUTATIONS, ACCOUNT_MUTATIONS, MEMBERSHIP_MUTATIONS, PARTICIPANT_MUTATIONS, CHAT_MUTATIONS, Scope, AccountAccessChange, InviteAdminReference, FolderInviteReference, FolderInviteJoin, normalize_folder_invite, normalize_invite, validation_issues
+from .models import REQUESTS, LIFECYCLE_MUTATIONS, MUTATIONS, ACCOUNT_MUTATIONS, MEMBERSHIP_MUTATIONS, PARTICIPANT_MUTATIONS, CHAT_MUTATIONS, Scope, AccountScope, AccountAccessChange, InviteAdminReference, FolderInviteReference, FolderInviteJoin, normalize_folder_invite, normalize_invite, validation_issues
 from .bot_api import redact
 from .native_folders import visible_folders, PEER_LISTS
 from .native_account_settings import SETTINGS_READS
@@ -220,8 +220,11 @@ class Core:
                         binding_config(account, kind, self.session_files[alias]),
                         peer_kind=peer_kind if peer_kind in ("user", "self") else None)
                 def observe(target, payload, alias=alias, account=account):
-                    self.guard_evidence(Scope(network=account.network, account=alias, target=target))
-                    self.journal.observe(encode([account.network, alias, target]), payload)
+                    if target is None:
+                        self.guard_account(AccountScope(network=account.network,account=alias))
+                    else:
+                        self.guard_evidence(Scope(network=account.network, account=alias, target=target))
+                    self.journal.observe(encode([account.network, alias, target]), payload,account_only=target is None)
                 def deleted(user_id, targets, message_ids, alias=alias, account=account):
                     verified = {}
                     for target, bot_id in targets.items():
@@ -426,6 +429,19 @@ class Core:
                 session = self.select_account(req)
                 stage = "account_identity"
                 return {"ok": True, "result": await session.account_identity()}
+            if method in ("account_checkpoint","account_wait_event","account_events",
+                          "account_event_search","account_diagnostics","account_observation_recover"):
+                if method=="account_checkpoint":
+                    return await self.observations.checkpoint(req)
+                if method=="account_wait_event":
+                    return await self.observations.wait(AccountScope(network=req.network,account=req.account),req)
+                if method=="account_event_search":
+                    return await self.observations.search(req)
+                if method=="account_diagnostics":
+                    return {"ok":True,"result":self.observations.diagnostics(req)}
+                if method=="account_observation_recover":
+                    return await self.observations.recover(req,method)
+                return {"ok":True,"result":await self.observations.page(req,method)}
             if method in ("account_profile", "contacts_list", "folder_list", "community_list", "invite_inspect", "peer_history",
                           "folder_invites_list","folder_invite_link","folder_invite_inspect",
                           "folder_updates_read","folder_leave_suggestions","block_list","block_read",
@@ -486,6 +502,11 @@ class Core:
                         result["peers"]=visible
                 elif method in SETTINGS_READS:
                     result=await session.account_setting(method,req)
+                    if method=="account_authorizations_list" and req.kind=="web":
+                        visible=self.authority.filter_rows(req,method,result["authorizations"],"marked_id")
+                        if len(visible)!=len(result["authorizations"]):
+                            result["peer_selection_partial"]=True
+                        result["authorizations"]=visible
                     if method=="account_privacy_read":
                         for rule in result["rules"]:
                             if "peer_ids" in rule:
@@ -628,6 +649,8 @@ class Core:
                 raise TelyxError("provisioning_not_authorized")
             if (method == "bot_inspect" or method in LIFECYCLE_MUTATIONS) and target.kind != "bot":
                 raise TelyxError("bot_target_required")
+            if method == "observation_recover":
+                return await self.observations.recover(req,method)
             if method == "checkpoint":
                 return await self.observations.checkpoint(req)
             if method == "wait_event":
@@ -775,8 +798,7 @@ class Core:
             if method == "event_search":
                 return await self.observations.search(req)
             if method == "events":
-                self.guard_evidence(req)
-                return {"ok": True, "result": self.journal.events(scope, req.after, req.limit)}
+                return {"ok": True, "result": await self.observations.page(req,method)}
             if method == "operation":
                 result = self.operation_result(req, scope)
                 if result is None:
@@ -1137,7 +1159,8 @@ class Core:
                 exc, membership_effect=method in MEMBERSHIP_MUTATIONS or method.startswith("folder_") or
                 method in ("invite_join","invite_join_reference","chat_create"),
                 profile_effect=method == "account_profile_update" or method.startswith("account_username_"),
-                contact_effect=method in ("contact_add","contact_remove","block_set"))}
+                contact_effect=method in ("contact_add","contact_remove","block_set"),
+                authorization_effect=method in ("account_authorization_set","account_authorization_revoke"))}
             # A rejected later BotFather/album group says nothing conclusive
             # about earlier accepted effects in the same logical operation.
             response.update(outcome="outcome_unknown" if method in LIFECYCLE_MUTATIONS or method == "send_album"

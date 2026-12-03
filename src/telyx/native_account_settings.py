@@ -12,6 +12,7 @@ from telethon import errors,functions,types,utils
 from .bot_api import redact_json
 from .config import TelyxError
 from .native_account import verify_self,contact_snapshot,contact_reference,contact_projection
+from .native_authorizations import read_authorizations,read_security,change_authorization
 from .native_dialogs import notification_patch,notification_projection
 from .peers import peer_id
 
@@ -409,9 +410,9 @@ async def change_close_friends(client,actor,req,check,authorize,progress):
     return {**after,"affected_peer_ids":affected,"transition":"requested_state_verified"}
 
 
-SETTINGS_READS={"account_privacy_read","account_global_privacy_read","account_notification_read",
+SETTINGS_READS={"account_authorizations_list","account_security_read","account_privacy_read","account_global_privacy_read","account_notification_read",
                 "account_preference_read","account_usernames_read","account_username_check","close_friends_read"}
-SETTINGS_MUTATIONS={"account_privacy_set","account_global_privacy_set","account_notification_set",
+SETTINGS_MUTATIONS={"account_authorization_set","account_authorization_revoke","account_privacy_set","account_global_privacy_set","account_notification_set",
                     "account_preference_set","account_username_set","account_username_toggle",
                     "account_username_order","close_friends_set"}
 
@@ -425,6 +426,10 @@ def setting_peer_ids(method,req):
 
 
 async def read_account_setting(client,actor,req,method,check):
+    if method=="account_authorizations_list":
+        return await read_authorizations(client,actor,req,check)
+    if method=="account_security_read":
+        return await read_security(client,check)
     if method=="account_privacy_read":
         return await read_privacy(client,req.key,check)
     if method=="account_global_privacy_read":
@@ -445,6 +450,8 @@ async def read_account_setting(client,actor,req,method,check):
 
 
 async def change_account_setting(client,actor,req,method,check,authorize,progress):
+    if method in ("account_authorization_set","account_authorization_revoke"):
+        return await change_authorization(client,actor,req,method,check,authorize,progress)
     if method=="account_privacy_set":
         return await change_privacy(client,actor,req,check,authorize,progress)
     if method=="account_global_privacy_set":

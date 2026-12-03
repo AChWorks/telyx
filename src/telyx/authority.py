@@ -143,10 +143,13 @@ class EffectiveAuthority:
             selected=result.get("selected_admin_id",intent.get("admin_id"))
             if selected is not None:
                 self.check(req,method,marked_id=selected)
-        if action in ("chat_discussion_set","account_privacy_set","close_friends_set") or (action and action.startswith(("folder_","community_"))):
+        if action in ("chat_discussion_set","account_privacy_set","close_friends_set","account_authorization_set","account_authorization_revoke") or (action and action.startswith(("folder_","community_"))):
             for identifier in (set(intent.get("affected_peer_ids",[]))|set(result.get("affected_peer_ids",[]))|
                                set((progress or {}).get("affected_peer_ids",[]))):
                 self.check(req,method,marked_id=identifier)
+        if action=="account_authorizations_list" and result.get("kind")=="web":
+            for row in result.get("authorizations",[]):
+                self.check(req,method,marked_id=row["marked_id"])
         if action in ("account_privacy_read","account_privacy_set"):
             for rule in result.get("rules",[]):
                 for identifier in rule.get("peer_ids",[]):
@@ -207,6 +210,26 @@ class EffectiveAuthority:
         if action=="invite_admin_owners":
             for admin in result.get("administrators",[]):
                 self.check(req,method,marked_id=admin["admin_id"])
+
+    def check_event(self,req,method,event):
+        # Thread and explicit participant subresources use the same marked
+        # peer grant as monoforum_history/participant_read. Ordinary sender
+        # metadata remains evidence of the selected chat as before.
+        for field in ("thread_peer_id","participant_id","source_marked_id","destination_marked_id"):
+            mid=event.get(field)
+            if type(mid) is int:
+                self.check(req,method,marked_id=mid)
+        for mid in event.get("participant_ids",[]):
+            self.check(req,method,marked_id=mid)
+
+    def event_visible(self,req,method,event):
+        try:
+            self.check_event(req,method,event)
+            return True
+        except TelyxError as exc:
+            if exc.details["kind"]!="authority_peer_denied":
+                raise
+            return False
 
     def filter_rows(self, req, method, rows, field):
         # Preserve provider paging/offset evidence while returning only

@@ -36,6 +36,7 @@ from .native_communities import (list_communities,read_community,link_requests a
                                  participant_chats as community_participant_chats,create_community,change_community,
                                  community_membership)
 from .native_dialogs import read_dialog, change_dialog
+from .native_updates import normalize as normalize_update,SUPPORTED_UPDATES
 from .native_monoforum import change_direct_messages, read_direct_messages, list_threads, read_thread, history_thread, read_thread_history
 from .native_folders import list_folders, change_folder, PEER_LISTS
 from .native_shared_folders import read_shared_folder, change_shared_folder, SHARED_READS, SHARED_MUTATIONS, digest_slug
@@ -287,7 +288,7 @@ def serialize_message(message, network, user_id, chat_id, *, peer_kind=None):
     return projected
 
 
-def provider_error(exc, *, membership_effect=False, profile_effect=False, contact_effect=False):
+def provider_error(exc, *, membership_effect=False, profile_effect=False, contact_effect=False, authorization_effect=False):
     # Explicit provider rejection is distinct from timeout/unknown delivery.
     # A callback timeout is NOT proof that the bot did nothing.
     definitive = (
@@ -324,6 +325,8 @@ def provider_error(exc, *, membership_effect=False, profile_effect=False, contac
         definitive += (errors.FirstNameInvalidError, errors.AboutTooLongError,
                        errors.UsernameInvalidError,errors.UsernameOccupiedError,
                        errors.UsernamePurchaseAvailableError)
+    if authorization_effect:
+        definitive += (errors.HashInvalidError,errors.FreshResetAuthorisationForbiddenError)
     if contact_effect:
         definitive += (errors.UserIdInvalidError,errors.FirstNameInvalidError,errors.UserPrivacyRestrictedError)
     # New native error identifiers can precede generated SDK classes.
@@ -467,6 +470,7 @@ class TelegramAccount:
                 client.add_event_handler(partial(self._observe, "message"), events.NewMessage())
                 client.add_event_handler(partial(self._observe, "edit"), events.MessageEdited())
                 client.add_event_handler(self._observe_deleted, events.MessageDeleted())
+                client.add_event_handler(partial(self._observe_raw,client),events.Raw(types=SUPPORTED_UPDATES))
             self.user_id = me.id
             self.client = client
         except BaseException as primary:
@@ -510,6 +514,30 @@ class TelegramAccount:
                     # A failed local observation is not proof of a missing
                     # remote event. Keep safe, process-local failure evidence.
                     self._observation_failed(alias, kind, exc)
+
+    async def _observe_raw(self,client,update):
+        if self.client is not client or self.user_id is None:
+            return
+        actor=self.user_id
+        try:
+            # Project the entire native update before recording effects so a
+            # malformed multi-peer update cannot yield a false partial batch.
+            rows=list(normalize_update(update,actor))
+        except Exception as exc:
+            # An unresolved update is an account observation diagnostic, not
+            # a guessed chat or a retained raw provider payload.
+            self._observation_failed(None,"native_update_projection",exc)
+            return
+        for marked,payload in rows:
+            aliases=[None] if marked is None else [alias for alias,entity in self.targets.items()
+                                                   if peer_id(entity)==marked]
+            for alias in aliases:
+                if self.client is not client or self.user_id!=actor:
+                    return
+                try:
+                    self.observe(alias,payload)
+                except Exception as exc:
+                    self._observation_failed(alias,payload["kind"],exc)
 
     async def _observe_deleted(self, event):
         if self.user_id is None:
@@ -576,6 +604,18 @@ class TelegramAccount:
             # Catch-up is best effort; history remains authoritative for reconciliation.
             await self.client.catch_up()
             return self.client, entity
+
+    async def recover_observation(self,target=None):
+        # Telethon's catch_up queues an update-difference request. It does
+        # not wait for delivery, and never proves gap-free local evidence.
+        if target is not None:
+            client,entity,actor,check=await self.participant_context(target)
+        else:
+            client,actor,check=await self.account_context()
+        await client.catch_up()
+        check()
+        return {"user_id":actor,"recovery":"difference_requested","complete":False,
+                "basis":"native_sdk_catch_up","readback_required":True}
 
     async def account_identity(self):
         await self.connect()
