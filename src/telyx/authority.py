@@ -105,7 +105,7 @@ class EffectiveAuthority:
                 and grant.mode == "custom_access" and grant.peer_ids is not None):
             raise TelyxError("authority_peer_unverified")
 
-    def check_related_evidence(self, req, method, action, result, intent=None):
+    def check_related_evidence(self, req, method, action, result, intent=None, progress=None):
         spec = CORE_METHODS.get(action)
         if spec is not None and spec.account_wide and self.account(req).ai_access is None:
             self.check(req, action)
@@ -130,13 +130,29 @@ class EffectiveAuthority:
             selected=result.get("selected_admin_id",intent.get("admin_id"))
             if selected is not None:
                 self.check(req,method,marked_id=selected)
-        if action and action.startswith("folder_"):
-            for identifier in set(intent.get("affected_peer_ids",[]))|set(result.get("affected_peer_ids",[])):
+        if action=="chat_discussion_set" or (action and action.startswith(("folder_","community_"))):
+            for identifier in (set(intent.get("affected_peer_ids",[]))|set(result.get("affected_peer_ids",[]))|
+                               set((progress or {}).get("affected_peer_ids",[]))):
                 self.check(req,method,marked_id=identifier)
+        if action and action.startswith("folder_"):
             for folder in result.get("folders",[]):
                 for field in PEER_LISTS:
                     for identifier in folder.get(field,[]):
                         self.check(req,method,marked_id=identifier)
+        if action=="community_create":
+            observed=result.get("marked_id",(progress or {}).get("marked_id"))
+            if observed is not None:
+                self.check(req,method,marked_id=observed)
+        if action in ("monoforum_read","monoforum_history","monoforum_read_history"):
+            thread=result.get("thread_peer_id",intent.get("thread_peer_id"))
+            if thread is not None:
+                self.check(req,method,marked_id=thread)
+        if action=="community_participant_chats":
+            self.check(req,method,marked_id=result.get("participant_id"))
+        if action=="community_link_requests":
+            for row in result.get("peers",[]):
+                if row.get("requested_by") is not None:
+                    self.check(req,method,marked_id=row["requested_by"])
         if action == "chat_create":
             for identifier in intent.get("initial_member_ids",[]):
                 self.check(req,method,marked_id=identifier)

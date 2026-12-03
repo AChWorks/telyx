@@ -92,6 +92,14 @@ def operation_intent(method, req):
                 "entities_sha256":digest(req.entities) if req.entities is None else
                     digest([entity.model_dump() for entity in req.entities]),
                 "reply_to":req.reply_to,"no_webpage":req.no_webpage}
+    if method=="chat_discussion_set":
+        return {"action":method,"group_id":req.group_id,
+                "affected_peer_ids":[] if req.group_id is None else [req.group_id]}
+    if method in ("community_link_set","community_request_decide"):
+        return {"action":method,"affected_peer_ids":[req.marked_id],
+                "parameters_sha256":digest(req.model_dump(exclude={"operation_id"}))}
+    if method=="monoforum_read_history":
+        return {"action":method,"thread_peer_id":req.thread_peer_id,"max_id":req.max_id}
     if method in CHAT_MUTATIONS:
         return {"action":method,"admin_id":getattr(req,"admin_id",None),
                 "invite_ref":getattr(req,"invite_ref",None),
@@ -402,15 +410,17 @@ class Core:
             self.authority.check(req, method)
             if method == "forward_messages":
                 self.authority.check(req, method, target=req.source_target)
-            if method=="participant_read" or method in PARTICIPANT_MUTATIONS:
+            if method in ("participant_read","community_participant_chats") or method in PARTICIPANT_MUTATIONS:
                 self.authority.check(req,method,marked_id=req.participant_id)
+            if method in ("community_link_set","community_request_decide"):
+                self.authority.check(req,method,marked_id=req.marked_id)
             if method.startswith("invite_admin_") and getattr(req,"admin_id",None) is not None:
                 self.authority.check(req,method,marked_id=req.admin_id)
             if method == "account_identity":
                 session = self.select_account(req)
                 stage = "account_identity"
                 return {"ok": True, "result": await session.account_identity()}
-            if method in ("account_profile", "contacts_list", "folder_list", "invite_inspect", "peer_history",
+            if method in ("account_profile", "contacts_list", "folder_list", "community_list", "invite_inspect", "peer_history",
                           "account_operation", "account_operation_list") or method in ACCOUNT_MUTATIONS:
                 session = self.select_account(req)
                 stage = method
@@ -439,6 +449,12 @@ class Core:
                     visible_folders(result,lambda mid:self.authority.check(req,method,marked_id=mid))
                 elif method == "account_profile":
                     result = await session.account_profile()
+                elif method == "community_list":
+                    result=await session.community_list()
+                    visible=self.authority.filter_rows(req,method,result["peers"],"marked_id")
+                    if len(visible)!=len(result["peers"]):
+                        result["peer_selection_partial"]=True
+                    result["peers"]=visible
                 elif method == "contacts_list":
                     result = await session.contacts_list()
                     visible = []
@@ -588,10 +604,51 @@ class Core:
                                 row["approver_outside_grant"]=True
                 self.authority.check_related_evidence(req,method,method,result)
                 return {"ok":True,"result":result}
-            if method in ("chat_inspect","topic_read","topic_list","dialog_read"):
+            if method in ("monoforum_list","monoforum_read","monoforum_history"):
+                if method!="monoforum_list":
+                    self.authority.check(req,method,marked_id=req.thread_peer_id)
+                result=await session.monoforum_read(method,req)
+                self.guard_evidence(req)
+                self.authority.check(req,method)
+                if method=="monoforum_list":
+                    visible=self.authority.filter_rows(req,method,result["peers"],"marked_id")
+                    if len(visible)!=len(result["peers"]):
+                        result["peer_selection_partial"]=True
+                    result["peers"]=visible
+                self.authority.check_related_evidence(req,method,method,result)
+                return {"ok":True,"result":result}
+            if method in ("community_inspect","community_link_requests","community_participant_chats"):
+                def authorize_related(mid):
+                    self.guard_evidence(req)
+                    self.authority.check(req,method)
+                    self.authority.check(req,method,marked_id=mid)
+                result=await session.community_read(method,req,authorize_related)
+                self.guard_evidence(req)
+                self.authority.check(req,method)
+                visible=self.authority.filter_rows(req,method,result["peers"],"marked_id")
+                if len(visible)!=len(result["peers"]):
+                    result["peer_selection_partial"]=True
+                result["peers"]=visible
+                for row in visible:
+                    if row.get("requested_by") is not None:
+                        try:
+                            authorize_related(row["requested_by"])
+                        except TelyxError as exc:
+                            if exc.details["kind"]!="authority_peer_denied":
+                                raise
+                            row.pop("requested_by")
+                            row["requester_outside_grant"]=True
+                self.authority.check_related_evidence(req,method,method,result)
+                return {"ok":True,"result":result}
+            if method in ("chat_inspect","chat_links","chat_direct_messages_read","topic_read","topic_list","dialog_read"):
                 result=await getattr(session,method)(req)
                 self.guard_evidence(req)
                 self.authority.check(req,method)
+                if method=="chat_links":
+                    visible=self.authority.filter_rows(req,method,result["peers"],"marked_id")
+                    if len(visible)!=len(result["peers"]):
+                        result["peer_selection_partial"]=True
+                    result["peers"]=visible
                 return {"ok":True,"result":result}
             if method in ("participant_read","participant_list","participant_request_list"):
                 result = await getattr(session,method)(req)
@@ -650,9 +707,19 @@ class Core:
                 return {"ok": True, "result": {**result, "artifact": ref.model_dump()}}
             if method == "operation_list":
                 self.guard_evidence(req)
+                def visible_record(intent,response):
+                    if not self.authority.intent_visible(req,intent,method):
+                        return False
+                    try:
+                        if intent.get("action") in PARTICIPANT_MUTATIONS | CHAT_MUTATIONS:
+                            self.authority.check_related_evidence(req,method,intent["action"],
+                                response.get("result"),intent,response.get("progress"))
+                        return True
+                    except TelyxError:
+                        return False
                 return {"ok": True, "result": self.journal.list_operations(
                     scope, req, username_key(target.username) if target.kind == "bot" else None,
-                    visible_intent=lambda intent: self.authority.intent_visible(req, intent, method))}
+                    visible_record=visible_record)}
             if method == "event_search":
                 return await self.observations.search(req)
             if method == "events":
@@ -725,7 +792,7 @@ class Core:
         self.guard_evidence(req)
         if intent.get("action") in PARTICIPANT_MUTATIONS | CHAT_MUTATIONS:
             self.authority.check_related_evidence(req,access_method,intent["action"],
-                                                  record.get("result"),intent)
+                                                  record.get("result"),intent,record.get("progress"))
         if intent.get("action") == "forward_messages":
             source = Scope(network=req.network, account=req.account, target=intent["source_target"])
             self.authority.check(source, access_method)
@@ -834,13 +901,24 @@ class Core:
                     invoke, intent = await session.prepare_account(method, req, check_account_authority,
                         progress=lambda value:self.journal.progress(req.operation_id,value))
             elif method in CHAT_MUTATIONS:
-                def authorize_chat():
+                def authorize_chat(marked_id=None):
                     guard(req)
                     self.authority.check(req,method)
+                    if marked_id is not None:
+                        self.authority.check(req,method,marked_id=marked_id)
                     if getattr(req,"admin_id",None) is not None:
                         self.authority.check(req,method,marked_id=req.admin_id)
-                if method=="chat_configure":
-                    invoke = await session.prepare_chat_configure(req,authorize_chat)
+                    if method=="community_create":
+                        self.authority.check_peer_result(req,method,None)
+                if method.startswith(("chat_","community_","monoforum_")):
+                    if method=="community_create":
+                        authorize_chat()
+                    if method=="monoforum_read_history":
+                        authorize_chat(req.thread_peer_id)
+                    if method=="chat_discussion_set" and req.group_id is not None:
+                        authorize_chat(req.group_id)
+                    invoke = await session.prepare_chat_management(method,req,authorize_chat,
+                        progress=lambda value:self.journal.progress(req.operation_id,value))
                 elif method.startswith("dialog_"):
                     invoke = await session.prepare_dialog(method,req,authorize_chat)
                 elif method.startswith("topic_"):
@@ -922,6 +1000,8 @@ class Core:
                         "chat_create" if method=="chat_create" else
                         "folders" if method.startswith("folder_") else
                         "profile" if account_only else
+                        "chat_discussion" if method=="chat_discussion_set" else
+                        "community_relationships" if method.startswith("community_") else
                         ("participant",identity_peer(identity),req.participant_id) if method in PARTICIPANT_MUTATIONS
                         else identity_peer(identity))
             key = (req.network, identity["user_id"], resource)

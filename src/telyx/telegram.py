@@ -26,10 +26,15 @@ from .peers import (peer_id, peer_fields, peer_namespace, matches_context,
 from .native_membership import read_membership, read_invite, membership_request, change_membership, join_invite
 from .native_account import read_profile, update_profile, read_contacts, contact_reference, change_contact
 from .native_participants import read_participant, list_participants, subject_reference, change_admin, change_participant
-from .native_chats import read_chat, change_chat, prepare_creation
+from .native_chats import (read_chat, change_chat, prepare_creation, change_reactions,
+                           convert_chat, read_chat_links, change_discussion)
 from .native_topics import (list_topics, read_topic, change_topic, send_topic_message,
                             history_topic, message_topic, topic_reply)
+from .native_communities import (list_communities,read_community,link_requests as community_requests,
+                                 participant_chats as community_participant_chats,create_community,change_community,
+                                 community_membership)
 from .native_dialogs import read_dialog, change_dialog
+from .native_monoforum import change_direct_messages, read_direct_messages, list_threads, read_thread, history_thread, read_thread_history
 from .native_folders import list_folders, change_folder, PEER_LISTS
 from .native_invites import (pending_requests, decide_request, exported_invites, change_exported_invite,
                              invite_owners,invite_importers)
@@ -240,6 +245,8 @@ def serialize_message(message, network, user_id, chat_id, *, peer_kind=None):
     if peer_kind in ("user", "self"):
         result.update(peer_fields(chat_id, peer_kind))
         result["sender_id"] = message.sender_id
+    if peer_kind=="monoforum" and getattr(message,"saved_peer_id",None) is not None:
+        result["thread_peer_id"]=peer_id(message.saved_peer_id)
     if chat_id < 0:
         result["sender_id"] = message.sender_id
         result["peer_namespace"] = peer_namespace(chat_id)
@@ -616,9 +623,14 @@ class TelegramAccount:
         # session owner and registered peer binding as existing workflows.
         client, entity = await self.resolve(target)
         actor = self.user_id
-        result = await read_membership(client, entity, actor)
-        if self.client is not client or self.user_id != actor or self.targets.get(target) is not entity:
-            raise TelyxError("membership_context_changed")
+        def check():
+            if self.client is not client or self.user_id != actor or self.targets.get(target) is not entity:
+                raise TelyxError("membership_context_changed")
+        if describe_peer(entity,actor_id=actor).kind=="community":
+            result=await community_membership(client,entity,actor,check)
+        else:
+            result=await read_membership(client,entity,actor)
+        check()
         return result
 
     async def participant_context(self, target):
@@ -821,10 +833,55 @@ class TelegramAccount:
             return await change_topic(client,entity,actor,req,method,check,authorize,progress)
         return invoke
 
-    async def prepare_chat_configure(self, req, authorize):
-        client, entity, actor, check = await self.participant_context(req.target)
+    async def chat_links(self,req):
+        client,entity,actor,check=await self.participant_context(req.target)
+        return await read_chat_links(client,entity,actor,check)
+
+    async def community_read(self,method,req,authorize):
+        client,entity,actor,check=await self.participant_context(req.target)
+        if method=="community_inspect":
+            return await read_community(client,entity,actor,check)
+        if method=="community_link_requests":
+            return await community_requests(client,entity,actor,check,offset=req.offset,limit=req.limit)
+        if method=="community_participant_chats":
+            return await community_participant_chats(client,entity,actor,req,check,authorize)
+        raise TelyxError("unknown_community_action")
+
+    async def chat_direct_messages_read(self,req):
+        client,entity,actor,check=await self.participant_context(req.target)
+        return await read_direct_messages(client,entity,actor,check)
+
+    async def monoforum_read(self,method,req):
+        client,entity,actor,check=await self.participant_context(req.target)
+        if method=="monoforum_list":
+            return await list_threads(client,entity,actor,req,check)
+        if method=="monoforum_read":
+            return await read_thread(client,entity,actor,req.thread_peer_id,check)
+        if method=="monoforum_history":
+            return await history_thread(client,entity,actor,req,check,
+                lambda m:serialize_message(m,self.account.network,actor,peer_id(entity),peer_kind="monoforum"))
+        raise TelyxError("unknown_monoforum_action")
+
+    async def prepare_chat_management(self,method,req,authorize,*,progress):
+        client,entity,actor,check=await self.participant_context(req.target)
         async def invoke():
-            return await change_chat(client,entity,actor,req,check,authorize)
+            if method=="chat_configure":
+                return await change_chat(client,entity,actor,req,check,authorize)
+            if method=="chat_reactions_set":
+                return await change_reactions(client,entity,actor,req,check,authorize)
+            if method=="chat_convert":
+                return await convert_chat(client,entity,actor,req,check,authorize,progress)
+            if method=="chat_discussion_set":
+                return await change_discussion(client,entity,actor,req,check,authorize,progress)
+            if method=="chat_direct_messages_set":
+                return await change_direct_messages(client,entity,actor,req,check,authorize,progress)
+            if method=="monoforum_read_history":
+                return await read_thread_history(client,entity,actor,req,check,authorize)
+            if method=="community_create":
+                return await create_community(client,entity,actor,req,check,authorize,progress)
+            if method.startswith("community_"):
+                return await change_community(client,entity,actor,req,method,check,authorize,progress)
+            raise TelyxError("unknown_chat_action")
         return invoke
 
     async def prepare_participant(self, method, req, check_authority, *, progress):
@@ -861,6 +918,10 @@ class TelegramAccount:
     async def folder_list(self):
         client,actor,check=await self.account_context()
         return await list_folders(client,actor,check)
+
+    async def community_list(self):
+        client,actor,check=await self.account_context()
+        return await list_communities(client,actor,check)
 
     async def account_profile(self):
         client, actor, check = await self.account_context()

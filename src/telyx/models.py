@@ -325,7 +325,8 @@ class DialogDraft(Operation):
 class ChatConfigure(Operation):
     field: Literal["title","about","username","no_forwards","join_to_send",
                    "join_request","hidden_prehistory","participants_hidden",
-                   "slowmode_seconds","ttl_period","signatures","forum","default_restrictions"]
+                   "slowmode_seconds","ttl_period","signatures","forum","default_restrictions",
+                   "antispam","autotranslation","view_forum_as_messages","boosts_unrestrict","translations_disabled"]
     value: str | bool | int | dict[str,bool]
 
     @model_validator(mode="after")
@@ -334,7 +335,7 @@ class ChatConfigure(Operation):
         if field in ("title","about","username"):
             if type(value) is not str or (field=="title" and not value):
                 raise ValueError("provide a text value; title cannot be empty")
-        elif field in ("slowmode_seconds","ttl_period"):
+        elif field in ("slowmode_seconds","ttl_period","boosts_unrestrict"):
             if type(value) is not int or value<0:
                 raise ValueError("provide nonnegative seconds; zero disables")
         elif field in ("signatures","forum","default_restrictions"):
@@ -345,6 +346,148 @@ class ChatConfigure(Operation):
         elif type(value) is not bool:
             raise ValueError("provide a boolean")
         return self
+
+
+class ChatReactionChoice(StrictModel):
+    kind: Literal["emoji","custom_emoji"]
+    emoji: str | None = Field(default=None,min_length=1)
+    document_id: int | None = Field(default=None,gt=0)
+
+    @model_validator(mode="after")
+    def exact_kind(self):
+        if self.kind=="emoji":
+            valid=self.emoji is not None and self.document_id is None
+        else:
+            valid=self.document_id is not None and self.emoji is None
+        if not valid:
+            raise ValueError("select the corresponding native reaction value")
+        return self
+
+
+class ChatReactionPolicy(StrictModel):
+    mode: Literal["none","all","some"]
+    allow_custom: bool | None = None
+    reactions: list[ChatReactionChoice] | None = None
+
+    @model_validator(mode="after")
+    def native_policy(self):
+        if self.mode=="some":
+            if not self.reactions or self.allow_custom is not None:
+                raise ValueError("select explicit distinct reactions for some")
+            keys=[(item.kind,item.emoji,item.document_id) for item in self.reactions]
+            if len(set(keys))!=len(keys):
+                raise ValueError("duplicate reaction")
+        elif self.reactions is not None or (self.mode=="none" and self.allow_custom is not None):
+            raise ValueError("reaction values belong to some; allow_custom belongs to all")
+        return self
+
+
+class ChatReactionsSet(Operation):
+    policy: ChatReactionPolicy | None = None
+    reactions_limit: int | None = Field(default=None,ge=0)
+    paid_enabled: bool | None = None
+
+    @model_validator(mode="after")
+    def native_patch(self):
+        if self.policy is None and self.reactions_limit is None and self.paid_enabled is None:
+            raise ValueError("provide at least one reaction setting")
+        return self
+
+
+class ChatConvert(Operation):
+    kind: Literal["supergroup","gigagroup"]
+
+
+class ChatDiscussionSet(Operation):
+    group_id: int | None = Field(description="Exact marked supergroup ID; null unlinks the selected broadcast.")
+
+    @field_validator("group_id")
+    @classmethod
+    def native_group(cls,value):
+        if value is not None:
+            from .peers import peer_namespace
+            try:
+                valid=peer_namespace(value)=="channel"
+            except TelyxError:
+                valid=False
+            if not valid:
+                raise ValueError("provide a marked channel-namespace supergroup ID")
+        return value
+
+
+class ChatDirectMessagesSet(Operation):
+    enabled: bool
+    price_stars: int = Field(ge=0)
+
+
+class MonoforumList(Scope):
+    offset: int = Field(default=0,ge=0)
+    limit: int = Field(default=50,gt=0)
+
+
+class MonoforumRead(Scope):
+    thread_peer_id: int = Field(gt=0)
+
+
+class MonoforumHistory(MonoforumRead):
+    limit: int = Field(default=20,gt=0)
+    before_id: int | None = Field(default=None,gt=0)
+
+
+class MonoforumReadHistory(Operation):
+    thread_peer_id: int = Field(gt=0)
+    max_id: int | None = Field(default=None,gt=0)
+
+
+class CommunityCreate(Operation):
+    title: str = Field(min_length=1)
+    about: str | None = None
+    hidden: bool = False
+
+
+class CommunityCollapsedSet(Operation):
+    collapsed: bool
+
+
+class CommunityLinkRequests(Scope):
+    offset: int = Field(default=0,ge=0)
+    limit: int = Field(default=50,gt=0)
+
+
+class CommunityPeerOperation(Operation):
+    marked_id: int
+
+    @field_validator("marked_id")
+    @classmethod
+    def native_peer(cls,value):
+        from .peers import peer_namespace
+        try:
+            peer_namespace(value)
+        except TelyxError:
+            raise ValueError("provide a valid marked peer ID") from None
+        return value
+
+
+class CommunityLinkSet(CommunityPeerOperation):
+    state: Literal["visible","hidden","deleted"]
+
+
+class CommunityRequestDecide(CommunityPeerOperation):
+    approve: bool
+
+
+class CommunityParticipantChats(Scope):
+    participant_id: int
+
+    @field_validator("participant_id")
+    @classmethod
+    def native_subject(cls,value):
+        from .peers import peer_namespace
+        try:
+            peer_namespace(value)
+        except TelyxError:
+            raise ValueError("provide a valid marked participant ID") from None
+        return value
 
 
 class TopicList(Scope):
@@ -938,7 +1081,25 @@ CORE_METHODS = {
     "dialog_read_history": MethodContract(DialogReadHistory, "Mark history read through the selected or observed latest message (at most the observed top ID); verify native read pointer.", "membership_mutation", scenario=True, account_wide=True),
     "dialog_draft_set": MethodContract(DialogDraft, "Replace a native text draft with explicit text, entities and optional same-peer reply; empty text without reply clears it.", "membership_mutation", scenario=True, account_wide=True),
     "chat_inspect": MethodContract(Scope, "Read verified native group/channel title, description, forum and creator state without exposing invite links or access hashes.", scenario=True, account_wide=True),
-    "chat_configure": MethodContract(ChatConfigure, "Set explicit native group/channel settings (title, about, username, protection, join/history settings, slow mode, TTL, forum, signatures or default rights patch); verify readback.", "membership_mutation", scenario=True, account_wide=True),
+    "chat_configure": MethodContract(ChatConfigure, "Set explicit native group/channel settings (title, about, username, protection, join/history settings, slow mode, TTL, forum, signatures, default rights, anti-spam, translation and boost settings); verify readback.", "membership_mutation", scenario=True, account_wide=True),
+    "chat_reactions_set": MethodContract(ChatReactionsSet, "Patch native available reaction policy, unique reaction limit and paid-reaction availability; preserve omitted fields, no purchase.", "membership_mutation", scenario=True, account_wide=True),
+    "chat_convert": MethodContract(ChatConvert, "Convert a basic group to a supergroup or a supergroup to a gigagroup; verify native migration identity without silently rebinding the local target. Conversion is one-way.", "membership_mutation", scenario=True, account_wide=True),
+    "chat_links": MethodContract(Scope, "Read native related discussion, monoforum, community and migration peer references.", scenario=True, account_wide=True),
+    "chat_discussion_set": MethodContract(ChatDiscussionSet, "Link an exact supergroup to the selected broadcast or unlink with null; verify affected native relationships.", "membership_mutation", scenario=True, account_wide=True),
+    "chat_direct_messages_read": MethodContract(Scope, "Read actual channel direct-message availability, verified linked monoforum and configured price.", scenario=True, account_wide=True),
+    "chat_direct_messages_set": MethodContract(ChatDirectMessagesSet, "Set direct-message availability and explicit Stars price on the selected broadcast channel; verify native monoforum linkage and price; no purchase.", "membership_mutation", scenario=True, account_wide=True),
+    "monoforum_list": MethodContract(MonoforumList, "List the selected monoforum's native user-thread dialogs with provider pagination.", scenario=True, account_wide=True),
+    "monoforum_read": MethodContract(MonoforumRead, "Read an exact user-thread dialog in the selected monoforum.", scenario=True, account_wide=True),
+    "monoforum_history": MethodContract(MonoforumHistory, "Read messages in one exact monoforum user-thread, using native saved-peer history.", scenario=True, account_wide=True),
+    "monoforum_read_history": MethodContract(MonoforumReadHistory, "Advance the inbound read pointer for one selected monoforum user-thread through an observed message ID.", "membership_mutation", scenario=True, account_wide=True),
+    "community_list": MethodContract(AccountScope, "Read the selected account's actual joined native Communities.", scenario=True, account_wide=True),
+    "community_inspect": MethodContract(Scope, "Read exact Community metadata, linked peer visibility and selected-account joined state.", scenario=True, account_wide=True),
+    "community_create": MethodContract(CommunityCreate, "Create a native Community from the selected chat and verify its new identity and initial link.", "membership_mutation", scenario=True, account_wide=True),
+    "community_collapsed_set": MethodContract(CommunityCollapsedSet, "Change this account's native Community collapsed-in-dialogs state; verify readback.", "membership_mutation", scenario=True, account_wide=True),
+    "community_link_requests": MethodContract(CommunityLinkRequests, "Read pending Community peer-link requests using native provider pagination.", scenario=True, account_wide=True),
+    "community_link_set": MethodContract(CommunityLinkSet, "Link, hide, show or unlink an exact native peer in a Community; distinguish pending approval from verified linkage.", "membership_mutation", scenario=True, account_wide=True),
+    "community_request_decide": MethodContract(CommunityRequestDecide, "Approve or decline one exact pending Community peer-link request; verify its removal and link state.", "membership_mutation", scenario=True, account_wide=True),
+    "community_participant_chats": MethodContract(CommunityParticipantChats, "Read native chats created or joined by one exact selected participant through a Community.", scenario=True, account_wide=True),
     "topic_list": MethodContract(TopicList, "List exact native forum topics using provider pagination and optional search.", scenario=True, account_wide=True),
     "topic_read": MethodContract(TopicRead, "Read one native topic, including account-local notifications, draft and read pointers or explicit deleted state.", scenario=True, account_wide=True),
     "topic_notifications_set": MethodContract(TopicNotifications, "Patch account-local native notifications for one forum topic and verify readback.", "membership_mutation", scenario=True, account_wide=True),
@@ -1000,9 +1161,9 @@ ACCOUNT_MUTATIONS = frozenset(name for name, spec in CORE_METHODS.items() if spe
 PARTICIPANT_MUTATIONS = frozenset(name for name in MEMBERSHIP_MUTATIONS
                                   if "participant_id" in CORE_METHODS[name].model.model_fields)
 PARTICIPANT_ACTIONS = PARTICIPANT_MUTATIONS | {"participant_read","participant_list","participant_request_list"}
-CHAT_MUTATIONS = frozenset({"chat_configure"}) | frozenset(
-    name for name in MEMBERSHIP_MUTATIONS if name.startswith(("invite_admin_","topic_","dialog_")))
-CHAT_ACTIONS = CHAT_MUTATIONS | {"chat_inspect","invite_admin_list","invite_admin_link","invite_admin_owners","invite_admin_importers","topic_list","topic_read","dialog_read"}
+CHAT_MUTATIONS = frozenset(
+    name for name in MEMBERSHIP_MUTATIONS if name.startswith(("chat_","community_","monoforum_","invite_admin_","topic_","dialog_")))
+CHAT_ACTIONS = CHAT_MUTATIONS | {"chat_inspect","chat_links","chat_direct_messages_read","monoforum_list","monoforum_read","monoforum_history","community_inspect","community_link_requests","community_participant_chats","invite_admin_list","invite_admin_link","invite_admin_owners","invite_admin_importers","topic_list","topic_read","dialog_read"}
 MUTATIONS = LIFECYCLE_MUTATIONS | MESSAGE_MUTATIONS | MEMBERSHIP_MUTATIONS | ACCOUNT_MUTATIONS
 
 REGISTRY_OPERATIONS = frozenset({"target_prepare", "target_update", "target_remove"})

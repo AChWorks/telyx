@@ -290,7 +290,8 @@ def matches_context(config, entity, actor_id=None):
         native = describe_peer(entity, actor_id=actor_id)
         return native.kind == config.kind and native.marked_id == config.peer_id
     if config.kind == "group":
-        valid = isinstance(entity,types.Chat) or (isinstance(entity,types.Channel) and bool(entity.megagroup))
+        valid = isinstance(entity,types.Chat) or (isinstance(entity,types.Channel) and
+                describe_peer(entity,actor_id=actor_id).kind in ("supergroup","gigagroup"))
     else:
         valid = isinstance(entity,types.Channel) and bool(entity.broadcast)
     return valid and peer_id(entity) == config.peer_id

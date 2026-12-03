@@ -370,8 +370,10 @@ service, Select active target and MCP Tunnel Management.
   subscription invitations do not trigger purchases. After verified join,
   the peer can be selected as a local association. **Inspect account
   operation** recovers the original account-scoped operation ID without
-  requiring a target. Profile, contact, group/channel creation and
-  configuration, topic lifecycle/account state and scoped text/payload/media/album/history/forward,
+  requiring a target. Profile, contact, group/channel creation, conversion,
+  settings/reactions/discussion links, Community management, channel direct-message
+  configuration and monoforum user-thread reads, topic lifecycle/account state
+  and scoped text/payload/media/album/history/forward,
   dialog/folder/notification/draft management, participant/admin management, invite
   administration/importer history/revoked-link cleanup, automatic multi-account reference joins and request
   decision contracts are available through CLI/API/MCP and the guided

@@ -175,11 +175,29 @@ JSON request/result. CLI and API operations:
 | dialog_configure | operation_id, field (archived/pinned/unread_mark/notifications), boolean or explicit notification patch |
 | dialog_read_history | operation_id, optional max_id; mark through at most the observed latest message, verify read pointer |
 | dialog_draft_set | operation_id, text (empty clears), optional entities, same-peer reply_to, no_webpage; replace native text draft |
-| membership_read | read the selected account's actual group/channel membership and role; unknown is not absence |
+| membership_read | read the selected account's actual group/channel/Community membership and role; unknown is not absence |
 | membership_join, membership_leave | operation_id; ordinary verified channel/supergroup join or channel/group leave; durable result and actual readback |
 | chat_create | network/account, operation_id, kind (basic_group/supergroup/broadcast/forum), title; about for non-basic creation, explicit initial_member_ids for basic groups |
 | chat_inspect | exact native group/channel metadata and creator/forum evidence |
 | chat_configure | operation_id, field, typed value; see native chat settings below |
+| chat_reactions_set | operation_id, optional policy (none/all/some), reactions_limit and paid_enabled; patch explicit fields |
+| chat_convert | operation_id, kind (supergroup/gigagroup); one-way native conversion with exact destination identity |
+| chat_links | native marked peer references for discussion, migration, Community and monoforum relations |
+| chat_discussion_set | operation_id, group_id (marked supergroup ID or null to unlink); verify both endpoints and former counterparts |
+| chat_direct_messages_read | verified direct-message availability, linked monoforum and configured price |
+| chat_direct_messages_set | operation_id, enabled, price_stars; configure the broadcast channel's direct messages, not a Stars purchase |
+| monoforum_list | optional offset/limit; native monoforum user-thread dialogs |
+| monoforum_read | exact thread_peer_id (positive user ID); native dialog state |
+| monoforum_history | thread_peer_id, optional limit/before_id; exact saved-peer message history and continuation |
+| monoforum_read_history | operation_id, thread_peer_id, optional max_id; verify inbound read pointer |
+| community_list | account scope; actual joined Communities and completeness |
+| community_inspect | native Community metadata, role, linked peers and visibility |
+| community_create | operation_id, title, optional about/hidden; create Community around the selected chat, verify new peer |
+| community_collapsed_set | operation_id, collapsed; account-local display state |
+| community_link_requests | optional offset/limit; exact pending peer-link request inventory |
+| community_link_set | operation_id, marked_id, state (visible/hidden/deleted); native link effect or pending approval |
+| community_request_decide | operation_id, marked_id, approve; verify exact pending request decision |
+| community_participant_chats | participant_id (marked peer ID); native created/joined chats for that participant |
 | topic_list | optional query, offset and limit; native topic pagination |
 | topic_read | exact topic_id; active/deleted state and available account-specific read pointers, notifications and draft scoped to the selected peer |
 | topic_create | operation_id, title, optional icon_color/icon_emoji_id; verified native topic ID |
@@ -349,14 +367,49 @@ Use peer_associate on the verified marked ID before scoped operations.
 Chat configuration accepts typed native fields:
 - Text: title, about, username (empty username removes the primary username).
 - Booleans: no_forwards, join_to_send, join_request, hidden_prehistory,
-  participants_hidden.
+  participants_hidden, antispam, autotranslation, view_forum_as_messages,
+  translations_disabled.
 - Seconds: slowmode_seconds and ttl_period (zero disables).
+- Count: boosts_unrestrict (provider determines permitted values).
 - Boolean patches: signatures (enabled/profiles), forum (enabled/tabs),
   default_restrictions (native ChatBannedRights flags, true restricts).
   Omitted flags are preserved; native dependent flags follow their parent.
 The applicable peer and actual provider permissions determine availability;
 the tool does not invent allowable slow-mode/TTL choices or membership-size
 thresholds. Each setting verifies actual readback.
+
+Reaction settings support the native none/all/some policy, including ordinary
+emoji and custom emoji document IDs, an explicit reaction limit and paid-reaction
+availability. Omitted settings are preserved; no payment is made. Conversion
+uses fresh native migration pointers and reciprocal identity verification:
+basic group to supergroup produces a new marked ID, whereas gigagroup conversion
+retains the existing marked ID. Neither changes the local association silently.
+Use peer_associate for the verified new ID. Conversion is one-way. Discussion
+link changes verify both selected peers and displaced counterparts. The existing
+peer grant must cover affected peers; uncertain effects retain their evidence.
+
+Community management uses native Community types, joined inventory, collapsed
+state, links, pending link requests and participant chat inventory. It does not
+pretend a Community is an ordinary group. Community creation is correlated to
+the returned native identity and initial linked peer. A pending peer-link
+request is distinct from confirmed membership/linkage. Provider pagination
+continues without a fixed total cap; missing/repeated continuation evidence is
+explicitly partial. Related identities and retained evidence respect configured
+grants. Community provider eligibility and authenticated-client qualification
+remain subject to native availability.
+
+Channel direct messages use a distinct monoforum entity. Configure or inspect
+availability and price through the broadcast channel; verify its reciprocal
+monoforum link. A disabled direct-message channel has no applicable price in
+the result. No Stars are spent by these configuration methods. For administrator
+user-thread reads, select the verified monoforum association and use
+monoforum_list/read/history/read_history. Native thread identity is the user's
+saved_peer_id, not a forum topic/message ID. Every history result must match
+both the monoforum and the exact selected user. The configured grant applies
+to the thread's user identity. Thread read-through is limited to the observed
+top message, not an arbitrary future ID. Administrator send/reply, draft,
+unread-mark/reaction actions, suggested posts and actual provider qualification
+remain separate work.
 
 Forum topic operations work with native group forums and supported private
 bot forums. Use topic_list and topic_read, then topic_create, topic_edit,

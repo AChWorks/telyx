@@ -614,7 +614,7 @@ class ScenarioRunner:
             return
         response = json.loads(record).get("response", {}) if record else {}
         self.core.authority.check_related_evidence(scope, method, action, response.get("result"),
-                                                  response.get("intent"))
+                                                  response.get("intent"),response.get("progress"))
 
     def resolve_peer_scope(self, scope, results):
         if not isinstance(scope, PeerScopeReference):
@@ -738,6 +738,16 @@ class ScenarioRunner:
                                     self.core.authority.check(step.scope,step.action,marked_id=identifier)
                         if (step.action=="participant_read" or step.action in PARTICIPANT_MUTATIONS) and type(step.args.get("participant_id")) is int:
                             self.core.authority.check(step.scope,step.action,marked_id=step.args["participant_id"])
+                        if step.action=="community_create":
+                            self.core.authority.check_peer_result(step.scope,step.action,None)
+                        if step.action in ("community_link_set","community_request_decide") and type(step.args.get("marked_id")) is int:
+                            self.core.authority.check(step.scope,step.action,marked_id=step.args["marked_id"])
+                        if step.action=="community_participant_chats" and type(step.args.get("participant_id")) is int:
+                            self.core.authority.check(step.scope,step.action,marked_id=step.args["participant_id"])
+                        if step.action in ("monoforum_read","monoforum_history","monoforum_read_history") and type(step.args.get("thread_peer_id")) is int:
+                            self.core.authority.check(step.scope,step.action,marked_id=step.args["thread_peer_id"])
+                        if step.action=="chat_discussion_set" and type(step.args.get("group_id")) is int:
+                            self.core.authority.check(step.scope,step.action,marked_id=step.args["group_id"])
                         if step.action.startswith("invite_admin_") and type(step.args.get("admin_id")) is int:
                             self.core.authority.check(step.scope,step.action,marked_id=step.args["admin_id"])
                     if step.action=="invite_join_reference" and all(

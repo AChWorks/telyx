@@ -43,7 +43,13 @@ Supported actions:
 | membership_read | Read actual group/channel membership and role of the selected account. |
 | membership_join, membership_leave | Native ordinary membership change on a peer scope; runner derives its durable operation ID and preserves actual outcome. |
 | chat_create | Account scope, kind/title, optional about and explicit initial_member_ids; verified creation and marked_id for a later peer association. |
-| chat_inspect, chat_configure | Peer scope; actual metadata or a typed native setting change; see [runtime fields](RUNTIME.md#configured-authority-development-candidate). |
+| chat_inspect, chat_configure, chat_reactions_set | Peer scope; native metadata, typed setting or explicit reaction policy patch; see [runtime fields](RUNTIME.md#configured-authority-development-candidate). |
+| chat_convert, chat_links, chat_discussion_set | Peer scope; native conversion/link inventory or exact discussion link change. Conversion returns destination_marked_id for a later peer association. |
+| chat_direct_messages_read, chat_direct_messages_set | Broadcast scope; verified availability, linked monoforum and configured Stars price; set requires enabled and price_stars; no payment. |
+| monoforum_list, monoforum_read, monoforum_history, monoforum_read_history | Monoforum scope; user-thread pagination, exact thread_peer_id, history or verified read pointer. |
+| community_list | Account scope; joined native Communities. |
+| community_inspect, community_create, community_collapsed_set | Peer scope; exact Community metadata, verified creation or account-local collapse state. |
+| community_link_requests, community_link_set, community_request_decide, community_participant_chats | Community scope; native link-request pages, exact related marked identity or selected participant. Distinguish pending approval from verified linkage. |
 | topic_list, topic_read | Peer scope; native topic pages or one topic_id with available account-specific state. |
 | topic_create, topic_edit, topic_pin, topic_delete | Peer scope; verified creation returns topic_id for later references; edit/pin/delete use exact ID and explicit typed fields. |
 | topic_notifications_set, topic_draft_set, topic_read_history | Peer scope; exact topic_id plus notification patch, replacement text draft or optional max_id respectively; verify native account-specific state. |

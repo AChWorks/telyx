@@ -17,9 +17,9 @@ from .peers import describe_peer, peer_id
 CHAT_KINDS = frozenset({"basic_group","supergroup","broadcast","gigagroup"})
 
 
-def chat_context(entity, actor):
+def chat_context(entity, actor, *, allow_monoforum=False):
     peer = describe_peer(entity, actor_id=actor)
-    if peer.kind not in CHAT_KINDS or peer.representation != "full":
+    if (peer.kind not in CHAT_KINDS and not (allow_monoforum and peer.kind=="monoforum")) or peer.representation != "full":
         raise TelyxError("chat_management_semantics_unavailable", peer_kind=peer.kind)
     if peer.namespace == "chat":
         if entity.migrated_to is not None or entity.deactivated:
@@ -31,8 +31,8 @@ def chat_context(entity, actor):
     return peer, utils.get_input_peer(entity), channel
 
 
-async def read_chat(client, entity, actor, check, *, project=True):
-    peer, _, channel = chat_context(entity, actor)
+async def full_chat(client, entity, actor, check, *, allow_monoforum=False):
+    peer, _, channel = chat_context(entity, actor, allow_monoforum=allow_monoforum)
     request = (functions.channels.GetFullChannelRequest(channel) if channel is not None
                else functions.messages.GetFullChatRequest(entity.id))
     response = await client(request)
@@ -47,9 +47,54 @@ async def read_chat(client, entity, actor, check, *, project=True):
     if len(matches) != 1:
         raise TelyxError("chat_readback_identity_mismatch")
     actual = matches[0]
-    current, _, _ = chat_context(actual, actor)
-    if current.kind != peer.kind:
+    current, _, _ = chat_context(actual, actor, allow_monoforum=allow_monoforum)
+    if current.kind != peer.kind and not (peer.kind=="supergroup" and current.kind=="gigagroup"):
         raise TelyxError("chat_readback_identity_mismatch")
+    return current,actual,native
+
+
+def reaction_policy(native):
+    if native is None:
+        return None
+    if isinstance(native,types.ChatReactionsNone):
+        return {"mode":"none"}
+    if isinstance(native,types.ChatReactionsAll):
+        return {"mode":"all","allow_custom":bool(native.allow_custom)}
+    if isinstance(native,types.ChatReactionsSome):
+        choices=[]
+        for item in native.reactions:
+            if isinstance(item,types.ReactionEmoji):
+                choices.append({"kind":"emoji","emoji":item.emoticon})
+            elif isinstance(item,types.ReactionCustomEmoji):
+                choices.append({"kind":"custom_emoji","document_id":item.document_id})
+            else:
+                raise TelyxError("chat_reaction_policy_unavailable")
+        return {"mode":"some","reactions":choices}
+    raise TelyxError("chat_reaction_policy_unavailable")
+
+
+def native_reaction_policy(policy):
+    if policy.mode=="none":
+        return types.ChatReactionsNone()
+    if policy.mode=="all":
+        return types.ChatReactionsAll(allow_custom=policy.allow_custom)
+    return types.ChatReactionsSome([
+        types.ReactionEmoji(item.emoji) if item.kind=="emoji" else
+        types.ReactionCustomEmoji(item.document_id) for item in policy.reactions])
+
+
+def project_reactions(native):
+    try:
+        policy=reaction_policy(native.available_reactions)
+    except TelyxError:
+        policy=None
+    return {"policy":policy,
+            "reactions_limit":native.reactions_limit,
+            "paid_enabled":bool(native.paid_reactions_available) if isinstance(native,types.ChannelFull) else None}
+
+
+async def read_chat(client, entity, actor, check, *, project=True):
+    current,actual,native=await full_chat(client,entity,actor,check)
     value = {"peer":asdict(current), "marked_id":current.marked_id,
              "title":actual.title, "about":native.about,
              "creator":bool(actual.creator),
@@ -62,8 +107,14 @@ async def read_chat(client, entity, actor, check, *, project=True):
                  ttl_period=native.ttl_period or 0,
                  default_restrictions={name:bool(getattr(actual.default_banned_rights,name,None))
                                        for name in banned_fields()})
-    if channel is not None:
-        value.update(join_to_send=bool(actual.join_to_send),join_request=bool(actual.join_request),
+    value["reactions"]=project_reactions(native)
+    value["translations_disabled"]=bool(native.translations_disabled)
+    if isinstance(native,types.ChannelFull):
+        value.update(antispam=bool(native.antispam),autotranslation=bool(actual.autotranslation),
+                     view_forum_as_messages=bool(native.view_forum_as_messages),
+                     boosts_unrestrict=native.boosts_unrestrict or 0,
+                     boosts_applied=native.boosts_applied,
+                     join_to_send=bool(actual.join_to_send),join_request=bool(actual.join_request),
                      hidden_prehistory=bool(native.hidden_prehistory),
                      participants_hidden=bool(native.participants_hidden),
                      slowmode_seconds=native.slowmode_seconds or 0,
@@ -86,6 +137,10 @@ async def change_chat(client, entity, actor, req, check, authorize):
         "hidden_prehistory":functions.channels.TogglePreHistoryHiddenRequest,
         "participants_hidden":functions.channels.ToggleParticipantsHiddenRequest,
         "slowmode_seconds":functions.channels.ToggleSlowModeRequest,
+        "antispam":functions.channels.ToggleAntiSpamRequest,
+        "autotranslation":functions.channels.ToggleAutotranslationRequest,
+        "view_forum_as_messages":functions.channels.ToggleViewForumAsMessagesRequest,
+        "boosts_unrestrict":functions.channels.SetBoostsToUnblockRestrictionsRequest,
     }
     if field in channel_methods or field in ("signatures","forum"):
         if channel is None:
@@ -100,6 +155,8 @@ async def change_chat(client, entity, actor, req, check, authorize):
         native=functions.messages.ToggleNoForwardsRequest(input_peer,value)
     elif field=="ttl_period":
         native=functions.messages.SetHistoryTTLRequest(input_peer,value)
+    elif field=="translations_disabled":
+        native=functions.messages.TogglePeerTranslationsRequest(input_peer,disabled=value)
     elif field=="default_restrictions":
         expected={**before[field],**value}
         native=functions.messages.EditChatDefaultBannedRightsRequest(
@@ -148,6 +205,216 @@ async def change_chat(client, entity, actor, req, check, authorize):
     if actual!=expected:
         raise TelyxError("chat_effect_unconfirmed",field=field)
     return redact_json({**after,"transition":"requested_state_verified"})
+
+
+async def change_reactions(client,entity,actor,req,check,authorize):
+    peer,input_peer,_=chat_context(entity,actor)
+    _,_,before=await full_chat(client,entity,actor,check)
+    current=project_reactions(before)
+    if req.policy is None:
+        policy=before.available_reactions
+        if policy is None or current["policy"] is None:
+            raise TelyxError("chat_reaction_policy_unavailable")
+    else:
+        policy=native_reaction_policy(req.policy)
+    expected={"policy":reaction_policy(policy),
+              "reactions_limit":req.reactions_limit if req.reactions_limit is not None else current["reactions_limit"],
+              "paid_enabled":req.paid_enabled if req.paid_enabled is not None else current["paid_enabled"]}
+    if current==expected:
+        return {"marked_id":peer.marked_id,"reactions":current,"transition":"already_in_requested_state"}
+    authorize()
+    check()
+    try:
+        await client(functions.messages.SetChatAvailableReactionsRequest(input_peer,policy,
+            reactions_limit=req.reactions_limit,paid_enabled=req.paid_enabled))
+    except errors.ChatNotModifiedError:
+        pass
+    try:
+        _,_,after=await full_chat(client,entity,actor,check)
+        observed=project_reactions(after)
+        if observed!=expected:
+            raise TelyxError("chat_reactions_effect_unconfirmed")
+    except Exception as exc:
+        raise TelyxError("chat_reactions_readback_unconfirmed",error_type=type(exc).__name__,
+                         reason=exc.details["kind"] if isinstance(exc,TelyxError) else "native_readback_failed") from None
+    return {"marked_id":peer.marked_id,"reactions":observed,"transition":"requested_state_verified"}
+
+
+async def exact_basic_chat(client,source,check):
+    response=await client(functions.messages.GetChatsRequest([source.id]))
+    check()
+    if not isinstance(response,(types.messages.Chats,types.messages.ChatsSlice)):
+        raise TelyxError("chat_conversion_source_unavailable")
+    matches=[row for row in response.chats if isinstance(row,types.Chat) and row.id==source.id]
+    if len(matches)!=1:
+        raise TelyxError("chat_conversion_source_unavailable")
+    return matches[0]
+
+
+async def migrated_destination(client,source,actor,check):
+    # Only the native migration pointer establishes the destination; never
+    # infer it from title, a chat list entry, or a newly registered alias.
+    reference=source.migrated_to
+    if not isinstance(reference,types.InputChannel):
+        raise TelyxError("chat_migration_destination_unavailable")
+    expected=peer_id(reference)
+    response=await client(functions.channels.GetFullChannelRequest(reference))
+    check()
+    if not isinstance(response,types.messages.ChatFull) or not isinstance(response.full_chat,types.ChannelFull):
+        raise TelyxError("chat_migration_destination_unavailable")
+    full=response.full_chat
+    matches=[row for row in response.chats if isinstance(row,types.Channel) and peer_id(row)==expected]
+    if (len(matches)!=1 or peer_id(types.PeerChannel(full.id))!=expected or
+            full.migrated_from_chat_id!=source.id):
+        raise TelyxError("chat_migration_identity_mismatch")
+    destination=describe_peer(matches[0],actor_id=actor)
+    if destination.representation!="full" or destination.kind not in ("supergroup","gigagroup"):
+        raise TelyxError("chat_migration_identity_mismatch")
+    return {"source_marked_id":peer_id(source),"destination_marked_id":expected,
+            "destination_kind":destination.kind,"migrated_from_max_id":full.migrated_from_max_id,
+            "basis":"native_reciprocal_migration","local_association_changed":False}
+
+
+async def convert_chat(client,entity,actor,req,check,authorize,progress):
+    peer=describe_peer(entity,actor_id=actor)
+    authorize()
+    if req.kind=="supergroup":
+        if peer.kind!="basic_group" or peer.representation!="full":
+            raise TelyxError("chat_conversion_source_kind_mismatch")
+        source=await exact_basic_chat(client,entity,check)
+        if source.migrated_to is not None:
+            return {**await migrated_destination(client,source,actor,check),
+                    "transition":"already_in_requested_state"}
+        if source.deactivated:
+            raise TelyxError("chat_conversion_source_unavailable")
+        authorize()
+        check()
+        await client(functions.messages.MigrateChatRequest(source.id))
+        try:
+            check()
+            after=await exact_basic_chat(client,entity,check)
+            if not isinstance(after.migrated_to,types.InputChannel):
+                raise TelyxError("chat_migration_identity_unconfirmed")
+            progress({"stage":"chat_migration_source_pointer","source_marked_id":peer.marked_id,
+                      "destination_marked_id":peer_id(after.migrated_to)})
+            result=await migrated_destination(client,after,actor,check)
+        except Exception as exc:
+            raise TelyxError("chat_migration_readback_unconfirmed",error_type=type(exc).__name__,
+                             reason=exc.details["kind"] if isinstance(exc,TelyxError) else "native_readback_failed") from None
+        return {**result,"transition":"requested_state_verified"}
+    if peer.kind not in ("supergroup","gigagroup") or peer.representation!="full":
+        raise TelyxError("chat_conversion_source_kind_mismatch")
+    current,actual,_=await full_chat(client,entity,actor,check)
+    result={"source_marked_id":current.marked_id,"destination_marked_id":current.marked_id,
+            "destination_kind":"gigagroup","basis":"native_full_chat","local_association_changed":False}
+    if current.kind=="gigagroup":
+        return {**result,"transition":"already_in_requested_state"}
+    _,_,channel=chat_context(actual,actor)
+    authorize()
+    check()
+    await client(functions.channels.ConvertToGigagroupRequest(channel))
+    try:
+        after,_,_=await full_chat(client,actual,actor,check)
+        if after.kind!="gigagroup":
+            raise TelyxError("chat_conversion_effect_unconfirmed")
+    except Exception as exc:
+        raise TelyxError("chat_conversion_readback_unconfirmed",error_type=type(exc).__name__,
+                         reason=exc.details["kind"] if isinstance(exc,TelyxError) else "native_readback_failed") from None
+    return {**result,"transition":"requested_state_verified"}
+
+
+def linked_channel_id(raw):
+    return peer_id(types.PeerChannel(raw)) if raw is not None else None
+
+
+async def read_chat_links(client,entity,actor,check):
+    identity=describe_peer(entity,actor_id=actor)
+    if identity.kind=="basic_group":
+        actual=await exact_basic_chat(client,entity,check)
+        links=[] if actual.migrated_to is None else [
+            {"relation":"migrated_to","marked_id":peer_id(actual.migrated_to)}]
+        return {"marked_id":identity.marked_id,"peers":links,"basis":"native_chat_links"}
+    peer,actual,native=await full_chat(client,entity,actor,check,allow_monoforum=True)
+    links=[]
+    for relation,raw in (("discussion",native.linked_chat_id),
+                         ("monoforum_parent" if peer.kind=="monoforum" else "monoforum",actual.linked_monoforum_id),
+                         ("community",actual.linked_community_id)):
+        if raw is not None:
+            links.append({"relation":relation,"marked_id":linked_channel_id(raw)})
+    if native.migrated_from_chat_id is not None:
+        links.append({"relation":"migrated_from","marked_id":peer_id(types.PeerChat(native.migrated_from_chat_id))})
+    return {"marked_id":peer.marked_id,"peers":links,"basis":"native_chat_links"}
+
+
+async def resolve_chat(client,marked,actor,check):
+    entity=await client.get_entity(marked)
+    check()
+    if peer_id(entity)!=marked:
+        raise TelyxError("chat_related_identity_mismatch")
+    return await full_chat(client,entity,actor,check)
+
+
+async def change_discussion(client,entity,actor,req,check,authorize,progress):
+    peer,broadcast,before=await full_chat(client,entity,actor,check)
+    if peer.kind!="broadcast":
+        raise TelyxError("chat_discussion_broadcast_required")
+    previous=linked_channel_id(before.linked_chat_id)
+    desired=req.group_id
+    affected={mid for mid in (previous,desired) if mid is not None}
+    for mid in affected:
+        authorize(mid)
+    group=types.InputChannelEmpty()
+    previous_broadcast=None
+    if desired is not None:
+        related,actual,group_full=await resolve_chat(client,desired,actor,check)
+        if related.kind!="supergroup":
+            raise TelyxError("chat_discussion_supergroup_required")
+        _,_,group=chat_context(actual,actor)
+        previous_broadcast=linked_channel_id(group_full.linked_chat_id)
+        if previous_broadcast is not None and previous_broadcast!=peer.marked_id:
+            authorize(previous_broadcast)
+            affected.add(previous_broadcast)
+    result={"marked_id":peer.marked_id,"group_id":desired,
+            "affected_peer_ids":sorted(affected),"basis":"native_discussion_links"}
+    if previous==desired and (desired is None or previous_broadcast==peer.marked_id):
+        return {**result,"transition":"already_in_requested_state"}
+    _,_,channel=chat_context(broadcast,actor)
+    authorize()
+    for mid in affected:
+        authorize(mid)
+    check()
+    # Retain the complete authorized affected set, including former
+    # counterparts, before an ambiguous provider response can interrupt.
+    progress({"stage":"discussion_effect_intent","affected_peer_ids":sorted(affected)})
+    try:
+        response=await client(functions.channels.SetDiscussionGroupRequest(channel,group))
+        if response is not True:
+            raise TelyxError("chat_discussion_acknowledgement_unconfirmed")
+    except errors.LinkNotModifiedError:
+        pass
+    try:
+        check()
+        _,_,after=await full_chat(client,broadcast,actor,check)
+        if linked_channel_id(after.linked_chat_id)!=desired:
+            raise TelyxError("chat_discussion_effect_unconfirmed")
+        if desired is not None:
+            _,_,actual=await resolve_chat(client,desired,actor,check)
+            if linked_channel_id(actual.linked_chat_id)!=peer.marked_id:
+                raise TelyxError("chat_discussion_effect_unconfirmed")
+        if previous is not None and previous!=desired:
+            _,_,actual=await resolve_chat(client,previous,actor,check)
+            if linked_channel_id(actual.linked_chat_id)==peer.marked_id:
+                raise TelyxError("chat_discussion_effect_unconfirmed")
+        if previous_broadcast is not None and previous_broadcast!=peer.marked_id:
+            _,_,actual=await resolve_chat(client,previous_broadcast,actor,check)
+            if linked_channel_id(actual.linked_chat_id)==desired:
+                raise TelyxError("chat_discussion_effect_unconfirmed")
+        for mid in affected:
+            authorize(mid)
+    except Exception as exc:
+        raise TelyxError("chat_discussion_readback_unconfirmed",error_type=type(exc).__name__,
+                         reason=exc.details["kind"] if isinstance(exc,TelyxError) else "native_readback_failed") from None
+    return {**result,"transition":"requested_state_verified"}
 
 
 def created_chat(response, expected, title, actor):
