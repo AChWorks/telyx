@@ -38,6 +38,7 @@ TEST = {**ALICE, "network": "test", "account": "test-user"}
 def native_message(bot, *, outgoing=False, text="ready", message_id=12):
     message = MagicMock(spec=types.Message)
     message.id, message.chat_id = message_id, bot.id
+    message.peer_id = types.PeerUser(bot.id)
     message.sender_id, message.out = (None if outgoing else bot.id), outgoing
     message.raw_text, message.reply_to_msg_id = text, None
     message.date = message.edit_date = message.media = None
@@ -54,7 +55,7 @@ class ProviderClient:
     def __init__(self, user_id, network):
         self.user_id, self.test_mode = user_id, network == "test"
         self.connected = False
-        self.bot = types.User(id=202, bot=True, username="synthetic_bot")
+        self.bot = types.User(id=202, access_hash=1, bot=True, username="synthetic_bot")
         self.message = native_message(self.bot)
         self.entered, self.release = asyncio.Event(), asyncio.Event()
         self.release.set()
