@@ -54,7 +54,7 @@ rights, join-request decisions, private invite administration/importer history/r
 cross-account invite-reference joins, native Forward/Copy, normalized account and peer updates, explicit SDK catch-up and durable scoped observations,
 exact topic and user-thread attachment and callback context, native search/polls/scheduled messages,
 free suggested posts and native price observations, Business connection and peer-state management,
-text/contact/location Quick Replies, native Managed Bot provisioning and recovery, explicit Bot API actor operations and Business connection sends/edits, configurable AI access and
+text/contact/location Quick Replies, native Managed Bot provisioning and recovery, explicit Bot API actor text/contact/location/media operations, durable update capture and explicit queue acknowledgement, Business connection sends/edits, configurable AI access and
 verified resource references in scenarios. See the
 [terminal guide](docs/TERMINAL.md#use-the-menu) and
 [runtime guide](docs/RUNTIME.md#configured-authority-development-candidate)

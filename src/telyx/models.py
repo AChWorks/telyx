@@ -1416,6 +1416,19 @@ class BotActorUpdates(BotActorRead):
         description="Native getUpdates page size; no queue acknowledgement or subscription change.")
 
 
+class BotActorUpdatesAck(BotOperation):
+    update_keys: list[Annotated[str,Field(pattern=r"^[0-9a-f]{64}$")]] = Field(
+        min_length=1,max_length=100,
+        description="Captured update keys in native queue order. Acknowledge only this exact current prefix.")
+
+    @field_validator("update_keys")
+    @classmethod
+    def distinct_keys(cls,value):
+        if len(value)!=len(set(value)):
+            raise ValueError("provide distinct captured update keys")
+        return value
+
+
 class BotActorRoute(BotActorChat):
     business_connection_id: str | None = Field(default=None,min_length=1)
     topic_id: int | None = Field(default=None,gt=0)
@@ -1440,6 +1453,29 @@ class BotActorSend(BotOperation,BotActorRoute,TextContent):
     inline_keyboard: list[list[BotInlineButton]] | None = None
 
 
+class BotActorPayload(BotOperation,BotActorRoute):
+    payload: NativePayload
+    reply_to: int | None = Field(default=None,gt=0)
+    inline_keyboard: list[list[BotInlineButton]] | None = None
+
+
+class BotActorMedia(BotOperation,BotActorRoute):
+    media: MediaItem
+    media_kind: Literal["document","photo","audio","video","animation","voice","video_note","sticker"]
+    reply_to: int | None = Field(default=None,gt=0)
+    inline_keyboard: list[list[BotInlineButton]] | None = None
+
+    @model_validator(mode="after")
+    def native_media_fields(self):
+        if self.media.expected_kind not in (None,self.media_kind):
+            raise ValueError("media kind contradicts the requested native method")
+        if self.media_kind in ("video_note","sticker") and (self.media.caption or self.media.entities):
+            raise ValueError("native sticker and video note do not support captions")
+        if any(ord(char)<32 or ord(char)==127 for char in self.media.filename):
+            raise ValueError("invalid control character in multipart filename")
+        return self
+
+
 class BotActorEdit(BotOperation,BotActorChat,TextContent):
     message_id: int = Field(gt=0)
     business_connection_id: str | None = Field(default=None,min_length=1)
@@ -1453,6 +1489,8 @@ class BotActorDelete(BotOperation,BotActorChat):
 class BotActorAnswerCallback(BotOperation,BotActorChat):
     callback_query_id: str = Field(min_length=1)
     message_id: int = Field(gt=0)
+    update_key: str | None = Field(default=None,pattern=r"^[0-9a-f]{64}$",
+        description="Optional exact retained Bot API update; may already be acknowledged.")
     text: str | None = None
     show_alert: bool = False
 
@@ -2090,6 +2128,10 @@ CORE_METHODS = {
     "bot_actor_member_read": MethodContract(BotActorMember, "Read exact chat membership and native rights through the Bot API actor.", scenario=True, token_reference=True, account_wide=True),
     "bot_actor_business_read": MethodContract(BotActorBusiness, "Read exact native Business connection owner, rights and status through its bot.", scenario=True, token_reference=True, account_wide=True),
     "bot_actor_updates_peek": MethodContract(BotActorUpdates, "Observe one native unconfirmed update page without acknowledging, modifying subscriptions or deleting a webhook. For explicit testing, not a queue consumer.", scenario=True, token_reference=True, account_wide=True),
+    "bot_actor_updates_capture": MethodContract(BotActorUpdates, "Persist a deduplicated native update page as scoped Journal events without acknowledgement.", scenario=True, token_reference=True, account_wide=True),
+    "bot_actor_updates_ack": MethodContract(BotActorUpdatesAck, "Explicitly acknowledge the exact currently pending captured prefix; never acknowledge unseen or unauthorized updates.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
+    "bot_actor_send_payload": MethodContract(BotActorPayload, "Send a native contact/location as the bot or Business actor with scoped acknowledgement.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
+    "bot_actor_send_media": MethodContract(BotActorMedia, "Send an explicit native media kind from a scoped artifact or inline bytes as the bot or Business actor.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
     "bot_actor_send": MethodContract(BotActorSend, "Send formatted text or inline keyboard as the configured bot or explicit Business connection; verify native acknowledgement.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
     "bot_actor_edit": MethodContract(BotActorEdit, "Edit the exact bot/Business chat message; verify native acknowledgement.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
     "bot_actor_delete": MethodContract(BotActorDelete, "Delete an explicitly selected message using native Bot API rights and acknowledgement.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),

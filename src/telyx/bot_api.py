@@ -173,8 +173,14 @@ class MultipartFile:
             data = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
             start += (f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n'
                       + data + "\r\n").encode("utf-8")
+        # Quote the native filename independently of the local path.
+        # UTF-8 is used by native multipart clients; reject control characters
+        # rather than allowing a second header or multipart field.
+        if any(ord(char)<32 or ord(char)==127 for char in filename):
+            raise TelyxError("invalid_multipart_filename")
+        filename=filename.replace("\\","\\\\").replace('"','\\"')
         start += (f'--{boundary}\r\nContent-Disposition: form-data; name="{field}"; filename="{filename}"\r\n'
-                  "Content-Type: application/octet-stream\r\n\r\n").encode("ascii")
+                  "Content-Type: application/octet-stream\r\n\r\n").encode("utf-8")
         self.start, self.end = start, f"\r\n--{boundary}--\r\n".encode("ascii")
         self.stream, self.size = stream, size
         self.length = len(self.start) + size + len(self.end)

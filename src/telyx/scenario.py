@@ -316,8 +316,8 @@ def native_payload_literals(value, key):
     return {field:reference_placeholder(item, defaults.get(field)) for field,item in value.items()}
 
 
-def validate_media_items(value):
-    if not isinstance(value, list) or len(value) < 2:
+def validate_media_items(value,*,minimum=2):
+    if not isinstance(value, list) or len(value) < minimum:
         raise TelyxError("invalid_request")
     required = {key for key, field in MediaItem.model_fields.items() if field.is_required()}
     for item in value:
@@ -460,9 +460,12 @@ def validate_literals(step, run_id):
             if step.action == "send_album" and key == "files":
                 validate_media_items(value)
                 continue
+            if step.action=="bot_actor_send_media" and key=="media":
+                validate_media_items([value],minimum=1)
+                continue
             field = model.model_fields[key]
             literal = (entity_literals(value) if key == "entities" else artifact_literals(value) if key == "artifact"
-                       else native_payload_literals(value, key) if step.action in ("send_payload","quick_reply_append_payload") and key in ("payload","button") else value)
+                       else native_payload_literals(value, key) if step.action in ("send_payload","quick_reply_append_payload","bot_actor_send_payload") and key in ("payload","button") else value)
             annotation=field.annotation
             alternatives=get_args(annotation)
             if get_origin(annotation) is not list and len(alternatives)==2 and type(None) in alternatives:

@@ -520,8 +520,12 @@ second-account behavior or actual ChatGPT connection.
 
 Use **Targets & bot lifecycle > Integrations > Bot actor operations** to
 verify an actor, inspect chat/member/Business state, observe pending updates
-without acknowledgement, send/edit/delete exact messages, answer observed
-callbacks or inspect/modify managed-bot access. The acting bot appears in the
+without acknowledgement, capture scoped Journal observations, explicitly
+acknowledge a captured queue prefix, send text/contact/location/media,
+edit/delete exact messages, answer observed callbacks or inspect/modify
+managed-bot access. Queue acknowledgement is a native effect: use it only
+for a polling workflow you own, after inspecting the captured projections.
+It does not take over or change existing webhooks or subscriptions. The acting bot appears in the
 existing scope header; destination chat/message IDs are separate native
 arguments. **Lifecycle > Create managed bot** reuses the prepared-target
 workflow and selects a configured manager bot in the same account. Use

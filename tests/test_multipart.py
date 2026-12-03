@@ -39,3 +39,17 @@ class MultipartTests(unittest.IsolatedAsyncioTestCase):
                     url="https://example.invalid/test",allowed_updates=["message"])
                 self.assertIs(result,True)
                 conn.close.assert_called_once()
+
+    async def test_unicode_filename_and_header_control_validation(self):
+        from telyx.bot_api import MultipartFile
+        from telyx.config import TelyxError
+        raw=b"fixture"
+        name="résumé.txt"
+        # The native upload body preserves a Unicode filename, and cannot
+        # introduce a second multipart header from an untrusted filename.
+        body=MultipartFile({},"document",name,BytesIO(raw),len(raw))
+        encoded=b"".join(body)
+        self.assertIn(name.encode("utf-8"),encoded)
+        self.assertEqual(body.length,len(encoded))
+        with self.assertRaisesRegex(TelyxError,"invalid_multipart_filename"):
+            MultipartFile({},"document","fixture\r\nX-Other: x",BytesIO(raw),len(raw))

@@ -127,7 +127,11 @@ BOT_ACTOR = (
     ("Read destination chat","bot_actor_chat_read"),
     ("Read chat member rights","bot_actor_member_read"),
     ("Read pending updates (no acknowledgement)","bot_actor_updates_peek"),
+    ("Capture pending updates in Journal","bot_actor_updates_capture"),
+    ("Acknowledge captured queue prefix","bot_actor_updates_ack"),
     ("Send as bot / Business bot","bot_actor_send"),
+    ("Send contact / location as bot","bot_actor_send_payload"),
+    ("Send media as bot","bot_actor_send_media"),
     ("Edit exact bot message","bot_actor_edit"),
     ("Delete exact bot message","bot_actor_delete"),
     ("Answer observed callback","bot_actor_answer_callback"),
@@ -137,6 +141,7 @@ BOT_ACTOR = (
 )
 
 CONSEQUENCES = {
+    "bot_actor_updates_ack":"Acknowledge this exact captured queue prefix in Telegram. Captured Journal events remain. Use only when you own polling.",
     "bot_actor_delete":"Delete the selected native Bot API message in the specified chat.",
     "managed_bot_access_set":"Replace the managed bot access settings with the explicitly selected values.",
     "account_authorization_revoke":"Revoke the selected remote authorization.",

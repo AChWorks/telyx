@@ -263,7 +263,9 @@ def redact_projected_links(document):
         return document
     ordered = sorted(secrets, key=lambda secret: (-len(secret), secret))
     text_fields = {"text", "url", "copy_text", "query", "placeholder", "quote_text",
-                   "old_text", "language", "name", "title", "performer", "emoji"}
+                   "old_text", "language", "name", "title", "performer", "emoji",
+                   "caption", "file_name", "callback_data", "chat_title", "chat_username",
+                   "chat_first_name", "chat_last_name"}
 
     def mask(text):
         # Never cache credential-containing regexes or re-process markers.

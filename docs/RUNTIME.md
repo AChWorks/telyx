@@ -1388,9 +1388,13 @@ or member rights, and explicitly select a Business connection when required.
 | bot_actor_identity | verified getMe identity and observed feature flags |
 | bot_actor_chat_read / bot_actor_member_read | exact chat and member identity/rights |
 | bot_actor_updates_peek | one unconfirmed native update page; no offset, acknowledgement, subscription change or webhook deletion |
+| bot_actor_updates_capture | deduplicated scoped Journal observations, stable update keys and event cursors; no native acknowledgement |
+| bot_actor_updates_ack | explicit acknowledgement of an exact captured, still-current and authorized native queue prefix |
+| bot_actor_send_payload | native contact/location, optional reply/keyboard/Business routing; payload digest and verification |
+| bot_actor_send_media | native document/photo/audio/video/animation/voice/video note/sticker from verified scoped artifact or inline bytes; source digest and actual returned media identity |
 | bot_actor_send / bot_actor_edit | exact destination, text/entities, optional callback/URL keyboard and Business connection; send supports native topic and reply selectors |
 | bot_actor_delete | delete exact ordinary Bot API chat/message, native acknowledgement |
-| bot_actor_answer_callback | answer an exact observed callback query in the selected chat/message |
+| bot_actor_answer_callback | answer an exact observed callback query in the selected chat/message, optionally using a retained update key after acknowledgement |
 | bot_actor_business_read | native Business connection identity, owner, enabled state and rights |
 | managed_bot_access_read / managed_bot_access_set | actual manager-side access settings and verified replacement |
 
@@ -1400,6 +1404,36 @@ Uncertain effects retain the original operation ID; replay does not send the
 request again. Update peek does not establish exhaustive delivery and may
 conflict with an existing polling consumer or webhook. Do not implicitly
 take over update consumption, drop the queue or alter subscriptions.
+For an explicitly owned polling workflow, use capture, persist/consume the
+returned observations, then pass the exact ordered `update_keys` prefix to
+ack with an operation ID. Each captured row is an ordinary scoped Journal
+event with kind `bot_update`, native `update_kind`, nested `update`, and
+`seq`; retained events work with existing events/search/wait and retention.
+The update key binds the actual native object to its observation; duplicate
+capture reuses the event cursor. The projection is deliberately not a raw
+Bot API event dump; unmodeled updates are metadata-only, and specialized
+fields and file references are not fully represented. Inspect the projection
+before explicitly acknowledging it. Capture and ordinary peek do not alter
+the queue. Ack checks the still-current prefix under the actor lock, never
+skips uncaptured/unauthorized updates, and only then submits the native
+offset. A returned next page has not been acknowledged. A lost ack response
+remains an unknown effect; reconcile with retained operation/events and
+the current queue, not a blind offset retry. The caller must own polling;
+Telyx cannot exclude an independent external consumer. Webhooks and
+subscriptions are not implicitly changed. Neither capture nor ack is a
+guarantee of exhaustive provider delivery. A retained callback key is
+subject to actual provider expiry and current scope/authority.
+
+Bot actor media uses the acting bot's artifact scope (destination topics
+are not artifact namespace selectors). Telegram acknowledges the returned
+media type/identity, caption and message route; source bytes are verified
+locally, not assumed equal to delivered bytes. Independently read/download
+the delivered message when byte fidelity is required. Contact/location
+results retain digests rather than repeat sensitive raw payloads; provider
+location-field differences are explicit. No financial effect or paid
+broadcast is implied by ordinary actor operations.
+
 The native access setting is an explicit provider operation, not a change
-to application authority. Live Managed Bots, Business actor, rich content
-and client-specific acceptance are tracked in Issue #22.
+to application authority. Remaining actual Business, specialized bot content,
+full polling/webhook automation and client-specific acceptance are tracked
+in Issue #22.

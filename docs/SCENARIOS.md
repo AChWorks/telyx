@@ -521,7 +521,8 @@ connect to a real Telegram account.
 ### Bot actor actions
 
 Use `bot_actor_identity`, `bot_actor_chat_read`, `bot_actor_member_read`,
-`bot_actor_updates_peek`, `bot_actor_send`, `bot_actor_edit`,
+`bot_actor_updates_peek`, `bot_actor_updates_capture`, `bot_actor_updates_ack`,
+`bot_actor_send`, `bot_actor_send_payload`, `bot_actor_send_media`, `bot_actor_edit`,
 `bot_actor_delete`, `bot_actor_answer_callback`,
 `bot_actor_business_read`, `managed_bot_access_read` and
 `managed_bot_access_set` in typed scenarios. The scope selects the acting
@@ -530,4 +531,14 @@ Bot API message ID for later bot-side edits or deletion. User-session
 history and clicks have their own native IDs. Related identities, including
 the Business owner and access-setting recipients, remain subject to
 authority at execution and retained evidence readback. Update peek does not
-acknowledge or guarantee delivery of any queued event.
+acknowledge or guarantee delivery of any queued event. To process a page,
+capture it and use a reference such as
+`{"$ref":"capture","path":["result","update_keys"]}` as the explicit
+acknowledgement argument only after consuming the selected observations.
+Reference a captured callback's `update_key` to answer it after queue
+acknowledgement. Use the ordinary durable operation IDs and recovery
+semantics; a failed precondition with `effect_dispatched:false` is distinct
+from an unknown acknowledgement effect. Do not resume uncertain effects
+by blindly creating a new operation. For media, the nested `media` object
+can contain a scoped artifact reference or inline bytes, with the explicit
+`media_kind`. User-side history/download verifies actual delivery separately.

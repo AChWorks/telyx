@@ -290,6 +290,16 @@ class EffectiveAuthority:
             mid=event.get(field)
             if type(mid) is int:
                 self.check(req,method,marked_id=mid)
+        if event.get("kind")=="bot_update":
+            # Bot API events are not MTProto target messages. Check the
+            # account-wide actor contract and all actual related identities.
+            if self.account(req).ai_access is None:
+                self.check(req,"bot_actor_updates_capture")
+            related=event.get("related_peer_ids",[])
+            if not related:
+                self.check_peer_result(req,method,None)
+            for mid in related:
+                self.check(req,method,marked_id=mid)
         for mid in event.get("participant_ids",[]):
             self.check(req,method,marked_id=mid)
 
@@ -298,7 +308,7 @@ class EffectiveAuthority:
             self.check_event(req,method,event)
             return True
         except TelyxError as exc:
-            if exc.details["kind"]!="authority_peer_denied":
+            if exc.details["kind"] not in ("authority_peer_denied","authority_peer_unverified","account_management_grant_required"):
                 raise
             return False
 

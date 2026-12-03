@@ -104,6 +104,11 @@ def plan_journal(db, policy, stamp):
                     hold_artifacts = True
                     continue
                 protected_artifacts.add(ArtifactRef(sha256=sha, size=size).name)
+        elif intent.get("action")=="bot_actor_send_media":
+            if "artifact" not in intent:
+                hold_artifacts=True
+            elif intent["artifact"] is not None:
+                protected_artifacts.add(ArtifactRef.model_validate(intent["artifact"]).name)
         elif intent.get("action") == "bot_configure" and intent.get("setting") in (
                 "webhook", "profile_photo"):
             if "artifact" not in intent:

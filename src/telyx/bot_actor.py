@@ -7,7 +7,9 @@
 from .bot_api import redact_json
 from .config import TelyxError
 from .message_content import redact_projected_links
-from .store import digest
+from .store import digest, encode
+from .models import Scope
+from .native_payload import comparable_contact, comparable_payload
 
 ENTITIES = {
     "MessageEntityMention":"mention", "MessageEntityHashtag":"hashtag",
@@ -121,9 +123,10 @@ def message_projection(value):
         row["reply_to"]=require_id(reply.get("message_id"))
         if reply.get("chat") is not None:
             row["reply_chat_id"]=chat_projection(reply["chat"])["chat_id"]
-    if isinstance(value.get("entities"),list):
-        row["entities"]=[{k:v for k,v in e.items() if k in
-            ("type","offset","length","language","url","custom_emoji_id")} for e in value["entities"] if isinstance(e,dict)]
+    for key in ("entities","caption_entities"):
+        if isinstance(value.get(key),list):
+            row[key]=[{k:v for k,v in e.items() if k in
+                ("type","offset","length","language","url","custom_emoji_id")} for e in value[key] if isinstance(e,dict)]
     if isinstance(value.get("reply_markup"),dict):
         keyboard=value["reply_markup"].get("inline_keyboard")
         if isinstance(keyboard,list):
@@ -132,10 +135,30 @@ def message_projection(value):
     row["media_kinds"]=[kind for kind in ("animation","audio","document","photo","sticker","video",
                                            "video_note","voice","contact","location","poll","venue")
                         if kind in value]
+    if "contact" in value and isinstance(value["contact"],dict):
+        contact=value["contact"]
+        row["payload"]={"kind":"contact","fields_sha256":digest(comparable_contact(
+            contact.get("phone_number",""),contact.get("first_name",""),
+            contact.get("last_name",""),contact.get("vcard","")))}
+    if "location" in value and isinstance(value["location"],dict):
+        location=value["location"]
+        row["payload"]={"kind":"location","fields_sha256":digest({
+            "kind":"location","latitude":location.get("latitude"),"longitude":location.get("longitude"),
+            "accuracy_radius":location.get("horizontal_accuracy")})}
+    media={}
+    for kind in row["media_kinds"]:
+        item=value[kind]
+        if isinstance(item,list) and kind=="photo":
+            item=item[-1] if item else None
+        if isinstance(item,dict) and isinstance(item.get("file_unique_id"),str):
+            media[kind]={key:item[key] for key in ("file_unique_id","file_size","file_name","mime_type",
+                "width","height","duration") if key in item}
+    if media:
+        row["media"]=media
     return row
 
 
-def verify_message(value,req,bot_id,business,expected_entities,expected_markup):
+def verify_route(value,req,bot_id,business):
     row=message_projection(value)
     if row["message_id"]<=0:
         raise TelyxError("bot_actor_message_not_yet_available")
@@ -148,8 +171,6 @@ def verify_message(value,req,bot_id,business,expected_entities,expected_markup):
     if getattr(req,"reply_to",None) is not None and (
             row.get("reply_to")!=req.reply_to or row.get("reply_chat_id")!=req.chat_id):
         raise TelyxError("bot_actor_reply_unconfirmed")
-    if row.get("text")!=req.text:
-        raise TelyxError("bot_actor_message_text_unconfirmed")
     if business is not None:
         if row.get("sender_business_bot_id") not in (None,bot_id):
             raise TelyxError("bot_actor_message_sender_mismatch")
@@ -158,8 +179,12 @@ def verify_message(value,req,bot_id,business,expected_entities,expected_markup):
             raise TelyxError("bot_actor_business_sender_unconfirmed")
     elif row["chat_type"]!="channel" and "sender_chat_id" not in row and row.get("sender_id")!=bot_id:
         raise TelyxError("bot_actor_message_sender_mismatch")
+    return row
+
+
+def verify_format(row,expected_entities,expected_markup,*,field="entities"):
     if expected_entities is not None:
-        actual=list(row.get("entities",[]))
+        actual=list(row.get(field,[]))
         for item in expected_entities:
             if item not in actual:
                 raise TelyxError("bot_actor_entities_unconfirmed")
@@ -170,6 +195,41 @@ def verify_message(value,req,bot_id,business,expected_entities,expected_markup):
     if expected_markup is not None and row.get("inline_keyboard",[])!=expected_markup["inline_keyboard"]:
         raise TelyxError("bot_actor_keyboard_unconfirmed")
     return row
+
+
+def verify_message(value,req,bot_id,business,expected_entities,expected_markup):
+    row=verify_route(value,req,bot_id,business)
+    if row.get("text")!=req.text:
+        raise TelyxError("bot_actor_message_text_unconfirmed")
+    return verify_format(row,expected_entities,expected_markup)
+
+
+def verify_payload(value,req,bot_id,business,keyboard):
+    row=verify_route(value,req,bot_id,business)
+    expected=comparable_payload(req.payload)
+    kind=expected["kind"]
+    native=value.get(kind)
+    if not isinstance(native,dict):
+        raise TelyxError("bot_actor_payload_unconfirmed")
+    if kind=="contact":
+        if not all(isinstance(native.get(field),str) for field in ("phone_number","first_name")):
+            raise TelyxError("bot_actor_payload_unconfirmed")
+        actual=comparable_contact(native["phone_number"],native["first_name"],native.get("last_name",""),native.get("vcard",""))
+        if actual!=expected:
+            raise TelyxError("bot_actor_payload_unconfirmed")
+    else:
+        if any(type(native.get(field)) not in (int,float) for field in ("latitude","longitude")):
+            raise TelyxError("bot_actor_payload_unconfirmed")
+        actual={"kind":"location","latitude":float(native["latitude"]),"longitude":float(native["longitude"]),
+                "accuracy_radius":native.get("horizontal_accuracy")}
+        if expected["accuracy_radius"] is None:
+            expected["accuracy_radius"]=actual["accuracy_radius"]
+    row["payload"]={"kind":kind,"fields_sha256":digest(actual)}
+    row["payload_verified"]=actual==expected
+    if actual!=expected:
+        row["payload_verification"]="provider_fields_differ"
+        row["differing_fields"]=sorted(key for key in expected if expected[key]!=actual[key])
+    return verify_format(row,None,keyboard)
 
 
 def access_projection(value):
@@ -192,7 +252,10 @@ def update_projection(update):
     if len(kinds)!=1 or not isinstance(update[kinds[0]],dict):
         raise TelyxError("bot_actor_update_unconfirmed")
     kind=kinds[0];value=update[kind]
-    row={"update_id":uid,"kind":kind}
+    # A raw-object digest binds this observation to the exact native queue
+    # item without persisting the raw object or its credentials. The ID
+    # sequence can restart after Telegram's documented idle period.
+    row={"update_id":uid,"kind":kind,"update_key":digest(update),"basis":"native_update_projection"}
     related=set()
     if kind in MESSAGE_UPDATES:
         row["message"]=message_projection(value)
@@ -237,9 +300,18 @@ def update_projection(update):
         if kind=="deleted_business_messages":
             row["business_connection_id"]=value.get("business_connection_id")
             row["message_ids"]=[require_id(mid) for mid in value.get("message_ids",[])]
+    elif kind in ("inline_query","chosen_inline_result"):
+        row["sender_id"]=user_id(value.get("from"))
+        related.add(row["sender_id"])
+        for key in ("id","query","offset","chat_type","result_id","inline_message_id"):
+            if isinstance(value.get(key),str):
+                row[key]=value[key]
     elif isinstance(value.get("from"),dict):
         row["sender_id"]=user_id(value["from"])
         related.add(row["sender_id"])
+        row["metadata_only"]=True
+    else:
+        row["metadata_only"]=True
     message=row.get("message",{})
     for key in ("sender_id","sender_chat_id","sender_business_bot_id","reply_chat_id"):
         if message.get(key) is not None:
@@ -269,12 +341,13 @@ class BotActor:
         self.authorize(req,method,value["owner_id"],value["user_chat_id"])
         return value
 
-    async def updates(self,req,method,api):
+    async def updates(self,req,method,api,*,limit=None):
         # A short explicit observation: no offset, no subscription changes,
         # no webhook removal, no implicit acknowledgement of other updates.
         params={}
-        if getattr(req,"limit",None) is not None:
-            params["limit"]=req.limit
+        selected=limit if limit is not None else getattr(req,"limit",None)
+        if selected is not None:
+            params["limit"]=selected
         result=await api.call("getUpdates",**params)
         if not isinstance(result,list):
             raise TelyxError("bot_actor_updates_unconfirmed")
@@ -324,8 +397,20 @@ class BotActor:
                         "rights":{k:v for k,v in value.items() if type(v) is bool}}
             elif method=="bot_actor_business_read":
                 result=await self.business(req,method,api,req.business_connection_id)
-            elif method=="bot_actor_updates_peek":
+            elif method in ("bot_actor_updates_peek","bot_actor_updates_capture"):
                 result=await self.updates(req,method,api)
+                if method=="bot_actor_updates_capture":
+                    rows=self.project(result["updates"],token)
+                    for row in rows:
+                        self.authorize(req,method,*row["related_peer_ids"])
+                        if not row["related_peer_ids"]:
+                            self.core.authority.check_peer_result(req,method,None)
+                    scope=encode([req.network,req.account,req.target])
+                    records=self.core.journal.capture_bot_updates(scope,rows)
+                    result={**result,"updates":[{**record["update"],"event_seq":record["seq"]}
+                                               for record in records],
+                            "update_keys":[record["update_key"] for record in records],
+                            "basis":"durable_native_update_projection"}
             elif method=="managed_bot_access_read":
                 result=access_projection(await api.call("getManagedBotAccessSettings",user_id=req.managed_bot_id))
                 self.authorize(req,method,*result["added_user_ids"])
@@ -337,7 +422,7 @@ class BotActor:
                 related.update((result["owner_id"],result["user_chat_id"]))
             elif method=="managed_bot_access_read":
                 related.update(result["added_user_ids"])
-            elif method=="bot_actor_updates_peek":
+            elif method in ("bot_actor_updates_peek","bot_actor_updates_capture"):
                 for update in result["updates"]:
                     related.update(update["related_peer_ids"])
             self.authorize(req,method,*related)
@@ -353,10 +438,22 @@ class BotActor:
         _,_,bot=await self.lifecycle.existing(req,session)
         expected=bot["bot_id"]
         expected_entities=text_entities(req.entities) if hasattr(req,"entities") else None
+        scope=encode([req.network,req.account,req.target])
+        if method=="bot_actor_send_media":
+            expected_entities=text_entities(req.media.entities)
+            if req.media.artifact is not None:
+                req.media.attach_store(self.core.artifacts(
+                    Scope(network=req.network,account=req.account,target=req.target),scope))
         expected_markup=markup(req)
         intent={"action":method,"username":bot["username"].casefold(),
                 "bot_actor_id":expected,"affected_peer_ids":sorted(set(self.input_ids(req))),
                 "parameters_sha256":digest(req.model_dump(mode="json",exclude={"operation_id"}))}
+        if method=="bot_actor_send_media":
+            intent["artifact"]=req.media.artifact.model_dump() if req.media.artifact is not None else None
+            intent["content_sha256"]=req.media.content_ref.sha256
+            intent["content_size"]=req.media.content_ref.size
+        if method=="bot_actor_updates_ack":
+            intent["update_keys"]=list(req.update_keys)
 
         async def invoke():
             account_lock,bot_lock=self.lifecycle.locks(req,session)
@@ -376,14 +473,53 @@ class BotActor:
                     before=access_projection(await api.call("getManagedBotAccessSettings",user_id=req.managed_bot_id))
                     affected.update(before["added_user_ids"])
                 if method=="bot_actor_answer_callback":
-                    batch=await self.updates(req,method,api)
-                    matches=[row for row in batch["updates"] if row["kind"]=="callback_query"
+                    if req.update_key is not None:
+                        record=self.core.journal.bot_update(scope,req.update_key)
+                        candidates=[record["update"]] if record is not None else []
+                    else:
+                        candidates=(await self.updates(req,method,api))["updates"]
+                    matches=[row for row in candidates if row["kind"]=="callback_query"
                              and row.get("callback_query_id")==req.callback_query_id
                              and row.get("message",{}).get("chat_id")==req.chat_id
                              and row.get("message",{}).get("message_id")==req.message_id]
                     if len(matches)!=1:
                         raise TelyxError("bot_actor_callback_not_observed")
                     affected.update(matches[0]["related_peer_ids"])
+                if method=="bot_actor_updates_ack":
+                    # Revalidate the native prefix under the same actor lock.
+                    # A caller must explicitly own polling; no subscription
+                    # change, negative offset, or implicit queue takeover.
+                    records=[self.core.journal.bot_update(scope,key) for key in req.update_keys]
+                    if any(record is None for record in records):
+                        raise TelyxError("bot_actor_update_not_captured",effect_dispatched=False)
+                    for record in records:
+                        if not record["related_peer_ids"]:
+                            self.core.authority.check_peer_result(req,method,None)
+                        affected.update(record["related_peer_ids"])
+                    self.authorize(req,method,*affected)
+                    batch=await self.updates(req,method,api,limit=len(req.update_keys))
+                    current=batch["updates"]
+                    if batch["peer_selection_partial"] or [row["update_key"] for row in current]!=req.update_keys:
+                        raise TelyxError("bot_actor_queue_prefix_changed",effect_dispatched=False)
+                    ids=[row["update_id"] for row in current]
+                    if ids!=sorted(set(ids)):
+                        raise TelyxError("bot_actor_queue_order_unconfirmed",effect_dispatched=False)
+                    affected.update(mid for row in current for mid in row["related_peer_ids"])
+                    self.authorize(req,method,*affected)
+                    offset=ids[-1]+1
+                    self.core.journal.progress(req.operation_id,{"stage":"bot_actor_queue_ack_intent",
+                        "offset":offset,"bot_actor_id":expected,"affected_peer_ids":sorted(affected)})
+                    # The provider may acknowledge upon receiving this
+                    # request, even if the response is subsequently lost.
+                    result=await api.call("getUpdates",offset=offset)
+                    if not isinstance(result,list) or any(not isinstance(row,dict) or
+                            type(row.get("update_id")) is not int or row["update_id"]<offset for row in result):
+                        raise TelyxError("bot_actor_queue_ack_unconfirmed")
+                    self.authorize(req,method,*affected)
+                    return self.project({**actor,"acknowledged":True,"update_keys":req.update_keys,
+                        "offset":offset,"acknowledged_count":len(ids),"next_page_pending":bool(result),
+                        "complete":False,"basis":"native_queue_offset_acknowledgement",
+                        "affected_peer_ids":sorted(affected)},token)
                 self.authorize(req,method,*affected)
                 self.core.journal.progress(req.operation_id,{"stage":"bot_actor_prepared",
                     "bot_actor_id":expected,"affected_peer_ids":sorted(affected)})
@@ -404,21 +540,54 @@ class BotActor:
                 return self.project({**actor,**result,"affected_peer_ids":sorted(affected)},token)
         return invoke,intent
 
+    @staticmethod
+    def send_arguments(req,business,keyboard):
+        params={"chat_id":req.chat_id}
+        if keyboard is not None:
+            params["reply_markup"]=keyboard
+        if business is not None:
+            params["business_connection_id"]=req.business_connection_id
+        if getattr(req,"topic_id",None) is not None:
+            params["message_thread_id"]=req.topic_id
+        if getattr(req,"reply_to",None) is not None:
+            params["reply_parameters"]={"message_id":req.reply_to,"allow_sending_without_reply":False}
+        return params
+
     async def effect(self,method,req,api,actor,business,entities,keyboard):
+        if method=="bot_actor_send_payload":
+            params=self.send_arguments(req,business,keyboard)
+            data=req.payload.model_dump(exclude_none=True,exclude={"kind"})
+            if req.payload.kind=="location" and "accuracy_radius" in data:
+                data["horizontal_accuracy"]=data.pop("accuracy_radius")
+            value=await api.call("sendContact" if req.payload.kind=="contact" else "sendLocation",**params,**data)
+            return {**verify_payload(value,req,actor["bot_id"],business,keyboard),
+                    "basis":"native_bot_api_message_acknowledgement"}
+        if method=="bot_actor_send_media":
+            methods={"document":"sendDocument","photo":"sendPhoto","audio":"sendAudio",
+                     "video":"sendVideo","animation":"sendAnimation","voice":"sendVoice",
+                     "video_note":"sendVideoNote","sticker":"sendSticker"}
+            params=self.send_arguments(req,business,keyboard)
+            if req.media_kind not in ("video_note","sticker"):
+                params["caption"]=req.media.caption
+                if entities is not None:
+                    params["caption_entities"]=entities
+            async with req.media.open_content() as stream:
+                value=await api.call_file(methods[req.media_kind],req.media_kind,req.media.filename,
+                    stream,req.media.content_ref.size,**params)
+            row=verify_route(value,req,actor["bot_id"],business)
+            if req.media_kind not in row["media_kinds"] or req.media_kind not in row.get("media",{}):
+                raise TelyxError("bot_actor_media_unconfirmed")
+            if row.get("caption","")!=req.media.caption:
+                raise TelyxError("bot_actor_caption_unconfirmed")
+            verify_format(row,entities,keyboard,field="caption_entities")
+            return {**row,"source":req.media.content_ref.model_dump(),
+                    "basis":"native_bot_api_message_acknowledgement",
+                    "delivery_bytes_verified":False}
         if method in ("bot_actor_send","bot_actor_edit"):
-            params={"chat_id":req.chat_id,"text":req.text}
+            params={**self.send_arguments(req,business,keyboard),"text":req.text}
             if entities is not None:
                 params["entities"]=entities
-            if keyboard is not None:
-                params["reply_markup"]=keyboard
-            if business is not None:
-                params["business_connection_id"]=req.business_connection_id
-            if method=="bot_actor_send":
-                if req.topic_id is not None:
-                    params["message_thread_id"]=req.topic_id
-                if req.reply_to is not None:
-                    params["reply_parameters"]={"message_id":req.reply_to,"allow_sending_without_reply":False}
-            else:
+            if method=="bot_actor_edit":
                 params["message_id"]=req.message_id
             value=await api.call("sendMessage" if method=="bot_actor_send" else "editMessageText",**params)
             return {**verify_message(value,req,actor["bot_id"],business,entities,keyboard),

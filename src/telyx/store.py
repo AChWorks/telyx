@@ -122,6 +122,9 @@ class Journal:
 
     def _initialize_retention(self):
         self.db.executescript("""
+            CREATE INDEX IF NOT EXISTS events_bot_update_key
+            ON events(scope,identity,json_extract(payload,'$.update_key'))
+            WHERE json_extract(payload,'$.kind')='bot_update';
             CREATE TABLE IF NOT EXISTS retention_epoch (
                 singleton INTEGER PRIMARY KEY CHECK(singleton=1), prefix TEXT NOT NULL
             );
@@ -456,6 +459,34 @@ class Journal:
             elif payload.get("kind") == "delete":
                 self.db.execute("DELETE FROM owned_messages WHERE scope=? AND identity=? AND message_id=?",
                                 (scope, encode(identity), payload.get("message_id")))
+
+    def bot_update(self,scope,key):
+        identity=encode(self.recorded_identity(scope,verified=True))
+        row=self.db.execute("""
+            SELECT seq,payload FROM events
+            WHERE scope=? AND identity=? AND json_extract(payload,'$.kind')='bot_update'
+              AND json_extract(payload,'$.update_key')=?
+            ORDER BY seq LIMIT 1
+        """,(scope,identity,key)).fetchone()
+        if row is None:
+            return None
+        return {"seq":row[0],**historical_message(json.loads(row[1]))}
+
+    def capture_bot_updates(self,scope,rows):
+        identity=encode(self.recorded_identity(scope,verified=True))
+        results=[]
+        with self.db:
+            for row in rows:
+                stored=self.bot_update(scope,row["update_key"])
+                if stored is None:
+                    payload={"kind":"bot_update","update_kind":row["kind"],"update_key":row["update_key"],
+                             "related_peer_ids":row["related_peer_ids"],"update":row}
+                    cursor=self.db.execute(
+                        "INSERT INTO events(scope,payload,observed_at,identity) VALUES (?,?,?,?)",
+                        (scope,encode(payload),now(),identity))
+                    stored={"seq":cursor.lastrowid,**payload}
+                results.append(stored)
+        return results
 
     def event_cursor(self, scope):
         return max(self.event_floor(scope), self.db.execute(

@@ -150,6 +150,8 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                                   "telyx_business_hours_set", "telyx_business_location_set",
                                   "telyx_bot_actor_identity", "telyx_bot_actor_chat_read", "telyx_bot_actor_member_read",
                                   "telyx_bot_actor_business_read", "telyx_bot_actor_updates_peek",
+                                  "telyx_bot_actor_updates_capture", "telyx_bot_actor_updates_ack",
+                                  "telyx_bot_actor_send_payload", "telyx_bot_actor_send_media",
                                   "telyx_bot_actor_send", "telyx_bot_actor_edit", "telyx_bot_actor_delete",
                                   "telyx_bot_actor_answer_callback", "telyx_managed_bot_access_read", "telyx_managed_bot_access_set",
                                   "telyx_business_connected_bots_list", "telyx_business_connection_set",

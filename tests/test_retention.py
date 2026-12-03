@@ -240,6 +240,24 @@ class RetentionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["result"]["artifact_cleanup_held"])
         self.assertTrue(store.paths(refs[1])[0].exists())
 
+    async def test_unresolved_bot_actor_upload_protects_exact_artifact(self):
+        contents=(b"required bot media",b"unrelated media")
+        refs=[ArtifactRef(sha256=hashlib.sha256(raw).hexdigest(),size=len(raw)) for raw in contents]
+        store=ArtifactStore(self.state,"a"*64)
+        for ref,raw in zip(refs,contents):
+            store.put(ref,0,raw)
+            stamp=(STAMP-timedelta(days=100)).timestamp()
+            os.utime(store.paths(ref)[0],(stamp,stamp))
+        await self.core.sessions["alice"].identity("probe")
+        self.core.journal.begin("bot-media",SCOPE_KEY,"fingerprint",
+            {"action":"bot_actor_send_media","artifact":refs[0].model_dump()})
+        self.core.journal.finish("bot-media",{"ok":False,"outcome":"outcome_unknown"})
+        await self.stop()
+        result=cleanup(self.state,stamp=STAMP,apply=True)
+        self.assertTrue(result["ok"],result)
+        self.assertTrue(store.paths(refs[0])[0].exists())
+        self.assertFalse(store.paths(refs[1])[0].exists())
+
     async def test_artifacts_disabled_policy_and_exact_age_boundary(self):
         content = b"synthetic artifact"
         ref = ArtifactRef(sha256=hashlib.sha256(content).hexdigest(), size=len(content))
