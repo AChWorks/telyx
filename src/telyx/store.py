@@ -373,7 +373,7 @@ class Journal:
             SELECT 1 FROM operations
             WHERE scope=? AND outcome='confirmed' AND identity=?
               AND (
-                (json_extract(intent,'$.action') IN ('send','send_media','send_payload','poll_create','scheduled_send')
+                (json_extract(intent,'$.action') IN ('send','send_media','send_payload','poll_create','scheduled_send','inline_result_send')
                  OR (json_extract(intent,'$.action')='click'
                      AND json_extract(response,'$.result.button_action')='reply_text'))
                 AND json_extract(response,'$.result.message_id')=?
@@ -486,6 +486,18 @@ class Journal:
             elif payload.get("kind") == "delete":
                 self.db.execute("DELETE FROM owned_messages WHERE scope=? AND identity=? AND message_id=?",
                                 (scope, encode(identity), payload.get("message_id")))
+
+    def inline_query(self,scope,reference):
+        identity=encode(self.recorded_identity(scope,verified=True))
+        row=self.db.execute("""
+            SELECT payload FROM events
+            WHERE scope=? AND identity=? AND json_extract(payload,'$.kind')='inline_query_results'
+              AND json_extract(payload,'$.query_ref')=?
+            ORDER BY seq DESC LIMIT 1
+        """,(scope,identity,reference)).fetchone()
+        # Keep the native opaque result ID exact for the selected send.
+        # Public reads use the ordinary redacted evidence projection.
+        return json.loads(row[0]) if row is not None else None
 
     def bot_update(self,scope,key):
         identity=encode(self.recorded_identity(scope,verified=True))

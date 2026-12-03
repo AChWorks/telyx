@@ -21,7 +21,7 @@ from pydantic import ValidationError
 from .config import (FileLease, TelyxError, load_accounts, load_backend_hooks,
                      load_config, state_directory, private_stat)
 from .models import INTERACTION_READS, INTERACTION_MUTATIONS, INTERACTION_ACTIONS, REQUESTS, LIFECYCLE_MUTATIONS, MUTATIONS, ACCOUNT_MUTATIONS, MEMBERSHIP_MUTATIONS, PARTICIPANT_MUTATIONS, CHAT_MUTATIONS, Scope, AccountScope, AccountAccessChange, InviteAdminReference, FolderInviteReference, FolderInviteJoin, normalize_folder_invite, normalize_invite, validation_issues
-from .bot_api import redact
+from .bot_api import redact, redact_json
 from .bot_actor import BotActor
 from .models import BOT_ACTOR_METHODS, BOT_ACTOR_MUTATIONS, PEER_FILE_MUTATIONS, ACCOUNT_FILE_MUTATIONS, ScopedArtifact
 from .native_folders import visible_folders, PEER_LISTS
@@ -396,7 +396,7 @@ class Core:
             keys.add(encode([payload[k] for k in ("network", "account", "target")]))
             if method in ("bot_create","bot_rotate") and isinstance(payload.get("manager_target"),str):
                 keys.add(encode([payload["network"],payload["account"],payload["manager_target"]]))
-            if method == "forward_messages" and isinstance(payload.get("source_target"), str):
+            if method in ("forward_messages","inline_query_read","inline_result_send") and isinstance(payload.get("source_target"), str):
                 keys.add(encode([payload["network"], payload["account"], payload["source_target"]]))
         if (method in ACCOUNT_FILE_MUTATIONS and isinstance(payload,dict)
                 and all(isinstance(payload.get(k),str) for k in ("network","account"))):
@@ -492,7 +492,7 @@ class Core:
                 mid=getattr(req,field,None)
                 if mid is not None:
                     self.authority.check(req,method,marked_id=mid)
-            if method == "forward_messages":
+            if method in ("forward_messages","inline_query_read","inline_result_send"):
                 self.authority.check(req, method, target=req.source_target)
             if method in ("participant_read","community_participant_chats") or method in PARTICIPANT_MUTATIONS:
                 self.authority.check(req,method,marked_id=req.participant_id)
@@ -826,6 +826,20 @@ class Core:
                 result = await session.read_registered_membership(req.target)
                 self.guard_evidence(req)
                 return {"ok": True, "result": asdict(result)}
+            if method=="inline_query_read":
+                source=Scope(network=req.network,account=req.account,target=req.source_target)
+                _,source_key=self.select(source)
+                destination_authorize=self.route_authorizer(req,method)
+                def authorize_inline(mid=None):
+                    destination_authorize(mid)
+                    self.guard_evidence(source)
+                    self.authority.check(source,method)
+                result=await session.inline_query_read(req,authorize_inline)
+                authorize_inline()
+                result["source_identity"]=self.journal.recorded_identity(source_key,verified=True)
+                self.authority.check_related_evidence(req,method,method,result)
+                self.journal.observe(scope,result)
+                return {"ok":True,"result":redact_json(result)}
             if method in INTERACTION_READS:
                 result=await (session.interaction_read(method,req,authorize=self.route_authorizer(req,method))
                               if method=="suggested_post_read" else session.interaction_read(method,req))
@@ -1066,7 +1080,7 @@ class Core:
             source_scope=Scope(network=req.network,account=req.account,target=req.manager_target)
             _,source_key=self.select(source_scope)
             self.authority.check(source_scope,method)
-        if method == "forward_messages":
+        if method in ("forward_messages","inline_result_send"):
             source_scope = Scope(network=req.network, account=req.account, target=req.source_target)
             _, source_key = self.select(source_scope)
         elif method=="invite_join_reference":
@@ -1193,9 +1207,23 @@ class Core:
                     for mid in (getattr(req,"thread_peer_id",None),getattr(req,"send_as_id",None),marked_id):
                         if mid is not None:
                             self.authority.check(req,method,marked_id=mid)
-                invoke=await session.prepare_interaction(method,req,authorize_interaction,
-                    progress=lambda value:self.journal.progress(req.operation_id,value))
                 intent=operation_intent(method,req)
+                progress=lambda value:self.journal.progress(req.operation_id,value)
+                if method=="inline_result_send":
+                    observation=self.journal.inline_query(scope,req.query_ref)
+                    if observation is None:
+                        raise TelyxError("inline_query_not_observed")
+                    self.authority.check_related_evidence(req,method,"inline_query_read",observation)
+                    intent.update({k:observation[k] for k in (
+                        "source_target","source_identity","source_marked_id","destination_marked_id")})
+                    intent.update(query_ref=req.query_ref,result_ref=req.result_ref)
+                    def authorize_inline(mid=None):
+                        authorize_interaction(mid)
+                        self.guard_evidence(source_scope)
+                        self.authority.check(source_scope,method)
+                    invoke=await session.prepare_inline_result(req,observation,authorize_inline,progress=progress)
+                else:
+                    invoke=await session.prepare_interaction(method,req,authorize_interaction,progress=progress)
             elif method in CHAT_MUTATIONS:
                 def authorize_chat(marked_id=None):
                     guard(req)

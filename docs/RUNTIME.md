@@ -1423,6 +1423,19 @@ All methods below use the existing account, peer, operation journal and
 authority; discover their typed schemas through `capabilities` with
 `include_schema=true`. The same contracts drive REST, CLI and MCP.
 Account-wide capabilities require the existing account management grant.
+For inline queries, `source_target` is the configured inline bot alias and
+`target` is the intended destination. `inline_query_read` sends the supplied
+query and optional explicit coordinates to Telegram for that bot, returning
+`query_ref`, `results[].result_ref` and the native `next_offset`. Pass the exact
+references and the same source/destination context to `inline_result_send`
+with an operation ID. Query observations use the existing private event
+journal and retention policy; Telegram controls result validity. The send
+verifies destination, sender, via-bot ID, reply routing when requested and
+available content fields. `content_verified` is separate from confirmed
+delivery: provider-transformed or incompletely observable content is
+reported explicitly rather than assumed identical. Raw external media URLs
+are not used as download selectors. Both identities use the existing grant.
+
 Writes retain the caller's operation ID and verify native readback; a lost
 acknowledgement or incomplete post-effect snapshot remains outcome_unknown,
 not a safe invitation to repeat an effect with a new operation ID.
@@ -1430,6 +1443,7 @@ not a safe invitation to repeat an effect with a new operation ID.
 | Method family | Native resource and workflow |
 | --- | --- |
 | message_search | Selected peer, optional forum topic or monoforum user thread; query/filter, limit, before_id, native pagination and explicit completeness |
+| inline_query_read, inline_result_send | Selected destination and same-account inline source bot; native pagination and retained result selection; exact message acknowledgement, via-bot identity and available content readback |
 | message_interaction_read, message_reactions_set, message_pin_set | Exact message ID within its selected scope; native reaction selection, pin state; silent/one_side are requested flags, not proof of counterparty state |
 | poll_create, poll_vote, poll_close | Create with typed formatted question/answers; vote or retract by native poll ID and option_sha256 references from readback; verify selected options or closure |
 | scheduled_list, scheduled_create, scheduled_edit, scheduled_cancel, scheduled_send | Separate scheduled_id namespace; ISO timestamp with timezone, optional repeat period, queue readback; delivery verifies native queue-to-ordinary ID mapping and exact outgoing message readback; optional from_scheduled flag is reported, not required |
@@ -1556,7 +1570,7 @@ or member rights, and explicitly select a Business connection when required.
 | bot_actor_poll_send / bot_actor_poll_stop | native poll/quiz and close, returned poll identity, options, flags and closure; explicit timer when selected |
 | bot_actor_pin_set / bot_actor_reaction_set / bot_actor_chat_action | exact pin/unpin, ordinary/custom reaction replacement or native ephemeral chat action; no paid reaction |
 | bot_actor_business_message_read / bot_actor_business_message_delete | native read acknowledgement or deletion; deletion requires exact retained update/send evidence linking connection, chat and message |
-| bot_actor_inline_answer / bot_actor_inline_callback | answer an exact observed inline query with typed articles, or inline callback; current observation or retained update key |
+| bot_actor_inline_answer / bot_actor_inline_callback | answer an exact observed inline query with typed articles and optional per-article inline keyboards, or inline callback; current observation or retained update key |
 | bot_actor_answer_callback | answer an exact observed callback query in the selected chat/message, optionally using a retained update key after acknowledgement |
 | bot_actor_business_read | native Business connection identity, owner, enabled state and rights |
 | managed_bot_access_read / managed_bot_access_set | actual manager-side access settings and verified replacement |

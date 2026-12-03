@@ -183,6 +183,18 @@ class EffectiveAuthority:
             _,key=self.core.select(source)
             if self.core.artifact_namespace(source,key)!=intent["source_namespace"]:
                 raise TelyxError("identity_configuration_changed")
+        if action in ("inline_query_read","inline_result_send"):
+            evidence=intent if "source_identity" in intent else result
+            # A failed read/preflight has no source observation to reveal.
+            if evidence.get("source_identity") is not None:
+                source=Scope(network=req.network,account=req.account,target=evidence["source_target"])
+                self.check(source,method)
+                _,key=self.core.select(source)
+                self.core.guard_evidence(source)
+                if self.core.journal.recorded_identity(key,verified=True)!=evidence["source_identity"]:
+                    raise TelyxError("identity_configuration_changed")
+                for field in ("source_marked_id","destination_marked_id"):
+                    self.check(req,method,marked_id=evidence[field])
         if action=="invite_join_reference":
             source=Scope(network=req.network,account=intent["source_account"],
                          target=intent["source_target"])
@@ -334,6 +346,15 @@ class EffectiveAuthority:
             mid=event.get(field)
             if type(mid) is int:
                 self.check(req,method,marked_id=mid)
+        if event.get("kind")=="inline_query_results":
+            # Historical results from a removed/rebound source must not
+            # block observation of unrelated events in the destination.
+            try:
+                self.check_related_evidence(req,method,"inline_query_read",event)
+            except TelyxError as exc:
+                if exc.details["kind"] in ("unknown_target","identity_configuration_changed","identity_verification_required"):
+                    raise TelyxError("authority_peer_unverified") from None
+                raise
         if event.get("kind")=="bot_update":
             # Bot API events are not MTProto target messages. Check the
             # account-wide actor contract and all actual related identities.

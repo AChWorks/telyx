@@ -871,13 +871,17 @@ class BotActorTests(LifecycleFixture):
         page=await self.good("bot_actor_updates_capture")
         await self.good("bot_actor_updates_ack","ack-inline",update_keys=page["update_keys"])
         args={"query_id":"query-1","sender_id":101,"update_key":page["update_keys"][0],
-              "articles":[{"id":"result","title":"Fixture","text":"Answer"}]}
+              "articles":[{"id":"result","title":"Fixture","text":"Answer",
+                           "inline_keyboard":[[{"text":"Confirm","callback_data":"click"}]]}]}
         wrong=await self.call("bot_actor_inline_answer","inline-wrong",**{**args,"sender_id":405})
         self.assertEqual(wrong["error"]["kind"],"bot_actor_inline_query_not_observed")
         done=await self.call("bot_actor_inline_answer","inline-answer",**args)
         self.assertTrue(done["ok"],done)
         self.assertEqual(await self.call("bot_actor_inline_answer","inline-answer",**args),done)
         self.assertEqual(self.count("answerInlineQuery"),1)
+        native=next(p for m,p in self.calls if m=="answerInlineQuery")
+        self.assertEqual(native["results"][0]["reply_markup"],
+                         {"inline_keyboard":[[{"text":"Confirm","callback_data":"click"}]]})
         cb=await self.good("bot_actor_inline_callback","inline-callback",sender_id=101,
                            callback_query_id="callback-inline",inline_message_id="inline-1",update_key=page["update_keys"][1])
         self.assertTrue(cb["callback_answered"])

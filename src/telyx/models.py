@@ -1796,6 +1796,14 @@ class BotInlineArticle(TextContent):
     id: str = Field(min_length=1)
     title: str = Field(min_length=1)
     description: str | None = None
+    inline_keyboard: list[list[BotInlineButton]] | None = None
+
+    @model_serializer(mode="wrap")
+    def optional_keyboard(self,handler):
+        result=handler(self)
+        if self.inline_keyboard is None:
+            result.pop("inline_keyboard",None)
+        return result
 
     @field_validator("id")
     @classmethod
@@ -2310,6 +2318,28 @@ class MessageSearch(InteractionScope):
     before_id: int | None = Field(default=None, gt=0)
 
 
+class InlineQueryRead(InteractionScope):
+    source_target: str = Field(min_length=1,description="Configured inline bot in the same account/network.")
+    query: str = ""
+    offset: str = ""
+    latitude: float | None = Field(default=None,ge=-90,le=90,allow_inf_nan=False)
+    longitude: float | None = Field(default=None,ge=-180,le=180,allow_inf_nan=False)
+
+    @model_validator(mode="after")
+    def explicit_location(self):
+        if (self.latitude is None)!=(self.longitude is None):
+            raise ValueError("provide both coordinates or omit location")
+        return self
+
+
+class InlineResultSend(Operation,SendRouteFields):
+    source_target: str = Field(min_length=1)
+    query_ref: str = Field(pattern=r"^[0-9a-f]{64}$")
+    result_ref: str = Field(pattern=r"^[0-9a-f]{64}$")
+    reply_to: int | None = Field(default=None,gt=0)
+    silent: bool | None = None
+
+
 class InteractionMessage(InteractionScope):
     message_id: int = Field(gt=0)
 
@@ -2541,6 +2571,8 @@ CORE_METHODS = {
     "chat_send_as_set": MethodContract(ChatSendAsSet, "Set the native chat-level default send-as identity used for sends, reactions and votes; verify actual readback.", "message_mutation", scenario=True, account_wide=True),
     "account_owned_bots_list": MethodContract(AccountScope, "List actual bots owned by the verified account, active usernames and safe native identities; no tokens.", scenario=True, account_wide=True),
     "message_search": MethodContract(MessageSearch, "Search native selected peer, optional exact forum/monoforum thread and media filter; explicit continuation.", scenario=True, account_wide=True),
+    "inline_query_read": MethodContract(InlineQueryRead, "Query a configured inline bot in the selected destination context; retain exact result references and native continuation.", scenario=True, account_wide=True),
+    "inline_result_send": MethodContract(InlineResultSend, "Send one retained inline result to its verified destination; native via-bot and message readback.", "message_mutation", scenario=True, account_wide=True),
     "suggested_post_read": MethodContract(InteractionMessage, "Read an exact native Monoforum proposal, including paid price metadata and current approval state.", scenario=True, account_wide=True),
     "suggested_post_propose_free": MethodContract(SuggestedPostPropose, "Send a free formatted-text proposal or reply with a free counterproposal in a native channel direct-message thread; verify proposal readback.", "message_mutation", scenario=True, account_wide=True),
     "suggested_post_propose_media_free": MethodContract(SuggestedPostProposeMedia, "Propose a free native channel direct-message post or counterproposal with uploaded media; verify content, thread and proposal.", "message_mutation", scenario=True, account_wide=True),
@@ -2768,8 +2800,8 @@ PARTICIPANT_ACTIONS = PARTICIPANT_MUTATIONS | {"participant_read","participant_l
 CHAT_MUTATIONS = frozenset(
     name for name in MEMBERSHIP_MUTATIONS if name.startswith(("chat_","community_","monoforum_","invite_admin_","topic_","dialog_")))
 CHAT_ACTIONS = CHAT_MUTATIONS | {"chat_inspect","chat_links","chat_direct_messages_read","monoforum_list","monoforum_read","monoforum_history","community_inspect","community_link_requests","community_participant_chats","invite_admin_list","invite_admin_link","invite_admin_owners","invite_admin_importers","topic_list","topic_read","dialog_read"}
-INTERACTION_READS = frozenset({"message_search","message_interaction_read","scheduled_list","chat_send_as_read","suggested_post_read"})
-INTERACTION_MUTATIONS = frozenset({"suggested_post_propose_free","suggested_post_propose_media_free","suggested_post_propose_payload_free","suggested_post_decide_free","quick_reply_send","chat_send_as_set","message_reactions_set","message_pin_set","poll_create","poll_vote","poll_close",
+INTERACTION_READS = frozenset({"inline_query_read","message_search","message_interaction_read","scheduled_list","chat_send_as_read","suggested_post_read"})
+INTERACTION_MUTATIONS = frozenset({"inline_result_send","suggested_post_propose_free","suggested_post_propose_media_free","suggested_post_propose_payload_free","suggested_post_decide_free","quick_reply_send","chat_send_as_set","message_reactions_set","message_pin_set","poll_create","poll_vote","poll_close",
                                   "scheduled_create","scheduled_create_media","scheduled_create_payload","scheduled_edit","scheduled_edit_media","scheduled_edit_payload","scheduled_cancel","scheduled_send"})
 INTERACTION_ACTIONS = INTERACTION_READS | INTERACTION_MUTATIONS
 PEER_FILE_MUTATIONS = frozenset({"send_media","send_album","scheduled_create_media",

@@ -660,7 +660,7 @@ class ScenarioStore:
                 scopes.add(encode(step.scope.model_dump()))
             elif step.scope is not None:
                 scopes.add(encode({"network":step.scope.network,"account":step.scope.account}))
-            if step.scope is not None and step.action in ("forward_messages","invite_join_reference"):
+            if step.scope is not None and step.action in ("forward_messages","invite_join_reference","inline_query_read","inline_result_send"):
                 account=step.args.get("source_account",step.scope.account)
                 target=step.args.get("source_target")
                 if isinstance(account,str) and isinstance(target,str):
@@ -1022,7 +1022,7 @@ class ScenarioRunner:
                         source_method="scenario_run" if replay or step.id in completed else "folder_invite_link"
                         self.core.authority.check(source,source_method)
                         self.core.select_account(source)
-                    if step.action == "forward_messages" and isinstance(step.args.get("source_target"), str):
+                    if step.action in ("forward_messages","inline_query_read","inline_result_send") and isinstance(step.args.get("source_target"), str):
                         source = Scope(network=step.scope.network, account=step.scope.account,
                                        target=step.args["source_target"])
                         self.core.authority.check(source, "scenario_run" if replay or step.id in completed else step.action)
@@ -1095,7 +1095,7 @@ class ScenarioRunner:
         keys = {encode([step.scope.network, step.scope.account, step.scope.target])
                 for step in plan.steps if isinstance(step.scope, Scope)}
         keys.update(encode([step.scope.network, step.scope.account, step.args["source_target"]])
-                    for step in plan.steps if step.action == "forward_messages"
+                    for step in plan.steps if step.action in ("forward_messages","inline_query_read","inline_result_send")
                     and isinstance(step.args.get("source_target"), str))
         keys.update(encode([step.scope.network,step.scope.account,step.args["artifact_source"]["target"]])
                     for step in plan.steps if step.action in ACCOUNT_FILE_MUTATIONS

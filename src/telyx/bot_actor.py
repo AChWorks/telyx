@@ -1081,6 +1081,9 @@ class BotActor:
                 if item.entities is not None:
                     content["entities"]=text_entities(item.entities)
                 article={"type":"article","id":item.id,"title":item.title,"input_message_content":content}
+                keyboard=markup(item)
+                if keyboard is not None:
+                    article["reply_markup"]=keyboard
                 if item.description is not None:
                     article["description"]=item.description
                 articles.append(article)

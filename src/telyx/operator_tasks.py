@@ -113,6 +113,8 @@ TOPICS = (
     ("Set / clear user-thread draft","monoforum_draft_set"),("Mark / unmark user thread unread","monoforum_unread_set"),
 )
 INTERACTIONS = (
+    ("Query inline bot for selected chat","inline_query_read"),
+    ("Send retained inline result","inline_result_send"),
     ("Read exact message state","message_interaction_read"),("Set / clear reactions","message_reactions_set"),
     ("Pin / unpin message","message_pin_set"),("Create poll / quiz","poll_create"),("Vote / retract vote","poll_vote"),
     ("Close poll","poll_close"),("List scheduled messages","scheduled_list"),("Schedule message","scheduled_create"),

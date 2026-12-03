@@ -38,6 +38,7 @@ from .native_communities import (list_communities,read_community,link_requests a
                                  participant_chats as community_participant_chats,create_community,change_community,
                                  community_membership)
 from .native_dialogs import read_dialog, change_dialog
+from .native_inline import query_results,prepare_result
 from .native_updates import normalize as normalize_update,SUPPORTED_UPDATES
 from .native_interactions import (owned_bots, interaction_context, exact_message, interaction_state,
                                   search_messages, scheduled_read, change_interaction, change_schedule,
@@ -232,6 +233,9 @@ def serialize_message(message, network, user_id, chat_id, *, peer_kind=None):
         result["forward"] = forwarded
     if getattr(message, "noforwards", None) is True:
         result["protected_content"] = True
+    via_bot_id=getattr(message,"via_bot_id",None)
+    if type(via_bot_id) is int and via_bot_id>0:
+        result["via_bot_id"]=via_bot_id
     grouped_id = getattr(message, "grouped_id", None)
     if type(grouped_id) is int:
         result["grouped_id"] = grouped_id
@@ -287,7 +291,8 @@ def provider_error(exc, *, membership_effect=False, profile_effect=False, contac
                        errors.ScheduleDateInvalidError, errors.ScheduleDateTooLateError,
                        errors.ScheduleStatusPrivateError, errors.ScheduleTooMuchError,
                        errors.ChatAdminRequiredError, errors.PremiumAccountRequiredError, errors.SendAsPeerInvalidError,
-                       errors.MessageNotModifiedError)
+                       errors.MessageNotModifiedError,errors.InlineResultExpiredError,
+                       errors.ResultIdInvalidError,errors.QueryIdEmptyError,errors.ResultIdEmptyError)
     if profile_effect:
         definitive += (errors.FirstNameInvalidError, errors.AboutTooLongError,
                        errors.UsernameInvalidError,errors.UsernameOccupiedError,
@@ -915,6 +920,27 @@ class TelegramAccount:
     async def account_owned_bots_list(self):
         client,actor,check=await self.account_context()
         return await owned_bots(client,actor,check)
+
+    async def inline_context(self,req):
+        client,entity,actor,check_destination=await self.participant_context(req.target)
+        source_client,bot,source_actor,check_source=await self.participant_context(req.source_target)
+        if client is not source_client or actor!=source_actor:
+            raise TelyxError("inline_account_context_changed")
+        def check():
+            check_destination()
+            check_source()
+        check()
+        return client,entity,bot,actor,check
+
+    async def inline_query_read(self,req,authorize):
+        client,entity,bot,actor,check=await self.inline_context(req)
+        return await query_results(client,entity,bot,actor,req,check,authorize)
+
+    async def prepare_inline_result(self,req,observation,authorize,*,progress):
+        client,entity,bot,actor,check=await self.inline_context(req)
+        peer=describe_peer(entity,actor_id=actor)
+        project=lambda m:serialize_message(m,self.account.network,actor,peer.marked_id,peer_kind=peer.kind)
+        return await prepare_result(client,entity,bot,actor,req,observation,check,authorize,progress,project)
 
     async def interaction_read(self,method,req,*,authorize=None):
         client,entity,actor,check=await self.participant_context(req.target)

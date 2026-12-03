@@ -586,6 +586,17 @@ effects; unknown delivery is not silently retried. Use dedicated test
 resources with explicit authority; the included synthetic journeys do not
 connect to a real Telegram account.
 
+### Native inline result journeys
+
+Use `inline_query_read` in the intended destination scope with the inline
+bot alias as `source_target`. Select the returned `query_ref` and one
+`results[index].result_ref` via scenario references in `inline_result_send`.
+The exact query/result and destination association are retained; an expired
+result requires a fresh native query and explicit selection. Confirmed
+delivery does not imply exact rich-content equality: assert
+`content_verified` when the expected content is fully observable. The same
+source identity and existing authority checks apply to retained results.
+
 ### Bot actor actions
 
 Use `bot_actor_identity`, `bot_actor_chat_read`, `bot_actor_member_read`,
