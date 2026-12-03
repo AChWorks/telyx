@@ -12,7 +12,7 @@ It is not a sandbox against arbitrary code running as the state owner.
 from contextvars import ContextVar
 
 from .config import TelyxError
-from .models import INTERACTION_ACTIONS, INTERACTION_MUTATIONS, CORE_METHODS, PARTICIPANT_MUTATIONS, CHAT_MUTATIONS, Scope
+from .models import INTERACTION_ACTIONS, INTERACTION_MUTATIONS, CORE_METHODS, PARTICIPANT_MUTATIONS, CHAT_MUTATIONS, Scope, ArtifactList, ACCOUNT_FILE_MUTATIONS
 from .store import binding_scope
 from .native_folders import PEER_LISTS
 
@@ -177,6 +177,12 @@ class EffectiveAuthority:
             peer = result.get("peer") or {}
             selected = peer.get("marked_id", intent.get("marked_id"))
             self.check_peer_result(req, method, selected)
+        if action in ACCOUNT_FILE_MUTATIONS and intent.get("artifact_source") is not None:
+            source=ArtifactList(network=req.network,account=req.account,**intent["artifact_source"])
+            self.core.route_authorizer(source,method)()
+            _,key=self.core.select(source)
+            if self.core.artifact_namespace(source,key)!=intent["source_namespace"]:
+                raise TelyxError("identity_configuration_changed")
         if action=="invite_join_reference":
             source=Scope(network=req.network,account=intent["source_account"],
                          target=intent["source_target"])

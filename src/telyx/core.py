@@ -23,7 +23,7 @@ from .config import (FileLease, TelyxError, load_accounts, load_backend_hooks,
 from .models import INTERACTION_READS, INTERACTION_MUTATIONS, INTERACTION_ACTIONS, REQUESTS, LIFECYCLE_MUTATIONS, MUTATIONS, ACCOUNT_MUTATIONS, MEMBERSHIP_MUTATIONS, PARTICIPANT_MUTATIONS, CHAT_MUTATIONS, Scope, AccountScope, AccountAccessChange, InviteAdminReference, FolderInviteReference, FolderInviteJoin, normalize_folder_invite, normalize_invite, validation_issues
 from .bot_api import redact
 from .bot_actor import BotActor
-from .models import BOT_ACTOR_METHODS, BOT_ACTOR_MUTATIONS
+from .models import BOT_ACTOR_METHODS, BOT_ACTOR_MUTATIONS, PEER_FILE_MUTATIONS, ACCOUNT_FILE_MUTATIONS, ScopedArtifact
 from .native_folders import visible_folders, PEER_LISTS
 from .native_account_settings import SETTINGS_READS
 from .diagnostic import exception_details, failure_log
@@ -76,6 +76,7 @@ def operation_intent(method, req):
         return {"action":method,
                 **{key:getattr(req,key) for key in ("message_id","scheduled_id","poll_id","topic_id","thread_peer_id","send_as_id","shortcut_id")
                    if getattr(req,key,None) is not None},
+                **(media_intent(req) if method in PEER_FILE_MUTATIONS else {}),
                 "parameters_sha256":digest(req.model_dump(mode="json",exclude={"operation_id"}))}
     if method in ("send", "edit_message"):
         # Match a candidate in actual history without duplicating text or links.
@@ -345,7 +346,7 @@ class Core:
             if config_key is not None and config_key != binding_config(account, kind, self.session_files[req.account]):
                 raise TelyxError("identity_configuration_changed")
 
-    def artifacts(self, req, scope):
+    def artifact_namespace(self, req, scope):
         self.guard_evidence(req)
         account = self.accounts[req.account]
         parts = [scope, binding_config(account, "user", self.session_files[req.account]),
@@ -354,7 +355,10 @@ class Core:
                    if getattr(req,k,None) is not None}
         if context:
             parts.append(context)
-        return ArtifactStore(self.state, digest(parts))
+        return digest(parts)
+
+    def artifacts(self,req,scope):
+        return ArtifactStore(self.state,self.artifact_namespace(req,scope))
 
     def route_authorizer(self,req,method):
         def authorize(mid=None):
@@ -387,6 +391,11 @@ class Core:
                 keys.add(encode([payload["network"],payload["account"],payload["manager_target"]]))
             if method == "forward_messages" and isinstance(payload.get("source_target"), str):
                 keys.add(encode([payload["network"], payload["account"], payload["source_target"]]))
+        if (method in ACCOUNT_FILE_MUTATIONS and isinstance(payload,dict)
+                and all(isinstance(payload.get(k),str) for k in ("network","account"))):
+            source=payload.get("artifact_source")
+            if isinstance(source,dict) and isinstance(source.get("target"),str):
+                keys.add(encode([payload["network"],payload["account"],source["target"]]))
         if (method=="invite_join_reference" and isinstance(payload,dict)
                 and all(isinstance(payload.get(k),str) for k in ("network","source_account","source_target"))):
             keys.add(encode([payload["network"],payload["source_account"],payload["source_target"]]))
@@ -1069,8 +1078,21 @@ class Core:
             source_session=self.select_account(source_scope)
             source_key=encode([req.network,req.source_account,None])
         try:
-            if method in ("send_media","send_album"):
-                items=[req] if method=="send_media" else req.files
+            if method in ACCOUNT_FILE_MUTATIONS and req.artifact is not None:
+                source_scope=ScopedArtifact(network=req.network,account=req.account,artifact=req.artifact,
+                                           **req.artifact_source.model_dump())
+                source_session,source_key=self.select(source_scope)
+                self.route_authorizer(source_scope,method)()
+                source_scope=await self.artifact_scope(source_session,source_scope,method)
+                self.route_authorizer(source_scope,method)()
+                selected=self.artifacts(source_scope,source_key)
+                if source_scope.topic_id is not None and selected.info(req.artifact)["status"]=="missing":
+                    source_scope=source_scope.model_copy(update={"topic_id":None})
+                    selected=self.artifacts(source_scope,source_key)
+                req.attach_store(selected)
+                source_namespace=self.artifact_namespace(source_scope,source_key)
+            if method in PEER_FILE_MUTATIONS:
+                items=req.files if method=="send_album" else [req]
                 if any(item.artifact is not None for item in items):
                     artifact_req=await self.artifact_scope(session,req,method)
                     self.route_authorizer(artifact_req,method)()
@@ -1091,6 +1113,11 @@ class Core:
                         self.authority.check_peer_result(req, method, marked_id)
                     else:
                         self.authority.check(req, method, marked_id=marked_id)
+                    if method in ACCOUNT_FILE_MUTATIONS and source_scope is not None:
+                        self.select(source_scope)
+                        self.route_authorizer(source_scope,method)()
+                        if self.artifact_namespace(source_scope,source_key)!=source_namespace:
+                            raise TelyxError("identity_configuration_changed")
                     if method=="invite_join_reference":
                         self.select(source_scope)
                         self.guard_evidence(source_scope)
@@ -1146,6 +1173,12 @@ class Core:
                 else:
                     invoke, intent = await session.prepare_account(method, req, check_account_authority,
                         progress=lambda value:self.journal.progress(req.operation_id,value))
+                    if method in ACCOUNT_FILE_MUTATIONS:
+                        intent.update(media_intent(req))
+                        if source_scope is not None:
+                            intent.update(artifact_source=source_scope.model_dump(
+                                exclude={"network","account","artifact"},exclude_none=True),
+                                source_namespace=source_namespace)
             elif method in INTERACTION_MUTATIONS:
                 def authorize_interaction(marked_id=None):
                     guard(req)
@@ -1347,7 +1380,7 @@ class Core:
                 profile_effect=method == "account_profile_update" or method.startswith("account_username_"),
                 contact_effect=method in ("contact_add","contact_remove","block_set"),
                 authorization_effect=method in ("account_authorization_set","account_authorization_revoke"),
-                interaction_effect=method in INTERACTION_MUTATIONS)}
+                interaction_effect=method in INTERACTION_MUTATIONS or method.startswith("quick_reply_"))}
             # A rejected later BotFather/album group says nothing conclusive
             # about earlier accepted effects in the same logical operation.
             response.update(outcome="outcome_unknown" if method in LIFECYCLE_MUTATIONS or method == "send_album"

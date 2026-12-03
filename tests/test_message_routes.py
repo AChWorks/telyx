@@ -141,7 +141,11 @@ class MessageRouteTests(unittest.IsolatedAsyncioTestCase):
                 m=make(i,text,req.reply_to)
                 if isinstance(req,functions.messages.SendMediaRequest):
                     media=req.media
-                    m.media=types.MessageMediaContact(media.phone_number,media.first_name,media.last_name,media.vcard,0)
+                    if isinstance(media,types.InputMediaUploadedDocument):
+                        from test_media import document
+                        m.media=document()
+                    else:
+                        m.media=types.MessageMediaContact(media.phone_number,media.first_name,media.last_name,media.vcard,0)
                 m.entities=getattr(req,"entities",None)
                 messages[i]=m
                 return types.Updates([types.UpdateMessageID(i,random_id)],[],[],STAMP,1)
@@ -258,7 +262,7 @@ class MessageRouteTests(unittest.IsolatedAsyncioTestCase):
         lost=False
         wrong_comment_peer=False
         async def provider(req):
-            if isinstance(req,functions.messages.SendMessageRequest):
+            if isinstance(req,(functions.messages.SendMessageRequest,functions.messages.SendMediaRequest)):
                 response=await base(req)
                 if req.suggested_post is not None:
                     sends.append(req)
@@ -298,6 +302,24 @@ class MessageRouteTests(unittest.IsolatedAsyncioTestCase):
             "schedule_at":"2027-01-01T00:00:00+00:00"})
         self.assertEqual(await self.call(alias,"suggested_post_propose_free",**request),result)
         self.assertEqual(len(sends),1)
+        from test_media import CONTENT,CONTENT64
+        async def convert(stream,**options):
+            self.assertEqual(stream.read(),CONTENT)
+            return None,types.InputMediaUploadedDocument(types.InputFile(1,1,stream.name,""),
+                "application/octet-stream",[]),False
+        self.client._file_to_media.side_effect=convert
+        file_args={"operation_id":"media-proposal","filename":"fixture.bin","content_base64":CONTENT64,
+                   "caption":"File post","force_document":True,"schedule_at":request["schedule_at"],**p}
+        file_result=await self.call(alias,"suggested_post_propose_media_free",**file_args)
+        self.assertTrue(file_result["ok"],file_result)
+        self.assertEqual(file_result["result"]["suggested_post"]["price"],None)
+        self.assertEqual(file_result["result"]["media"]["kind"],"document")
+        self.assertEqual(await self.call(alias,"suggested_post_propose_media_free",**file_args),file_result)
+        payload=await self.good(alias,"suggested_post_propose_payload_free",operation_id="payload-proposal",
+            payload={"kind":"contact","phone_number":"12345","first_name":"Fixture"},**p)
+        self.assertTrue(payload["payload_verified"])
+        self.assertEqual(payload["suggested_post"]["price"],None)
+        self.assertEqual(len(sends),3)
         proposal_mid=result["result"]["message_id"]
         selected=await self.good(alias,"suggested_post_read",message_id=proposal_mid,**p)
         self.assertTrue(selected["outgoing"])

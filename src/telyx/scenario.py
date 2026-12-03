@@ -16,7 +16,7 @@ from pydantic import Field, JsonValue, TypeAdapter, ValidationError, field_valid
 from .config import StrictModel, TelyxError
 from .diagnostic import exception_details, failure_log
 from .bot_api import contains_token, redact_json
-from .models import BOT_ACTOR_METHODS, INTERACTION_ACTIONS, AccountScope, Scope, REQUESTS, CORE_METHODS, DURABLE_OPERATIONS, PARTICIPANT_MUTATIONS, PARTICIPANT_ACTIONS, CHAT_ACTIONS, WaitArgs, MediaItem, decode_media_content, validation_issues
+from .models import BOT_ACTOR_METHODS, INTERACTION_ACTIONS, AccountScope, Scope, REQUESTS, CORE_METHODS, DURABLE_OPERATIONS, PARTICIPANT_MUTATIONS, PARTICIPANT_ACTIONS, CHAT_ACTIONS, WaitArgs, MediaItem, decode_media_content, validation_issues, FILE_MUTATIONS, ACCOUNT_FILE_MUTATIONS, PAYLOAD_MUTATIONS
 from .store import digest, encode, now
 from .backend import BackendAssertion, assert_backend, hook_for
 from .predicates import Assertion
@@ -521,7 +521,7 @@ def validate_literals(step, run_id):
                 # other spans. Validate the fully known subset now.
                 TextContent.model_validate({"text": content["text"], "entities": [
                     entity for entity in content["entities"] if is_reference_free(entity)]})
-        if step.action == "send_media":
+        if step.action in FILE_MUTATIONS and step.action!="send_album":
             media_source_literals(step.args)
             validate_media_spans(step.args)
         if step.action == "click":
@@ -550,7 +550,9 @@ def validate_literals(step, run_id):
                 continue
             field = model.model_fields[key]
             literal = (entity_literals(value) if key == "entities" else artifact_literals(value) if key == "artifact"
-                       else native_payload_literals(value, key) if step.action in ("send_payload","quick_reply_append_payload","bot_actor_send_payload") and key in ("payload","button") else value)
+                       else native_payload_literals(value, key) if step.action in PAYLOAD_MUTATIONS and key in ("payload","button")
+                       else {k:reference_placeholder(v,"reference" if k=="target" else 1) for k,v in value.items()}
+                       if step.action in ACCOUNT_FILE_MUTATIONS and key=="artifact_source" and isinstance(value,dict) else value)
             annotation=field.annotation
             alternatives=get_args(annotation)
             if get_origin(annotation) is not list and len(alternatives)==2 and type(None) in alternatives:
@@ -572,7 +574,7 @@ def validate_literals(step, run_id):
                         raise TelyxError("invalid_request")
             else:
                 TypeAdapter(field.rebuild_annotation()).validate_python(literal,strict=True)
-            if step.action == "send_media" and key == "content_base64" and value is not None:
+            if step.action in FILE_MUTATIONS and key == "content_base64" and value is not None:
                 try:
                     decode_media_content(value)
                 except ValueError:
@@ -638,6 +640,10 @@ class ScenarioStore:
                 target=step.args.get("source_target")
                 if isinstance(account,str) and isinstance(target,str):
                     scopes.add(encode({"network":step.scope.network,"account":account,"target":target}))
+            if step.scope is not None and step.action in ACCOUNT_FILE_MUTATIONS:
+                source=step.args.get("artifact_source")
+                if isinstance(source,dict) and isinstance(source.get("target"),str):
+                    scopes.add(encode({"network":step.scope.network,"account":step.scope.account,"target":source["target"]}))
             if step.scope is not None and step.action=="folder_invite_join_reference" and isinstance(step.args.get("source_account"),str):
                 scopes.add(encode({"network":step.scope.network,"account":step.args["source_account"]}))
         return encode(sorted(scopes))
@@ -973,6 +979,15 @@ class ScenarioRunner:
                         if type(step.args.get("admin_id")) is int:
                             self.core.authority.check(source,source_method,marked_id=step.args["admin_id"])
                         self.core.select(source)
+                    if step.action in ACCOUNT_FILE_MUTATIONS:
+                        source=step.args.get("artifact_source")
+                        if isinstance(source,dict) and isinstance(source.get("target"),str):
+                            selected=Scope(network=step.scope.network,account=step.scope.account,target=source["target"])
+                            source_method="scenario_run" if replay or step.id in completed else step.action
+                            self.core.authority.check(selected,source_method)
+                            if type(source.get("thread_peer_id")) is int:
+                                self.core.authority.check(selected,source_method,marked_id=source["thread_peer_id"])
+                            self.core.select(selected)
                     if step.action=="folder_invite_join_reference" and isinstance(step.args.get("source_account"),str):
                         source=AccountScope(network=step.scope.network,account=step.args["source_account"])
                         source_method="scenario_run" if replay or step.id in completed else "folder_invite_link"
@@ -1053,6 +1068,10 @@ class ScenarioRunner:
         keys.update(encode([step.scope.network, step.scope.account, step.args["source_target"]])
                     for step in plan.steps if step.action == "forward_messages"
                     and isinstance(step.args.get("source_target"), str))
+        keys.update(encode([step.scope.network,step.scope.account,step.args["artifact_source"]["target"]])
+                    for step in plan.steps if step.action in ACCOUNT_FILE_MUTATIONS
+                    and isinstance(step.args.get("artifact_source"),dict)
+                    and isinstance(step.args["artifact_source"].get("target"),str))
         keys.update(encode([step.scope.network,step.args["source_account"],None])
                     for step in plan.steps if step.action=="folder_invite_join_reference"
                     and isinstance(step.args.get("source_account"),str))

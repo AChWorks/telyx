@@ -7,6 +7,8 @@
 import copy
 import unittest
 from unittest.mock import Mock
+from hashlib import sha256
+from test_media import CONTENT, CONTENT64, document, photo
 from telethon import functions,types
 from telyx.config import AccountAccess
 from telyx.peers import peer_id
@@ -39,6 +41,15 @@ class NativeBusinessTests(unittest.IsolatedAsyncioTestCase):
         async def get_messages(entity,ids=None,**kwargs):
             return [copy.deepcopy(delivered[i]) for i in ids]
         self.client.get_messages.side_effect=get_messages
+        async def convert(stream,**options):
+            self.assertEqual(stream.read(),CONTENT)
+            return None,types.InputMediaUploadedDocument(types.InputFile(1,1,stream.name,""),
+                "application/octet-stream",[]),False
+        self.client._file_to_media.side_effect=convert
+        def file_media():
+            row=document()
+            row.document.id=state.get("document_id",987)
+            return row
         async def native(req):
             calls.append(req)
             bytes(req)
@@ -122,6 +133,8 @@ class NativeBusinessTests(unittest.IsolatedAsyncioTestCase):
                     elif isinstance(media,types.InputMediaGeoPoint):
                         point=media.geo_point
                         msg.media=types.MessageMediaGeo(types.GeoPoint(point.long,point.lat,0,accuracy_radius=point.accuracy_radius))
+                    elif isinstance(media,types.InputMediaUploadedDocument):
+                        msg.media=file_media()
                     else:
                         raise AssertionError(type(media))
                 shortcuts[sid]["messages"][mid]=msg
@@ -130,7 +143,13 @@ class NativeBusinessTests(unittest.IsolatedAsyncioTestCase):
                 msg=shortcuts[req.quick_reply_shortcut_id]["messages"][req.id]
                 msg.message=req.message
                 msg.entities=req.entities
-                return updates(types.UpdateQuickReplyMessage(copy.deepcopy(msg)))
+                if req.media is not None:
+                    self.assertIsInstance(req.media,types.InputMediaUploadedDocument)
+                    msg.media=file_media()
+                ack=copy.deepcopy(msg)
+                if state.get("wrong_media_ack"):
+                    ack.media=photo()
+                return updates(types.UpdateQuickReplyMessage(ack))
             elif isinstance(req,functions.messages.EditQuickReplyShortcutRequest):
                 shortcuts[req.shortcut_id]["name"]=req.shortcut
             elif isinstance(req,functions.messages.ReorderQuickRepliesRequest):
@@ -415,6 +434,76 @@ class NativeBusinessTests(unittest.IsolatedAsyncioTestCase):
                 {"kind":"contact","first_name":"Fixture","phone_number":ref("fixture","result","phone")}},ACCOUNT)]}
         result=await self.core.dispatch("scenario_run",plan)
         self.assertTrue(result["ok"],result)
+
+    async def test_quick_reply_file_inline_and_scoped_artifact_replace_deliver(self):
+        shortcuts,delivered,calls,state=self.fixture()
+        args={"operation_id":"file","shortcut":"file_fixture","filename":"fixture.bin",
+              "content_base64":CONTENT64,"caption":"first","force_document":True}
+        r=await self.core.dispatch("quick_reply_append_media",{**ACCOUNT,**args})
+        self.assertTrue(r["ok"],r)
+        self.assertEqual(await self.core.dispatch("quick_reply_append_media",{**ACCOUNT,**args}),r)
+        sid=r["result"]["shortcut_id"]; mid=r["result"]["shortcut_message_id"]
+        ref={"sha256":sha256(CONTENT).hexdigest(),"size":len(CONTENT)}
+        self.assertTrue((await self.call("human","artifact_put",artifact=ref,offset=0,content_base64=CONTENT64))["ok"])
+        state["document_id"]=9881
+        replace={**ACCOUNT,"operation_id":"replace-template","shortcut_id":sid,"shortcut_message_id":mid,
+                 "filename":"fixture.bin","artifact":ref,"artifact_source":{"target":"human"},
+                 "caption":"second","force_document":True}
+        result=await self.core.dispatch("quick_reply_edit_media",replace)
+        self.assertTrue(result["ok"],result)
+        self.assertEqual(result["result"]["template"]["media"]["kind"],"document")
+        self.assertEqual(shortcuts[sid]["messages"][mid].media.document.id,9881)
+        self.assertEqual(result["intent"]["content_sha256"],ref["sha256"])
+        self.assertEqual(result["intent"]["artifact_source"],{"target":"human"})
+        await self.account("quick_reply_edit",operation_id="caption",shortcut_id=sid,shortcut_message_id=mid,text="final")
+        sent=await self.call("human","quick_reply_send",operation_id="deliver-file",shortcut_id=sid)
+        self.assertTrue(sent["ok"],sent)
+        self.assertEqual(delivered[sent["result"]["messages"][0]["message_id"]].media.document.id,9881)
+        self.assertTrue((await self.call("human","artifact_delete",artifact=ref))["ok"])
+        self.assertEqual(await self.core.dispatch("quick_reply_edit_media",replace),result)
+        self.core.accounts["alice"].ai_access=AccountAccess(mode="custom_access",
+            methods=["quick_reply_edit_media","account_operation","account_operation_list"],peer_ids=[peer_id(OTHER_CHANNEL)])
+        self.assertEqual((await self.core.dispatch("quick_reply_edit_media",replace))["error"]["kind"],"authority_peer_denied")
+        self.assertEqual((await self.core.dispatch("account_operation",{**ACCOUNT,"operation_id":"replace-template"}))["error"]["kind"],"authority_peer_denied")
+        listed=await self.core.dispatch("account_operation_list",{**ACCOUNT,"action":"quick_reply_edit_media"})
+        self.assertEqual(listed["result"]["operations"],[])
+
+    async def test_quick_reply_file_wrong_source_and_readback(self):
+        shortcuts,delivered,calls,state=self.fixture()
+        ref={"sha256":sha256(CONTENT).hexdigest(),"size":len(CONTENT)}
+        self.assertTrue((await self.call("human","artifact_put",artifact=ref,offset=0,content_base64=CONTENT64))["ok"])
+        args={**ACCOUNT,"operation_id":"bad-source","shortcut":"file_fixture","filename":"fixture.bin",
+              "artifact":ref,"artifact_source":{"target":"channel"},"force_document":True}
+        bad=await self.core.dispatch("quick_reply_append_media",args)
+        self.assertEqual(bad["error"]["kind"],"artifact_incomplete")
+        self.assertFalse(shortcuts)
+        a=await self.account("quick_reply_append_media",operation_id="new",shortcut="file_fixture",
+                filename="fixture.bin",content_base64=CONTENT64,force_document=True)
+        state["wrong_media_ack"]=True
+        edit={**ACCOUNT,"operation_id":"wrong-edit","shortcut_id":a["shortcut_id"],
+            "shortcut_message_id":a["shortcut_message_id"],"filename":"fixture.bin","content_base64":CONTENT64,
+            "caption":"new","force_document":True}
+        r=await self.core.dispatch("quick_reply_edit_media",edit)
+        self.assertEqual(r["outcome"],"outcome_unknown",r)
+        self.assertEqual(r["error"]["reason"],"quick_reply_media_identity_mismatch")
+        self.assertEqual(await self.core.dispatch("quick_reply_edit_media",edit),r)
+
+    async def test_quick_reply_scoped_artifact_composed_scenario(self):
+        shortcuts,delivered,calls,state=self.fixture()
+        ref_value={"sha256":sha256(CONTENT).hexdigest(),"size":len(CONTENT)}
+        self.assertTrue((await self.call("human","artifact_put",artifact=ref_value,offset=0,content_base64=CONTENT64))["ok"])
+        plan={"run_id":"file-quick-reply-scenario","steps":[
+            step("fixture","fixture",{"value":{"target":"human","artifact":ref_value}},None),
+            step("template","quick_reply_append_media",{"shortcut":"file_scenario","filename":"fixture.bin",
+                "artifact":ref("fixture","result","artifact"),
+                "artifact_source":{"target":ref("fixture","result","target")},"force_document":True},ACCOUNT),
+            step("send","quick_reply_send",{"shortcut_id":ref("template","result","shortcut_id")},{**ACCOUNT,"target":"human"}),
+            step("delete","quick_reply_delete",{"shortcut_id":ref("template","result","shortcut_id")},ACCOUNT)]}
+        result=await self.core.dispatch("scenario_run",plan)
+        self.assertTrue(result["ok"],result)
+        self.assertEqual(await self.core.dispatch("scenario_run",plan),result)
+        self.assertEqual(shortcuts,{})
+        self.assertEqual(len(delivered),1)
 
     async def test_unknown_effect_and_wrong_shortcut_fail_closed(self):
         shortcuts,delivered,calls,state=self.fixture()

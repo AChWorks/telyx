@@ -14,14 +14,14 @@ from functools import partial
 from types import SimpleNamespace
 
 from telethon import events, errors, functions, types, utils
-from telethon.tl.custom.file import File
 
 from .config import TelyxError
 from .native_client import native_client, verify_network
 from .diagnostic import exception_details, failure_log
 from .bot_api import redact, redact_json
 from .store import encode, now
-from .native_payload import native_media, payload_metadata, verify_payload
+from .native_payload import native_media, verify_payload
+from .native_file_content import media_metadata as _media_metadata, media_summary, verify_file_content, prepare_file
 from .peers import (peer_id, peer_fields, peer_namespace, matches_context,
                     sent_by_actor, owned_outgoing, iter_dialog_identities, describe_peer, ResolvedNativePeer)
 from .native_membership import read_membership, read_invite, membership_request, change_membership, join_invite
@@ -51,7 +51,7 @@ from .native_blocklist import blocked_snapshot, read_block, change_block
 from .native_invites import (pending_requests, decide_request, exported_invites, change_exported_invite,
                              invite_owners,invite_importers)
 from .message_content import (native_entities, projected_entities, redact_projected_links,
-                              reply_context, verify_text, verify_content)
+                              reply_context, verify_text)
 
 
 def callback_key(network, user_id, chat_id, message_id, row, column, button):
@@ -113,68 +113,11 @@ def button_rows(message):
     return [list(row.buttons) for row in getattr(markup, "rows", [])]
 
 
-def _media_metadata(media):
-    """Project native metadata, never file references/access hashes or bytes."""
-    if media is None or isinstance(media, types.MessageMediaEmpty):
-        return None
-    payload = payload_metadata(media)
-    if payload is not None:
-        return payload
-    if isinstance(media, types.MessageMediaPhoto):
-        kind, item = "photo", media.photo
-    elif isinstance(media, types.MessageMediaDocument):
-        kind, item = "document", media.document
-        if isinstance(item, types.Document):
-            attrs = item.attributes
-            audio = next((a for a in attrs if isinstance(a, types.DocumentAttributeAudio)), None)
-            video = next((a for a in attrs if isinstance(a, types.DocumentAttributeVideo)), None)
-            if any(isinstance(a, types.DocumentAttributeSticker) for a in attrs):
-                kind = "sticker"
-            elif any(isinstance(a, types.DocumentAttributeAnimated) for a in attrs):
-                kind = "animation"
-            elif audio is not None:
-                kind = "voice" if audio.voice else "audio"
-            elif video is not None:
-                kind = "video_note" if video.round_message else "video"
-    else:
-        # Other native media can be recognized without exposing raw
-        # contacts, geo coordinates, access tokens or external URLs.
-        return {"kind": type(media).__name__}
-    result = {"kind": kind}
-    if isinstance(item, (types.Document, types.Photo)):
-        f = File(item)
-        fields = ("name", "mime_type", "size", "duration", "title", "performer", "emoji")
-        if not isinstance(item, types.Photo) or item.sizes:
-            fields += ("width", "height")
-        for key in fields:
-            value = getattr(f, key)
-            if value is not None:
-                result[key] = value
-    return result
-
-
-def media_summary(media):
-    return redact_json(_media_metadata(media))
-
-
 def verified_media_message(message, item, req, user_id, bot_id, error_kind, *, route=None):
     if (not isinstance(message, types.Message) or message.chat_id != bot_id
             or message.id <= 0 or not (route.outgoing(message) if route is not None else sent_by_actor(message,user_id,bot_id))):
         raise TelyxError(error_kind)
-    verify_content(message, item.caption, item.entities, error_kind=error_kind)
-    media = message.media
-    document = isinstance(media, types.MessageMediaDocument) and isinstance(media.document, types.Document)
-    photo = isinstance(media, types.MessageMediaPhoto) and isinstance(media.photo, types.Photo)
-    if not (document or photo) or req.force_document and (not document or media.document.size != item.content_ref.size):
-        raise TelyxError(error_kind)
-    kind = _media_metadata(media)["kind"]
-    expected = item.expected_kind
-    if getattr(req, "voice_note", False):
-        expected = "voice"
-    elif getattr(req, "video_note", False):
-        expected = "video_note"
-    if expected is not None and kind != expected:
-        raise TelyxError(error_kind, expected_kind=redact(expected), observed_kind=kind)
+    verify_file_content(message,item,req,error_kind)
     if req.reply_to is not None:
         context = reply_context(message, bot_id)
         if message.reply_to_msg_id != req.reply_to or context is None or not context["same_chat"]:
@@ -785,20 +728,9 @@ class TelegramAccount:
                 for item in batch:
                     check()
                     route.authorize(authorize)
-                    options={"force_document":req.force_document,
-                             "supports_streaming":bool(req.supports_streaming)}
-                    if single:
-                        options.update(voice_note=req.voice_note,video_note=req.video_note,
-                                       mime_type=req.mime_type,nosound_video=True if req.video_note else None)
-                    elif len(batch)>1:
-                        options["nosound_video"]=True
-                    # Telethon's public send_file only accepts a message ID;
-                    # it cannot preserve top_msg_id if a nested reply vanishes.
-                    # Reuse the pinned SDK upload/attribute conversion, then
-                    # construct the exact native send request ourselves.
-                    async with item.open_content() as stream:
-                        _,media,_=await client._file_to_media(stream,**options)
-                    check()
+                    # The existing pinned SDK upload path does not send a message.
+                    media=await prepare_file(client,item,req,check,lambda:route.authorize(authorize),
+                                             album=not single and len(batch)>1)
                     if len(batch)>1 and isinstance(media,(types.InputMediaUploadedPhoto,
                                                           types.InputMediaUploadedDocument)):
                         route.authorize(authorize)
@@ -1002,12 +934,14 @@ class TelegramAccount:
         client,entity,actor,check=await self.participant_context(req.target)
         if method=="suggested_post_decide_free":
             return await prepare_decision(client,entity,actor,req,check,authorize,progress)
-        if method=="suggested_post_propose_free":
+        if method in ("suggested_post_propose_free","suggested_post_propose_media_free","suggested_post_propose_payload_free"):
             route=await suggestion_route(client,entity,actor,req,check,authorize,for_read=False)
             project=lambda m:serialize_message(m,self.account.network,actor,route.peer.marked_id,peer_kind=route.peer.kind)
             async def invoke():
                 return await send_topic_message(client,entity,actor,req,check,authorize,progress,project,
-                                                suggested=free_proposal(req))
+                                                suggested=free_proposal(req),
+                                                payload=method=="suggested_post_propose_payload_free",
+                                                file=method=="suggested_post_propose_media_free")
             return invoke
         if method=="quick_reply_send":
             peer=describe_peer(entity,actor_id=actor)

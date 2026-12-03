@@ -52,9 +52,9 @@ invite administration, selected import/update/leave and cross-account reference
 joins, archive/read/notification/draft management, participant/administrator
 rights, join-request decisions, private invite administration/importer history/revoked-link cleanup and automatic
 cross-account invite-reference joins, native Forward/Copy, normalized account and peer updates, explicit SDK catch-up and durable scoped observations,
-exact topic and user-thread attachment and callback context, native search/polls/scheduled messages,
-free suggested posts and native price observations, Business connection, owned chat links and peer-state management, native Premium/Stars inspection, media autosave and scoped unread-alert actions,
-text/contact/location Quick Replies, native Managed Bot provisioning and recovery, explicit Bot API actor text/contact/location/media operations, durable update capture and explicit queue acknowledgement, Business connection sends/edits, configurable AI access and
+exact topic and user-thread attachment and callback context, native search/polls/scheduled text, files and contact/location messages,
+free text/file/contact/location suggested posts and native price observations, Business connection, owned chat links and peer-state management, native Premium/Stars inspection, media autosave and scoped unread-alert actions,
+text/file/contact/location Quick Replies, native Managed Bot provisioning and recovery, explicit Bot API actor text/contact/location/media operations, durable update capture and explicit queue acknowledgement, Business connection sends/edits, configurable AI access and
 verified resource references, conditional phases, parallel groups, parameterized matrices, explicit compensation/teardown and cooperative cancellation in scenarios. Native Bot API actor forwarding/copying, poll/quiz, caption/keyboard editing, message actions, inline answers, Business message operations and manager-side credential replacement extend the same Core. See the
 [terminal guide](docs/TERMINAL.md#use-the-menu) and
 [runtime guide](docs/RUNTIME.md#configured-authority-development-candidate)

@@ -548,18 +548,28 @@ stored evidence. Provider entitlement is not inferred from synthetic tests.
 
 
 The same scenario engine can connect search, pin/reaction, poll creation,
-voting, scheduled queue operations and assertions. Reference native IDs from
+voting, scheduled queue operations and assertions. Use scheduled_create_media
+or scheduled_create_payload for typed content, scheduled_edit_media or
+scheduled_edit_payload for replacement, and the returned scheduled_id for
+read/cancel/send. The returned ordinary message ID after delivery belongs to
+a different namespace. Reference native IDs from
 prior results rather than guessing them. In a poll vote, an element of
 `option_sha256` can reference a prior poll result; the literal elements of
 typed arrays still validate during preflight, and all resolved values validate
 again before any effect.
 
-Account-scoped Quick Reply creation (formatted text or
-`quick_reply_append_payload` with native contact/location) yields `shortcut_id`
-and `shortcut_message_id`. Business connection and peer-state methods use
+Account-scoped Quick Reply creation (formatted text,
+`quick_reply_append_payload` with native contact/location, or
+`quick_reply_append_media` with native file content) yields `shortcut_id`
+and `shortcut_message_id`. Use both IDs for quick_reply_edit_media. For an
+existing file artifact, artifact_source identifies its original target and
+optional topic/thread within this account; the artifact reference and scope
+can be typed prior-step references. Inline content needs no artifact source.
+Business connection and peer-state methods use
 the same durable scenario path, with related identities checked for live
 and retained evidence. Free suggested-post scenarios can propose, read and
-decide on the exact native user thread; use separate authorized actors and
+decide on the exact native user thread; file and contact/location proposals
+use suggested_post_propose_media_free and suggested_post_propose_payload_free; use separate authorized actors and
 explicit operation inputs. A confirmed proposal decision is not evidence of
 publication or payment. Scoped artifact references need the same topic or
 thread fields on later storage/read/send steps. A following peer-scoped `quick_reply_send` may use

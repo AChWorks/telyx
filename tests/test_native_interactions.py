@@ -9,6 +9,8 @@ import copy
 import unittest
 from datetime import datetime,timedelta,timezone
 from unittest.mock import Mock
+from hashlib import sha256
+from test_media import CONTENT, CONTENT64, document, photo
 
 from telethon import errors,functions,types
 
@@ -58,6 +60,22 @@ class NativeInteractionTests(unittest.IsolatedAsyncioTestCase):
                 raise ConnectionError("fixture readback interrupted")
             return copy.deepcopy(messages.get(ids))
         self.client.get_messages.side_effect=get_messages
+        async def convert(stream,**options):
+            self.assertEqual(stream.read(),CONTENT)
+            return None,types.InputMediaUploadedDocument(types.InputFile(1,1,stream.name,""),
+                "application/octet-stream",[]),False
+        self.client._file_to_media.side_effect=convert
+        def convert_media(value):
+            if isinstance(value,types.InputMediaUploadedDocument):
+                result=document()
+                result.document.id=state.get("document_id",987)
+                return result
+            if isinstance(value,types.InputMediaContact):
+                return types.MessageMediaContact(value.phone_number,value.first_name,value.last_name,value.vcard,0)
+            if isinstance(value,types.InputMediaGeoPoint):
+                point=value.geo_point
+                return types.MessageMediaGeo(types.GeoPoint(point.long,point.lat,0,accuracy_radius=point.accuracy_radius))
+            raise AssertionError(type(value))
         async def native(req):
             calls.append(req)
             bytes(req)
@@ -89,6 +107,19 @@ class NativeInteractionTests(unittest.IsolatedAsyncioTestCase):
                     types.ReactionCount(reaction,1,chosen_order=i) for i,reaction in enumerate(req.reaction or [])])
             elif isinstance(req,functions.messages.UpdatePinnedMessageRequest):
                 messages[req.id].pinned=not req.unpin
+            elif isinstance(req,functions.messages.SendMediaRequest) and req.schedule_date is not None:
+                state["next_scheduled"]+=1
+                mid=state["next_scheduled"]
+                msg=new_message(mid,req.message)
+                msg.date=req.schedule_date
+                msg.schedule_repeat_period=req.schedule_repeat_period
+                msg.entities=req.entities
+                msg.media=convert_media(req.media)
+                queued[mid]=msg
+                ack=copy.deepcopy(msg)
+                if state.get("wrong_media_ack"):
+                    ack.media=photo()
+                return updates(types.UpdateMessageID(mid,req.random_id),types.UpdateNewScheduledMessage(ack))
             elif isinstance(req,functions.messages.SendMediaRequest):
                 state["next_id"]+=1
                 mid=state["next_id"]
@@ -105,7 +136,7 @@ class NativeInteractionTests(unittest.IsolatedAsyncioTestCase):
                 msg.media.results=types.PollResults(results=[
                     types.PollAnswerVoters(a.option,chosen=a.option in req.options,voters=int(a.option in req.options))
                     for a in msg.media.poll.answers],total_voters=int(bool(req.options)))
-            elif isinstance(req,functions.messages.EditMessageRequest) and req.media is not None:
+            elif isinstance(req,functions.messages.EditMessageRequest) and isinstance(req.media,types.InputMediaPoll):
                 messages[req.id].media.poll=copy.deepcopy(req.media.poll)
             elif isinstance(req,functions.messages.SendMessageRequest):
                 state["next_scheduled"]+=1
@@ -122,7 +153,14 @@ class NativeInteractionTests(unittest.IsolatedAsyncioTestCase):
                 msg.date=req.schedule_date
                 msg.schedule_repeat_period=req.schedule_repeat_period
                 msg.entities=req.entities
-                return updates(types.UpdateNewScheduledMessage(copy.deepcopy(msg)))
+                if req.media is not None:
+                    msg.media=convert_media(req.media)
+                elif state.get("wrong_preserved_media"):
+                    msg.media=photo()
+                ack=copy.deepcopy(msg)
+                if state.get("wrong_media_ack"):
+                    ack.media=photo()
+                return updates(types.UpdateNewScheduledMessage(ack))
             elif isinstance(req,functions.messages.DeleteScheduledMessagesRequest):
                 for i in req.id:
                     queued.pop(i)
@@ -137,6 +175,10 @@ class NativeInteractionTests(unittest.IsolatedAsyncioTestCase):
                     msg.from_scheduled=not state.get("scheduled_flag_absent")
                     if state.get("scheduled_wrong_content"):
                         msg.message="different fixture"
+                    if state.get("scheduled_wrong_media"):
+                        msg.media=photo()
+                    if state.get("scheduled_wrong_entities"):
+                        msg.entities=[]
                     messages[msg.id]=msg
                     sent.append(msg.id)
                 return updates(types.UpdateDeleteScheduledMessages(PEER,req.id,sent_messages=sent))
@@ -255,6 +297,77 @@ class NativeInteractionTests(unittest.IsolatedAsyncioTestCase):
         past=await self.invoke("scheduled_create",operation_id="past",text="no accidental immediate delivery",schedule_at=STAMP.isoformat())
         self.assertEqual(past["error"]["kind"],"schedule_date_would_send_immediately")
         self.assertEqual(sum(isinstance(c,functions.messages.SendMessageRequest) for c in calls),2)
+
+    async def test_scheduled_file_artifact_edit_caption_delivery_and_replay(self):
+        messages,queued,calls,state=self.fixture()
+        ref={"sha256":sha256(CONTENT).hexdigest(),"size":len(CONTENT)}
+        self.assertTrue((await self.invoke("artifact_put",artifact=ref,offset=0,content_base64=CONTENT64))["ok"])
+        args={"operation_id":"file-create","filename":"fixture.bin","artifact":ref,
+              "caption":"first","force_document":True,"expected_kind":"document","schedule_at":DUE.isoformat(),
+              "entities":[{"kind":"MessageEntityBold","offset":0,"length":5}]}
+        created=await self.invoke("scheduled_create_media",**args)
+        self.assertTrue(created["ok"],created)
+        sid=created["result"]["scheduled_id"]
+        self.assertEqual(created["intent"]["content_sha256"],ref["sha256"])
+        self.assertEqual(created["result"]["media"]["kind"],"document")
+        self.assertEqual(await self.invoke("scheduled_create_media",**args),created)
+        state["document_id"]=9881
+        edited=await self.successful("scheduled_edit_media",operation_id="replace",scheduled_id=sid,
+            filename="replacement.bin",content_base64=CONTENT64,force_document=True,caption="second",
+            schedule_at=DUE.isoformat())
+        self.assertEqual(queued[sid].media.document.id,9881)
+        self.assertEqual(edited["text"],"second")
+        await self.successful("scheduled_edit",operation_id="caption",scheduled_id=sid,text="final",
+                              schedule_at=DUE.isoformat())
+        self.assertEqual(queued[sid].media.document.id,9881)
+        sent=await self.successful("scheduled_send",operation_id="deliver-file",scheduled_id=sid)
+        self.assertNotIn(sid,queued)
+        self.assertEqual(messages[sent["message_id"]].media.document.id,9881)
+        self.assertEqual(sent["text"],"final")
+        self.assertEqual(sum(isinstance(c,functions.messages.SendMediaRequest) for c in calls),1)
+
+    async def test_scheduled_payload_create_replace_send_and_cancel(self):
+        messages,queued,calls,state=self.fixture()
+        due=DUE.isoformat()
+        contact={"kind":"contact","phone_number":"12345","first_name":"Fixture"}
+        location={"kind":"location","latitude":0.0,"longitude":0.0}
+        created=await self.successful("scheduled_create_payload",operation_id="payload",payload=contact,schedule_at=due)
+        sid=created["scheduled_id"]
+        self.assertTrue(created["payload_verified"])
+        edited=await self.successful("scheduled_edit_payload",operation_id="payload-edit",
+            scheduled_id=sid,payload=location,schedule_at=due)
+        self.assertTrue(edited["payload_verified"])
+        self.assertEqual(edited["media"]["kind"],"location")
+        sent=await self.successful("scheduled_send",operation_id="payload-send",scheduled_id=sid)
+        self.assertIsInstance(messages[sent["message_id"]].media,types.MessageMediaGeo)
+        next_item=await self.successful("scheduled_create_payload",operation_id="next",payload=contact,schedule_at=due)
+        await self.successful("scheduled_cancel",operation_id="cancel-payload",scheduled_id=next_item["scheduled_id"])
+        self.assertEqual(queued,{})
+
+    async def test_scheduled_media_readback_and_delivery_mismatch_remain_unknown(self):
+        messages,queued,calls,state=self.fixture()
+        args={"operation_id":"bad-ack","filename":"fixture.bin","content_base64":CONTENT64,
+              "caption":"fixture","force_document":True,"schedule_at":DUE.isoformat()}
+        state["wrong_media_ack"]=True
+        bad=await self.invoke("scheduled_create_media",**args)
+        self.assertEqual(bad["outcome"],"outcome_unknown",bad)
+        self.assertEqual(bad["error"]["reason"],"scheduled_media_identity_mismatch")
+        self.assertEqual(await self.invoke("scheduled_create_media",**args),bad)
+        state["wrong_media_ack"]=False
+        good=await self.successful("scheduled_create_media",**{**args,"operation_id":"next"})
+        state["scheduled_wrong_media"]=True
+        send_args={"operation_id":"wrong-delivery","scheduled_id":good["scheduled_id"]}
+        wrong=await self.invoke("scheduled_send",**send_args)
+        self.assertEqual(wrong["outcome"],"outcome_unknown",wrong)
+        self.assertEqual(await self.invoke("scheduled_send",**send_args),wrong)
+        self.assertEqual(sum(isinstance(c,functions.messages.SendScheduledMessagesRequest) for c in calls),1)
+        state["scheduled_wrong_media"]=False
+        good=await self.successful("scheduled_create_media",**{**args,"operation_id":"third"})
+        state["wrong_preserved_media"]=True
+        r=await self.invoke("scheduled_edit",operation_id="caption-wrong",scheduled_id=good["scheduled_id"],
+                            text="new caption",schedule_at=DUE.isoformat())
+        self.assertEqual(r["outcome"],"outcome_unknown",r)
+        self.assertEqual(r["error"]["reason"],"scheduled_media_mismatch")
 
     async def test_scheduled_send_requires_mapped_content(self):
         _,queued,calls,state=self.fixture()

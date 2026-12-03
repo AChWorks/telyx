@@ -21,13 +21,14 @@ from .message_content import native_entities,projected_entities,redact_projected
 from .native_account import self_snapshot, contact_reference
 from .native_interactions import update_vector
 from .native_payload import native_media, payload_metadata, verify_payload
+from .native_file_content import message_fidelity, media_fidelity, prepare_file, verify_file_content, media_summary
 from .peers import describe_peer,dialog_summary,peer_id
 
 
 BUSINESS_READS={"business_profile_read","business_connected_bots_list","account_extended_profile_read",
                 "quick_reply_list","quick_reply_read","account_emoji_status_list","account_personal_channels_list","business_peer_read"}
 BUSINESS_MUTATIONS={"business_hours_set","business_location_set","account_birthday_set","quick_reply_append",
-                    "quick_reply_edit","quick_reply_append_payload","quick_reply_rename","quick_reply_order","quick_reply_delete",
+                    "quick_reply_edit","quick_reply_append_payload","quick_reply_append_media","quick_reply_edit_media","quick_reply_rename","quick_reply_order","quick_reply_delete",
                     "quick_reply_delete_messages","business_intro_set","business_greeting_set","business_away_set",
                     "account_emoji_status_set","account_personal_channel_set","business_connection_set","business_peer_set"}
 RECIPIENT_FLAGS=("existing_chats","new_chats","contacts","non_contacts","exclude_selected")
@@ -303,11 +304,14 @@ async def shortcut_messages(client,actor,shortcut_id,check,ids=None):
 
 
 def template_projection(message):
+    media=media_summary(message.media)
+    payload=payload_metadata(message.media)
     return safe({"shortcut_id":message.quick_reply_shortcut_id,"shortcut_message_id":message.id,
                  "text":message.message or "","entities":projected_entities(message.entities,message.message or ""),
                  "has_media":message.media is not None and not isinstance(message.media,types.MessageMediaEmpty),
                  "media_kind":type(message.media).__name__ if message.media else None,
-                 **({"payload":payload_metadata(message.media)} if payload_metadata(message.media) is not None else {}),
+                 **({"media":media} if media is not None else {}),
+                 **({"payload":payload} if payload is not None else {}),
                  "edit_date":message.edit_date.isoformat() if message.edit_date else None})
 
 
@@ -644,7 +648,9 @@ async def change_profile(client,actor,req,method,check,authorize,progress):
 async def change_shortcut(client,actor,req,method,check,authorize,progress):
     before=await shortcut_inventory(client,check)
     sid=getattr(req,"shortcut_id",None)
-    append=method in ("quick_reply_append","quick_reply_append_payload")
+    append=method.startswith("quick_reply_append")
+    editing=method in ("quick_reply_edit","quick_reply_edit_media")
+    file=method.endswith("_media")
     if append:
         if sid is not None:
             if sid not in before:
@@ -664,6 +670,10 @@ async def change_shortcut(client,actor,req,method,check,authorize,progress):
         if method=="quick_reply_append_payload":
             request=functions.messages.SendMediaRequest(types.InputPeerSelf(),native_media(req.payload),"",
                                                         quick_reply_shortcut=selector,random_id=random_id)
+        elif file:
+            media=await prepare_file(client,req,req,check,lambda:authorize(None))
+            request=functions.messages.SendMediaRequest(types.InputPeerSelf(),media,req.caption,
+                entities=native_entities(req.entities),quick_reply_shortcut=selector,random_id=random_id)
         else:
             request=functions.messages.SendMessageRequest(types.InputPeerSelf(),req.text,entities=native_entities(req.entities),
                                                           quick_reply_shortcut=selector,random_id=random_id)
@@ -684,12 +694,17 @@ async def change_shortcut(client,actor,req,method,check,authorize,progress):
             if before[sid]["shortcut"]==req.shortcut:
                 return safe({**before[sid],"transition":"already_in_requested_state"})
             request=functions.messages.EditQuickReplyShortcutRequest(sid,req.shortcut)
-        elif method=="quick_reply_edit":
+        elif editing:
             selected=await shortcut_messages(client,actor,sid,check,[req.shortcut_message_id])
             if req.shortcut_message_id not in selected:
                 raise TelyxError("quick_reply_message_unavailable")
-            request=functions.messages.EditMessageRequest(types.InputPeerSelf(),req.shortcut_message_id,
-                message=req.text,entities=native_entities(req.entities),quick_reply_shortcut_id=sid)
+            prior=selected[req.shortcut_message_id]
+            options={"entities":native_entities(req.entities),"quick_reply_shortcut_id":sid}
+            if file:
+                options.update(message=req.caption,media=await prepare_file(client,req,req,check,lambda:authorize(None)))
+            else:
+                options["message"]=req.text
+            request=functions.messages.EditMessageRequest(types.InputPeerSelf(),req.shortcut_message_id,**options)
         elif method=="quick_reply_delete_messages":
             selected=await shortcut_messages(client,actor,sid,check,req.shortcut_message_ids)
             if set(selected)!=set(req.shortcut_message_ids):
@@ -702,12 +717,12 @@ async def change_shortcut(client,actor,req,method,check,authorize,progress):
     try:
         response=await client(request)
     except errors.MessageNotModifiedError:
-        if method!="quick_reply_edit":
+        if not editing:
             raise
         response=None
     try:
         check()
-        if append or method=="quick_reply_edit":
+        if append or editing:
             if append:
                 candidates=[u.message for u in update_vector(response) if isinstance(u,types.UpdateQuickReplyMessage)
                             and isinstance(u.message,types.Message) and peer_id(u.message.peer_id)==actor
@@ -725,6 +740,14 @@ async def change_shortcut(client,actor,req,method,check,authorize,progress):
                     raise TelyxError("quick_reply_identity_mismatch")
             else:
                 mid=req.shortcut_message_id
+                if file:
+                    candidates=[u.message for u in update_vector(response)
+                                if isinstance(u,types.UpdateQuickReplyMessage)
+                                and isinstance(u.message,types.Message) and u.message.id==mid
+                                and u.message.quick_reply_shortcut_id==sid and peer_id(u.message.peer_id)==actor]
+                    if len(candidates)!=1:
+                        raise TelyxError("quick_reply_media_acknowledgement_unconfirmed")
+                    m=candidates[0]
             progress({"stage":"quick_reply_acknowledged","shortcut_id":sid,"shortcut_message_id":mid})
             after=await shortcut_inventory(client,check)
             if sid not in after or (append and req.shortcut is not None
@@ -740,8 +763,16 @@ async def change_shortcut(client,actor,req,method,check,authorize,progress):
                 if selected[mid].raw_text:
                     raise TelyxError("quick_reply_payload_text_mismatch")
                 verification=verify_payload(selected[mid].media,req.payload)
+            elif file:
+                verify_file_content(selected[mid],req,req,"quick_reply_media_mismatch")
+                if media_fidelity(m.media)!=media_fidelity(selected[mid].media):
+                    raise TelyxError("quick_reply_media_identity_mismatch")
             else:
                 verify_text(selected[mid],req,error_kind="quick_reply_text_mismatch")
+                if editing and isinstance(prior.media,(types.MessageMediaDocument,types.MessageMediaPhoto,
+                        types.MessageMediaContact,types.MessageMediaGeo)):
+                    if media_fidelity(prior.media)!=media_fidelity(selected[mid].media):
+                        raise TelyxError("quick_reply_media_mismatch")
             result={**after[sid],"template":template_projection(selected[mid]),"shortcut_message_id":mid,**verification}
         else:
             if method in ("quick_reply_order","quick_reply_rename","quick_reply_delete") and response is not True:
@@ -783,22 +814,6 @@ async def change_business(client,actor,req,method,check,authorize,progress):
     return await change_profile(client,actor,req,method,check,authorize,progress)
 
 
-def message_fidelity(message):
-    # Compare native content semantics without retaining file references.
-    media=message.media
-    payload=payload_metadata(media)
-    if payload is not None:
-        media_value=("payload",payload)
-    elif isinstance(media,types.MessageMediaDocument):
-        media_value=("document",getattr(media.document,"id",None))
-    elif isinstance(media,types.MessageMediaPhoto):
-        media_value=("photo",getattr(media.photo,"id",None))
-    elif media is None or isinstance(media,types.MessageMediaEmpty):
-        media_value=("none",None)
-    else:
-        # Do not certify arbitrary rich content from a matching class name.
-        media_value=(type(media).__name__,sha256(bytes(media)).hexdigest())
-    return (message.message or "",projected_entities(message.entities,message.message or ""),media_value)
 
 
 async def quick_reply_selection(client,actor,req,check):

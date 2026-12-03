@@ -64,7 +64,9 @@ BUSINESS = (
     ("Pause / resume / disable chat Business bot","business_peer_set"),
     ("List Quick Replies","quick_reply_list"),("Read Quick Reply templates","quick_reply_read"),
     ("Create / append text template","quick_reply_append"),
-    ("Append contact / location template","quick_reply_append_payload"),("Edit template text","quick_reply_edit"),
+    ("Append contact / location template","quick_reply_append_payload"),
+    ("Append file template","quick_reply_append_media"),("Replace template file / caption","quick_reply_edit_media"),
+    ("Edit template text","quick_reply_edit"),
     ("Rename shortcut","quick_reply_rename"),("Order shortcuts","quick_reply_order"),
     ("Delete selected templates","quick_reply_delete_messages"),("Delete shortcut","quick_reply_delete"),
     ("List Business chat links","business_chat_links_list"),("Retrieve owned Business chat link","business_chat_link_read"),
@@ -107,11 +109,16 @@ INTERACTIONS = (
     ("Read exact message state","message_interaction_read"),("Set / clear reactions","message_reactions_set"),
     ("Pin / unpin message","message_pin_set"),("Create poll / quiz","poll_create"),("Vote / retract vote","poll_vote"),
     ("Close poll","poll_close"),("List scheduled messages","scheduled_list"),("Schedule message","scheduled_create"),
-    ("Edit scheduled message","scheduled_edit"),("Cancel scheduled message","scheduled_cancel"),("Send scheduled message now","scheduled_send"),
+    ("Schedule file","scheduled_create_media"),("Schedule contact / location","scheduled_create_payload"),
+    ("Edit scheduled message","scheduled_edit"),("Replace scheduled file","scheduled_edit_media"),
+    ("Replace scheduled contact / location","scheduled_edit_payload"),
+    ("Cancel scheduled message","scheduled_cancel"),("Send scheduled message now","scheduled_send"),
     ("Read available Send As identities","chat_send_as_read"),("Set stored Send As default (entire chat)","chat_send_as_set"),
     ("Send Quick Reply to private peer (entire chat)","quick_reply_send"),
     ("Read suggested post","suggested_post_read"),
     ("Propose free channel post / counterproposal","suggested_post_propose_free"),
+    ("Propose free file post / counterproposal","suggested_post_propose_media_free"),
+    ("Propose free contact / location post","suggested_post_propose_payload_free"),
     ("Approve / reject free suggested post","suggested_post_decide_free"),
 )
 DIALOG = (
@@ -262,7 +269,11 @@ class TaskMenu:
                 targets=list(op.registry["accounts"][source_account]["targets"])
                 seed["source_target"]=targets[t.choice(targets,prompt="Select source peer")]
         t.line(spec.description,"muted")
-        editor=GuidedValues(t,schema,artifact=lambda path:op.stage_local_file(Path(path),context=context))
+        # Account-owned templates can use a previously staged artifact from
+        # an explicitly selected source. Do not silently stage against a
+        # different active account/peer while editing an account-level task.
+        editor=GuidedValues(t,schema,artifact=None if method in ("quick_reply_append_media","quick_reply_edit_media")
+                           else lambda path:op.stage_local_file(Path(path),context=context))
         args=editor.fields(names,set(schema.get("required",[])),initial=seed,title="Optional fields")
         # Validate the same request before execution without allocating an
         # operation ID or performing a provider call on invalid input.

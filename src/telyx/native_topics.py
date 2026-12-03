@@ -391,9 +391,10 @@ async def topic_reply_header(client,entity,marked_id,topic_id,reply_to,check):
         top_msg_id=topic_id if topic_id!=1 and reply_to!=topic_id else None)
 
 
-async def send_topic_message(client,entity,actor,req,check,authorize,progress,project,*,payload=False,suggested=None):
+async def send_topic_message(client,entity,actor,req,check,authorize,progress,project,*,payload=False,file=False,suggested=None):
     from .message_content import native_entities, verify_text, reply_context
     from .native_payload import native_media, verify_payload
+    from .native_file_content import prepare_file,verify_file_content
     from .native_routing import message_route
     route=await message_route(client,entity,actor,req,check,authorize)
     peer,input_peer,reply=route.peer,route.input_peer,route.reply
@@ -403,7 +404,12 @@ async def send_topic_message(client,entity,actor,req,check,authorize,progress,pr
     random_id=secrets.randbits(63) or 1
     if payload:
         request=functions.messages.SendMediaRequest(input_peer,native_media(req.payload),"",
-            random_id=random_id,reply_to=reply,send_as=route.send_as)
+            random_id=random_id,reply_to=reply,send_as=route.send_as,suggested_post=suggested)
+    elif file:
+        media=await prepare_file(client,req,req,check,lambda:route.authorize(authorize))
+        request=functions.messages.SendMediaRequest(input_peer,media,req.caption,
+            random_id=random_id,reply_to=reply,entities=native_entities(req.entities),
+            send_as=route.send_as,suggested_post=suggested)
     else:
         request=functions.messages.SendMessageRequest(input_peer,req.text,
             random_id=random_id,reply_to=reply,entities=native_entities(req.entities),send_as=route.send_as,
@@ -437,8 +443,10 @@ async def send_topic_message(client,entity,actor,req,check,authorize,progress,pr
             if message.raw_text:
                 raise TelyxError("unconfirmed_native_payload")
             verification=verify_payload(message.media,req.payload)
-            if req.button is not None:
+            if getattr(req,"button",None) is not None:
                 verification["button_message_id"]=req.button.message_id
+        elif file:
+            verify_file_content(message,req,req,prefix+"_send_content_mismatch")
         else:
             verify_text(message,req,error_kind=prefix+"_send_content_mismatch")
         if suggested is not None:

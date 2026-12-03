@@ -1318,6 +1318,7 @@ not a safe invitation to repeat an effect with a new operation ID.
 | message_interaction_read, message_reactions_set, message_pin_set | Exact message ID within its selected scope; native reaction selection, pin state; silent/one_side are requested flags, not proof of counterparty state |
 | poll_create, poll_vote, poll_close | Create with typed formatted question/answers; vote or retract by native poll ID and option_sha256 references from readback; verify selected options or closure |
 | scheduled_list, scheduled_create, scheduled_edit, scheduled_cancel, scheduled_send | Separate scheduled_id namespace; ISO timestamp with timezone, optional repeat period, queue readback; delivery verifies native queue-to-ordinary ID mapping and exact outgoing message readback; optional from_scheduled flag is reported, not required |
+| scheduled_create_media, scheduled_edit_media, scheduled_create_payload, scheduled_edit_payload | Native file/caption/entity or contact/location queue creation and replacement; exact scheduled identity, acknowledgement and readback; existing scoped artifacts or inline file input |
 | chat_send_as_read, chat_send_as_set | Native eligible identities and stored default; explicit marked peer ID, existing related-peer authority, provider entitlement and stored default readback |
 | account_owned_bots_list | Native owned bot inventory, not bot tokens or Managed Bots lifecycle |
 | account_entitlements_read, account_premium_options | Verified own Premium status, observed native config flags/limits/features and subscription options; no purchases or eligibility inferred from missing fields |
@@ -1337,10 +1338,12 @@ not a safe invitation to repeat an effect with a new operation ID.
 | business_peer_read, business_peer_set | Exact private user peer_id; read current bot, paused and reply state, or pause/resume/disable with readback. No management URL is returned |
 | suggested_post_read | Exact Monoforum message_id and selected/inferred user thread; native pending/accepted/rejected status, schedule and price in Stars or TON |
 | suggested_post_propose_free | Formatted text, optional reply_to and schedule_at; free proposal or counterproposal, verified exact native thread and proposal readback |
+| suggested_post_propose_media_free, suggested_post_propose_payload_free | Same free proposal route and verification for a native file or explicit contact/location payload; provider eligibility and accepted media types determine the outcome |
 | suggested_post_decide_free | Exact incoming free proposal message_id, approve boolean, optional approval schedule_at or rejection comment; verify native state and requested comment evidence |
 | quick_reply_list, quick_reply_read | Native shortcut inventory and separate template message IDs; explicit completeness |
 | quick_reply_append, quick_reply_edit, quick_reply_rename, quick_reply_order | Create/append formatted text, edit selected template, rename and reorder shortcuts; authoritative native readback |
 | quick_reply_append_payload | Create or append a native contact/location template using the same shortcut selector and payload contract as native chat sends; verified payload metadata, no raw contact/location values |
+| quick_reply_append_media, quick_reply_edit_media | Native file template creation/replacement; inline content or a verified artifact from an explicit same-account source scope; caption/entities and exact template readback |
 | quick_reply_delete_messages, quick_reply_delete | Delete selected templates or exact shortcut and verify absence |
 | quick_reply_send | Selected shortcut/all or explicit template IDs in a private user chat; correlate random IDs to ordinary delivered IDs; verify text/entities and supported media identity |
 
@@ -1360,10 +1363,17 @@ the queue operation rejects that distinct effect; normal send remains
 available. Scheduled content and Quick Reply template identifiers never
 become ordinary-message callback references or ordinary-message index entries.
 Quick Reply append/edit construct formatted text templates; append_payload
-constructs native contact/location templates and verifies payload fidelity.
-Existing native media metadata can be read and supported delivery fidelity
-verified. Document/photo/album and other rich template construction remain
-tracked in Issue #22. Suggested post approval confirms the proposal decision,
+constructs native contact/location templates. File creation/replacement uses
+the same upload and readback code as native sends. For an artifact, specify
+artifact_source with the existing target and any topic_id or thread_peer_id;
+its network/account are the Quick Reply account, and source authority is
+rechecked for the operation and retained evidence. Inline files need no source
+scope. Template and scheduled caption edits preserve existing attachments.
+Scheduled delivery checks text/entities, native media identity or payload
+fidelity, and exact outgoing ID mapping. Native file identity and metadata
+are not proof that the original bytes survived provider processing; use an
+independent downloaded digest when byte fidelity matters. Album and further
+rich template/queue construction remain tracked in Issue #22. Suggested post approval confirms the proposal decision,
 not the eventual channel publication or settlement. Paid proposal prices and
 service observations are projected; financial effects remain outside the
 explicit free methods and require the existing consequential approval path.

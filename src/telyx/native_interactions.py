@@ -13,7 +13,9 @@ from telethon import errors, functions, types, utils
 
 from .bot_api import redact_json
 from .config import TelyxError
-from .message_content import native_entities, projected_entities, verify_text, redact_projected_links
+from .message_content import native_entities, projected_entities, verify_text, redact_projected_links, reply_context
+from .native_file_content import prepare_file, verify_file_content, media_fidelity, message_fidelity
+from .native_payload import native_media, verify_payload
 from .native_topics import message_topic, native_topic, topic_reply_header
 from .native_participants import subject_reference
 from .native_chats import full_chat
@@ -374,12 +376,26 @@ async def scheduled_one(client, peer, input_peer, req, check, project, mid):
     return rows[0] if rows else None
 
 
-def verify_schedule(message, req):
+def verify_schedule(message, req, method, before=None):
     if message.date is None or int(message.date.timestamp()) != int(req.schedule_date.timestamp()):
         raise TelyxError("scheduled_date_mismatch")
     if message.schedule_repeat_period != req.repeat_period:
         raise TelyxError("scheduled_repeat_mismatch")
-    verify_text(message, req, error_kind="scheduled_text_mismatch")
+    if method.endswith("_media"):
+        verify_file_content(message,req,req,"scheduled_media_mismatch")
+    elif method.endswith("_payload"):
+        if message.raw_text:
+            raise TelyxError("scheduled_payload_text_mismatch")
+        return verify_payload(message.media,req.payload)
+    else:
+        verify_text(message,req,error_kind="scheduled_text_mismatch")
+        # A caption/timing edit must not silently replace an attached file
+        # or native payload. Link previews may be regenerated from new text.
+        if before is not None and isinstance(before.media,(types.MessageMediaDocument,
+                types.MessageMediaPhoto,types.MessageMediaContact,types.MessageMediaGeo)):
+            if media_fidelity(before.media)!=media_fidelity(message.media):
+                raise TelyxError("scheduled_media_mismatch")
+    return {}
 
 
 async def scope_reply(client, entity, peer, subject, req, check):
@@ -391,14 +407,14 @@ async def scope_reply(client, entity, peer, subject, req, check):
 
 
 def schedule_date_check(req, method):
-    if method in ("scheduled_create", "scheduled_edit") and (req.schedule_date-datetime.now(timezone.utc)).total_seconds() < 10:
+    if method.startswith(("scheduled_create","scheduled_edit")) and (req.schedule_date-datetime.now(timezone.utc)).total_seconds() < 10:
         raise TelyxError("schedule_date_would_send_immediately")
 
 
 async def interaction_preflight(client, entity, peer, input_peer, subject, req, method, check, project):
     if method.startswith("scheduled_"):
         schedule_date_check(req, method)
-        if method != "scheduled_create":
+        if not method.startswith("scheduled_create"):
             if await scheduled_one(client, peer, input_peer, req, check, project, req.scheduled_id) is None:
                 raise TelyxError("scheduled_message_unavailable")
     elif method != "poll_create":
@@ -463,26 +479,42 @@ async def create_poll(client, entity, peer, input_peer, subject, actor, req, che
 
 async def change_schedule(client, entity, peer, input_peer, subject, actor, req, method, check, authorize, progress, project):
     route=None
-    if method == "scheduled_create":
+    creation=method.startswith("scheduled_create")
+    editing=method.startswith("scheduled_edit")
+    if creation:
         from .native_routing import message_route
         route=await message_route(client,entity,actor,req,check,authorize)
-        reply=route.reply
-        request = functions.messages.SendMessageRequest(input_peer, req.text, reply_to=reply,
-            entities=native_entities(req.entities), schedule_date=req.schedule_date,
-            schedule_repeat_period=req.repeat_period, send_as=route.send_as, random_id=secrets.randbits(63) or 1)
-        before = None
+        before=None
+        options={"reply_to":route.reply,"schedule_date":req.schedule_date,
+                 "schedule_repeat_period":req.repeat_period,"send_as":route.send_as,
+                 "random_id":secrets.randbits(63) or 1}
+        if method.endswith("_media"):
+            media=await prepare_file(client,req,req,check,lambda:route.authorize(authorize))
+            request=functions.messages.SendMediaRequest(input_peer,media,req.caption,
+                        entities=native_entities(req.entities),**options)
+        elif method.endswith("_payload"):
+            request=functions.messages.SendMediaRequest(input_peer,native_media(req.payload),"",**options)
+        else:
+            request=functions.messages.SendMessageRequest(input_peer,req.text,
+                        entities=native_entities(req.entities),**options)
     else:
-        before = await scheduled_one(client, peer, input_peer, req, check, project, req.scheduled_id)
+        before=await scheduled_one(client,peer,input_peer,req,check,project,req.scheduled_id)
         if before is None:
             raise TelyxError("scheduled_message_unavailable")
-        if method == "scheduled_edit":
-            request = functions.messages.EditMessageRequest(input_peer, req.scheduled_id, message=req.text,
-                entities=native_entities(req.entities), schedule_date=req.schedule_date,
-                schedule_repeat_period=req.repeat_period)
-        elif method == "scheduled_cancel":
-            request = functions.messages.DeleteScheduledMessagesRequest(input_peer, [req.scheduled_id])
-        elif method == "scheduled_send":
-            request = functions.messages.SendScheduledMessagesRequest(input_peer, [req.scheduled_id])
+        if editing:
+            options={"schedule_date":req.schedule_date,"schedule_repeat_period":req.repeat_period}
+            if method.endswith("_media"):
+                media=await prepare_file(client,req,req,check,authorize)
+                options.update(message=req.caption,entities=native_entities(req.entities),media=media)
+            elif method.endswith("_payload"):
+                options.update(message="",entities=[],media=native_media(req.payload))
+            else:
+                options.update(message=req.text,entities=native_entities(req.entities))
+            request=functions.messages.EditMessageRequest(input_peer,req.scheduled_id,**options)
+        elif method=="scheduled_cancel":
+            request=functions.messages.DeleteScheduledMessagesRequest(input_peer,[req.scheduled_id])
+        elif method=="scheduled_send":
+            request=functions.messages.SendScheduledMessagesRequest(input_peer,[req.scheduled_id])
         else:
             raise TelyxError("unknown_scheduled_action")
     # Telegram sends immediately when a schedule is <10 seconds away. A
@@ -497,25 +529,36 @@ async def change_schedule(client, entity, peer, input_peer, subject, actor, req,
     response = await client(request)
     try:
         updates = update_vector(response)
-        if method in ("scheduled_create", "scheduled_edit"):
+        if creation or editing:
             matches = [u.message for u in updates if isinstance(u, types.UpdateNewScheduledMessage)
                        and belongs(u.message, peer, req)]
-            if method == "scheduled_edit":
+            if editing:
                 matches = [m for m in matches if m.id == req.scheduled_id]
             if len(matches) != 1 or not isinstance(matches[0], types.Message):
                 raise TelyxError("scheduled_acknowledgement_unconfirmed")
             mid = matches[0].id
             correlated = [u.id for u in updates if isinstance(u, types.UpdateMessageID)
-                          and method == "scheduled_create" and u.random_id == request.random_id]
+                          and creation and u.random_id == request.random_id]
             if correlated and correlated != [mid]:
                 raise TelyxError("scheduled_acknowledgement_mismatch")
             progress({"stage": "scheduled_acknowledged", "scheduled_id": mid, **selected_fields(req)})
             after = await scheduled_one(client, peer, input_peer, req, check, project, mid)
-            if after is None or not after.out or (route is not None and (route.send_as_id is not None or route.thread_peer_id is not None) and not route.outgoing(after)):
+            if after is None or not after.out or (route is not None and not route.outgoing(after)):
                 raise TelyxError("scheduled_readback_unconfirmed")
-            verify_schedule(after, req)
+            verification=verify_schedule(after,req,method,before)
+            if route is not None and getattr(req,"reply_to",None) is not None:
+                context=reply_context(after,peer.marked_id)
+                if after.reply_to_msg_id!=req.reply_to or context is None or not context["same_chat"]:
+                    raise TelyxError("scheduled_reply_mismatch")
+            if method.endswith(("_media","_payload")) and media_fidelity(matches[0].media)!=media_fidelity(after.media):
+                raise TelyxError("scheduled_media_identity_mismatch")
+            if before is not None and before.sender_id!=after.sender_id:
+                raise TelyxError("scheduled_sender_mismatch")
+            if route is not None:
+                route.authorize(authorize)
             authorize()
-            return {**schedule_projection(after, req, project), **(route.fields() if route is not None else {}), "transition": "requested_state_verified"}
+            return {**schedule_projection(after,req,project),**(route.fields() if route is not None else {}),
+                    **verification,"transition":"requested_state_verified"}
         matching = [u for u in updates if isinstance(u, types.UpdateDeleteScheduledMessages)
                     and peer_id(u.peer) == peer.marked_id and req.scheduled_id in u.messages]
         if len(matching) != 1:
@@ -539,8 +582,9 @@ async def change_schedule(client, entity, peer, input_peer, subject, actor, req,
         # The explicit native deletion-update mapping is the delivery
         # identity. Telegram can omit from_scheduled on subsequent history
         # reads, even when that exact mapped outgoing message was delivered.
-        if (not actual.out or actual.id<=0 or
-                (actual.raw_text or "")!=(before.raw_text or "")):
+        if (not actual.out or actual.id<=0
+                or (before.sender_id is not None and actual.sender_id!=before.sender_id)
+                or message_fidelity(actual)!=message_fidelity(before)):
             raise TelyxError("scheduled_send_readback_unconfirmed")
         remaining=await scheduled_one(client,peer,input_peer,req,check,project,req.scheduled_id)
         if remaining is not None and before.schedule_repeat_period is None:

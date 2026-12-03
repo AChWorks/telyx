@@ -373,9 +373,11 @@ service, Select active target and MCP Tunnel Management.
   requiring a target. The **Accounts & sessions** task groups expose profile/preferences,
   privacy/security/session authorizations, contacts, Close Friends, blocklists,
   folders/shared invitations, Business configuration, connected bot/peer
-  state, owned Business chat links and rich contact/location Quick Replies,
+  state, owned Business chat links and text, file and contact/location Quick Replies,
   native autosave settings, saved notification sounds, entitlement and Stars
-  inspection using the same typed Core contracts. Paid operations are not
+  inspection using the same typed Core contracts. Quick Reply file operations
+accept inline content or an existing staged artifact and its explicit source
+scope. Paid operations are not
   triggered by inspection. Dialog, topic and user-thread read/notification
   groups expose their exact native unread alert actions. They work without a target when account-scoped.
   **Peers & membership** additionally exposes native creation, chat settings,
@@ -440,7 +442,8 @@ service, Select active target and MCP Tunnel Management.
   their metadata rather than pretending to invoke a client. The selected
   topic or user thread is also carried into attachment capture/read/staging,
   artifact management and current keyboard actions. Native interactions
-  includes free suggested-post proposal/read/decision; the existing
+  includes scheduled file and contact/location creation/replacement and free
+text/file/contact/location suggested-post proposal/read/decision; the existing
   confirmation distinguishes approval that can publish or schedule content.
   Send
   text/slash commands verbatim, reply, edit/delete an exact outgoing message,

@@ -1278,9 +1278,8 @@ class MediaItem(StrictModel):
         return result
 
 
-class SendMedia(Operation, MediaItem, SendRouteFields):
+class NativeFileContent(MediaItem):
     force_document: bool = False
-    reply_to: int | None = Field(default=None, gt=0)
     voice_note: bool = False
     video_note: bool = False
     supports_streaming: bool | None = None
@@ -1294,6 +1293,10 @@ class SendMedia(Operation, MediaItem, SendRouteFields):
                 or self.video_note and self.expected_kind not in (None, "video_note")):
             raise ValueError("media kind contradicts the requested mode")
         return self
+
+
+class SendMedia(Operation, NativeFileContent, SendRouteFields):
+    reply_to: int | None = Field(default=None, gt=0)
 
     @model_serializer(mode="wrap")
     def legacy_shape(self, handler):
@@ -2042,6 +2045,28 @@ class QuickReplyAppendPayload(QuickReplyAppendSelection):
     payload: NativePayload
 
 
+class LocalArtifactSource(MessageRouteFields):
+    target: str = Field(min_length=1)
+
+
+class QuickReplyFile(NativeFileContent):
+    artifact_source: LocalArtifactSource | None = None
+
+    @model_validator(mode="after")
+    def source_scope(self):
+        if (self.artifact is None)!=(self.artifact_source is None):
+            raise ValueError("an artifact requires its exact source scope; inline bytes need no source scope")
+        return self
+
+
+class QuickReplyAppendMedia(QuickReplyAppendSelection,QuickReplyFile):
+    pass
+
+
+class QuickReplyEditMedia(QuickReplyOperation,QuickReplyFile):
+    shortcut_message_id: int = Field(gt=0)
+
+
 class QuickReplyEdit(QuickReplyOperation,TextContent):
     shortcut_message_id: int = Field(gt=0)
 
@@ -2128,6 +2153,23 @@ class SuggestedPostPropose(Send):
     _timestamp=field_validator("schedule_at")(native_timestamp)
 
 
+class SuggestedPostProposeMedia(SendMedia):
+    schedule_at: str | None = None
+
+    _timestamp=field_validator("schedule_at")(native_timestamp)
+
+
+class RoutedPayload(Operation,SendRouteFields):
+    payload: NativePayload
+    reply_to: int | None = Field(default=None,gt=0)
+
+
+class SuggestedPostProposePayload(RoutedPayload):
+    schedule_at: str | None = None
+
+    _timestamp=field_validator("schedule_at")(native_timestamp)
+
+
 class SuggestedPostDecide(InteractionOperation):
     approve: bool
     schedule_at: str | None = None
@@ -2209,7 +2251,7 @@ class ScheduledOperation(InteractionScope, Operation):
     scheduled_id: int = Field(gt=0)
 
 
-class ScheduledContent(InteractionScope, Operation, TextContent):
+class ScheduledTiming(StrictModel):
     schedule_at: str = Field(description="Timezone-aware ISO 8601 timestamp, whole seconds.")
     repeat_period: int | None = Field(default=None, gt=0)
 
@@ -2224,6 +2266,26 @@ class ScheduledContent(InteractionScope, Operation, TextContent):
     @property
     def schedule_date(self):
         return datetime.fromisoformat(self.schedule_at)
+
+
+class ScheduledContent(InteractionScope,Operation,TextContent,ScheduledTiming):
+    pass
+
+
+class ScheduledCreateMedia(SendMedia,ScheduledTiming):
+    pass
+
+
+class ScheduledCreatePayload(RoutedPayload,ScheduledTiming):
+    pass
+
+
+class ScheduledEditMedia(ScheduledOperation,NativeFileContent,ScheduledTiming):
+    pass
+
+
+class ScheduledEditPayload(ScheduledOperation,ScheduledTiming):
+    payload: NativePayload
 
 
 class ScheduledCreate(ScheduledContent, SendRouteFields):
@@ -2290,6 +2352,8 @@ CORE_METHODS = {
     "quick_reply_read": MethodContract(QuickReplySelection, "Read exact native Quick Reply shortcut and its message namespace, safe content metadata and completeness.", scenario=True, account_wide=True),
     "quick_reply_append": MethodContract(QuickReplyAppend, "Create a named shortcut or append a formatted text message to a selected shortcut; verify exact native template ID.", "account_mutation", scenario=True, account_wide=True),
     "quick_reply_append_payload": MethodContract(QuickReplyAppendPayload, "Create or append a native contact or location template in the selected Quick Reply namespace; return verified payload metadata, never private payload fields.", "account_mutation", scenario=True, account_wide=True),
+    "quick_reply_append_media": MethodContract(QuickReplyAppendMedia, "Create or append a native file template (document/photo/audio/video/sticker where supported), using inline bytes or an explicitly scoped artifact; verify the template.", "account_mutation", scenario=True, account_wide=True),
+    "quick_reply_edit_media": MethodContract(QuickReplyEditMedia, "Replace the selected native Quick Reply file template and caption, using inline bytes or an explicitly scoped artifact; verify readback.", "account_mutation", scenario=True, account_wide=True),
     "quick_reply_edit": MethodContract(QuickReplyEdit, "Edit exact text/entities of a Quick Reply message in the selected shortcut namespace.", "account_mutation", scenario=True, account_wide=True),
     "quick_reply_rename": MethodContract(QuickReplyRename, "Rename one exact native shortcut and verify inventory.", "account_mutation", scenario=True, account_wide=True),
     "quick_reply_order": MethodContract(QuickReplyOrder, "Set native shortcut order using all currently existing shortcut IDs.", "account_mutation", scenario=True, account_wide=True),
@@ -2302,6 +2366,8 @@ CORE_METHODS = {
     "message_search": MethodContract(MessageSearch, "Search native selected peer, optional exact forum/monoforum thread and media filter; explicit continuation.", scenario=True, account_wide=True),
     "suggested_post_read": MethodContract(InteractionMessage, "Read an exact native Monoforum proposal, including paid price metadata and current approval state.", scenario=True, account_wide=True),
     "suggested_post_propose_free": MethodContract(SuggestedPostPropose, "Send a free formatted-text proposal or reply with a free counterproposal in a native channel direct-message thread; verify proposal readback.", "message_mutation", scenario=True, account_wide=True),
+    "suggested_post_propose_media_free": MethodContract(SuggestedPostProposeMedia, "Propose a free native channel direct-message post or counterproposal with uploaded media; verify content, thread and proposal.", "message_mutation", scenario=True, account_wide=True),
+    "suggested_post_propose_payload_free": MethodContract(SuggestedPostProposePayload, "Propose a free native channel direct-message post or counterproposal with a contact or location payload; verify content and proposal.", "message_mutation", scenario=True, account_wide=True),
     "suggested_post_decide_free": MethodContract(SuggestedPostDecide, "Approve or reject an exact free incoming native suggested post; verify proposal state. Paid effects remain outside this method.", "message_mutation", scenario=True, account_wide=True),
     "message_interaction_read": MethodContract(InteractionMessage, "Read actual exact message pin, reactions and poll state with native option references and partial-result evidence.", scenario=True, account_wide=True),
     "message_reactions_set": MethodContract(MessageReactionsSet, "Replace the selected native account context's ordinary/custom reactions, empty clears; verify actual readback; no paid reaction.", "message_mutation", scenario=True, account_wide=True),
@@ -2311,6 +2377,10 @@ CORE_METHODS = {
     "poll_close": MethodContract(PollOperation, "Close an exact native poll by message and poll ID; verify closed state.", "message_mutation", scenario=True, account_wide=True),
     "scheduled_list": MethodContract(InteractionScope, "Read the native scheduled queue, separate from normal message IDs.", scenario=True, account_wide=True),
     "scheduled_create": MethodContract(ScheduledCreate, "Schedule explicit text and optional native repeat interval in the selected peer/thread; verify the queued message.", "message_mutation", scenario=True, account_wide=True),
+    "scheduled_create_media": MethodContract(ScheduledCreateMedia, "Schedule native file media and caption, optionally using a scoped artifact; verify queue identity and content.", "message_mutation", scenario=True, account_wide=True),
+    "scheduled_create_payload": MethodContract(ScheduledCreatePayload, "Schedule an explicitly provided contact or location payload and verify the native queue entry.", "message_mutation", scenario=True, account_wide=True),
+    "scheduled_edit_media": MethodContract(ScheduledEditMedia, "Replace media/caption and schedule of one exact queued message; verify queue identity and content.", "message_mutation", scenario=True, account_wide=True),
+    "scheduled_edit_payload": MethodContract(ScheduledEditPayload, "Replace the native contact/location payload and schedule of one exact queue entry, where supported.", "message_mutation", scenario=True, account_wide=True),
     "scheduled_edit": MethodContract(ScheduledEdit, "Replace text and schedule of one exact queued message, never a normal message ID.", "message_mutation", scenario=True, account_wide=True),
     "scheduled_cancel": MethodContract(ScheduledOperation, "Cancel one exact scheduled message; verify native removal without send.", "message_mutation", scenario=True, account_wide=True),
     "scheduled_send": MethodContract(ScheduledOperation, "Send one exact queued message now; correlate scheduled and real IDs and readback.", "message_mutation", scenario=True, account_wide=True),
@@ -2515,9 +2585,15 @@ CHAT_MUTATIONS = frozenset(
     name for name in MEMBERSHIP_MUTATIONS if name.startswith(("chat_","community_","monoforum_","invite_admin_","topic_","dialog_")))
 CHAT_ACTIONS = CHAT_MUTATIONS | {"chat_inspect","chat_links","chat_direct_messages_read","monoforum_list","monoforum_read","monoforum_history","community_inspect","community_link_requests","community_participant_chats","invite_admin_list","invite_admin_link","invite_admin_owners","invite_admin_importers","topic_list","topic_read","dialog_read"}
 INTERACTION_READS = frozenset({"message_search","message_interaction_read","scheduled_list","chat_send_as_read","suggested_post_read"})
-INTERACTION_MUTATIONS = frozenset({"suggested_post_propose_free","suggested_post_decide_free","quick_reply_send","chat_send_as_set","message_reactions_set","message_pin_set","poll_create","poll_vote","poll_close",
-                                  "scheduled_create","scheduled_edit","scheduled_cancel","scheduled_send"})
+INTERACTION_MUTATIONS = frozenset({"suggested_post_propose_free","suggested_post_propose_media_free","suggested_post_propose_payload_free","suggested_post_decide_free","quick_reply_send","chat_send_as_set","message_reactions_set","message_pin_set","poll_create","poll_vote","poll_close",
+                                  "scheduled_create","scheduled_create_media","scheduled_create_payload","scheduled_edit","scheduled_edit_media","scheduled_edit_payload","scheduled_cancel","scheduled_send"})
 INTERACTION_ACTIONS = INTERACTION_READS | INTERACTION_MUTATIONS
+PEER_FILE_MUTATIONS = frozenset({"send_media","send_album","scheduled_create_media",
+                                "scheduled_edit_media","suggested_post_propose_media_free"})
+ACCOUNT_FILE_MUTATIONS = frozenset({"quick_reply_append_media","quick_reply_edit_media"})
+FILE_MUTATIONS = PEER_FILE_MUTATIONS | ACCOUNT_FILE_MUTATIONS
+PAYLOAD_MUTATIONS = frozenset({"send_payload","quick_reply_append_payload","bot_actor_send_payload",
+                               "scheduled_create_payload","scheduled_edit_payload","suggested_post_propose_payload_free"})
 MUTATIONS = LIFECYCLE_MUTATIONS | MESSAGE_MUTATIONS | MEMBERSHIP_MUTATIONS | ACCOUNT_MUTATIONS
 
 REGISTRY_OPERATIONS = frozenset({"target_prepare", "target_update", "target_remove"})
