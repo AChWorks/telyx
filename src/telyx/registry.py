@@ -116,7 +116,11 @@ class TargetRegistry:
                               "local_removed": intent["action"] == "target_remove"}}
                   if confirmed else {"ok": False, "outcome": "outcome_unknown",
                      "operation_id": req.operation_id, "error": {"kind": "registry_commit_unconfirmed"}})
-        final = self.core._finalize(req.operation_id, record, result)
+        # Keep historical identity/intent metadata, not stale outcome fields
+        # from an uncertain earlier local commit.
+        metadata = {key: value for key, value in record.items()
+                    if key not in ("result", "error")}
+        final = self.core._finalize(req.operation_id, metadata, result)
         if final.get("error", {}).get("kind") != "journal_write_failed":
             self.core.unfinalized.pop(req.operation_id, None)
         return final

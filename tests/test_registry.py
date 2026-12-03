@@ -100,6 +100,17 @@ class RegistryTests(LifecycleFixture):
         self.assertTrue((await self.call("identity"))["ok"])
         self.assertEqual((await self.call("operation", "create"))["outcome"], "outcome_unknown")
 
+    async def test_local_commit_recovery_replaces_uncertain_response(self):
+        with patch("telyx.registry.sync_directory", side_effect=OSError("synthetic")):
+            first = await self.prepare_target()
+        self.assertEqual(first["outcome"], "outcome_unknown")
+        self.assertIn("probe", self.core.accounts["alice"].targets)
+        recovered = await self.prepare_target()
+        self.assertTrue(recovered["ok"], recovered)
+        self.assertNotIn("error", recovered)
+        self.assertEqual(await self.call("operation", "prepare"), recovered)
+        self.assertEqual(await self.prepare_target(), recovered)
+
     async def test_registry_drift_prevents_mutation(self):
         data = json.loads((self.state/"config.json").read_text())
         data["accounts"]["alice"]["allow_provisioning"] = False
