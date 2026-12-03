@@ -3,21 +3,28 @@
 # Original project: https://github.com/AChWorks/telyx
 # Additional attribution terms: see NOTICE.
 
-"""Operator-entered Main Network user login, never invoked by API/MCP."""
+"""Operator-entered existing-user login, never invoked by API/MCP."""
 import asyncio
 from pathlib import Path
 import shutil
 import tempfile
 
-from telethon import TelegramClient, errors, functions, utils
+from telethon import errors, functions, types, utils
 
-from .config import TelyxError, load_api_config
+from .config import FileLease, TelyxError, load_api_config
 from .telegram import provider_error
+from .native_client import NetworkClient, verify_network
 from .terminal import Back, EndInput
 from .recovery import Recovery
 
 
-class EnrollmentClient(TelegramClient):
+# Official Telethon 1.x Test DC bootstrap (new sessions only).
+# https://docs.telethon.dev/en/stable/developing/test-servers.html
+# Subsequent DC selection is provider-directed, not derived from phone numbers.
+TEST_DC = (2, "149.154.167.40", 80)
+
+
+class EnrollmentClient(NetworkClient):
     """Continue only an explicit DC redirect handled by native Telethon.
 
     With request_retries=0 Telethon switches DC and raises the original
@@ -25,6 +32,22 @@ class EnrollmentClient(TelegramClient):
     rejected request only after a completed native switch. Other failures
     (including an ambiguous server/transport outcome) are not retried.
     """
+    network = "main"
+    # Native Telethon caches DC options on the concrete client class.
+    # Keep enrollment caches independent from other client/network classes.
+    _config = None
+    _cdn_config = None
+
+    async def _switch_dc(self, new_dc):
+        await super()._switch_dc(new_dc)
+        await verify_network(self, self.network)
+
+    async def send_code_request(self, phone):
+        # The high-level SDK helper may request/resend another code on
+        # AuthRestartError or expiry. Submit only this explicit native request.
+        return await self(functions.auth.SendCodeRequest(
+            phone, self.api_id, self.api_hash, types.CodeSettings()))
+
     async def __call__(self, request, ordered=False, flood_sleep_threshold=None):
         visited = {self.session.dc_id}
         while True:
@@ -38,13 +61,23 @@ class EnrollmentClient(TelegramClient):
                 visited.add(dc)
 
 
-async def enroll_main(state, api_file, terminal, *, factory=EnrollmentClient):
+class TestEnrollmentClient(EnrollmentClient):
+    network = "test"
+    _config = None
+    _cdn_config = None
+
+
+async def enroll_existing(state, api_file, terminal, *, network, factory=None):
     """Create a unique session, verify identity, and return its local path.
 
     No automatic registration, code submission by an agent, resend or
     network fallback. A possibly authorized session is retained for
     explicit reconciliation instead of blindly creating another login.
     """
+    if network not in ("main", "test"):
+        raise TelyxError("account_network_mismatch")
+    if factory is None:
+        factory = TestEnrollmentClient if network == "test" else EnrollmentClient
     api = load_api_config(Path(api_file))
     while True:
         phone = utils.parse_phone(terminal.secret("Existing Telegram user's international phone number", echo=True))
@@ -54,25 +87,38 @@ async def enroll_main(state, api_file, terminal, *, factory=EnrollmentClient):
     directory = Path(tempfile.mkdtemp(prefix="enrolled-", dir=state))
     session = directory / "account.session"
     client = None
+    lease = None
     submission_started = False
     verified = False
     try:
         # SQLite file is created only inside a new owner-only directory.
         session.touch(mode=0o600, exist_ok=False)
+        lease = FileLease(session)
         client = factory(str(session), api.api_id, api.api_hash, request_retries=0,
                          flood_sleep_threshold=0, raise_last_call_error=True)
+        if network == "test":
+            # Only the newly created session is changed; never change an
+            # adopted session's DC or carry an authorization key across networks.
+            await utils.maybe_async(client.session.set_dc(*TEST_DC))
+            await utils.maybe_async(client.session.save())
         await client.connect()
-        config = await client(functions.help.GetConfigRequest())
-        if config.test_mode:
-            raise TelyxError("network_mismatch")
-        terminal.line("Requesting a login code for this Main Network account.", "muted")
+        await verify_network(client, network)
+        terminal.line(f"Requesting a login code for this {network.title()} Network account.", "muted")
         # Save the private locator before the first possibly effective
         # authentication request, including a lost response to SendCode.
-        Recovery(state).remember("enrollment", network="main", session=str(session))
+        Recovery(state).remember("enrollment", network=network, session=str(session))
         submission_started = True
         sent = await client.send_code_request(phone)
-        while True:
+        if isinstance(sent, types.auth.SentCodePaymentRequired):
+            raise TelyxError("enrollment_provider_payment_required")
+        if not isinstance(sent, types.auth.SentCodeSuccess):
+            if not getattr(sent, "phone_code_hash", None):
+                raise TelyxError("enrollment_code_unavailable")
+        while not isinstance(sent, types.auth.SentCodeSuccess):
             code = terminal.secret("Telegram login code", echo=True)
+            if not code.strip():
+                terminal.line("Enter the login code or cancel.", "error")
+                continue
             try:
                 await client.sign_in(phone=phone, code=code, phone_code_hash=sent.phone_code_hash)
                 break
@@ -91,8 +137,7 @@ async def enroll_main(state, api_file, terminal, *, factory=EnrollmentClient):
         if me is None or me.bot:
             raise TelyxError("authorized_user_required")
         # Recheck the actual network after login as well.
-        if (await client(functions.help.GetConfigRequest())).test_mode:
-            raise TelyxError("network_mismatch")
+        await verify_network(client, network)
         verified = True
         return str(session), me.id
     except EndInput:
@@ -107,6 +152,15 @@ async def enroll_main(state, api_file, terminal, *, factory=EnrollmentClient):
             raise TelyxError(exc.details["kind"], **{k: v for k, v in exc.details.items() if k != "kind"},
                              retained_session=str(session)) from None
         raise
+    except (errors.PhoneNumberUnoccupiedError, errors.PhoneCodeExpiredError,
+            errors.AuthRestartError) as exc:
+        kind = {errors.PhoneNumberUnoccupiedError: "enrollment_existing_account_required",
+                errors.PhoneCodeExpiredError: "enrollment_code_expired",
+                errors.AuthRestartError: "enrollment_restart_required"}[type(exc)]
+        details = {k: v for k, v in provider_error(exc).items() if k != "kind"}
+        if submission_started:
+            details["retained_session"] = str(session)
+        raise TelyxError(kind, **details) from None
     except Exception as exc:
         # Never render the provider exception's message (may include secrets).
         details = {k: v for k, v in provider_error(exc).items() if k != "kind"}
@@ -122,14 +176,24 @@ async def enroll_main(state, api_file, terminal, *, factory=EnrollmentClient):
                 except (Exception, asyncio.CancelledError, KeyboardInterrupt, EndInput) as exc:
                     # If disconnect fails, keep the session and its locator,
                     # even if cancellation arrived before authentication.
+                    locator_error = None
                     if not submission_started:
-                        Recovery(state).remember("enrollment", network="main", session=str(session))
+                        # Retain the session even if the recovery directory
+                        # cannot be written after an uncertain disconnect.
                         submission_started = True
+                        try:
+                            Recovery(state).remember("enrollment", network=network, session=str(session))
+                        except (OSError, TelyxError) as locator:
+                            locator_error = (locator.details if isinstance(locator, TelyxError)
+                                             else {"kind": "recovery_locator_write_failed"})
                     if isinstance(exc, EndInput):
                         raise
                     raise TelyxError("session_close_failed", stage="native_disconnect",
                                      **{k: v for k, v in provider_error(exc).items() if k != "kind"},
-                                     retained_session=str(session)) from None
+                                     retained_session=str(session),
+                                     **({"locator_error": locator_error} if locator_error else {})) from None
         finally:
+            if lease is not None:
+                lease.close()
             if not verified and not submission_started:
                 shutil.rmtree(directory)

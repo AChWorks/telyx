@@ -35,8 +35,10 @@ re-authenticate it. Authenticate a new account directly in a trusted operator
 terminal using a supported native Telethon workflow, never by sending a login
 code or session credential to an AI. The [Telethon test-server guide](https://docs.telethon.dev/en/stable/developing/test-servers.html)
 describes separate Test DC sessions; the live Test Network provisioning gate
-is independent of Main Network. The local terminal can adopt such a session;
-native guided login is initially for an existing Main Network user.
+is independent of Main Network. Guided login and session adoption support
+both explicitly selected networks. Register a new Test user in an official
+Telegram client first; Telyx signs in to existing users only. See the
+[terminal guide](TERMINAL.md#use-the-menu).
 
 ```sh
 printf '%s\n' '{"network":"main","account":"test-user"}' |
@@ -46,8 +48,78 @@ printf '%s\n' '{"network":"main","account":"test-user"}' |
 This connects/reuses the selected account through the shared owner and checks
 its user/network identity even when there are no bot targets. The underlying
 session reconnect and historical identity guards remain those of the core.
-Changes to the registry require stopping/restarting the owner; do not edit
-the active session or token file concurrently from another client.
+Operator-owned account, session and credential-reference changes use the
+exclusive offline configuration transaction. Dedicated target provisioning
+uses the live Core registry transaction below. Do not edit active sessions
+or credentials concurrently from another client.
+
+## AI-assisted dedicated target provisioning
+
+In the trusted terminal, grant dedicated-bot provisioning to the selected
+account under **Accounts & sessions > Edit account / provisioning authority**.
+The private account setting is `allow_provisioning: true`; it is not
+enabled implicitly for existing accounts. This grants the intended
+dedicated-bot workflow, not access to additional accounts or existing
+unregistered peers. Existing explicitly registered targets keep their
+established capabilities. Revocation affects new provisioning, not already
+authorized established targets.
+
+Use `target_list` with network/account to discover registrations, even
+when the account has zero targets. Through the same CLI/API/MCP contracts:
+
+| Method | Additional fields and effect |
+| --- | --- |
+| target_prepare | target alias, operation_id, intended username; creates a pending registration with private token storage or reattaches a retained creation intent |
+| target_update | target, operation_id, provision_id, corrected username; changes a prepared intent before an uncertain/confirmed creation effect |
+| bot_create | target, operation_id, username, name; creates the dedicated bot and verifies its retained token before enabling interaction |
+| target_reconcile | target, original bot_create or bot_rotate operation_id, optional timeout_seconds; verifies retained credential state without repeating BotFather |
+| target_remove | target, operation_id, exact provision_id; removes only the managed local registration, retaining remote bot, credentials and evidence |
+
+Supply explicit network/account on every request. Obtain the current replay
+prefix from capabilities for new IDs. The preparation operation ID is the
+returned provision_id, not a Bot Token. A pending target cannot be used to
+interact with a pre-existing peer matching its intended name. For example
+(illustrative IDs; choose unused IDs and authorized dedicated aliases):
+
+```json
+{"network":"test","account":"lab","target":"probe","operation_id":"prepare-1","username":"YourDedicatedBot"}
+```
+
+Pass that object to `target_prepare`, then call `bot_create` with the
+same network/account/target, matching username, display name and a new
+operation ID. The Core owns the single registry, automatic token storage,
+identity binding, atomic publication and exact local operation replay.
+Live target changes do not restart the Core or other sessions.
+A target in active operation/scenario use is not removed or edited
+mid-flight. Operator-defined backend hooks remain under local management.
+A local removal is not bot deletion. An uncertain managed creation is
+associated with the verified Telegram user, network and canonical username,
+not just its registration alias or token destination. If that registration
+is removed, inspect its original operation with the original scope and ID.
+Preparing the same username under an authorized account for that same
+verified user and network returns `recovery_operation_id` and reattaches
+the original private destination, even under a different alias. Use
+`target_reconcile` with the newly prepared scope and that original creation
+operation ID; do not dispatch a second creation. If neither retained token
+file exists, the uncertainty requires private operator inspection of the
+original BotFather interaction, not another creation request. The original
+outcome remains historical after reconciliation.
+
+For local registry changes, `registry_commit_not_applied` means the original
+registry file and contents are unchanged. Retry the same method with the
+original arguments and operation ID (for example, send the original JSON
+to `telyx --state /private/telyx call target_prepare` on stdin). The Core
+revalidates authorization and current preconditions before finishing the
+local transaction. The `operation` method only inspects/reconciles
+persisted state; it does not retry an unapplied mutation.
+`registry_transaction_conflict` indicates that the original baseline
+cannot be established; inspect the current registry before deciding on
+a new intent. `registry_commit_unconfirmed` indicates unresolved storage
+or durability evidence. The original observed failure is retained in
+`registry_failure` when available, even after successful recovery. Once
+the exact committed state is verified and durably recorded, subsequent
+intentional registry edits do not cause historical operations to reapply.
+These recovery paths do not dispatch Telegram effects.
 
 ## Bot configuration and lifecycle
 
@@ -77,6 +149,7 @@ intended action.
 | Method | Additional arguments and result |
 | --- | --- |
 | account_identity | account/network only; verified user ID |
+| target_list | account/network only; target metadata and provisioning grant, no credential paths |
 | bot_inspect | optional setting and its selectors; token getMe matched with the native user-client bot identity; without setting, returns the original name, description, short_description and default-scope commands |
 | bot_create | username matching the configured target, name; verified bot ID and username, token retained locally |
 | bot_configure | setting, typed value and applicable selectors; provider acknowledgement and actual readback |
@@ -223,10 +296,13 @@ this file or an already-published final token. Retrieve the original locator
 from the operation intent even if the configured token reference has since
 changed. Never overwrite or delete these files to make a retry possible.
 Privately inspect the stage, actual BotFather dialog and native identity;
-do not paste tokens into a chat. If the operator verifies the staged token
-is the correct current credential, reconcile or relocate the file with the
-core stopped, then use bot_inspect after restart to verify the current
-configuration. An operation ID still replays the historical outcome and
+do not paste tokens into a chat. Use target_reconcile for the exact retained creation or rotation
+operation; it checks the current private files, original association and
+native token identity without repeating BotFather. For rotation, a retained
+old token must be rejected before replacing it. The original operation
+outcome remains historical; a later verified recovery is not retroactive
+proof of its original acknowledgement. Operator-owned relocation remains
+available offline when the original association has changed. An operation ID still replays the historical outcome and
 original association, not the new location. A confirmed result with
 `token_retained: true` and `credential_basis: historical` describes the original
 publication, not present file availability; it does not rewrite history or

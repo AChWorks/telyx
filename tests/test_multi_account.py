@@ -13,16 +13,18 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import httpx2 as httpx
 import uvicorn
 from mcp.client.session import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 from telethon import errors, functions, types
+from telethon.sessions import MemorySession
 
 from telyx.core import Core
 from telyx.config import TelyxError
+from telyx.native_client import MainClient, TestClient, native_client
 from telyx.models import REQUESTS
 from telyx.local_api import PrivateSocket, api_app
 from test_core import config, private_write
@@ -123,11 +125,12 @@ class MultiAccountTests(unittest.IsolatedAsyncioTestCase):
         self.providers = {"alice": ProviderClient(101, "main"),
                           "bob": ProviderClient(102, "main"),
                           "test": ProviderClient(101, "test")}
-        def factory(session, *args, **kwargs):
+        def factory(network, session, *args, **kwargs):
+            self.assertEqual(network, "test" if Path(session).stem == "test" else "main")
             self.assertEqual(Path(session).parent, self.state)
             self.assertEqual(kwargs["request_retries"], 0)
             return self.providers[Path(session).stem].client
-        self.patch = patch("telyx.telegram.TelegramClient", side_effect=factory)
+        self.patch = patch("telyx.telegram.native_client", side_effect=factory)
         self.native = self.patch.start()
         self.addCleanup(self.patch.stop)
         self.core = Core(self.state)
@@ -611,3 +614,40 @@ class MultiAccountTests(unittest.IsolatedAsyncioTestCase):
                 listener.close()
         self.assertFalse((self.state / "mcp.sock").exists())
         self.assertFalse((self.state / "api.sock").exists())
+
+
+class NativeDCCacheTests(unittest.IsolatedAsyncioTestCase):
+    def client(self, network, reported_network, address):
+        client = native_client(network, MemorySession(), 1, "synthetic",
+                               request_retries=0, flood_sleep_threshold=0)
+        client.session.set_dc(2, "127.0.0.1", 80)
+        def send(request, **kwargs):
+            self.assertIsInstance(request, functions.help.GetConfigRequest)
+            future = asyncio.get_running_loop().create_future()
+            future.set_result(SimpleNamespace(test_mode=reported_network == "test",
+                dc_options=[SimpleNamespace(id=3, ipv6=False, cdn=False,
+                                            ip_address=address, port=80)]))
+            return future
+        client._sender.send = Mock(side_effect=send)
+        return client
+
+    async def test_native_cross_network_dc_cache_isolation(self):
+        with patch.object(MainClient, "_config", None), patch.object(TestClient, "_config", None):
+            main = self.client("main", "main", "127.0.0.2")
+            test = self.client("test", "test", "127.0.0.3")
+            dcs = await asyncio.gather(main._get_dc(3), test._get_dc(3))
+            self.assertEqual([dc.ip_address for dc in dcs], ["127.0.0.2", "127.0.0.3"])
+            self.assertIsNot(MainClient._config, TestClient._config)
+            self.assertEqual((await main._get_dc(3)).ip_address, "127.0.0.2")
+            self.assertEqual((await test._get_dc(3)).ip_address, "127.0.0.3")
+            main._sender.send.assert_called_once()
+            test._sender.send.assert_called_once()
+
+    async def test_wrong_network_cannot_seed_cache(self):
+        with patch.object(TestClient, "_config", None):
+            wrong = self.client("test", "main", "127.0.0.2")
+            with self.assertRaisesRegex(TelyxError, "network_mismatch"):
+                await wrong._get_dc(3)
+            self.assertIsNone(TestClient._config)
+            correct = self.client("test", "test", "127.0.0.3")
+            self.assertEqual((await correct._get_dc(3)).ip_address, "127.0.0.3")

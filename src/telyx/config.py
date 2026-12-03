@@ -88,9 +88,12 @@ class TargetConfig(StrictModel):
     bot_id: int | None = Field(default=None, gt=0)
     token_file: str | None = Field(default=None, min_length=1)
     webhook_secret_file: str | None = Field(default=None, min_length=1)
+    provision_id: str | None = Field(default=None, min_length=1)
 
     @model_validator(mode="after")
     def target_identity(self):
+        if self.provision_id is not None and (self.kind != "bot" or self.token_file is None):
+            raise ValueError("provisioned target requires a managed bot token destination")
         if self.kind == "bot":
             if self.username is None or self.peer_id is not None:
                 raise ValueError("bot target requires username, not a group/channel peer ID")
@@ -114,6 +117,7 @@ class AccountConfig(StrictModel):
     session_file: str
     user_id: int | None = Field(default=None, gt=0)
     targets: dict[str, TargetConfig]
+    allow_provisioning: bool | None = None
 
 
 class BackendHookConfig(StrictModel):
@@ -214,6 +218,7 @@ class Account:
     session: Path
     user_id: int | None
     targets: dict[str, TargetConfig]
+    allow_provisioning: bool = False
 
 
 def load_accounts(state: Path, config: Config | None = None) -> dict[str, Account]:
@@ -252,7 +257,7 @@ def load_accounts(state: Path, config: Config | None = None) -> dict[str, Accoun
                     target = target.model_copy(update={"webhook_secret_file": str(secret.parent.resolve() / secret.name)})
                 targets[alias] = target
             accounts[name] = Account(account.network, api, session.resolve(),
-                                     account.user_id, targets)
+                                     account.user_id, targets, bool(account.allow_provisioning))
         return accounts
     except ValidationError as exc:
         raise config_validation_error(exc, Config) from None
@@ -284,10 +289,25 @@ class FileLease:
             self.fd = None
 
 
-def configure(state: Path, source: Path, *, expected_config=...):
+def registry_bytes(config):
+    return (json.dumps(config.registry_data(), indent=2, ensure_ascii=False) + "\n").encode()
+
+
+def publish_registry(state, config):
+    atomic_write(state / "config.json", registry_bytes(config))
+    directory = os.open(state, os.O_DIRECTORY | os.O_RDONLY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def configure(state: Path, source: Path, *, expected_config=..., verify=None):
     """Validate and atomically install an operator-provided configuration offline.
 
-    Never authenticate, copy, rewrite or remove a session/token. The same
+    By default never authenticate, copy, rewrite or remove a session/token.
+    The trusted operator may supply an identity verification callback under
+    the same exclusive leases, before publishing a replacement registration. The same
     owner locks used by the core prevent conflicting local configuration work.
     An optional expected_config snapshot (bytes, or None for absent) detects
     concurrent registry changes before applying an interactive edit.
@@ -311,22 +331,9 @@ def configure(state: Path, source: Path, *, expected_config=...):
             leases.append(FileLease(account.session))
         if destination.exists() or destination.is_symlink():
             private_stat(destination)
-        fd, name = tempfile.mkstemp(prefix=".config-", dir=state)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as stream:
-                # Keep a registry without hooks readable by earlier runtimes.
-                stream.write(json.dumps(config.registry_data(), indent=2, ensure_ascii=False) + "\n")
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(name, destination)
-            directory = os.open(state, os.O_DIRECTORY | os.O_RDONLY)
-            try:
-                os.fsync(directory)
-            finally:
-                os.close(directory)
-        finally:
-            if os.path.exists(name):
-                os.unlink(name)
+        if verify is not None:
+            verify(config, accounts)
+        publish_registry(state, config)
         return {"ok": True, "accounts": {
             alias: {"network": account.network, "targets": list(account.targets)}
             for alias, account in accounts.items()}}

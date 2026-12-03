@@ -286,7 +286,7 @@ class CredentialTests(unittest.TestCase):
     def test_actual_cli_pty_api_hash_hidden_and_saved_before_login(self):
         secret = b"synthetic-hidden-hash-pty"
         transcript = self.cli_pty("enroll", [
-            (b"Sign in to an existing Main Network user", b"2\nalice\n1\nPTY app\n12345\n"),
+            (b"Select Telegram network", b"1\n1\nalice\n1\nPTY app\n12345\n"),
             (b"API Hash (hidden) (Enter to cancel): ", secret + b"\n"),
             (b"Continue with operator login", b"2\n0\n"),
         ])
@@ -305,7 +305,7 @@ class CredentialTests(unittest.TestCase):
         token = b"12345:synthetic-hidden-token"
         secret = b"synthetic_hidden_webhook"
         transcript = self.cli_pty("interactive", [
-            (b"Bot targets & lifecycle", b"2\n9\n1\n1\n1\n"),
+            (b"Targets & bot lifecycle", b"2\n9\n1\n1\n1\n"),
             (b"Bot Token (hidden) (Enter to cancel): ", token + b"\n"),
             (b"Change local bot token reference only", b"1\n8\n5\n1\n"),
             (b"Webhook Secret (hidden) (Enter to cancel): ", secret + b"\n"),

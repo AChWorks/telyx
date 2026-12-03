@@ -7,6 +7,11 @@ evidence is asserted only through explicitly configured read-only hooks.
 
 ## Definition
 
+The terminal **Scenarios** menu authors reusable definitions from the same
+typed contracts, selects explicit scopes and earlier-step references, and
+saves original run inputs privately for exact recovery. Advanced JSON
+plans use the same runner. See [terminal workflows](TERMINAL.md#use-the-menu).
+
 Submit a JSON object with a stable, caller-chosen `run_id` and an ordered
 `steps` array. Each step has a unique `id`, an `action`, and `args`.
 Each Telegram-related step has an explicit `scope` (network, account, target).
@@ -317,7 +322,10 @@ stable operation ID derived from run ID and step ID. If a remote result
 was recorded but scenario-step persistence failed, resume reconciles the
 same operation instead of sending again. File bytes are not duplicated into
 the operation or scenario journal; retain the original private definition
-and its exact payload for recovery. A completed download step retains only
+and its exact payload for recovery. The guided terminal publishes the
+immutable plan before execution and synchronizes its directory on both
+initial publication and exact-input reuse. A conflicting input or failed
+directory synchronization does not start the scenario. A completed download step retains only
 metadata, size and digest of the actual downloaded representation; terminal
 replay uses that evidence without downloading again. Use only appropriate test data.
 A pending mutation cannot advance

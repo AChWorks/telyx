@@ -269,7 +269,7 @@ class LifecycleSession:
         pass
 
 
-class LifecycleTests(unittest.IsolatedAsyncioTestCase):
+class LifecycleFixture(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.state = Path(self.temp.name)
@@ -308,6 +308,8 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
             args["operation_id"] = op
         return await self.core.dispatch(method, args)
 
+
+class LifecycleTests(LifecycleFixture):
     async def test_create_configure_rotate_delete_and_exact_replay(self):
         create = await self.call("bot_create", "create", username="synthetic_bot", name="Synthetic")
         self.assertTrue(create["ok"], create)

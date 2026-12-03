@@ -295,6 +295,27 @@ class Journal:
             value["result"] = historical_message(value["result"])
         return {**value, **self._metadata(*row[3:])}
 
+    def creation_records(self, network, user_id, username, *, operation_id=None):
+        """Find historical creation intents by actual provider identity.
+
+        The local alias and credential destination are evidence, not the
+        remote intent key. Only callers that have verified the acting
+        account and selected username may use this lookup.
+        """
+        where = ["json_extract(intent,'$.action')='bot_create'",
+                 "json_extract(identity,'$.network')=?",
+                 "json_extract(identity,'$.user_id')=?",
+                 "json_extract(intent,'$.username')=?"]
+        params = [network, user_id, username]
+        if operation_id is None:
+            where.append("outcome IN ('pending','outcome_unknown')")
+        else:
+            where.append("id=?")
+            params.append(operation_id)
+        return [(scope, self.lookup(op, scope)) for op, scope in self.db.execute(
+            "SELECT id,scope FROM operations WHERE " + " AND ".join(where)
+            + " ORDER BY submitted_at,id", params).fetchall()]
+
     def has_confirmed_send(self, scope, message_id):
         # Channel/anonymous-admin posts can be attributed to the chat itself.
         # Only a prior confirmed send by this exact user/peer proves that
@@ -369,11 +390,12 @@ class Journal:
                  identity, intent, stamp))
         return True, {**pending, **self._metadata(identity, intent, stamp)}
 
-    def progress(self, op_id, stage):
+    def progress(self, op_id, stage, *, reconciliation=False):
         """Persist the next lifecycle effect or local milestone, without secrets."""
         with self.db:
-            row = self.db.execute("SELECT response FROM operations WHERE id=? AND outcome='pending'",
-                                  (op_id,)).fetchone()
+            row = self.db.execute(
+                "SELECT response FROM operations WHERE id=? AND (outcome='pending' OR (? AND outcome IN ('confirmed','outcome_unknown')))",
+                (op_id, reconciliation)).fetchone()
             if row is None:
                 raise TelyxError("operation_record_missing")
             value = json.loads(row[0])

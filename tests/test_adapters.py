@@ -137,7 +137,7 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                                   "telyx_download_artifact", "telyx_operation_list", "telyx_event_search",
                                   "telyx_scenario_run", "telyx_scenario_status", "telyx_scenario_list",
                                   "telyx_checkpoint", "telyx_wait_event", "telyx_diagnostics",
-                                  "telyx_account_identity", "telyx_bot_inspect", "telyx_bot_create",
+                                  "telyx_account_identity", "telyx_target_list", "telyx_target_prepare", "telyx_target_update", "telyx_target_remove", "telyx_target_reconcile", "telyx_bot_inspect", "telyx_bot_create",
                                   "telyx_bot_configure", "telyx_bot_rotate", "telyx_bot_delete"})
                 models = {**REQUESTS, "scenario_run": ScenarioRun, "scenario_status": ScenarioStatus, "scenario_list": ScenarioList}
                 for tool in tools.tools:

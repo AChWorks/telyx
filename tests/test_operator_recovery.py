@@ -25,7 +25,7 @@ from telethon.sessions import MemorySession
 
 from telyx.config import TelyxError
 from telyx.core import Core
-from telyx.enrollment import EnrollmentClient, enroll_main
+from telyx.enrollment import EnrollmentClient, TestEnrollmentClient, enroll_existing
 from telyx.local_api import PrivateSocket, api_app
 from telyx.operator import Operator
 from telyx.recovery import Recovery
@@ -56,6 +56,9 @@ class NativeMigrationTests(unittest.IsolatedAsyncioTestCase):
                 sent = []
                 def send(req, **kwargs):
                     future = asyncio.get_running_loop().create_future()
+                    if isinstance(req, functions.help.GetConfigRequest):
+                        future.set_result(SimpleNamespace(test_mode=False))
+                        return future
                     sent.append((req, client.session.dc_id))
                     if len(sent) == 1:
                         future.set_exception(error_type(request=req, capture=4))
@@ -73,6 +76,44 @@ class NativeMigrationTests(unittest.IsolatedAsyncioTestCase):
                 client.connect.assert_awaited_once()
                 client._disconnect.assert_awaited_once()
 
+    async def test_wrong_network_after_native_redirect_prevents_auth_retry(self):
+        for cls, wrong_network in ((EnrollmentClient, True), (TestEnrollmentClient, False)):
+            with self.subTest(network=cls.network):
+                client = cls(MemorySession(), 1, "synthetic",
+                             request_retries=0, flood_sleep_threshold=0,
+                             raise_last_call_error=True)
+                client.session.set_dc(2, "127.0.0.1", 443)
+                client._authorized = False
+                client._get_dc = AsyncMock(return_value=SimpleNamespace(
+                    id=3, ip_address="127.0.0.1", port=443))
+                client._disconnect = AsyncMock()
+                client.connect = AsyncMock()
+                sent = []
+                def send(req, **kwargs):
+                    future = asyncio.get_running_loop().create_future()
+                    if isinstance(req, functions.help.GetConfigRequest):
+                        future.set_result(SimpleNamespace(test_mode=wrong_network))
+                    else:
+                        sent.append(req)
+                        future.set_exception(errors.PhoneMigrateError(request=req, capture=3))
+                    return future
+                client._sender.send = Mock(side_effect=send)
+                with self.assertRaisesRegex(TelyxError, "network_mismatch"):
+                    await client.send_code_request("+10000000000")
+                self.assertEqual(len(sent), 1)
+                self.assertEqual(client.session.dc_id, 3)
+
+    async def test_native_auth_restart_is_not_automatically_repeated(self):
+        client = self.client()
+        def send(req, **kwargs):
+            future = asyncio.get_running_loop().create_future()
+            future.set_exception(errors.AuthRestartError(request=req))
+            return future
+        client._sender.send = Mock(side_effect=send)
+        with self.assertRaises(errors.AuthRestartError):
+            await client.send_code_request("+10000000000")
+        self.assertEqual(client._sender.send.call_count, 1)
+
     async def test_ambiguous_native_request_is_not_repeated_after_migration(self):
         for migrate in (False, True):
             with self.subTest(migrate=migrate):
@@ -80,6 +121,9 @@ class NativeMigrationTests(unittest.IsolatedAsyncioTestCase):
                 sent = []
                 def send(req, **kwargs):
                     future = asyncio.get_running_loop().create_future()
+                    if isinstance(req, functions.help.GetConfigRequest):
+                        future.set_result(SimpleNamespace(test_mode=False))
+                        return future
                     sent.append(req)
                     if migrate and len(sent) == 1:
                         future.set_exception(errors.PhoneMigrateError(request=req, capture=4))
@@ -137,7 +181,7 @@ class EnrollmentRecoveryTests(unittest.IsolatedAsyncioTestCase):
                 member.side_effect = delayed
                 terminal = Mock()
                 terminal.secret.side_effect = ["+10000000000", "synthetic-code"]
-                task = asyncio.create_task(enroll_main(self.state, self.api, terminal, factory=self.factory))
+                task = asyncio.create_task(enroll_existing(self.state, self.api, terminal, network="main", factory=self.factory))
                 await asyncio.wait_for(entered.wait(), 5)
                 task.cancel()
                 with self.assertRaisesRegex(TelyxError, "enrollment_cancelled") as caught:
@@ -166,12 +210,12 @@ class RegistrationRecoveryTests(unittest.TestCase):
             client.return_value = SimpleNamespace(test_mode=False)
             client.get_me.return_value = SimpleNamespace(id=101, bot=False)
             client.send_code_request.return_value = SimpleNamespace(phone_code_hash="synthetic")
-            t, output = scripted("2\nalice\n2\napi.json\n1\n", tty=True)
+            t, output = scripted("1\n1\nalice\n2\napi.json\n1\n", tty=True)
             t.secret = Mock(side_effect=["+10000000000", "synthetic-code"])
             op = Operator(state, t)
-            async def login(*args):
-                return await enroll_main(*args, factory=Mock(return_value=client))
-            with patch("telyx.enrollment.enroll_main", side_effect=login), \
+            async def login(*args, **kwargs):
+                return await enroll_existing(*args, **kwargs, factory=Mock(return_value=client))
+            with patch("telyx.enrollment.enroll_existing", side_effect=login), \
                  patch.object(op, "add_account", side_effect=EndInput):
                 self.assertEqual(op.run(enroll=True), 0)
             [(path, record)], invalid = Recovery(state).records("enrollment")
@@ -183,11 +227,26 @@ class RegistrationRecoveryTests(unittest.TestCase):
             client.sign_in.assert_awaited_once()
             client.disconnect.assert_awaited_once()
             # Reopen via the existing adoption flow. No additional native login.
-            t, output = scripted(f"1\nalice\n1\n2\napi.json\n{record['session']}\n0\n")
+            t, output = scripted(f"1\n2\nalice\n2\napi.json\n{record['session']}\n0\n")
             self.assertEqual(Operator(state, t).run(enroll=True), 0)
             self.assertIn("Session for verification/adoption", output.getvalue())
             registry = json.loads((state / "config.json").read_text())
             self.assertEqual(registry["accounts"]["alice"]["session_file"], record["session"])
+            # Offline adoption is not verification. Keep the exact private
+            # recovery reference through rejection and clear only on success.
+            self.assertTrue(path.exists())
+            verify = Operator(state, scripted("\n")[0])
+            with patch.object(verify, "ready"), \
+                 patch.object(verify, "select_account", return_value=("alice", {"network": "main"})), \
+                 patch.object(verify, "report"), \
+                 patch.object(verify, "call", return_value={"ok": False, "error": {"kind": "network_mismatch"}}):
+                verify.verify_account()
+            self.assertTrue(path.exists())
+            with patch.object(verify, "ready"), \
+                 patch.object(verify, "select_account", return_value=("alice", {"network": "main"})), \
+                 patch.object(verify, "report"), \
+                 patch.object(verify, "call", return_value={"ok": True, "result": {"user_id": 101}}):
+                verify.verify_account()
             self.assertFalse(path.exists())
             self.assertTrue(Path(record["session"]).is_file())
 
@@ -247,7 +306,7 @@ class TerminationRecoveryTests(unittest.IsolatedAsyncioTestCase):
                         self.assertIsNone(proc.returncode)
                         await asyncio.sleep(.02)
                 if kind == "operation":
-                    inputs = "7\n1\n1\n3\n2\nsynthetic-payload\n"
+                    inputs = "8\n1\n1\n3\n2\nsynthetic-payload\n"
                 else:
                     plan = state / "plan.json"
                     plan.write_text(json.dumps({"run_id": "retained-run", "steps": [
@@ -282,7 +341,7 @@ class TerminationRecoveryTests(unittest.IsolatedAsyncioTestCase):
                 # resolve the exact saved locator through read-only lookup.
                 reopened = await asyncio.create_subprocess_exec(*args, stdin=asyncio.subprocess.PIPE,
                            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=env)
-                inp = b"5\n3\n1\n\n0\n" if kind == "operation" else b"4\n2\n1\n\n0\n"
+                inp = b"6\n3\n1\n\n0\n" if kind == "operation" else b"4\n2\n1\n\n0\n"
                 stdout, stderr = await asyncio.wait_for(reopened.communicate(inp), 10)
                 self.assertEqual(reopened.returncode, 0, stderr.decode(errors="replace"))
                 self.assertIn(b"Completed successfully.", stdout)

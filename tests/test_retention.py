@@ -102,6 +102,19 @@ class RetentionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue((await self.core.dispatch("send", send(prefix + "new")))["ok"])
         self.assertEqual(self.core.sessions["alice"].sent, [prefix + "new"])
 
+    async def test_preview_changed_does_not_apply_cleanup(self):
+        await self.core.dispatch("send", send("old"))
+        with self.core.journal.db as db:
+            db.execute("UPDATE operations SET updated_at=? WHERE id='old'", (OLD,))
+        await self.stop()
+        preview = cleanup(self.state, stamp=STAMP)
+        self.assertEqual(preview["result"]["operations"], 1)
+        self.set_policy(operations_days=None)
+        with self.assertRaisesRegex(TelyxError, "retention_preview_changed"):
+            cleanup(self.state, stamp=STAMP, apply=True, expected_preview=preview["result"]["preview_id"])
+        with self.database() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM operations").fetchone()[0], 1)
+
     async def test_active_unknown_and_interrupted_are_retained(self):
         plan = {"run_id": "interrupted", "steps": [
             {"id": "first", "action": "send", "scope": SCOPE, "args": {"text": "first"}},
