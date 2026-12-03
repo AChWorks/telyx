@@ -1218,13 +1218,10 @@ def decode_media_content(value):
         raise ValueError("invalid base64 media content") from None
 
 
-class MediaItem(StrictModel):
+class FileContent(StrictModel):
     filename: str = Field(min_length=1)
     content_base64: str | None = None
     artifact: ArtifactRef | None = None
-    caption: str = ""
-    entities: list[FormattingEntity] | None = None
-    expected_kind: str | None = Field(default=None, min_length=1)
     _content: bytes | None = PrivateAttr(default=None)
     _artifact_store: object = PrivateAttr(default=None)
 
@@ -1234,7 +1231,6 @@ class MediaItem(StrictModel):
             raise ValueError("provide exactly one media source")
         if self.content_base64 is not None:
             self._content = decode_media_content(self.content_base64)
-        validate_text_spans(self.caption, self.entities)
         return self
 
     @property
@@ -1276,6 +1272,17 @@ class MediaItem(StrictModel):
             if result.get(key) is None:
                 result.pop(key, None)
         return result
+
+
+class MediaItem(FileContent):
+    caption: str = ""
+    entities: list[FormattingEntity] | None = None
+    expected_kind: str | None = Field(default=None, min_length=1)
+
+    @model_validator(mode="after")
+    def validate_caption(self):
+        validate_text_spans(self.caption, self.entities)
+        return self
 
 
 class NativeFileContent(MediaItem):
@@ -2058,7 +2065,7 @@ class LocalArtifactSource(MessageRouteFields):
     target: str = Field(min_length=1)
 
 
-class QuickReplyFile(NativeFileContent):
+class AccountFileSource(StrictModel):
     artifact_source: LocalArtifactSource | None = None
 
     @model_validator(mode="after")
@@ -2066,6 +2073,67 @@ class QuickReplyFile(NativeFileContent):
         if (self.artifact is None)!=(self.artifact_source is None):
             raise ValueError("an artifact requires its exact source scope; inline bytes need no source scope")
         return self
+
+
+class QuickReplyFile(NativeFileContent,AccountFileSource):
+    pass
+
+
+class AccountMediaFile(AccountOperation,FileContent,AccountFileSource):
+    pass
+
+
+class AccountProfilePhotoList(AccountScope):
+    offset: int = Field(default=0,ge=0)
+    limit: int = Field(default=50,gt=0)
+
+
+class AccountProfilePhotoUpload(AccountMediaFile):
+    kind: Literal["photo","video"] = "photo"
+    fallback: bool = False
+    video_start_ts: float | None = Field(default=None,ge=0,allow_inf_nan=False)
+
+    @model_validator(mode="after")
+    def video_options(self):
+        if self.kind != "video" and self.video_start_ts is not None:
+            raise ValueError("video start applies only to profile video")
+        return self
+
+
+class AccountProfilePhotoSelect(AccountOperation):
+    photo_id: int
+
+    @field_validator("photo_id")
+    @classmethod
+    def valid_photo_id(cls,value):
+        if value==0:
+            raise ValueError("provide a native photo ID")
+        return value
+    fallback: bool = False
+
+
+class AccountProfilePhotoDelete(AccountOperation):
+    photo_id: int
+
+    @field_validator("photo_id")
+    @classmethod
+    def valid_photo_id(cls,value):
+        return AccountProfilePhotoSelect.valid_photo_id(value)
+
+
+class AccountRingtoneUpload(AccountMediaFile):
+    mime_type: str = Field(min_length=1)
+
+
+class AccountRingtoneRemove(AccountOperation):
+    document_id: int
+
+    @field_validator("document_id")
+    @classmethod
+    def valid_document_id(cls,value):
+        if value==0:
+            raise ValueError("provide a native document ID")
+        return value
 
 
 class QuickReplyAppendMedia(QuickReplyAppendSelection,QuickReplyFile):
@@ -2336,6 +2404,12 @@ CORE_METHODS = {
     "account_autosave_read": MethodContract(AccountScope, "Read native media autosave defaults and permitted peer exceptions.", scenario=True, account_wide=True),
     "account_autosave_set": MethodContract(AccountAutoSaveSet, "Patch native autosave settings for one category or exact peer, preserving omitted settings; verify readback.", "account_mutation", scenario=True, account_wide=True),
     "account_ringtones_list": MethodContract(AccountScope, "List saved native notification sound IDs and metadata without file references.", scenario=True, account_wide=True),
+    "account_profile_photos_list": MethodContract(AccountProfilePhotoList, "Read own current, fallback and historical profile photo/video IDs and metadata with native continuation.", scenario=True, account_wide=True),
+    "account_profile_photo_upload": MethodContract(AccountProfilePhotoUpload, "Upload an own profile photo or video and verify the exact native current/fallback identity.", "account_mutation", scenario=True, account_wide=True),
+    "account_profile_photo_select": MethodContract(AccountProfilePhotoSelect, "Select a previously uploaded own photo as the current or fallback profile photo, with native readback.", "account_mutation", scenario=True, account_wide=True),
+    "account_profile_photo_delete": MethodContract(AccountProfilePhotoDelete, "Delete one exact own profile photo/video and verify absence.", "account_mutation", scenario=True, account_wide=True),
+    "account_ringtone_upload": MethodContract(AccountRingtoneUpload, "Upload and save a native notification sound, retaining the provider-converted document identity and readback.", "account_mutation", scenario=True, account_wide=True),
+    "account_ringtone_remove": MethodContract(AccountRingtoneRemove, "Remove one exact saved notification sound and verify absence.", "account_mutation", scenario=True, account_wide=True),
     "business_chat_links_list": MethodContract(AccountScope, "List owned Business chat links by stable reference, prepared message, entities and view count; do not resolve links.", scenario=True, account_wide=True),
     "business_chat_link_read": MethodContract(BusinessChatLinkReference, "Retrieve the shareable link of one exact owned Business chat link without incrementing views; direct only.", account_wide=True),
     "business_chat_link_create": MethodContract(BusinessChatLinkCreate, "Create a native Business chat link with prepared text, formatting and title; verify new provider identity.", "account_mutation", scenario=True, account_wide=True),
@@ -2599,7 +2673,8 @@ INTERACTION_MUTATIONS = frozenset({"suggested_post_propose_free","suggested_post
 INTERACTION_ACTIONS = INTERACTION_READS | INTERACTION_MUTATIONS
 PEER_FILE_MUTATIONS = frozenset({"send_media","send_album","scheduled_create_media",
                                 "scheduled_edit_media","suggested_post_propose_media_free"})
-ACCOUNT_FILE_MUTATIONS = frozenset({"quick_reply_append_media","quick_reply_edit_media"})
+ACCOUNT_FILE_MUTATIONS = frozenset({"quick_reply_append_media","quick_reply_edit_media",
+                                    "account_profile_photo_upload","account_ringtone_upload"})
 FILE_MUTATIONS = PEER_FILE_MUTATIONS | ACCOUNT_FILE_MUTATIONS
 PAYLOAD_MUTATIONS = frozenset({"send_payload","quick_reply_append_payload","bot_actor_send_payload",
                                "scheduled_create_payload","scheduled_edit_payload","suggested_post_propose_payload_free"})

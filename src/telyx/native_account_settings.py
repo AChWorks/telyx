@@ -18,7 +18,7 @@ from .native_dialogs import notification_patch,notification_projection
 from .peers import peer_id
 from .native_entitlements import ENTITLEMENT_READS, read_entitlement
 from .native_business_links import LINK_READS, LINK_MUTATIONS, read_links, change_link
-from .native_account_media import MEDIA_READS, MEDIA_MUTATIONS, read_media_setting, change_autosave
+from .native_account_media import MEDIA_READS, MEDIA_MUTATIONS, read_media_setting, change_media_setting
 
 
 PRIVACY_KEYS={name:getattr(types,"InputPrivacyKey"+suffix) for name,suffix in (
@@ -437,7 +437,7 @@ async def read_account_setting(client,actor,req,method,check):
     if method in LINK_READS:
         return await read_links(client,req,method,check)
     if method in MEDIA_READS:
-        return await read_media_setting(client,req,method,check)
+        return await read_media_setting(client,actor,req,method,check)
     if method in BUSINESS_READS:
         return await read_business(client,actor,req,method,check)
     if method=="account_authorizations_list":
@@ -467,7 +467,7 @@ async def change_account_setting(client,actor,req,method,check,authorize,progres
     if method in LINK_MUTATIONS:
         return await change_link(client,req,method,check,authorize,progress)
     if method in MEDIA_MUTATIONS:
-        return await change_autosave(client,req,check,authorize)
+        return await change_media_setting(client,actor,req,method,check,authorize,progress)
     if method in BUSINESS_MUTATIONS:
         return await change_business(client,actor,req,method,check,authorize,progress)
     if method in ("account_authorization_set","account_authorization_revoke"):

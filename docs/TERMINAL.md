@@ -374,10 +374,11 @@ service, Select active target and MCP Tunnel Management.
   privacy/security/session authorizations, contacts, Close Friends, blocklists,
   folders/shared invitations, Business configuration, connected bot/peer
   state, owned Business chat links and text, file and contact/location Quick Replies,
-  native autosave settings, saved notification sounds, entitlement and Stars
-  inspection using the same typed Core contracts. Quick Reply file operations
-accept inline content or an existing staged artifact and its explicit source
-scope. Paid operations are not
+  native autosave settings, profile photo/video inventory and lifecycle, saved
+  notification sound inventory and upload/removal, entitlement and Stars
+  inspection using the same typed Core contracts. Account-owned file operations
+  accept inline content or an existing staged artifact and its explicit source
+  scope. Paid operations are not
   triggered by inspection. Dialog, topic and user-thread read/notification
   groups expose their exact native unread alert actions. They work without a target when account-scoped.
   **Peers & membership** additionally exposes native creation, chat settings,

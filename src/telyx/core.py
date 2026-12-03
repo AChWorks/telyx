@@ -65,12 +65,13 @@ def binding_pin(account, kind):
 
 def media_intent(item):
     ref = item.content_ref
-    result = {"content_sha256": ref.sha256,
-              "content_size": ref.size, "caption_sha256": hashlib.sha256(item.caption.encode()).hexdigest(),
+    result = {"content_sha256": ref.sha256, "content_size": ref.size,
               "filename_sha256": hashlib.sha256(item.filename.encode()).hexdigest()}
-    if item.entities is not None:
+    if hasattr(item,"caption"):
+        result["caption_sha256"] = hashlib.sha256(item.caption.encode()).hexdigest()
+    if getattr(item,"entities",None) is not None:
         result["entities_sha256"] = digest([entity.model_dump() for entity in item.entities])
-    if item.expected_kind is not None:
+    if getattr(item,"expected_kind",None) is not None:
         result["expected_kind"] = redact(item.expected_kind)
     return result
 

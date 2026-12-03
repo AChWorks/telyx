@@ -1412,6 +1412,8 @@ not a safe invitation to repeat an effect with a new operation ID.
 | account_stars_balance, account_stars_transactions, account_stars_subscriptions | Exact Stars/nanos, directional native pages, receipt digest references, subscription status and continuation; absent vectors are not treated as complete |
 | account_stars_topup_options, account_premium_gift_options, account_star_gifts_catalog | Native catalog and prices (currency minor units or Stars); no purchase, redemption or transfer |
 | account_autosave_read, account_autosave_set, account_ringtones_list | Native autosave defaults and exact peer exceptions; patch one scope with readback, and list sound metadata without file references |
+| account_profile_photos_list, account_profile_photo_upload, account_profile_photo_select, account_profile_photo_delete | Own current/fallback profile and paged photo/video inventory; upload with kind, fallback and optional video_start_ts; select or delete an exact photo_id with native readback |
+| account_ringtone_upload, account_ringtone_remove | Upload/save with filename and mime_type, verify the original or provider-converted document_id; remove an exact saved sound with verified absence |
 | business_chat_links_list, business_chat_link_read, business_chat_link_create, business_chat_link_edit, business_chat_link_delete | Own link metadata, exact digest references and verified native lifecycle. Shareable URL retrieval is direct-only; listing does not resolve links or increment views |
 | dialog_alerts_read, topic_alerts_read, monoforum_reactions_read | Mark selected native alert counters read, follow provider continuation and verify exact scoped counter; monoforum uses native user-thread routing for reactions |
 | account_extended_profile_read, account_birthday_set | Own birthday, Premium flag, emoji status and personal-channel metadata; set/clear birthday |
@@ -1433,6 +1435,13 @@ not a safe invitation to repeat an effect with a new operation ID.
 | quick_reply_append_media, quick_reply_edit_media | Native file template creation/replacement; inline content or a verified artifact from an explicit same-account source scope; caption/entities and exact template readback |
 | quick_reply_delete_messages, quick_reply_delete | Delete selected templates or exact shortcut and verify absence |
 | quick_reply_send | Selected shortcut/all or explicit template IDs in a private user chat; correlate random IDs to ordinary delivered IDs; verify text/entities and supported media identity |
+
+Account profile media and notification sound uploads use the same inline
+content or explicit same-account staged artifact contract as Quick Reply files.
+Native file references and access hashes are not exposed. Ringtone upload and
+save are separate provider stages; the journal retains acknowledged upload
+and save identities so an uncertain later stage is not repeated blindly.
+Saved-sound management does not change notification category selection.
 
 Stars and Premium inspection does not perform financial effects. Existing
 peer grants apply to transaction counterparties, affiliates, subscriptions

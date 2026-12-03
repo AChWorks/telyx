@@ -9,13 +9,16 @@ from pydantic import ValidationError
 
 from .config import TelyxError
 from .diagnostic import validation_issues
-from .models import BOT_ACTOR_METHODS, CORE_METHODS, DURABLE_OPERATIONS, Scope
+from .models import ACCOUNT_FILE_MUTATIONS, BOT_ACTOR_METHODS, CORE_METHODS, DURABLE_OPERATIONS, Scope
 from .operator_values import GuidedValues
 from .terminal import Back
 
 
 PROFILE = (
     ("Read profile","account_profile"),("Edit name / bio","account_profile_update"),
+    ("List profile photos / videos","account_profile_photos_list"),
+    ("Upload profile photo / video","account_profile_photo_upload"),
+    ("Select existing profile photo","account_profile_photo_select"),("Delete exact profile photo","account_profile_photo_delete"),
     ("Extended profile and Premium status","account_extended_profile_read"),
     ("Set / clear birthday","account_birthday_set"),
     ("List emoji statuses","account_emoji_status_list"),("Set / clear emoji status","account_emoji_status_set"),
@@ -27,6 +30,7 @@ PROFILE = (
     ("Read account preference","account_preference_read"),("Change account preference","account_preference_set"),
     ("Read media autosave defaults and exceptions","account_autosave_read"),("Change media autosave","account_autosave_set"),
     ("List saved notification sounds","account_ringtones_list"),
+    ("Upload notification sound","account_ringtone_upload"),("Remove saved sound","account_ringtone_remove"),
     ("Read entitlement and native limits","account_entitlements_read"),("Read Premium options","account_premium_options"),
     ("Read Stars balance","account_stars_balance"),("Read Stars transactions","account_stars_transactions"),
     ("Read Stars subscriptions","account_stars_subscriptions"),("Read Stars top-up options","account_stars_topup_options"),
@@ -179,6 +183,9 @@ CONSEQUENCES = {
     "bot_actor_poll_stop":"Close the selected native poll.",
     "managed_bot_access_set":"Replace the managed bot access settings with the explicitly selected values.",
     "account_authorization_revoke":"Revoke the selected remote authorization.",
+    "account_profile_photo_delete":"Permanently delete the selected own profile photo or video.",
+    "account_profile_photo_upload":"Set the selected file as the current or fallback own profile photo.",
+    "account_ringtone_remove":"Remove the selected saved notification sound.",
     "chat_convert":"Convert the selected chat; Telegram may not support reversal.",
     "topic_delete":"Delete this exact topic and its history.",
     "folder_leave":"Leave the selected folder and explicitly selected chats.",
@@ -272,7 +279,7 @@ class TaskMenu:
         # Account-owned templates can use a previously staged artifact from
         # an explicitly selected source. Do not silently stage against a
         # different active account/peer while editing an account-level task.
-        editor=GuidedValues(t,schema,artifact=None if method in ("quick_reply_append_media","quick_reply_edit_media")
+        editor=GuidedValues(t,schema,artifact=None if method in ACCOUNT_FILE_MUTATIONS
                            else lambda path:op.stage_local_file(Path(path),context=context))
         args=editor.fields(names,set(schema.get("required",[])),initial=seed,title="Optional fields")
         # Validate the same request before execution without allocating an
