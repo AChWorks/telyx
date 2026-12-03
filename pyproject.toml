@@ -9,7 +9,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "telyx"
-version = "0.1.2"
+version = "0.2.0"
 description = "Telegram development and qualification toolkit"
 readme = "README.md"
 license = "AGPL-3.0-only"
