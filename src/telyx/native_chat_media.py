@@ -133,7 +133,8 @@ async def change_chat_photo(client,entity,actor,req,method,check,authorize,progr
         native=types.InputChatPhoto(utils.get_input_photo(photo))
         if current==expected:
             authorize()
-            return {**before,"transition":"already_in_requested_state"}
+            return {**before,"source_message_id":req.message_id,"source_photo_id":expected,
+                    "identity_preserved":True,"transition":"already_in_requested_state"}
     else:
         if req.photo_id is not None and current is not None and current!=req.photo_id:
             raise TelyxError("chat_photo_current_changed",effect_dispatched=False)
@@ -152,19 +153,29 @@ async def change_chat_photo(client,entity,actor,req,method,check,authorize,progr
     try:
         check()
         observed=acknowledged_photo(response,marked)
-        if method=="chat_photo_upload":
+        selection=({"source_message_id":req.message_id,"source_photo_id":expected}
+                   if method=="chat_photo_select" else {})
+        progress({"stage":"native_chat_photo_ack","marked_id":marked,"prior_photo_id":current,
+                  "photo_id":observed,**selection})
+        if method in ("chat_photo_upload","chat_photo_select"):
+            # EditPhoto(InputChatPhoto) can copy the selected historical
+            # photo to a fresh native ID. Its exact request and returned
+            # current identity are the selection evidence, not ID equality
+            # with the source (nor a claim of byte-identical media).
             if observed is None or observed==current:
                 raise TelyxError("chat_photo_ack_unconfirmed")
-        elif observed!=expected:
+        elif observed is not None:
             raise TelyxError("chat_photo_ack_unconfirmed")
-        progress({"stage":"native_chat_photo_ack","marked_id":marked,"prior_photo_id":current,
-                  "photo_id":observed})
         after,_=await photo_state(client,entity,actor,check)
         if after["current_photo_id"]!=observed:
             raise TelyxError("chat_photo_effect_unconfirmed")
         if method=="chat_photo_upload" and after["current"]["has_video"]!=(req.kind=="video"):
             raise TelyxError("chat_photo_kind_unconfirmed")
+        if method=="chat_photo_select" and after["current"]["has_video"]!=info["has_video"]:
+            raise TelyxError("chat_photo_kind_unconfirmed")
         authorize()
     except Exception as exc:
         raise native_readback_error("chat_photo_readback_unconfirmed",exc) from None
-    return {**after,"transition":"requested_state_verified"}
+    return {**after,**selection,
+            **({"identity_preserved":observed==expected} if method=="chat_photo_select" else {}),
+            "transition":"requested_state_verified"}

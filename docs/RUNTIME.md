@@ -216,7 +216,7 @@ JSON request/result. CLI and API operations:
 | chat_username_toggle / chat_username_order | operation_id, username and active boolean or exact active username order; verify native inventory while preserving omitted aliases |
 | chat_photo_read / chat_photo_history | Current native photo/video ID, or ordinary group/channel photo service messages with limit and before_id |
 | chat_photo_upload | operation_id, filename, content_base64 or same-peer scoped artifact, kind (photo/video), optional video_start_ts for video |
-| chat_photo_select | operation_id, exact same-chat historical photo service message_id; reselect that native photo, not an arbitrary file reference |
+| chat_photo_select | operation_id, exact same-chat historical photo service message_id; reselect that native photo, not an arbitrary file reference; returns source and current photo IDs, which may differ |
 | chat_photo_clear | operation_id, optional exact current photo_id compare-and-clear; does not delete historical photo messages |
 | chat_reactions_set | operation_id, optional policy (none/all/some), reactions_limit and paid_enabled; patch explicit fields |
 | chat_convert | operation_id, kind (supergroup/gigagroup); one-way native conversion with exact destination identity |
@@ -304,7 +304,10 @@ Verify the exact returned photo against the full current chat/Community
 snapshot; retain the acknowledged ID and source digest for recovery.
 Clearing the current photo does not delete historical service messages.
 Historical selection uses a native same-chat service message, not an arbitrary
-file reference. Community current-photo operations use its distinct snapshot;
+file reference. The native setter may copy a historical photo to a new ID.
+Selection proves the exact request, acknowledged current ID and fresh snapshot,
+not byte identity with the source; source_message_id, source_photo_id and
+identity_preserved distinguish this case. Community current-photo operations use its distinct snapshot;
 the ordinary history path does not apply to a Community.
 
 Previously resolved configured targets receive peer observations. Call identity

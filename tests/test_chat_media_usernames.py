@@ -71,6 +71,10 @@ class ChatMediaUsernameTests(unittest.IsolatedAsyncioTestCase):
                 elif isinstance(value,types.InputChatPhoto):
                     new=next(m.action.photo for m in state["messages"]
                              if isinstance(m.action,types.MessageActionChatEditPhoto) and m.action.photo.id==value.id.id)
+                    if fault=="copied_selection":
+                        new=copy.deepcopy(new)
+                        new.id=state["next_id"]
+                        state["next_id"]+=1
                 else:
                     self.assertIsInstance(value,types.InputChatPhotoEmpty)
                     new=None
@@ -125,6 +129,23 @@ class ChatMediaUsernameTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(r["result"]["current_photo_id"])
                 self.assertEqual(len(state["writes"]),3)
                 self.assertNotIn("private-photo-reference",str(r))
+
+    async def test_native_selection_can_copy_to_new_photo_identity(self):
+        _,state=await self.fixture(fault="copied_selection")
+        upload=await self.call("channel","chat_photo_upload",operation_id="fixture-upload",
+                               filename="fixture.png",content_base64="YQ==")
+        self.assertTrue(upload["ok"],upload)
+        self.assertEqual(upload["result"]["current_photo_id"],42)
+        args={"operation_id":"copy-select","message_id":1}
+        result=await self.call("channel","chat_photo_select",**args)
+        self.assertTrue(result["ok"],result)
+        self.assertEqual(result["result"]["source_photo_id"],41)
+        self.assertEqual(result["result"]["current_photo_id"],43)
+        self.assertFalse(result["result"]["identity_preserved"])
+        self.assertEqual(result["progress"]["photo_id"],43)
+        self.assertEqual(state["writes"][-1].photo.id.id,41)
+        self.assertEqual(await self.call("channel","chat_photo_select",**args),result)
+        self.assertEqual(len(state["writes"]),2)
 
     async def test_uncertain_photo_readback_retains_native_identity(self):
         for fault in ("lost_readback","unchanged","conflicting_ack"):
