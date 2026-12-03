@@ -44,9 +44,11 @@ Supported actions:
 | membership_join, membership_leave | Native ordinary membership change on a peer scope; runner derives its durable operation ID and preserves actual outcome. |
 | chat_create | Account scope, kind/title, optional about and explicit initial_member_ids; verified creation and marked_id for a later peer association. |
 | chat_inspect, chat_configure | Peer scope; actual metadata or a typed native setting change; see [runtime fields](RUNTIME.md#configured-authority-development-candidate). |
-| topic_list, topic_read | Peer scope; native topic pages or one topic_id. |
+| topic_list, topic_read | Peer scope; native topic pages or one topic_id with available account-specific state. |
 | topic_create, topic_edit, topic_pin, topic_delete | Peer scope; verified creation returns topic_id for later references; edit/pin/delete use exact ID and explicit typed fields. |
-| invite_admin_list, invite_admin_create, invite_admin_edit, invite_admin_revoke | Peer scope, native invite metadata and digest references; explicit settings and selected admin where applicable. Link retrieval is direct, not scenario evidence. |
+| topic_notifications_set, topic_draft_set, topic_read_history | Peer scope; exact topic_id plus notification patch, replacement text draft or optional max_id respectively; verify native account-specific state. |
+| invite_admin_owners, invite_admin_list, invite_admin_importers | Peer scope; native invite owners, scoped digest references and exact importer pages with mode/offset/limit. |
+| invite_admin_create, invite_admin_edit, invite_admin_revoke, invite_admin_delete, invite_admin_clear_revoked | Peer scope; explicit settings or exact revoked-link cleanup and selected admin where applicable. Link retrieval is direct, not scenario evidence. |
 | participant_request_list, participant_request_decide | Peer scope, offset/limit or exact participant_id and approve; verified pending requests and decision outcome. |
 | participant_invite, participant_remove, participant_restrictions_set | Peer scope; exact participant_id, native invitation/removal or explicit rights/expiry patch. |
 | participant_read, participant_list | Peer scope, exact participant_id or native mode/query/offset/limit; actual participant role and rights. |
@@ -55,8 +57,8 @@ Supported actions:
 | forward_messages | Literal `source_target` in the destination account/network, ordered `message_ids`, optional mode (forward or copy), source_topic_id and destination topic_id; native acknowledgement and readback. |
 | edit_message | `message_id`, `text`, optional `entities`; exact outgoing message. |
 | delete_message | `message_id`, explicit `revoke`; exact outgoing message. |
-| send_media | `filename`, exactly one of `content_base64` or `artifact`, and optional caption/entities, document, voice/video, reply and streaming options; same as the [runtime media method](RUNTIME.md#media-and-deletion-observations). |
-| send_album | Ordered `files` and optional album options; same as the runtime media method. |
+| send_media | `filename`, exactly one of `content_base64` or `artifact`, and optional caption/entities, document, voice/video, reply, topic_id and streaming options; same as the [runtime media method](RUNTIME.md#media-and-deletion-observations). |
+| send_album | Ordered `files` and optional topic_id and album options; same as the runtime media method. |
 | fixture | Local, unscoped literal JSON `value`; returns it as result for reuse by later references. |
 | download_media | `message_id`; read the actual attachment and retain metadata, size and SHA-256 (not the attachment bytes). Compare the returned digest/size with an expected value using `assert`. |
 | download_artifact | `message_id`; verified stored reference usable by a later scoped send; keep bytes until recovery is complete. |

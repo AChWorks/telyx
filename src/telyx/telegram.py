@@ -12,7 +12,7 @@ import hashlib
 from contextlib import AsyncExitStack
 from functools import partial
 
-from telethon import events, errors, functions, types
+from telethon import events, errors, functions, types, utils
 from telethon.tl.custom.file import File
 
 from .config import TelyxError
@@ -27,10 +27,12 @@ from .native_membership import read_membership, read_invite, membership_request,
 from .native_account import read_profile, update_profile, read_contacts, contact_reference, change_contact
 from .native_participants import read_participant, list_participants, subject_reference, change_admin, change_participant
 from .native_chats import read_chat, change_chat, prepare_creation
-from .native_topics import list_topics, read_topic, change_topic, send_topic_message, history_topic, message_topic
+from .native_topics import (list_topics, read_topic, change_topic, send_topic_message,
+                            history_topic, message_topic, topic_reply)
 from .native_dialogs import read_dialog, change_dialog
 from .native_folders import list_folders, change_folder, PEER_LISTS
-from .native_invites import pending_requests, decide_request, exported_invites, change_exported_invite
+from .native_invites import (pending_requests, decide_request, exported_invites, change_exported_invite,
+                             invite_owners,invite_importers)
 from .message_content import (native_entities, projected_entities, redact_projected_links,
                               reply_context, verify_text, verify_content)
 
@@ -642,8 +644,12 @@ class TelegramAccount:
 
     async def invite_admin_read(self, method, req):
         client,entity,actor,check=await self.participant_context(req.target)
+        if method=="invite_admin_owners":
+            return await invite_owners(client,entity,actor,check)
         subject=await subject_reference(client,req.admin_id,actor) if req.admin_id is not None else None
         check()
+        if method=="invite_admin_importers":
+            return await invite_importers(client,entity,actor,req,check,subject)
         result=await exported_invites(client,entity,actor,req,check,
                                      find=method=="invite_admin_link",subject=subject)
         if method=="invite_admin_link":
@@ -668,12 +674,114 @@ class TelegramAccount:
         return await history_topic(client,entity,actor,req,check,
             lambda m:serialize_message(m,self.account.network,actor,marked,peer_kind=kind))
 
+    async def send_topic_media(self,client,entity,actor,req,method,check,authorize,progress):
+        peer,input_peer,reply=await topic_reply(client,entity,actor,req.topic_id,req.reply_to,check)
+        single=method=="send_media"
+        items=[req] if single else req.files
+        messages=[]
+        acknowledged=[]
+        # Match the installed SDK's native album batch size. The request
+        # itself has no total local cap; a final singleton is sent normally.
+        batch_size=10
+        for start in range(0,len(items),batch_size):
+            batch=items[start:start+batch_size]
+            try:
+                native_items=[]
+                for item in batch:
+                    check()
+                    authorize()
+                    options={"force_document":req.force_document,
+                             "supports_streaming":bool(req.supports_streaming)}
+                    if single:
+                        options.update(voice_note=req.voice_note,video_note=req.video_note,
+                                       mime_type=req.mime_type,nosound_video=True if req.video_note else None)
+                    elif len(batch)>1:
+                        options["nosound_video"]=True
+                    # Telethon's public send_file only accepts a message ID;
+                    # it cannot preserve top_msg_id if a nested reply vanishes.
+                    # Reuse the pinned SDK upload/attribute conversion, then
+                    # construct the exact native send request ourselves.
+                    async with item.open_content() as stream:
+                        _,media,_=await client._file_to_media(stream,**options)
+                    check()
+                    if len(batch)>1 and isinstance(media,(types.InputMediaUploadedPhoto,
+                                                          types.InputMediaUploadedDocument)):
+                        authorize()
+                        uploaded=await client(functions.messages.UploadMediaRequest(input_peer,media))
+                        check()
+                        if isinstance(uploaded,types.MessageMediaPhoto) and isinstance(uploaded.photo,types.Photo):
+                            media=utils.get_input_media(uploaded.photo)
+                        elif isinstance(uploaded,types.MessageMediaDocument) and isinstance(uploaded.document,types.Document):
+                            media=utils.get_input_media(uploaded.document,supports_streaming=bool(req.supports_streaming))
+                        else:
+                            raise TelyxError("forum_media_upload_unconfirmed")
+                    if media is None:
+                        raise TelyxError("forum_media_upload_unconfirmed")
+                    native_items.append(types.InputSingleMedia(media,item.caption,
+                                        entities=native_entities(item.entities)))
+                check()
+                authorize()
+                if len(batch)==1:
+                    item=native_items[0]
+                    native=functions.messages.SendMediaRequest(input_peer,item.media,item.message,
+                        random_id=item.random_id,entities=item.entities,reply_to=reply)
+                else:
+                    native=functions.messages.SendMultiMediaRequest(input_peer,native_items,reply_to=reply)
+                response=await client(native)
+            except Exception as exc:
+                if messages:
+                    raise TelyxError("forum_album_incomplete",error_type=type(exc).__name__) from None
+                raise
+            try:
+                check()
+                random_ids=[item.random_id for item in native_items]
+                if len(set(random_ids))!=len(random_ids):
+                    raise TelyxError("forum_media_acknowledgement_unconfirmed")
+                if len(batch)==1 and isinstance(response,types.UpdateShortSentMessage):
+                    mids=[response.id]
+                elif isinstance(response,(types.Updates,types.UpdatesCombined)):
+                    pairs=[(u.random_id,u.id) for u in response.updates
+                           if isinstance(u,types.UpdateMessageID) and u.random_id in random_ids]
+                    if len(pairs)!=len(random_ids) or len(dict(pairs))!=len(random_ids):
+                        raise TelyxError("forum_media_acknowledgement_unconfirmed")
+                    mids=[dict(pairs)[rid] for rid in random_ids]
+                else:
+                    raise TelyxError("forum_media_acknowledgement_unconfirmed")
+                if (any(type(mid) is not int or mid<=0 or mid in acknowledged for mid in mids)
+                        or len(set(mids))!=len(mids)):
+                    raise TelyxError("forum_media_acknowledgement_unconfirmed")
+                acknowledged.extend(mids)
+                progress({"stage":"forum_media_acknowledged","topic_id":req.topic_id,
+                          "message_ids":list(acknowledged)})
+                # Request exact IDs and verify content, actual peer, sender,
+                # destination topic and reply on every member of the batch.
+                result=await client.get_messages(entity,ids=mids)
+                check()
+                if not isinstance(result,(list,tuple)) or len(result)!=len(batch):
+                    raise TelyxError("forum_media_readback_unconfirmed")
+                for mid,message,item in zip(mids,result,batch):
+                    verified_media_message(message,item,req,actor,peer.marked_id,"forum_media_message_mismatch")
+                    if message.id!=mid or message_topic(message,peer.marked_id)!=req.topic_id:
+                        raise TelyxError("forum_media_message_mismatch")
+                if len(batch)>1 and (not result[0].grouped_id or
+                        any(m.grouped_id!=result[0].grouped_id for m in result)):
+                    raise TelyxError("forum_album_group_unconfirmed")
+                messages.extend(result)
+            except Exception as exc:
+                raise TelyxError("forum_media_readback_unconfirmed",error_type=type(exc).__name__,
+                    reason=exc.details["kind"] if isinstance(exc,TelyxError) else "native_readback_failed") from None
+        projected=[{**serialize_message(m,self.account.network,actor,peer.marked_id,peer_kind=peer.kind),
+                    "topic_id":req.topic_id} for m in messages]
+        return projected[0] if single else {"messages":projected,"groups":media_groups(messages),"topic_id":req.topic_id}
+
     async def prepare_topic_send(self,method,req,authorize,*,progress):
         client,entity,actor,check=await self.participant_context(req.target)
         marked=peer_id(entity)
         kind=describe_peer(entity,actor_id=actor).kind
         payload=method=="send_payload"
         async def invoke():
+            if method in ("send_media","send_album"):
+                return await self.send_topic_media(client,entity,actor,req,method,check,authorize,progress)
             if payload and req.button is not None:
                 source=await self.payload_button(client,entity,req)
                 check()
@@ -700,7 +808,8 @@ class TelegramAccount:
 
     async def topic_read(self,req):
         client,entity,actor,check=await self.participant_context(req.target)
-        return redact_json(await read_topic(client,entity,actor,req.topic_id,check))
+        return redact_json(redact_projected_links(await read_topic(
+            client,entity,actor,req.topic_id,check,account_state=True)))
 
     async def topic_list(self,req):
         client,entity,actor,check=await self.participant_context(req.target)

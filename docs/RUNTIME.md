@@ -181,16 +181,23 @@ JSON request/result. CLI and API operations:
 | chat_inspect | exact native group/channel metadata and creator/forum evidence |
 | chat_configure | operation_id, field, typed value; see native chat settings below |
 | topic_list | optional query, offset and limit; native topic pagination |
-| topic_read | exact topic_id; active/deleted state scoped to the selected peer |
+| topic_read | exact topic_id; active/deleted state and available account-specific read pointers, notifications and draft scoped to the selected peer |
 | topic_create | operation_id, title, optional icon_color/icon_emoji_id; verified native topic ID |
 | topic_edit | operation_id, topic_id; explicit title/icon_emoji_id/closed/hidden patch |
 | topic_pin | operation_id, topic_id, pinned boolean |
+| topic_notifications_set | operation_id, topic_id, typed notifications patch (same fields as dialog_configure notifications) |
+| topic_draft_set | operation_id, topic_id, text, optional entities/reply_to/no_webpage; empty text without explicit reply clears the text draft |
+| topic_read_history | operation_id, topic_id, optional max_id; advance the inbound read pointer through at most the observed topic top |
 | topic_delete | operation_id, topic_id; explicitly delete topic and history, verified deleted state |
+| invite_admin_owners | native administrators with active and revoked invite counts |
 | invite_admin_list | optional admin_id (default self), revoked, offset, limit; verified metadata and digest references |
+| invite_admin_importers | invite_ref, optional admin_id/revoked, mode (joined/pending/expired_subscription), offset/limit; exact native invite importer history |
 | invite_admin_link | invite_ref, optional admin_id/revoked; explicitly return the matching private link without operation or scenario evidence |
 | invite_admin_create | operation_id; optional title/request_needed/usage_limit/expires_at (timezone-aware timestamp or never) |
 | invite_admin_edit | operation_id, invite_ref, optional admin_id/revoked and explicit settings; verify readback |
 | invite_admin_revoke | operation_id, invite_ref, optional admin_id/revoked; verify revocation and provider replacement if any |
+| invite_admin_delete | operation_id, exact revoked invite_ref and optional admin_id; verify absence from revoked inventory |
+| invite_admin_clear_revoked | operation_id, optional admin_id; delete all revoked invites of that administrator and verify empty revoked inventory |
 | participant_request_list | optional offset/limit; native pending requests |
 | participant_request_decide | operation_id, positive participant_id, approve; verify request absence and actual membership |
 | participant_invite | operation_id, positive participant_id, optional basic-group history_limit; verify membership |
@@ -207,8 +214,8 @@ JSON request/result. CLI and API operations:
 | forward_messages | operation_id, source_target, ordered distinct message_ids, optional mode (forward or copy), source_topic_id and destination topic_id; exact native acknowledgement and destination readback |
 | edit_message | operation_id, message_id, text, optional entities; exact outgoing message |
 | delete_message | operation_id, message_id, explicit revoke boolean; exact outgoing message |
-| send_media | operation_id, filename, exactly one of content_base64 or artifact; optional caption, entities, force_document, reply_to, voice_note, video_note, supports_streaming, mime_type, expected_kind |
-| send_album | operation_id, files (ordered media items with filename and content_base64 or artifact and optional caption/entities/expected_kind), optional force_document, reply_to, supports_streaming |
+| send_media | operation_id, filename, exactly one of content_base64 or artifact; optional caption, entities, force_document, reply_to, voice_note, video_note, supports_streaming, mime_type, expected_kind, topic_id |
+| send_album | operation_id, files (ordered media items with filename and content_base64 or artifact and optional caption/entities/expected_kind), optional force_document, reply_to, supports_streaming, topic_id |
 | send_payload | operation_id, typed contact or location payload; optional exact request-button reference, reply_to and topic_id |
 | download_media | message_id, optional include_content (default true); actual bytes or digest-only evidence |
 | download_artifact | message_id; native download to private content-addressed storage, metadata and artifact reference |
@@ -362,7 +369,7 @@ can require multiple provider batches; progress and final deleted state are
 recorded. Uncertain operations retain their original identity and are not
 blindly repeated. Topic count, pin entitlement and emoji availability are
 determined by Telegram, not fixed local quotas. Existing send,
-send_payload, history and forward_messages accept optional topic_id;
+send_payload, send_media, send_album, history and forward_messages accept optional topic_id;
 forward_messages also accepts source_topic_id. The Core verifies native
 topic identity before using it, uses the correct reply header (including
 the top message ID on nested replies), and verifies exact destination
@@ -370,8 +377,22 @@ thread and message. General (ID 1) uses ordinary send semantics.
 Positive native thread observations are projected as topic_id; ordinary
 non-forum replies are not inferred as topics. Acknowledged message IDs
 survive uncertain readback. Omission preserves existing request and
-journal fingerprints. File/album topic routing, topic drafts/notification
-controls, other specialized topic actions and live proof remain tracked.
+journal fingerprints. Media sends use the installed SDK's upload/attribute
+conversion and native SendMedia/SendMultiMedia with the exact topic reply
+header. Albums follow the SDK's native batches of ten, without a total
+file-count cap; a final singleton uses SendMedia. Every acknowledged ID
+is retained across batches and independently verified against the destination
+thread, sender, reply, media and caption before confirmation.
+
+The full topic snapshot includes account-specific read pointers, unread
+counts, notifications and draft. A native short snapshot explicitly marks
+account state unavailable. topic_notifications_set preserves unselected
+notification settings, topic_draft_set replaces/clears a text draft using
+the thread's routing anchor (separate from an explicit reply), and
+topic_read_history advances the inbound read pointer only through the
+observed top or requested earlier ID. These share the dialog validation
+and durable operation model. Other specialized topic actions and actual
+Telegram provider qualification remain tracked.
 
 Dialog and custom folder management use the same selected account and
 durable operation model. dialog_configure changes archive, pin, manual
@@ -406,8 +427,17 @@ retrieve a matching private link. Treat that response as private; do not
 publish it to shared logs. Link retrieval is a direct method rather than a
 durable scenario step. Provider-created replacement links are reported by
 reference after verification. Pagination sizes are transport windows, not
-total result caps. A paid subscription invite can be observed; these
-operations do not purchase subscriptions.
+total result caps. invite_admin_owners discovers native invite owners;
+invite_admin_importers reads the joined/pending/expired-subscription list
+for a verified digest reference and returns provider paging evidence without
+retaining the raw link. Custom Access filters participant and admin identities
+using the existing configured peer grant; an out-of-grant approver is omitted.
+A paid subscription invite can be observed; these operations do not purchase
+subscriptions. invite_admin_delete removes one exact revoked link;
+invite_admin_clear_revoked is the native all-revoked cleanup for the selected
+administrator. Active invitations are not revoked or removed implicitly.
+The native acknowledgement and verified absence/empty inventory are required
+for confirmation; uncertain effects retain the original operation ID.
 
 For a multi-account join, pass the returned invite_ref, source_account
 and source_target directly to invite_join_reference on the joining account.

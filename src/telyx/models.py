@@ -277,6 +277,20 @@ class FolderTags(AccountOperation):
     enabled: bool
 
 
+def validate_notification_patch(values):
+    if not isinstance(values,dict) or not values or set(values)-{
+            "show_previews","silent","mute_until","stories_muted","stories_hide_sender"}:
+        raise ValueError("provide an explicit native notification patch")
+    for key,value in values.items():
+        if key=="mute_until":
+            if not isinstance(value,str):
+                raise ValueError("mute_until is off, forever or an aware timestamp")
+            if value not in ("off","forever"):
+                values[key]=utc_stamp(value)
+        elif type(value) is not bool:
+            raise ValueError("notification flag requires a boolean")
+
+
 class DialogConfigure(Operation):
     field: Literal["archived","pinned","unread_mark","notifications"]
     value: bool | dict[str,bool | str]
@@ -287,17 +301,7 @@ class DialogConfigure(Operation):
             if type(self.value) is not bool:
                 raise ValueError("provide a boolean")
         else:
-            if not isinstance(self.value,dict) or not self.value or set(self.value)-{
-                    "show_previews","silent","mute_until","stories_muted","stories_hide_sender"}:
-                raise ValueError("provide an explicit native notification patch")
-            for key,value in self.value.items():
-                if key=="mute_until":
-                    if not isinstance(value,str):
-                        raise ValueError("mute_until is off, forever or an aware timestamp")
-                    if value not in ("off","forever"):
-                        self.value[key]=utc_stamp(value)
-                elif type(value) is not bool:
-                    raise ValueError("notification flag requires a boolean")
+            validate_notification_patch(self.value)
         return self
 
 
@@ -380,6 +384,23 @@ class TopicPin(TopicOperation):
     pinned: bool
 
 
+class TopicNotifications(TopicOperation):
+    notifications: dict[str,bool | str]
+
+    @model_validator(mode="after")
+    def native_patch(self):
+        validate_notification_patch(self.notifications)
+        return self
+
+
+class TopicDraft(DialogDraft):
+    topic_id: int = Field(gt=0)
+
+
+class TopicReadHistory(DialogReadHistory):
+    topic_id: int = Field(gt=0)
+
+
 class InviteAdminSettings(StrictModel):
     title: str | None = None
     request_needed: bool | None = None
@@ -404,6 +425,20 @@ class InviteAdminList(InviteAdminSelection):
 
 class InviteAdminReference(InviteAdminSelection):
     invite_ref: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
+class InviteAdminImporters(InviteAdminReference):
+    mode: Literal["joined","pending","expired_subscription"] = "joined"
+    offset: int = Field(default=0, ge=0)
+    limit: int = Field(default=50, gt=0)
+
+
+class InviteAdminDelete(Operation, InviteAdminReference):
+    revoked: Literal[True] = True
+
+
+class InviteAdminClearRevoked(Operation, InviteAdminSelection):
+    revoked: Literal[True] = True
 
 
 class InviteJoinReference(AccountOperation):
@@ -642,6 +677,7 @@ class MediaItem(StrictModel):
 class SendMedia(Operation, MediaItem):
     force_document: bool = False
     reply_to: int | None = Field(default=None, gt=0)
+    topic_id: int | None = Field(default=None,gt=0)
     voice_note: bool = False
     video_note: bool = False
     supports_streaming: bool | None = None
@@ -659,7 +695,7 @@ class SendMedia(Operation, MediaItem):
     @model_serializer(mode="wrap")
     def legacy_shape(self, handler):
         result = handler(self)
-        for key in ("entities", "expected_kind", "reply_to", "supports_streaming", "mime_type", "artifact", "content_base64"):
+        for key in ("entities", "expected_kind", "reply_to", "supports_streaming", "mime_type", "artifact", "content_base64", "topic_id"):
             if result.get(key) is None:
                 result.pop(key, None)
         for key in ("voice_note", "video_note"):
@@ -673,6 +709,14 @@ class SendAlbum(Operation):
     force_document: bool = False
     reply_to: int | None = Field(default=None, gt=0)
     supports_streaming: bool | None = None
+    topic_id: int | None = Field(default=None,gt=0)
+
+    @model_serializer(mode="wrap")
+    def compatible_topic(self,handler):
+        result=handler(self)
+        if self.topic_id is None:
+            result.pop("topic_id",None)
+        return result
 
 
 class DownloadMedia(Scope):
@@ -896,16 +940,23 @@ CORE_METHODS = {
     "chat_inspect": MethodContract(Scope, "Read verified native group/channel title, description, forum and creator state without exposing invite links or access hashes.", scenario=True, account_wide=True),
     "chat_configure": MethodContract(ChatConfigure, "Set explicit native group/channel settings (title, about, username, protection, join/history settings, slow mode, TTL, forum, signatures or default rights patch); verify readback.", "membership_mutation", scenario=True, account_wide=True),
     "topic_list": MethodContract(TopicList, "List exact native forum topics using provider pagination and optional search.", scenario=True, account_wide=True),
-    "topic_read": MethodContract(TopicRead, "Read one native topic under the selected peer, including explicit deleted state.", scenario=True, account_wide=True),
+    "topic_read": MethodContract(TopicRead, "Read one native topic, including account-local notifications, draft and read pointers or explicit deleted state.", scenario=True, account_wide=True),
+    "topic_notifications_set": MethodContract(TopicNotifications, "Patch account-local native notifications for one forum topic and verify readback.", "membership_mutation", scenario=True, account_wide=True),
+    "topic_draft_set": MethodContract(TopicDraft, "Replace the text draft in one exact native forum topic; empty text without reply clears it.", "membership_mutation", scenario=True, account_wide=True),
+    "topic_read_history": MethodContract(TopicReadHistory, "Mark one forum topic read through a selected or observed latest message and verify its read pointer.", "membership_mutation", scenario=True, account_wide=True),
     "topic_create": MethodContract(TopicCreate, "Create a forum topic and correlate its native random ID and verified topic identity.", "membership_mutation", scenario=True, account_wide=True),
     "topic_edit": MethodContract(TopicEdit, "Patch exact native topic title, icon, closed or hidden state; verify readback.", "membership_mutation", scenario=True, account_wide=True),
     "topic_pin": MethodContract(TopicPin, "Pin or unpin one exact forum topic; verify readback.", "membership_mutation", scenario=True, account_wide=True),
     "topic_delete": MethodContract(TopicOperation, "Delete one exact forum topic and its history; verify native deleted state.", "membership_mutation", scenario=True, account_wide=True),
+    "invite_admin_owners": MethodContract(Scope, "List native administrators with active/revoked invite counts under the selected peer.", scenario=True, account_wide=True),
+    "invite_admin_importers": MethodContract(InviteAdminImporters, "List scoped importers of an exact invite digest: joined, pending or expired subscription.", scenario=True, account_wide=True),
     "invite_admin_list": MethodContract(InviteAdminList, "List scoped native invite metadata and stable digest references for own or selected administrator; no private links.", scenario=True, account_wide=True),
     "invite_admin_link": MethodContract(InviteAdminReference, "Explicitly retrieve one verified private invite link by digest reference; not retained as scenario or operation evidence.", account_wide=True),
     "invite_admin_create": MethodContract(InviteAdminCreate, "Create one ordinary private invite with explicit optional expiry, usage, approval and title; verify native metadata without retaining the link.", "membership_mutation", scenario=True, account_wide=True),
     "invite_admin_edit": MethodContract(InviteAdminEdit, "Patch explicit native invite settings by exact digest reference; verify actual provider readback.", "membership_mutation", scenario=True, account_wide=True),
     "invite_admin_revoke": MethodContract(InviteAdminRevoke, "Revoke one exact invite; verify revocation and any provider-issued replacement reference.", "membership_mutation", scenario=True, account_wide=True),
+    "invite_admin_delete": MethodContract(InviteAdminDelete, "Delete one exact revoked invite and verify its absence in the native revoked inventory.", "membership_mutation", scenario=True, account_wide=True),
+    "invite_admin_clear_revoked": MethodContract(InviteAdminClearRevoked, "Delete all revoked invites of the selected administrator and verify the native revoked inventory is empty.", "membership_mutation", scenario=True, account_wide=True),
     "participant_read": MethodContract(ParticipantRead, "Read one exact native member or channel participant's role and actual rights; distinguish unavailable evidence from absence.", scenario=True, account_wide=True),
     "participant_list": MethodContract(ParticipantList, "Read a native paged participant or administrator list; native filter and explicit partial result, scoped by the selected account grant.", scenario=True, account_wide=True),
     "participant_request_list": MethodContract(ParticipantRequestList, "List native pending join requests with provider pagination and explicit partial evidence.", scenario=True, account_wide=True),
@@ -926,8 +977,8 @@ CORE_METHODS = {
     "forward_messages": MethodContract(ForwardMessages, "Native forward or copy exact messages from another configured peer of the selected account; correlate provider acknowledgement and destination readback. Reuse the operation ID.", "message_mutation", scenario=True),
     "edit_message": MethodContract(EditMessage, "Edit text/entities of an exact owned outgoing message in the selected peer; verify the returned message.", "message_mutation", scenario=True),
     "delete_message": MethodContract(DeleteMessage, "Delete an exact outgoing message with explicit revoke choice; verify acknowledgement and local absence.", "message_mutation", scenario=True),
-    "send_media": MethodContract(SendMedia, "Send supplied media, native voice/video notes, optional caption entities and reply; no path/URL access.", "message_mutation", scenario=True),
-    "send_album": MethodContract(SendAlbum, "Send supplied grouped media with per-file captions and native verification; one durable operation intent.", "message_mutation", scenario=True),
+    "send_media": MethodContract(SendMedia, "Send supplied media, native voice/video notes, optional caption entities, reply and forum topic; no path/URL access.", "message_mutation", scenario=True),
+    "send_album": MethodContract(SendAlbum, "Send supplied grouped media with per-file captions, optional forum topic and native verification; one durable operation intent.", "message_mutation", scenario=True),
     "send_payload": MethodContract(SendPayload, "Send explicitly supplied contact or location test data, optionally tied to a verified current request button; never read device data.", "message_mutation", scenario=True),
     "artifact_put": MethodContract(ArtifactPut, "Store an explicit chunk in a private scoped content-addressed artifact. Exact chunk replay is safe.", "local_write"),
     "artifact_info": MethodContract(ScopedArtifact, "Inspect local artifact upload progress or sealed size."),
@@ -951,7 +1002,7 @@ PARTICIPANT_MUTATIONS = frozenset(name for name in MEMBERSHIP_MUTATIONS
 PARTICIPANT_ACTIONS = PARTICIPANT_MUTATIONS | {"participant_read","participant_list","participant_request_list"}
 CHAT_MUTATIONS = frozenset({"chat_configure"}) | frozenset(
     name for name in MEMBERSHIP_MUTATIONS if name.startswith(("invite_admin_","topic_","dialog_")))
-CHAT_ACTIONS = CHAT_MUTATIONS | {"chat_inspect","invite_admin_list","invite_admin_link","topic_list","topic_read","dialog_read"}
+CHAT_ACTIONS = CHAT_MUTATIONS | {"chat_inspect","invite_admin_list","invite_admin_link","invite_admin_owners","invite_admin_importers","topic_list","topic_read","dialog_read"}
 MUTATIONS = LIFECYCLE_MUTATIONS | MESSAGE_MUTATIONS | MEMBERSHIP_MUTATIONS | ACCOUNT_MUTATIONS
 
 REGISTRY_OPERATIONS = frozenset({"target_prepare", "target_update", "target_remove"})

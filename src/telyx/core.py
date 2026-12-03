@@ -130,7 +130,7 @@ def operation_intent(method, req):
                     intent[key] = redact(value)
         else:
             intent["files"] = [media_intent(item) for item in req.files]
-        for key in ("reply_to", "supports_streaming"):
+        for key in ("reply_to", "supports_streaming", "topic_id"):
             value = getattr(req, key)
             if value is not None:
                 intent[key] = value
@@ -569,10 +569,23 @@ class Core:
                 return {"ok": True, "result": self.observations.diagnostics(req)}
             if method == "identity":
                 return {"ok": True, "result": await session.identity(req.target)}
-            if method in ("invite_admin_list","invite_admin_link"):
+            if method in ("invite_admin_list","invite_admin_link","invite_admin_owners","invite_admin_importers"):
                 result=await session.invite_admin_read(method,req)
                 self.guard_evidence(req)
                 self.authority.check(req,method)
+                if method=="invite_admin_owners":
+                    result["administrators"]=self.authority.filter_rows(req,method,result["administrators"],"admin_id")
+                elif method=="invite_admin_importers":
+                    result["participants"]=self.authority.filter_rows(req,method,result["participants"],"participant_id")
+                    for row in result["participants"]:
+                        if row.get("approved_by") is not None:
+                            try:
+                                self.authority.check(req,method,marked_id=row["approved_by"])
+                            except TelyxError as exc:
+                                if exc.details["kind"]!="authority_peer_denied":
+                                    raise
+                                row.pop("approved_by")
+                                row["approver_outside_grant"]=True
                 self.authority.check_related_evidence(req,method,method,result)
                 return {"ok":True,"result":result}
             if method in ("chat_inspect","topic_read","topic_list","dialog_read"):
@@ -585,16 +598,7 @@ class Core:
                 self.guard_evidence(req)
                 self.authority.check(req,method)
                 if method in ("participant_list","participant_request_list"):
-                    visible = []
-                    for row in result["participants"]:
-                        try:
-                            self.authority.check(req,method,marked_id=row["participant_id"])
-                        except TelyxError as exc:
-                            if exc.details["kind"] != "authority_peer_denied":
-                                raise
-                        else:
-                            visible.append(row)
-                    result["participants"] = visible
+                    result["participants"]=self.authority.filter_rows(req,method,result["participants"],"participant_id")
                 self.authority.check_related_evidence(req,method,method,result)
                 return {"ok":True,"result":result}
             if method == "membership_read":
@@ -790,6 +794,12 @@ class Core:
                 self.authority.check(source_scope,source_method,marked_id=req.admin_id)
             source_session,source_key=self.select(source_scope)
         try:
+            if method in ("send_media","send_album"):
+                items=[req] if method=="send_media" else req.files
+                if any(item.artifact is not None for item in items):
+                    store=self.artifacts(req,scope)
+                    for item in items:
+                        item.attach_store(store)
             if account_only:
                 def check_account_authority(marked_id):
                     guard(req)
@@ -848,7 +858,7 @@ class Core:
                 invoke = await session.prepare_participant(method, req, check_subject_authority,
                     progress=lambda value:self.journal.progress(req.operation_id,value))
                 intent = operation_intent(method, req)
-            elif method in ("send","send_payload") and req.topic_id is not None:
+            elif method in ("send","send_payload","send_media","send_album") and req.topic_id is not None:
                 def authorize_topic_send():
                     guard(req)
                     self.authority.check(req,method)
@@ -863,12 +873,6 @@ class Core:
                     await session.identity(req.target)
                     self.guard_evidence(req)
                     req._recorded_send = self.journal.has_confirmed_send(scope,req.message_id)
-                if method in ("send_media", "send_album"):
-                    items = [req] if method == "send_media" else req.files
-                    if any(item.artifact is not None for item in items):
-                        store = self.artifacts(req, scope)
-                        for item in items:
-                            item.attach_store(store)
                 invoke = await session.prepare(method, req)
                 intent = operation_intent(method, req)
                 if source_scope is not None:

@@ -13,6 +13,9 @@ from .bot_api import redact_json
 from .config import TelyxError
 from .native_chats import chat_context
 from .peers import peer_id, describe_peer
+from .native_dialogs import (draft_projection,draft_matches,notification_projection,
+                             notification_patch)
+from .message_content import native_entities,redact_projected_links
 
 # Native paging window, not a limit on total discoverable topics.
 _PAGE_SIZE = 100
@@ -45,7 +48,7 @@ def project_topic(topic,peer):
             "created_at":topic.date.isoformat() if topic.date else None}
 
 
-async def read_topic(client,entity,actor,topic_id,check):
+async def native_topic(client,entity,actor,topic_id,check):
     peer,input_peer=forum_context(entity,actor)
     response=await client(functions.messages.GetForumTopicsByIDRequest(input_peer,[topic_id]))
     check()
@@ -53,8 +56,89 @@ async def read_topic(client,entity,actor,topic_id,check):
         raise TelyxError("forum_topic_readback_unavailable")
     if len(response.topics)!=1 or response.topics[0].id!=topic_id:
         raise TelyxError("forum_topic_readback_unconfirmed")
-    return {"peer":asdict(peer),**project_topic(response.topics[0],peer),
-            "basis":"native_forum_topic"}
+    topic=response.topics[0]
+    # Verify native identity before any projection or use.
+    project_topic(topic,peer)
+    return peer,topic
+
+
+def topic_account_state(topic,peer,actor,*,method=None):
+    if not isinstance(topic,types.ForumTopic) or topic.short:
+        raise TelyxError("forum_topic_account_state_unavailable")
+    result={}
+    if method in (None,"topic_read_history"):
+        result.update(read_inbox_max_id=topic.read_inbox_max_id,read_outbox_max_id=topic.read_outbox_max_id,
+                      unread_mentions_count=topic.unread_mentions_count,
+                      unread_reactions_count=topic.unread_reactions_count,
+                      unread_poll_votes_count=topic.unread_poll_votes_count)
+    if method in (None,"topic_notifications_set"):
+        result.update(notification_projection(topic.notify_settings))
+    if method in (None,"topic_draft_set"):
+        result["draft"]=draft_projection(topic.draft,peer.marked_id,actor)
+    return result
+
+
+async def read_topic(client,entity,actor,topic_id,check,*,account_state=False):
+    peer,topic=await native_topic(client,entity,actor,topic_id,check)
+    result={"peer":asdict(peer),**project_topic(topic,peer),"basis":"native_forum_topic"}
+    if account_state and result["state"]=="active":
+        if topic.short:
+            result["account_state_available"]=False
+        else:
+            result.update(topic_account_state(topic,peer,actor),account_state_available=True)
+    return result
+
+
+async def change_topic_account_state(client,entity,actor,req,method,check,authorize):
+    peer,input_peer=forum_context(entity,actor)
+    observed_peer,topic=await native_topic(client,entity,actor,req.topic_id,check)
+    if observed_peer.marked_id!=peer.marked_id or isinstance(topic,types.ForumTopicDeleted):
+        raise TelyxError("forum_topic_deleted")
+    before=topic_account_state(topic,peer,actor,method=method)
+    authorize()
+    if method=="topic_notifications_set":
+        settings,matches=notification_patch(before,topic.notify_settings,req.notifications)
+        native=functions.account.UpdateNotifySettingsRequest(
+            types.InputNotifyForumTopic(input_peer,req.topic_id),settings)
+    elif method=="topic_read_history":
+        maximum=min(req.max_id,topic.top_message) if req.max_id is not None else topic.top_message
+        native=functions.messages.ReadDiscussionRequest(input_peer,req.topic_id,maximum)
+        def matches(actual):
+            return actual["read_inbox_max_id"]>=maximum
+    else:
+        # For a non-General topic the root message is a routing anchor,
+        # even when clearing a draft. Explicit replies are scoped as for send.
+        reply=await topic_reply_header(client,entity,peer.marked_id,req.topic_id,req.reply_to,check)
+        native=functions.messages.SaveDraftRequest(input_peer,req.text,reply_to=reply,
+                    no_webpage=req.no_webpage,entities=native_entities(req.entities))
+        def matches(actual):
+            return draft_matches(actual["draft"],req,anchor=req.topic_id if req.topic_id!=1 else None)
+
+    def evidence(snapshot,transition):
+        result={"peer":asdict(peer),"topic_id":req.topic_id,"state":"active",
+                "basis":"native_forum_topic","transition":transition}
+        if method=="topic_notifications_set":
+            result.update({k:snapshot[k] for k in ("notifications","notification_sound_fingerprints")})
+        elif method=="topic_draft_set":
+            result["draft"]=snapshot["draft"]
+        else:
+            result.update(read_through=maximum,read_inbox_max_id=snapshot["read_inbox_max_id"])
+        return redact_json(redact_projected_links(result))
+    if matches(before):
+        return evidence(before,"already_in_requested_state")
+    check()
+    authorize()
+    await client(native)
+    try:
+        check()
+        after_peer,after_topic=await native_topic(client,entity,actor,req.topic_id,check)
+        after=topic_account_state(after_topic,after_peer,actor,method=method)
+        if not matches(after):
+            raise TelyxError("forum_topic_effect_unconfirmed")
+    except Exception as exc:
+        raise TelyxError("forum_topic_readback_unconfirmed",error_type=type(exc).__name__,
+                         reason=exc.details["kind"] if isinstance(exc,TelyxError) else "native_readback_failed") from None
+    return evidence(after,"requested_state_verified")
 
 
 async def list_topics(client,entity,actor,req,check):
@@ -114,6 +198,8 @@ async def change_topic(client,entity,actor,req,method,check,authorize,progress):
     peer,input_peer=forum_context(entity,actor)
     check()
     authorize()
+    if method in ("topic_notifications_set","topic_draft_set","topic_read_history"):
+        return await change_topic_account_state(client,entity,actor,req,method,check,authorize)
     if method=="topic_create":
         random_id=secrets.randbits(63)
         native=functions.messages.CreateForumTopicRequest(
@@ -278,18 +364,21 @@ async def topic_reply(client,entity,actor,topic_id,reply_to,check):
     topic=await read_topic(client,entity,actor,topic_id,check)
     if topic["state"]!="active":
         raise TelyxError("forum_topic_deleted")
+    native=await topic_reply_header(client,entity,peer.marked_id,topic_id,reply_to,check)
+    return peer,input_peer,native
+
+
+async def topic_reply_header(client,entity,marked_id,topic_id,reply_to,check):
     if reply_to is not None and not (reply_to==topic_id and topic_id!=1):
         reply=await client.get_messages(entity,ids=reply_to)
         check()
         if (not isinstance(reply,types.Message) or reply.id!=reply_to
-                or message_topic(reply,peer.marked_id)!=topic_id):
+                or message_topic(reply,marked_id)!=topic_id):
             raise TelyxError("forum_reply_message_mismatch")
     if reply_to is None:
-        native=None if topic_id==1 else types.InputReplyToMessage(topic_id)
-    else:
-        native=types.InputReplyToMessage(reply_to,
-            top_msg_id=topic_id if topic_id!=1 and reply_to!=topic_id else None)
-    return peer,input_peer,native
+        return None if topic_id==1 else types.InputReplyToMessage(topic_id)
+    return types.InputReplyToMessage(reply_to,
+        top_msg_id=topic_id if topic_id!=1 and reply_to!=topic_id else None)
 
 
 async def send_topic_message(client,entity,actor,req,check,authorize,progress,project,*,payload=False):

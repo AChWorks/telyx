@@ -3,7 +3,7 @@
 # Original project: https://github.com/AChWorks/telyx
 # Additional attribution terms: see NOTICE.
 
-"""Scoped native pending join requests; provider cursors stay in memory."""
+"""Scoped native invite administration and importers; private links and provider cursors stay in memory."""
 from dataclasses import asdict
 
 from telethon import functions, types, utils
@@ -17,32 +17,38 @@ from .peers import peer_id
 _PAGE_SIZE = 100
 
 
-async def pending_requests(client, entity, actor, check, *, offset=0, limit=None, subject_id=None):
+async def importer_snapshot(client, entity, actor, check, *, offset=0, limit=None,
+                            subject_id=None, link=None, mode="pending", detailed=False):
     peer, input_peer, _ = chat_context(entity, actor)
     cursor_date, cursor_user = None, types.InputUserEmpty()
     seen = set()
     rows = []
     consumed = 0
+    error_prefix="invite_importer" if detailed else "join_request"
 
     def result(complete, next_offset=None, reason=None):
         return {"peer": asdict(peer), "participants": rows, "complete": complete,
-                "next_offset": next_offset, "reason": reason, "basis": "native_join_requests"}
+                "next_offset": next_offset, "reason": reason,
+                "basis": "native_invite_importers" if detailed else "native_join_requests"}
 
     while True:
         size = _PAGE_SIZE if limit is None else min(_PAGE_SIZE, offset + limit - consumed)
         response = await client(functions.messages.GetChatInviteImportersRequest(
-            input_peer, cursor_date, cursor_user, size, requested=True))
+            input_peer, cursor_date, cursor_user, size, requested=True if mode=="pending" else None,
+            subscription_expired=True if mode=="expired_subscription" else None,link=link))
         check()
         if not isinstance(response, types.messages.ChatInviteImporters):
-            return result(False, reason="join_request_snapshot_unavailable")
+            return result(False, reason=error_prefix+"_snapshot_unavailable")
         items = response.importers
-        if len(items) > size:
-            raise TelyxError("join_request_page_unconfirmed")
+        if (len(items)>size or type(response.count) is not int or response.count<len(items)):
+            raise TelyxError(error_prefix+"_page_unconfirmed")
         for item in items:
-            if (not isinstance(item, types.ChatInviteImporter) or item.requested is not True
+            if (not isinstance(item, types.ChatInviteImporter) or bool(item.requested)!=(mode=="pending")
                     or type(item.user_id) is not int or item.user_id <= 0
-                    or item.date is None or item.user_id in seen):
-                return result(False, reason="join_request_snapshot_incomplete")
+                    or item.date is None or item.user_id in seen
+                    or (detailed and item.approved_by is not None and
+                        (type(item.approved_by) is not int or item.approved_by<=0))):
+                return result(False, reason=error_prefix+"_snapshot_incomplete")
             seen.add(item.user_id)
             if subject_id is not None:
                 if item.user_id == subject_id:
@@ -50,25 +56,35 @@ async def pending_requests(client, entity, actor, check, *, offset=0, limit=None
                                  "via_chatlist": bool(item.via_chatlist)})
                     return result(False)
             elif consumed >= offset:
-                rows.append({"participant_id": item.user_id, "requested_at": item.date.isoformat(),
-                             "via_chatlist": bool(item.via_chatlist)})
+                if detailed:
+                    rows.append({"participant_id":item.user_id,"imported_at":item.date.isoformat(),
+                                 "requested":bool(item.requested),"via_chatlist":bool(item.via_chatlist),
+                                 "approved_by":item.approved_by})
+                else:
+                    rows.append({"participant_id": item.user_id, "requested_at": item.date.isoformat(),
+                                 "via_chatlist": bool(item.via_chatlist)})
             consumed += 1
         if consumed >= response.count:
             return result(True)
         if not items:
-            return result(False, reason="join_request_snapshot_incomplete")
+            return result(False, reason=error_prefix+"_snapshot_incomplete")
         if limit is not None and consumed >= offset + limit:
             return result(False, consumed)
         last = items[-1]
         matches = [user for user in response.users
                    if isinstance(user, types.User) and user.id == last.user_id]
         if len(matches) != 1:
-            return result(False, reason="join_request_cursor_unavailable")
+            return result(False, reason=error_prefix+"_cursor_unavailable")
         try:
             cursor_user = utils.get_input_user(matches[0])
         except (ValueError, TypeError):
-            return result(False, reason="join_request_cursor_unavailable")
+            return result(False, reason=error_prefix+"_cursor_unavailable")
         cursor_date = last.date
+
+
+async def pending_requests(client,entity,actor,check,*,offset=0,limit=None,subject_id=None):
+    return await importer_snapshot(client,entity,actor,check,offset=offset,limit=limit,
+                                   subject_id=subject_id)
 
 
 async def decide_request(client, entity, actor, req, subject, check, authorize):
@@ -149,7 +165,8 @@ async def exported_invites(client, entity, actor, req, check, *, find=False, sub
         check()
         if not isinstance(response,types.messages.ExportedChatInvites):
             raise TelyxError("exported_invite_snapshot_unavailable")
-        if len(response.invites)>size:
+        if (len(response.invites)>size or type(response.count) is not int or
+                response.count<len(response.invites)):
             raise TelyxError("exported_invite_page_unconfirmed")
         for invite in response.invites:
             ref=invite_ref(invite)
@@ -175,6 +192,33 @@ async def exported_invites(client, entity, actor, req, check, *, find=False, sub
                     "invites":rows,"complete":False,"next_offset":consumed,"basis":"native_exported_invites"}
         last=response.invites[-1]
         offset_date,offset_link=last.date,last.link
+
+
+async def invite_owners(client,entity,actor,check):
+    peer,input_peer,_=chat_context(entity,actor)
+    response=await client(functions.messages.GetAdminsWithInvitesRequest(input_peer))
+    check()
+    if not isinstance(response,types.messages.ChatAdminsWithInvites):
+        raise TelyxError("exported_invite_owners_unavailable")
+    rows=[]
+    seen=set()
+    for admin in response.admins:
+        if (not isinstance(admin,types.ChatAdminWithInvites) or type(admin.admin_id) is not int
+                or admin.admin_id<=0 or admin.admin_id in seen
+                or any(type(n) is not int or n<0 for n in (admin.invites_count,admin.revoked_invites_count))):
+            raise TelyxError("exported_invite_owners_unconfirmed")
+        seen.add(admin.admin_id)
+        rows.append({"admin_id":admin.admin_id,"invites_count":admin.invites_count,
+                     "revoked_invites_count":admin.revoked_invites_count})
+    return {"peer":asdict(peer),"administrators":rows,"basis":"native_invite_owners"}
+
+
+async def invite_importers(client,entity,actor,req,check,subject=None):
+    invite=await exported_invites(client,entity,actor,req,check,find=True,subject=subject)
+    result=await importer_snapshot(client,entity,actor,check,offset=req.offset,limit=req.limit,
+                                   link=invite.link,mode=req.mode,detailed=True)
+    return {**result,"basis":"native_invite_importers","invite_ref":invite_ref(invite),
+            "selected_admin_id":req.admin_id,"mode":req.mode}
 
 
 async def verify_exported(client,input_peer,invite,check):
@@ -214,10 +258,58 @@ def check_invite_options(invite,req):
                 raise TelyxError("exported_invite_effect_unconfirmed")
 
 
+async def remove_revoked_invites(client,entity,actor,req,method,check,authorize,progress,subject):
+    from .models import InviteAdminList
+    peer,input_peer,_=chat_context(entity,actor)
+    single=method=="invite_admin_delete"
+    inventory=InviteAdminList(network=req.network,account=req.account,target=req.target,
+                              admin_id=req.admin_id,revoked=True,limit=1)
+    before=await exported_invites(client,entity,actor,req if single else inventory,
+                                  check,find=single,subject=subject)
+    result={"peer":asdict(peer),"selected_admin_id":req.admin_id,
+            "basis":"native_revoked_invites"}
+    if single:
+        result["invite_ref"]=invite_ref(before)
+        native=functions.messages.DeleteExportedChatInviteRequest(input_peer,before.link)
+    else:
+        native=functions.messages.DeleteRevokedExportedChatInvitesRequest(input_peer,
+                utils.get_input_user(subject) if subject is not None else types.InputUserSelf())
+        if before["complete"] and not before["invites"]:
+            return {**result,"revoked_inventory_empty":True,"transition":"already_in_requested_state"}
+    check()
+    authorize()
+    response=await client(native)
+    try:
+        check()
+        if response is not True:
+            raise TelyxError("exported_invite_deletion_acknowledgement_unconfirmed")
+        progress({"stage":"revoked_invite_deletion_acknowledged",**({"invite_ref":result["invite_ref"]} if single else {})})
+        if single:
+            try:
+                await exported_invites(client,entity,actor,req,check,find=True,subject=subject)
+            except TelyxError as exc:
+                if exc.details["kind"]!="exported_invite_not_found":
+                    raise
+            else:
+                raise TelyxError("exported_invite_deletion_unconfirmed")
+            result["deleted"]=True
+        else:
+            after=await exported_invites(client,entity,actor,inventory,check,subject=subject)
+            if not after["complete"] or after["invites"]:
+                raise TelyxError("exported_invite_deletion_unconfirmed")
+            result["revoked_inventory_empty"]=True
+        return {**result,"transition":"requested_state_verified"}
+    except Exception as exc:
+        raise TelyxError("exported_invite_deletion_readback_unconfirmed",error_type=type(exc).__name__,
+                         reason=exc.details["kind"] if isinstance(exc,TelyxError) else "native_readback_failed") from None
+
+
 async def change_exported_invite(client,entity,actor,req,method,check,authorize,progress,subject=None):
     peer,input_peer,_=chat_context(entity,actor)
     check()
     authorize()
+    if method in ("invite_admin_delete","invite_admin_clear_revoked"):
+        return await remove_revoked_invites(client,entity,actor,req,method,check,authorize,progress,subject)
     if method=="invite_admin_create":
         expected_admin=actor
         request=functions.messages.ExportChatInviteRequest(input_peer,**invite_options(req))

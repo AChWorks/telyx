@@ -154,9 +154,28 @@ class EffectiveAuthority:
             subject = result.get("participant_id",intent.get("participant_id"))
             if subject is not None:
                 self.check(req, method, marked_id=subject)
-        if action in ("participant_list","participant_request_list"):
+        if action in ("participant_list","participant_request_list","invite_admin_importers"):
             for participant in result.get("participants",[]):
                 self.check(req,method,marked_id=participant["participant_id"])
+                if action=="invite_admin_importers" and participant.get("approved_by") is not None:
+                    self.check(req,method,marked_id=participant["approved_by"])
+        if action=="invite_admin_owners":
+            for admin in result.get("administrators",[]):
+                self.check(req,method,marked_id=admin["admin_id"])
+
+    def filter_rows(self, req, method, rows, field):
+        # Preserve provider paging/offset evidence while returning only
+        # identities inside the configured peer grant.
+        visible=[]
+        for row in rows:
+            try:
+                self.check(req,method,marked_id=row[field])
+            except TelyxError as exc:
+                if exc.details["kind"]!="authority_peer_denied":
+                    raise
+            else:
+                visible.append(row)
+        return visible
 
     def intent_visible(self, req, intent, method):
         try:

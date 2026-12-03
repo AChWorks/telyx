@@ -56,6 +56,22 @@ def draft_projection(draft,marked_id,actor):
     return result
 
 
+def draft_matches(draft,req,*,anchor=None):
+    if draft is None:
+        return not req.text and req.reply_to is None
+    no_extra=not any(draft[k] for k in ("has_media","has_rich_message","has_effect","has_suggested_post"))
+    anchored=(anchor is not None and draft["reply_to"]==anchor and
+              draft["same_peer_reply"] and draft["reply_topic_id"] in (None,anchor))
+    reply_matches=(not draft["has_reply"] or anchored) if req.reply_to is None else (
+        draft["has_reply"] and draft["reply_to"]==req.reply_to and draft["same_peer_reply"] and
+        (anchor is None or draft["reply_topic_id"] in (None,anchor)))
+    if not req.text and req.reply_to is None:
+        return no_extra and not draft["text"] and reply_matches
+    return (no_extra and draft["text"]==req.text and reply_matches and
+            draft["no_webpage"]==req.no_webpage and
+            draft["entities"]==projected_entities(native_entities(req.entities),req.text))
+
+
 SOUND_FIELDS=("ios_sound","android_sound","other_sound",
               "stories_ios_sound","stories_android_sound","stories_other_sound")
 
@@ -63,6 +79,34 @@ SOUND_FIELDS=("ios_sound","android_sound","other_sound",
 def sound_evidence(notify):
     return {name:sha256(bytes(value)).hexdigest() if value is not None else None
             for name in SOUND_FIELDS for value in (getattr(notify,name),)}
+
+
+def notification_projection(notify):
+    if not isinstance(notify,types.PeerNotifySettings):
+        raise TelyxError("dialog_notification_snapshot_unavailable")
+    return {"notifications":{"show_previews":notify.show_previews,"silent":notify.silent,
+                            "mute_until":mute_stamp(notify.mute_until),
+                            "stories_muted":notify.stories_muted,
+                            "stories_hide_sender":notify.stories_hide_sender},
+            "notification_sound_fingerprints":sound_evidence(notify)}
+
+
+def notification_patch(before,notify,options):
+    options=dict(options)
+    if "mute_until" in options:
+        raw=options["mute_until"]
+        options["mute_until"]=0 if raw=="off" else 2147483647 if raw=="forever" else int(
+            datetime.fromisoformat(raw).timestamp())
+    expected={**before["notifications"],**options}
+    # Optional native fields are ternary: retain observed explicit values.
+    settings=types.InputPeerNotifySettings(**{k:v for k,v in expected.items() if v is not None},
+        sound=notify.other_sound,stories_sound=notify.stories_other_sound)
+    def matches(actual):
+        return (all(actual["notifications"].get(k)==v or
+                    (k=="mute_until" and v==0 and actual["notifications"].get(k) is None)
+                    for k,v in expected.items()) and
+                actual["notification_sound_fingerprints"]==before["notification_sound_fingerprints"])
+    return settings,matches
 
 
 async def read_dialog(client,entity,actor,check,*,project=True,include_native=False):
@@ -77,19 +121,13 @@ async def read_dialog(client,entity,actor,check,*,project=True,include_native=Fa
         raise TelyxError("dialog_snapshot_unconfirmed")
     dialog=matches[0]
     notify=dialog.notify_settings
-    if not isinstance(notify,types.PeerNotifySettings):
-        raise TelyxError("dialog_notification_snapshot_unavailable")
     value={"peer":asdict(peer),"top_message_id":dialog.top_message,
            "read_inbox_max_id":dialog.read_inbox_max_id,"read_outbox_max_id":dialog.read_outbox_max_id,
            "unread_count":dialog.unread_count,"unread_mentions_count":dialog.unread_mentions_count,
            "unread_reactions_count":dialog.unread_reactions_count,
            "pinned":bool(dialog.pinned),"unread_mark":bool(dialog.unread_mark),
            "archived":dialog.folder_id==1,"folder_id":dialog.folder_id or 0,
-           "notifications":{"show_previews":notify.show_previews,"silent":notify.silent,
-                            "mute_until":mute_stamp(notify.mute_until),
-                            "stories_muted":notify.stories_muted,
-                            "stories_hide_sender":notify.stories_hide_sender},
-           "notification_sound_fingerprints":sound_evidence(notify),
+           **notification_projection(notify),
            "draft":draft_projection(dialog.draft,peer.marked_id,actor),"basis":"native_peer_dialog"}
     result=redact_json(redact_projected_links(value)) if project else value
     return (result,notify) if include_native else result
@@ -110,24 +148,10 @@ async def change_dialog(client,entity,actor,req,method,check,authorize):
         elif field=="unread_mark":
             native=functions.messages.MarkDialogUnreadRequest(dialog_peer,unread=value)
         else:
-            options=dict(value)
-            if "mute_until" in options:
-                raw=options["mute_until"]
-                options["mute_until"]=0 if raw=="off" else 2147483647 if raw=="forever" else int(
-                    datetime.fromisoformat(raw).timestamp())
-            expected={**before["notifications"],**options}
-            # Optional fields are ternary in the native schema. Retain
-            # observed explicit values rather than assume missing means patch.
-            native=functions.account.UpdateNotifySettingsRequest(types.InputNotifyPeer(input_peer),
-                types.InputPeerNotifySettings(**{k:v for k,v in expected.items() if v is not None},
-                    sound=notify.other_sound,stories_sound=notify.stories_other_sound))
+            settings,match_notifications=notification_patch(before,notify,value)
+            native=functions.account.UpdateNotifySettingsRequest(types.InputNotifyPeer(input_peer),settings)
         def matches(actual):
-            if field=="notifications":
-                return (all(actual[field].get(k)==v or
-                           (k=="mute_until" and v==0 and actual[field].get(k) is None)
-                           for k,v in expected.items()) and
-                        actual["notification_sound_fingerprints"]==before["notification_sound_fingerprints"])
-            return actual[field]==value
+            return match_notifications(actual) if field=="notifications" else actual[field]==value
     elif method=="dialog_read_history":
         maximum=(min(req.max_id,before["top_message_id"]) if req.max_id is not None
                  else before["top_message_id"])
@@ -154,20 +178,8 @@ async def change_dialog(client,entity,actor,req,method,check,authorize):
             reply=types.InputReplyToMessage(req.reply_to)
         native=functions.messages.SaveDraftRequest(input_peer,req.text,no_webpage=req.no_webpage,
                     entities=native_entities(req.entities),reply_to=reply)
-        entities=projected_entities(native_entities(req.entities),req.text)
         def matches(actual):
-            draft=actual["draft"]
-            if not req.text and req.reply_to is None:
-                return draft is None or (not draft["text"] and not draft["has_media"]
-                    and not draft["has_rich_message"] and not draft["has_reply"]
-                    and not draft["has_effect"] and not draft["has_suggested_post"])
-            return (draft is not None and draft["text"]==req.text and
-                    draft["entities"]==entities and draft["no_webpage"]==req.no_webpage and
-                    draft["reply_to"]==req.reply_to and not draft["has_media"] and
-                    not draft["has_rich_message"] and not draft["has_effect"] and
-                    not draft["has_suggested_post"] and
-                    draft["has_reply"]==(req.reply_to is not None) and
-                    (req.reply_to is None or draft["same_peer_reply"]))
+            return draft_matches(actual["draft"],req)
     def evidence(snapshot,transition):
         result={**snapshot,"transition":transition}
         if method!="dialog_draft_set":
