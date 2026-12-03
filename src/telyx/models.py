@@ -1503,7 +1503,10 @@ class BusinessRecipientsValue(StrictModel):
 class BusinessBotRecipientsValue(BusinessRecipientsValue):
     excluded_peer_ids: list[Annotated[int,Field(gt=0)]] = Field(default_factory=list)
 
-    _distinct_excluded=field_validator("excluded_peer_ids")(BusinessRecipientsValue.distinct_recipients)
+    @field_validator("excluded_peer_ids")
+    @classmethod
+    def distinct_excluded(cls,value):
+        return cls.distinct_recipients(value)
 
 
 class BusinessBotRightsValue(StrictModel):
