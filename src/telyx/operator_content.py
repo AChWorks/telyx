@@ -46,6 +46,10 @@ class ContentMenu:
             payload["reply_to" if mode == 1 else "message_id"] = t.ask("Message ID", lambda v: integer(v,1))
         payload["text"] = t.ask("Message text")
         payload["entities"] = self.entities(payload["text"])
+        if mode==2:
+            self.op.verify_topic_message(payload["message_id"])
+        else:
+            payload.update(self.op.topic_arguments())
         self.op.perform("edit_message" if mode == 2 else "send", payload)
 
     def payload(self, button=None):
@@ -63,7 +67,7 @@ class ContentMenu:
             t.line("Invalid contact or location values. Check the supplied test data.", "error")
             t.pause()
             return
-        payload = {"payload":value}
+        payload = {"payload":value,**self.op.topic_arguments()}
         if button:
             payload["button"] = {k:button[k] for k in ("message_id","row","column","button_key")}
         t.line("Only the explicitly entered test data will be sent to the active target.", "warning")
@@ -122,7 +126,7 @@ class ContentMenu:
         if t.choice(["Send to selected target", "Reply to message"]) == 1:
             payload["reply_to"] = t.ask("Message ID", lambda v:integer(v,1))
         if t.choice(["Send media", "Cancel"]) == 0:
-            self.op.perform("send_album" if mode == 1 else "send_media", payload)
+            self.op.perform("send_album" if mode == 1 else "send_media", {**payload,**self.op.topic_arguments()})
 
     def filter(self, *, optional=False):
         t = self.t

@@ -184,7 +184,8 @@ class EffectiveAuthority:
             selected=result.get("selected_admin_id",intent.get("admin_id"))
             if selected is not None:
                 self.check(req,method,marked_id=selected)
-        if action in ("chat_discussion_set","account_privacy_set","close_friends_set","account_authorization_set","account_authorization_revoke") or (action and action.startswith(("folder_","community_"))):
+        if action in ("chat_discussion_set","account_privacy_set","close_friends_set", "account_authorization_set","account_authorization_revoke","business_greeting_set","business_away_set",
+                      "account_personal_channel_set") or (action and action.startswith(("folder_","community_"))):
             for identifier in (set(intent.get("affected_peer_ids",[]))|set(result.get("affected_peer_ids",[]))|
                                set((progress or {}).get("affected_peer_ids",[]))):
                 self.check(req,method,marked_id=identifier)
@@ -232,6 +233,9 @@ class EffectiveAuthority:
                     for key in ("recipient_peer_ids","excluded_peer_ids"):
                         for mid in row.get("recipients",{}).get(key,[]):
                             self.check(req,method,marked_id=mid)
+        if action=="account_personal_channels_list":
+            for row in result.get("peers",[]):
+                self.check(req,method,marked_id=row["marked_id"])
         if action=="account_extended_profile_read" and result.get("personal_channel_id") is not None:
             self.check(req,method,marked_id=result["personal_channel_id"])
         if action=="community_participant_chats":

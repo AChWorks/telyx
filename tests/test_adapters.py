@@ -152,7 +152,10 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                                   "telyx_quick_reply_read", "telyx_quick_reply_append",
                                   "telyx_quick_reply_edit", "telyx_quick_reply_rename",
                                   "telyx_quick_reply_order", "telyx_quick_reply_delete_messages",
-                                  "telyx_quick_reply_delete", "telyx_quick_reply_send"})
+                                   "telyx_quick_reply_delete", "telyx_quick_reply_send",
+                                  "telyx_business_intro_set", "telyx_business_greeting_set", "telyx_business_away_set",
+                                  "telyx_account_emoji_status_list", "telyx_account_emoji_status_set",
+                                  "telyx_account_personal_channels_list", "telyx_account_personal_channel_set"})
                 models = {**REQUESTS, "scenario_run": ScenarioRun, "scenario_status": ScenarioStatus, "scenario_list": ScenarioList}
                 for tool in tools.tools:
                     method = tool.name.removeprefix("telyx_")

@@ -522,7 +522,7 @@ class Core:
                                 rule["peer_ids"]=[row["marked_id"] for row in visible]
                     if method in ("business_profile_read","business_connected_bots_list","account_extended_profile_read"):
                         result=self.authority.project_business(req,method,result)
-                    if method=="close_friends_read":
+                    if method in ("close_friends_read","account_personal_channels_list"):
                         visible=self.authority.filter_rows(req,method,result["peers"],"marked_id")
                         if len(visible)!=len(result["peers"]):
                             result["peer_selection_partial"]=True

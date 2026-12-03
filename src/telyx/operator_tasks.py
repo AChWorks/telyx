@@ -1,0 +1,222 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (c) 2026 AChWorks contributors.
+# Original project: https://github.com/AChWorks/telyx
+# Additional attribution terms: see NOTICE.
+
+"""Task-oriented native management over the existing typed Core contracts."""
+from pydantic import ValidationError
+
+from .config import TelyxError
+from .diagnostic import validation_issues
+from .models import CORE_METHODS, DURABLE_OPERATIONS, Scope
+from .operator_values import GuidedValues
+from .terminal import Back
+
+
+PROFILE = (
+    ("Read profile","account_profile"),("Edit name / bio","account_profile_update"),
+    ("Extended profile and Premium status","account_extended_profile_read"),
+    ("Set / clear birthday","account_birthday_set"),
+    ("List emoji statuses","account_emoji_status_list"),("Set / clear emoji status","account_emoji_status_set"),
+    ("Eligible personal channels","account_personal_channels_list"),("Set / clear personal channel","account_personal_channel_set"),
+    ("Read usernames","account_usernames_read"),("Check username availability","account_username_check"),
+    ("Set / clear username","account_username_set"),("Toggle collectible username","account_username_toggle"),
+    ("Order usernames","account_username_order"),
+    ("Read notification defaults","account_notification_read"),("Change notification defaults","account_notification_set"),
+    ("Read account preference","account_preference_read"),("Change account preference","account_preference_set"),
+)
+CONTACTS = (
+    ("List contacts","contacts_list"),("Add contact by ID","contact_add"),("Remove contact","contact_remove"),
+    ("Read Close Friends","close_friends_read"),("Set Close Friends","close_friends_set"),
+    ("List main / Stories blocklist","block_list"),("Read block status","block_read"),("Block / unblock","block_set"),
+)
+FOLDERS = (
+    ("List folders","folder_list"),("Create / edit folder","folder_set"),("Remove folder","folder_delete"),
+    ("Order folders","folder_order"),("Toggle folder tags","folder_tags_set"),
+    ("List shared folder invitations","folder_invites_list"),("Retrieve private link by reference","folder_invite_link"),
+    ("Export folder invitation","folder_invite_export"),("Edit folder invitation","folder_invite_edit"),
+    ("Revoke folder invitation","folder_invite_delete"),("Inspect shared folder invitation","folder_invite_inspect"),
+    ("Join shared folder","folder_invite_join"),("Join from another account's invitation reference","folder_invite_join_reference"),
+    ("Read available shared-folder updates","folder_updates_read"),("Join selected updates","folder_updates_join"),
+    ("Hide folder updates","folder_updates_hide"),("Read suggested peers before leaving","folder_leave_suggestions"),
+    ("Leave shared folder","folder_leave"),
+)
+SECURITY = (
+    ("Read security status","account_security_read"),("List native sessions / Web Logins / passkeys","account_authorizations_list"),
+    ("Change authorization settings","account_authorization_set"),("Revoke exact authorization","account_authorization_revoke"),
+    ("Read privacy rules","account_privacy_read"),("Set privacy rules","account_privacy_set"),
+    ("Read global privacy","account_global_privacy_read"),("Change global privacy","account_global_privacy_set"),
+)
+BUSINESS = (
+    ("Read Business profile","business_profile_read"),("Set / clear opening hours","business_hours_set"),
+    ("Set / clear location","business_location_set"),("Set / clear introduction","business_intro_set"),
+    ("Set / disable greeting","business_greeting_set"),("Set / disable away message","business_away_set"),
+    ("Connected Business bots","business_connected_bots_list"),
+    ("List Quick Replies","quick_reply_list"),("Read Quick Reply templates","quick_reply_read"),
+    ("Create / append text template","quick_reply_append"),("Edit template text","quick_reply_edit"),
+    ("Rename shortcut","quick_reply_rename"),("Order shortcuts","quick_reply_order"),
+    ("Delete selected templates","quick_reply_delete_messages"),("Delete shortcut","quick_reply_delete"),
+)
+CHAT_SETTINGS = (
+    ("Inspect chat","chat_inspect"),("Change chat setting","chat_configure"),("Configure available reactions","chat_reactions_set"),
+    ("Convert chat","chat_convert"),("Read linked chats","chat_links"),("Set / clear discussion link","chat_discussion_set"),
+    ("Read channel direct-message settings","chat_direct_messages_read"),("Configure channel direct messages","chat_direct_messages_set"),
+)
+PARTICIPANTS = (
+    ("List participants / administrators","participant_list"),("Read member and rights","participant_read"),
+    ("Set / remove administrator","participant_admin_set"),("Invite participant","participant_invite"),
+    ("Remove participant","participant_remove"),("Set / lift restrictions","participant_restrictions_set"),
+    ("Pending join requests","participant_request_list"),("Approve / decline request","participant_request_decide"),
+)
+INVITATIONS = (
+    ("List administrators with invitations","invite_admin_owners"),("List invitations","invite_admin_list"),
+    ("Read invitation importers","invite_admin_importers"),("Retrieve private link by reference","invite_admin_link"),
+    ("Create invitation","invite_admin_create"),("Edit invitation","invite_admin_edit"),
+    ("Revoke invitation","invite_admin_revoke"),("Delete revoked invitation","invite_admin_delete"),
+    ("Clear revoked invitations","invite_admin_clear_revoked"),
+)
+COMMUNITY = (
+    ("Inspect Community","community_inspect"),("Create Community","community_create"),
+    ("Change Community setting","community_configure"),("Expand / collapse Community","community_collapsed_set"),
+    ("Read link requests","community_link_requests"),("Set linked peer state","community_link_set"),
+    ("Approve / decline link request","community_request_decide"),("Decide all pending requests","community_requests_decide"),
+    ("Read participant joined chats","community_participant_chats"),("Ban / unban Community participant","community_participant_ban_set"),
+)
+TOPICS = (
+    ("List forum topics","topic_list"),("Read topic","topic_read"),("Create topic","topic_create"),
+    ("Edit / close / hide topic","topic_edit"),("Pin / unpin topic","topic_pin"),("Delete topic","topic_delete"),
+    ("List direct-message threads","monoforum_list"),("Read user thread","monoforum_read"),
+    ("Read user-thread history","monoforum_history"),("Mark user thread read","monoforum_read_history"),
+)
+INTERACTIONS = (
+    ("Read exact message state","message_interaction_read"),("Set / clear reactions","message_reactions_set"),
+    ("Pin / unpin message","message_pin_set"),("Create poll / quiz","poll_create"),("Vote / retract vote","poll_vote"),
+    ("Close poll","poll_close"),("List scheduled messages","scheduled_list"),("Schedule message","scheduled_create"),
+    ("Edit scheduled message","scheduled_edit"),("Cancel scheduled message","scheduled_cancel"),("Send scheduled message now","scheduled_send"),
+    ("Read available Send As identities","chat_send_as_read"),("Set stored Send As default (entire chat)","chat_send_as_set"),
+    ("Send Quick Reply to private peer (entire chat)","quick_reply_send"),
+)
+DIALOG = (
+    ("Read dialog state","dialog_read"),("Archive / pin / unread / notifications","dialog_configure"),
+    ("Set / clear draft","dialog_draft_set"),("Mark history read","dialog_read_history"),
+)
+TOPIC_DIALOG = (
+    ("Read topic state","topic_read"),("Change topic notifications","topic_notifications_set"),
+    ("Set / clear topic draft","topic_draft_set"),("Mark topic history read","topic_read_history"),
+)
+
+# Explicit effect descriptions for consequential operations; ordinary guided
+# mutations have one submit step, not a new delegated-API approval boundary.
+CONSEQUENCES = {
+    "account_authorization_revoke":"Revoke the selected remote authorization.",
+    "chat_convert":"Convert the selected chat; Telegram may not support reversal.",
+    "topic_delete":"Delete this exact topic and its history.",
+    "folder_leave":"Leave the selected folder and explicitly selected chats.",
+    "community_link_set":"Change the selected Community link state.",
+    "community_requests_decide":"Decide all current pending Community link requests.",
+    "invite_admin_clear_revoked":"Clear revoked invitations of the selected administrator.",
+    "account_emoji_status_set":"Set the status; collectible status can replace profile palette/pattern.",
+    "business_greeting_set":"Replace or disable the automatic greeting for the selected recipients.",
+    "business_away_set":"Replace or disable the automatic away message for the selected recipients.",
+}
+
+
+class TaskMenu:
+    def __init__(self, op):
+        self.op,self.t=op,op.terminal
+
+    @staticmethod
+    def scope_label(scope):
+        return " / ".join(str(scope[key]) for key in ("network","account","target") if key in scope)
+
+    def heading(self,title,scope):
+        scope=scope() if callable(scope) else scope
+        self.t.clear()
+        self.t.line("Telyx | "+title,"title")
+        if scope:
+            self.t.line(self.scope_label(scope),"muted")
+            context=self.op.topic_arguments(scope)
+            if context:
+                self.t.line("Topic #"+str(context["topic_id"]),"muted")
+
+    def group(self,title,scope,entries):
+        while True:
+            self.heading(title,scope)
+            current=scope() if callable(scope) else scope
+            prompt=f"{title} | {self.scope_label(current)}" if current else title
+            try:
+                choice=self.t.choice([label for label,_ in entries],
+                    prompt=prompt,redraw=lambda:self.heading(title,scope))
+            except Back:
+                return
+            label,action=entries[choice]
+            try:
+                if isinstance(action,str):
+                    self.execute(action,current,label=label,select_created=action=="community_create")
+                else:
+                    action()
+            except Back:
+                continue
+            except TelyxError as exc:
+                self.op.report({"ok":False,"error":exc.details},label)
+            except KeyboardInterrupt:
+                self.op.notice=("Wait cancelled. Check the previous operation before retrying.","warning")
+
+    def execute(self,method,scope,label=None,*,initial=None,select_created=False):
+        op,t=self.op,self.t
+        spec=CORE_METHODS[method]
+        model=spec.model
+        # Scope is supplied by the selected workflow, not an editable field.
+        scope={key:scope[key] for key in ("network","account",*(("target",) if issubclass(model,Scope) else ()))}
+        self.heading(label or method.replace("_"," ").capitalize(),scope)
+        schema=model.model_json_schema()
+        names=[key for key in schema["properties"] if key not in ("network","account","target","operation_id")]
+        if "target" in scope and "topic_id" not in names and op.topic_arguments(scope):
+            t.line("This operation applies to the entire selected peer, not just the active topic.","muted")
+        seed=dict(initial or {})
+        if "topic_id" in names and "target" in scope and "topic_id" not in seed:
+            seed.update(op.topic_arguments(scope))
+        if "source_target" in names or "source_account" in names:
+            op.snapshot()
+            source_account=scope["account"]
+            if "source_account" in names:
+                candidates=[a for a,v in op.registry["accounts"].items() if v["network"]==scope["network"]]
+                source_account=candidates[t.choice(candidates,prompt="Source account on "+scope["network"])]
+                seed["source_account"]=source_account
+            if "source_target" in names:
+                targets=list(op.registry["accounts"][source_account]["targets"])
+                seed["source_target"]=targets[t.choice(targets,prompt="Select source peer")]
+        t.line(spec.description,"muted")
+        editor=GuidedValues(t,schema)
+        args=editor.fields(names,set(schema.get("required",[])),initial=seed,title="Optional fields")
+        # Validate the same request before execution without allocating an
+        # operation ID or performing a provider call on invalid input.
+        mutating=method in DURABLE_OPERATIONS
+        try:
+            model.model_validate({**scope,**args,**({"operation_id":"operator-preview"} if mutating else {})})
+        except ValidationError as exc:
+            raise TelyxError("invalid_request",issues=validation_issues(exc,model)) from None
+        if mutating:
+            consequence=CONSEQUENCES.get(method)
+            if consequence:
+                t.line(consequence,"warning")
+            context=f" | Topic #{args['topic_id']}" if args.get("topic_id") is not None else ""
+            if t.choice(["Apply","Cancel"],prompt=f"{label or method} | {self.scope_label(scope)}{context}")!=0:
+                return None
+            result=op.perform(method,args,scope=scope)
+        else:
+            result=op.call(method,{**scope,**args})
+            op.report(result,label or method)
+        if select_created and result and result.get("ok"):
+            value=result.get("result",{})
+            mid=value.get("marked_id")
+            if type(mid) is int and t.choice(["Select newly created peer","Return"])==0:
+                account={k:scope[k] for k in ("network","account")}
+                selected=op.call("peer_associate",{**account,"marked_id":mid})
+                if selected.get("ok"):
+                    op.scope={**account,"target":selected["result"]["target"]}
+                    op.topic_context=None
+                    op.active_account=account["account"]
+                    op.snapshot()
+                op.report(selected,"Select created peer")
+        return result

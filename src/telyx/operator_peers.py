@@ -6,6 +6,7 @@
 """Guided discovery and exact peer membership on the trusted operator surface."""
 from .terminal import Back
 from .models import normalize_invite
+from .config import TelyxError
 from .operator_credentials import hidden_value
 
 
@@ -34,7 +35,11 @@ class PeerMenu:
         if not result.get("ok"):
             self.op.report(result, "Peer selection")
             return
-        self.op.scope = {**account, "target": result["result"]["target"]}
+        selected = {**account, "target": result["result"]["target"]}
+        if selected!=self.op.scope:
+            self.op.topic_context=None
+        self.op.scope=selected
+        self.op.active_account=account["account"]
         self.op.snapshot()
         self.t.line(f"Selected: {self.label(peer)}", "success")
         self.t.line("Local association only; Telegram membership was not changed.", "muted")
@@ -175,30 +180,62 @@ class PeerMenu:
                     self.associate(account,actual["peer"])
 
     def run(self):
-        op, t = self.op, self.t
-        op.ready()
-        alias, info = op.select_account()
-        account = {"network": info["network"], "account": alias}
+        from .operator_tasks import (TaskMenu,CHAT_SETTINGS,PARTICIPANTS,INVITATIONS,TOPICS,COMMUNITY)
+        op,t=self.op,self.t
+        account=op.account_scope()
+        menu=TaskMenu(op)
         while True:
             self.header(account)
             try:
-                choice = t.choice(["Browse dialogs", "Search dialogs", "Resolve by ID or username",
-                                   "Selected peer membership", "Inspect private invitation",
-                                   "Inspect account operation"], redraw=lambda: self.header(account))
+                choice=t.choice(["Browse dialogs","Search dialogs","Resolve by ID or username",
+                    "Overview & membership","Inspect private invitation","Inspect account operation",
+                    "Create group / channel / forum","Chat settings & conversion","Participants & admins",
+                    "Invitations & requests","Topics & threads","Community management",
+                    "Change active account"],redraw=lambda:self.header(account))
             except Back:
                 return
             try:
-                if choice == 0:
+                if choice==0:
                     self.browse(account)
-                elif choice == 1:
-                    self.browse(account, t.ask("Search by name, username, type or ID", lambda v: v.strip() or None))
-                elif choice == 2:
+                elif choice==1:
+                    self.browse(account,t.ask("Search by name, username, type or ID",lambda v:v.strip() or None))
+                elif choice==2:
                     self.resolve(account)
-                elif choice == 3:
-                    self.membership(account)
-                elif choice == 4:
+                elif choice==4:
                     self.invite(account)
-                else:
+                elif choice==5:
                     op.inspect_operation(scope=account)
+                elif choice==6:
+                    menu.execute("chat_create",account,label="Create group / channel / forum",select_created=True)
+                elif choice==12:
+                    previous=account
+                    account=op.account_scope(choose=True)
+                    if account!=previous:
+                        op.scope=None
+                        op.topic_context=None
+                elif choice==11:
+                    # Inventory can be used even without an existing selected peer.
+                    entries=[("List joined Communities","community_list")]
+                    if op.scope and all(op.scope.get(k)==v for k,v in account.items()):
+                        entries.extend(COMMUNITY)
+                    menu.group("Community management",op.scope if len(entries)>1 else account,tuple(entries))
+                else:
+                    if not op.scope or any(op.scope.get(k)!=v for k,v in account.items()):
+                        t.line("Select a peer on this account first.","warning")
+                        t.pause()
+                        continue
+                    scope=dict(op.scope)
+                    if choice==3:
+                        menu.group("Overview & membership",scope,(
+                            ("Read / join / leave membership",lambda:self.membership(account)),
+                            ("Read dialog state","dialog_read"),("Read verified peer identity","identity")))
+                    elif choice==10:
+                        menu.group("Topics & threads",scope,TOPICS+(("Select active forum topic",op.select_topic),))
+                    else:
+                        title,entries={7:("Chat settings & conversion",CHAT_SETTINGS),8:("Participants & admins",PARTICIPANTS),
+                            9:("Invitations & requests",INVITATIONS)}[choice]
+                        menu.group(title,scope,entries)
             except Back:
                 continue
+            except TelyxError as exc:
+                op.report({"ok":False,"error":exc.details})

@@ -370,22 +370,16 @@ service, Select active target and MCP Tunnel Management.
   subscription invitations do not trigger purchases. After verified join,
   the peer can be selected as a local association. **Inspect account
   operation** recovers the original account-scoped operation ID without
-  requiring a target. Profile, session/Web Login/passkey inventory and exact authorization management, two-step configuration status, privacy, global preferences, notification defaults,
-  usernames, Close Friends, contact, group/channel creation, conversion,
-  settings/reactions/discussion links, Community configuration/admin/moderation and
-  link-request snapshots, channel direct-message
-  configuration and monoforum user-thread reads, topic lifecycle/account state
-  and scoped text/payload/media/album/history/forward,
-  dialog/folder/notification/draft management, native shared-folder invitations
-  and reference-based imports, selected folder updates/leave, main/Stories
-  blocklist management, participant/admin management, invite
-  administration/importer history/revoked-link cleanup, automatic multi-account reference joins and request
-  decision contracts, normalized account/peer observations and SDK difference recovery are available through CLI/API/MCP and the guided
-  scenario builder. Explicit private invite link retrieval is a
-  direct method, not a retained scenario result. Dedicated direct-management
-  menus, specialized memberships and remaining chat settings are tracked in
-  Issue #22; this package does not claim those menus are implemented.
-- **Targets & bot lifecycle > Manage target registrations** adds existing
+  requiring a target. The **Accounts & sessions** task groups expose profile/preferences,
+  privacy/security/session authorizations, contacts, Close Friends, blocklists,
+  folders/shared invitations, Business configuration and Quick Replies using
+  the same typed Core contracts. They work without a target when account-scoped.
+  **Peers & membership** additionally exposes native creation, chat settings,
+  participants, invite administration, forum topics, monoforum reads and
+  Community management. Select a newly created verified peer to associate it
+  locally. Private invitations retain their existing explicit hidden-input
+  and reference-based paths.
+- **Targets & bot lifecycle > Inventory > Manage target registrations** adds existing
   bots or explicit group/channel peers, edits selectors, and removes local
   registrations. Group/channel registration and changed selectors are
   verified before publication. Local removal preserves remote peers,
@@ -393,7 +387,7 @@ service, Select active target and MCP Tunnel Management.
   Prepared bot targets can be created and corrected through the live Core;
   retained creation/rotation credentials can be reconciled using the
   original operation ID.
-- **Targets & bot lifecycle > Inspect bot / Configure bot setting**
+- **Targets & bot lifecycle > Settings > Inspect bot / Configure bot setting**
   provides guided forms for the supported typed settings: names and
   descriptions (language selection), commands (audience and language),
   Menu Button & Mini App (default or selected account), native features,
@@ -402,7 +396,7 @@ service, Select active target and MCP Tunnel Management.
   patches include native observed compatible boolean fields; omitted
   fields are not intentionally changed. Command lists are replacements,
   with guided entry, JSON entry or explicit clear.
-- **Webhook Management** is available on both configured networks, with
+- **Targets & bot lifecycle > Integrations > Webhook Management** is available on both configured networks, with
   inspection, configuration, removal, delivery diagnostics and a local
   private secret entry/reference. The selected account determines the
   provider network; the terminal does not choose another route. The
@@ -426,7 +420,12 @@ service, Select active target and MCP Tunnel Management.
   target before reusing it through the advanced file option. Media, public
   certificates, existing sessions, advanced registry imports and imported
   scenario plans still take real file inputs.
-- Chat history displays message IDs, text, media summaries and keyboard
+- **Interactive chat** groups history/search, send/reply/media, forward/copy,
+  draft/read/notifications and native interactions. The verified active forum
+  topic is retained for the exact selected peer and passed to supported
+  operations; switching peers clears it. Peer-wide operations are identified
+  separately. Monoforum thread reads still use explicit thread IDs.
+  Chat history displays message IDs, text, media summaries and keyboard
   labels. Select a current observed inline callback or ordinary reply-keyboard
   button, or explicitly enter contact/location test data for a supported
   request button. Client-only buttons (for example URL and Mini App) display

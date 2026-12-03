@@ -1297,6 +1297,10 @@ not a safe invitation to repeat an effect with a new operation ID.
 | account_owned_bots_list | Native owned bot inventory, not bot tokens or Managed Bots lifecycle |
 | account_extended_profile_read, account_birthday_set | Own birthday, Premium flag, emoji status and personal-channel metadata; set/clear birthday |
 | business_profile_read, business_hours_set, business_location_set | Verified own Business profile, greeting/away/intro metadata; set/clear native weekly hours or location |
+| account_emoji_status_list, account_emoji_status_set | Native default/recent/collectible inventories; set an explicit document or collectible ID with optional UTC expiry, or clear; verify own profile |
+| account_personal_channels_list, account_personal_channel_set | Provider-eligible marked broadcast channels, explicit completeness, verified set/clear of own profile association |
+| business_intro_set | Set/clear greeting-screen title and description; preserve current sticker unless explicitly removed |
+| business_greeting_set, business_away_set | Configure/disable using an existing Quick Reply shortcut ID, recipient rules and inactivity days or away schedule; verify own profile |
 | business_connected_bots_list | Exact connected bots, rights and recipient rules; no credentials; existing custom peer grants filter related identities |
 | quick_reply_list, quick_reply_read | Native shortcut inventory and separate template message IDs; explicit completeness |
 | quick_reply_append, quick_reply_edit, quick_reply_rename, quick_reply_order | Create/append formatted text, edit selected template, rename and reorder shortcuts; authoritative native readback |
@@ -1317,13 +1321,16 @@ Business profile values and associated bot/recipient identities use the
 same current account and custom peer authority for direct reads and retained
 scenario evidence. Weekly intervals are normalized as coverage of one native
 week, including wraparound. Clearing uses null. The native provider decides
-eligibility, rather than inferring it from Premium status alone. Greeting,
-away, intro and connection mutation/actor workflows remain separate work.
+eligibility, rather than inferring it from Premium status alone. Greeting and away configuration verifies the current Quick Reply and the old
+and new explicit recipient IDs. Intro text changes preserve the existing
+sticker by default. Connected Business bot mutation/actor workflows and rich
+template construction remain separate work.
 The new scheduled/Quick Reply raw observations retain resource IDs and
 safe metadata, not template or scheduled bodies. They are observations,
 not proof of complete provider delivery; use exact readback/recovery.
 
-All these contracts have synthetic native-boundary coverage; this is not a
-claim of real Telegram Main/Test, Business, Premium or real-client
-qualification. No actual account mutation is part of automated acceptance.
+These contracts have synthetic native-boundary coverage. Actual provider
+acceptance is recorded separately against the exact candidate in Issue #22;
+provider entitlement and real-client qualification must not be inferred from
+synthetic acceptance. No actual account mutation is part of automated tests.
 See Issue #22 for remaining obligations and current candidate evidence.

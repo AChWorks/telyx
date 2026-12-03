@@ -168,7 +168,7 @@ class OperatorSettingTests(unittest.TestCase):
     def test_token_destination_offline_via_bot_menu(self):
         self.close_core()
         self.op.ready = Mock(side_effect=AssertionError("Reference change requires no active Core"))
-        menu, out = self.menu("9\n3\nnew-token-file\n1\n0\n", "test")
+        menu, out = self.menu("3\n2\n3\nnew-token-file\n1\n0\n0\n", "test")
         self.op.bots()
         data = json.loads((self.state / "config.json").read_text())
         self.assertEqual(data["accounts"]["bob"]["targets"]["probe"]["token_file"], str(self.state / "new-token-file"))
@@ -286,7 +286,7 @@ class ChatMenuTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             state = Path(root)
             config(state)
-            t, _ = scripted("10\n17\nA reply\n11\n18\nChanged text\n12\n19\n2\n2\n12\n20\n1\n1\n0\n")
+            t, _ = scripted("2\n2\n17\nA reply\n3\n18\nChanged text\n4\n19\n2\n2\n4\n20\n1\n1\n0\n0\n")
             op = Operator(state, t)
             op.scope = {"network": "test", "account": "bob", "target": "probe"}
             op.snapshot = Mock()

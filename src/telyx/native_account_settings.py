@@ -12,7 +12,7 @@ from telethon import errors,functions,types,utils
 from .bot_api import redact_json
 from .config import TelyxError
 from .native_account import verify_self,contact_snapshot,contact_reference,contact_projection
-from .native_business import BUSINESS_READS,BUSINESS_MUTATIONS,read_business,change_business
+from .native_business import BUSINESS_READS,BUSINESS_MUTATIONS,read_business,change_business,business_related_ids
 from .native_authorizations import read_authorizations,read_security,change_authorization
 from .native_dialogs import notification_patch,notification_projection
 from .peers import peer_id
@@ -423,7 +423,7 @@ def setting_peer_ids(method,req):
         return sorted(rule_ids(rule.model_dump() for rule in req.rules))
     if method=="close_friends_set":
         return list(req.peer_ids)
-    return []
+    return business_related_ids(method,req)
 
 
 async def read_account_setting(client,actor,req,method,check):

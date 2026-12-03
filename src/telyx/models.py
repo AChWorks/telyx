@@ -1389,6 +1389,123 @@ class BusinessLocationSet(AccountOperation):
     location: BusinessLocation | None
 
 
+def native_timestamp(value):
+    if value is None:
+        return None
+    parsed=datetime.fromisoformat(value)
+    if parsed.utcoffset() is None or parsed.microsecond:
+        raise ValueError("provide a timezone-aware timestamp in whole seconds")
+    return parsed.astimezone(timezone.utc).isoformat()
+
+
+class BusinessIntroValue(StrictModel):
+    title: str
+    description: str
+    keep_sticker: bool = True
+
+
+class BusinessIntroSet(AccountOperation):
+    intro: BusinessIntroValue | None
+
+
+class BusinessRecipientsValue(StrictModel):
+    existing_chats: bool = False
+    new_chats: bool = False
+    contacts: bool = False
+    non_contacts: bool = False
+    exclude_selected: bool = False
+    recipient_peer_ids: list[Annotated[int,Field(gt=0)]] = Field(default_factory=list)
+
+    @field_validator("recipient_peer_ids")
+    @classmethod
+    def distinct_recipients(cls,value):
+        if len(set(value))!=len(value):
+            raise ValueError("select distinct native user IDs")
+        return value
+
+
+class BusinessGreetingValue(StrictModel):
+    shortcut_id: int = Field(gt=0)
+    recipients: BusinessRecipientsValue
+    no_activity_days: int = Field(gt=0)
+
+
+class BusinessGreetingSet(AccountOperation):
+    greeting: BusinessGreetingValue | None
+
+
+class BusinessAwaySchedule(StrictModel):
+    kind: Literal["always","outside_work_hours","custom"]
+    start: str | None = None
+    end: str | None = None
+
+    _timestamps=field_validator("start","end")(native_timestamp)
+
+    @model_validator(mode="after")
+    def interval(self):
+        if self.kind=="custom":
+            if self.start is None or self.end is None or self.start>=self.end:
+                raise ValueError("provide an ordered custom schedule interval")
+        elif self.start is not None or self.end is not None:
+            raise ValueError("dates belong only to a custom schedule")
+        return self
+
+
+class BusinessAwayValue(StrictModel):
+    shortcut_id: int = Field(gt=0)
+    recipients: BusinessRecipientsValue
+    schedule: BusinessAwaySchedule
+    offline_only: bool = False
+
+
+class BusinessAwaySet(AccountOperation):
+    away: BusinessAwayValue | None
+
+
+class EmojiStatusValue(StrictModel):
+    kind: Literal["document","collectible"]
+    document_id: int | None = Field(default=None,gt=0)
+    collectible_id: int | None = Field(default=None,gt=0)
+    until: str | None = None
+
+    _timestamp=field_validator("until")(native_timestamp)
+
+    @model_validator(mode="after")
+    def identity(self):
+        if self.kind=="document":
+            valid=self.document_id is not None and self.collectible_id is None
+        else:
+            valid=self.collectible_id is not None and self.document_id is None
+        if not valid:
+            raise ValueError("provide the ID for the selected emoji status kind")
+        return self
+
+
+class EmojiStatusSet(AccountOperation):
+    emoji_status: EmojiStatusValue | None
+
+
+class EmojiStatusList(AccountScope):
+    kind: Literal["recent","default","collectible"] = "default"
+
+
+class PersonalChannelSet(AccountOperation):
+    personal_channel_id: int | None
+
+    @field_validator("personal_channel_id")
+    @classmethod
+    def channel_identity(cls,value):
+        if value is not None:
+            from .peers import peer_namespace
+            try:
+                valid=peer_namespace(value)=="channel"
+            except TelyxError:
+                valid=False
+            if not valid:
+                raise ValueError("provide a marked channel ID or null to clear")
+        return value
+
+
 class BirthdayValue(StrictModel):
     day: int = Field(ge=1,le=31)
     month: int = Field(ge=1,le=12)
@@ -1601,6 +1718,13 @@ CORE_METHODS = {
     "business_profile_read": MethodContract(AccountScope, "Read actual own Business hours, location, intro and automated message configuration plus current Premium entitlement.", scenario=True, account_wide=True),
     "business_hours_set": MethodContract(BusinessHoursSet, "Replace or clear native Business hours with normalized weekly intervals and provider readback.", "account_mutation", scenario=True, account_wide=True),
     "business_location_set": MethodContract(BusinessLocationSet, "Replace or clear Business public location with optional exact coordinates; verify native profile.", "account_mutation", scenario=True, account_wide=True),
+    "business_intro_set": MethodContract(BusinessIntroSet, "Replace or clear native Business introduction text; preserve current sticker unless explicitly removed. Verify native profile.", "account_mutation", scenario=True, account_wide=True),
+    "business_greeting_set": MethodContract(BusinessGreetingSet, "Configure or disable Business greeting using an existing Quick Reply and explicit recipients; verify native profile.", "account_mutation", scenario=True, account_wide=True),
+    "business_away_set": MethodContract(BusinessAwaySet, "Configure or disable Business away message with native schedule, Quick Reply and recipients; verify native profile.", "account_mutation", scenario=True, account_wide=True),
+    "account_emoji_status_list": MethodContract(EmojiStatusList, "List recent, default or available collectible emoji statuses from Telegram without purchasing anything.", scenario=True, account_wide=True),
+    "account_emoji_status_set": MethodContract(EmojiStatusSet, "Set or clear an explicit native document or collectible emoji status; verify actual profile.", "account_mutation", scenario=True, account_wide=True),
+    "account_personal_channels_list": MethodContract(AccountScope, "List provider-eligible public personal channels for the selected profile.", scenario=True, account_wide=True),
+    "account_personal_channel_set": MethodContract(PersonalChannelSet, "Associate or clear an exact eligible personal channel; verify profile readback.", "account_mutation", scenario=True, account_wide=True),
     "business_connected_bots_list": MethodContract(AccountScope, "Read connected Business bots, native rights and recipient selectors without credentials.", scenario=True, account_wide=True),
     "account_extended_profile_read": MethodContract(AccountScope, "Read verified own birthday, Premium, emoji status and personal channel references; no session credentials.", scenario=True, account_wide=True),
     "account_birthday_set": MethodContract(BirthdaySet, "Set or clear own birthday (year optional), with actual provider readback.", "account_mutation", scenario=True, account_wide=True),

@@ -225,6 +225,8 @@ class Operator:
         self.owned = None
         self.service_log = None
         self.scope = None
+        self.topic_context = None
+        self.active_account = None
         self.notice = None
         self.recovery = Recovery(state)
         self.last_operation = None
@@ -287,6 +289,7 @@ class Operator:
             if (account is None or account["network"] != self.scope["network"] or
                     self.scope["target"] not in account["targets"]):
                 self.scope = None
+                self.topic_context = None
         self.connection = "Not verified" if self.running else "Core stopped / unavailable"
         if self.scope and self.running:
             value = self.call("diagnostics", self.scope)
@@ -372,11 +375,89 @@ class Operator:
             raise Back()
         target = targets[self.terminal.choice(targets, prompt="Select a target")]
         self.scope = {"network": account["network"], "account": alias, "target": target}
+        if self.topic_context and self.topic_context[0]!=self.scope:
+            self.topic_context=None
+        self.active_account=alias
         return self.scope
 
     def scoped(self):
         self.ready()
         return self.scope or self.select_target()
+
+    def account_scope(self, *, choose=False):
+        self.ready()
+        if not choose:
+            alias=self.scope["account"] if self.scope else self.active_account
+            account=self.registry["accounts"].get(alias)
+            if account is not None:
+                self.active_account=alias
+                return {"network":account["network"],"account":alias}
+        alias,account=self.select_account()
+        self.active_account=alias
+        return {"network":account["network"],"account":alias}
+
+    def topic_arguments(self, scope=None):
+        scope=self.scope if scope is None else scope
+        if self.topic_context is not None and scope==self.topic_context[0]:
+            return {"topic_id":self.topic_context[1]}
+        return {}
+
+    def select_topic(self):
+        t=self.terminal
+        scope=dict(self.scoped())
+        mode=t.choice(["Entire chat","Select forum topic by ID","Browse forum topics"],
+                      prompt="Chat context | "+"/".join(scope.values()))
+        if mode==0:
+            self.topic_context=None
+            return
+        if mode==1:
+            topic_id=t.ask("Forum topic ID",lambda v:integer(v,1))
+        else:
+            query=t.ask("Topic search (blank for all)",allow_empty=True,cancel=False)
+            offset=0
+            previous=[]
+            while True:
+                response=self.call("topic_list",{**scope,"offset":offset,"limit":20,**({"query":query} if query else {})})
+                if not response.get("ok"):
+                    self.report(response,"Forum topics")
+                    return
+                page=response["result"]
+                rows=[row for row in page["topics"] if row.get("state")=="active"]
+                actions=[(f"{row['title']} | #{row['topic_id']}",row["topic_id"]) for row in rows]
+                if page.get("next_offset") is not None:
+                    actions.append(("Next provider page","next"))
+                if previous:
+                    actions.append(("Previous provider page","previous"))
+                if not page.get("complete"):
+                    t.line("Provider results are incomplete or paged.","warning")
+                if not actions:
+                    t.line("No active topics on this page.","muted")
+                    t.pause()
+                    return
+                selected=actions[t.choice([label for label,_ in actions],prompt="Choose topic")][1]
+                if selected=="next":
+                    previous.append(offset);offset=page["next_offset"]
+                elif selected=="previous":
+                    offset=previous.pop()
+                else:
+                    topic_id=selected
+                    break
+        verified=self.call("topic_read",{**scope,"topic_id":topic_id})
+        if not verified.get("ok") or verified.get("result",{}).get("state")!="active":
+            self.report(verified if not verified.get("ok") else {"ok":False,"error":{"kind":"forum_topic_unavailable"}})
+            return
+        self.topic_context=(scope,topic_id)
+        t.line(f"Selected topic #{topic_id}","success")
+        t.pause()
+
+    def verify_topic_message(self, message_id):
+        topic=self.topic_arguments()
+        if topic:
+            result=self.call("message_interaction_read",{**self.scope,**topic,"message_id":message_id})
+            if not result.get("ok"):
+                self.report(result,"Message in selected topic")
+                raise Back()
+
 
     def recovery_records(self, kind=None):
         entries, invalid = self.recovery.records(kind)
@@ -844,7 +925,9 @@ class Operator:
                 action = self.terminal.choice(["Add account", "Verify account identity",
                                                "Select active account and target", "Apply private registry JSON (advanced)",
                                                "Remove account", "Edit account / AI access",
-                                               "API applications"],
+                                               "API applications", "Account profile & preferences",
+                                               "Contacts & folders", "Sessions & security", "Business & Quick Replies",
+                                               "Change active management account"],
                                               redraw=lambda: self.header("Accounts & sessions"))
             except Back:
                 return
@@ -861,6 +944,23 @@ class Operator:
                     from .operator_management import ManagementMenu
                     menu = ManagementMenu(self)
                     (menu.account if action == 5 else menu.applications)()
+                elif action >= 7:
+                    from .operator_tasks import TaskMenu,PROFILE,CONTACTS,FOLDERS,SECURITY,BUSINESS
+                    scope=self.account_scope(choose=action==11)
+                    if action==11:
+                        if self.scope and self.scope["account"]!=scope["account"]:
+                            self.scope=None
+                            self.topic_context=None
+                        continue
+                    menu=TaskMenu(self)
+                    if action==8:
+                        menu.group("Contacts & folders",scope,(
+                            ("Contacts / Close Friends / blocklists",lambda:menu.group("Contacts",scope,CONTACTS)),
+                            ("Folders & shared invitations",lambda:menu.group("Folders",scope,FOLDERS))))
+                    else:
+                        title,entries={7:("Account profile & preferences",PROFILE),9:("Sessions & security",SECURITY),
+                                       10:("Business & Quick Replies",BUSINESS)}[action]
+                        menu.group(title,scope,entries)
                 else:
                     # Allow a complete, validated replacement to repair a
                     # malformed private registry; still compare exact bytes.
@@ -881,61 +981,64 @@ class Operator:
         PeerMenu(self).run()
 
     def bots(self):
+        from .operator_tasks import TaskMenu
         from .operator_settings import BotSettingsMenu
-        t = self.terminal
-        settings = BotSettingsMenu(self)
+        from .operator_management import ManagementMenu
+        t=self.terminal
+        menu=TaskMenu(self)
+        settings=BotSettingsMenu(self)
+        management=ManagementMenu(self)
+        def selected_action(action):
+            # Local references can be prepared offline; remote settings need Core.
+            if action in ("webhook","reference"):
+                self.scope=self.scope or self.select_target()
+                (settings.webhook if action=="webhook" else lambda:settings.reference("token_file"))()
+            else:
+                scope=self.scoped()
+                if action=="inspect":
+                    settings.inspect()
+                elif action=="configure":
+                    settings.configure()
+                else:
+                    t.line(f"{'Rotate token for' if action=='rotate' else 'Permanently delete'}: {scope['target']}","warning")
+                    t.line(f"Account: {scope['account']} / Network: {scope['network']}","warning")
+                    if t.ask("Type the exact target alias to confirm")!=scope["target"]:
+                        self.notice=("Target confirmation did not match. Nothing was changed.","warning")
+                        return
+                    self.perform("bot_rotate" if action=="rotate" else "bot_delete",{})
+        def owned():
+            menu.execute("account_owned_bots_list",self.account_scope(),label="Owned native bots")
+        def registrations():
+            self.snapshot()
+            menu.group("Inventory",lambda:self.scope or {},(
+                ("Add bot target",self.add_target),("Select bot target",self.select_target),
+                ("Manage target registrations",management.targets),("Owned native bots",owned)))
         while True:
             self.snapshot()
             self.header("Targets & bot lifecycle")
             try:
-                action = t.choice(["Add bot target", "Select bot target", "Inspect bot",
-                                   "Create dedicated bot", "Configure bot setting",
-                                   "Rotate dedicated bot token", "Delete dedicated bot",
-                                   "Webhook Management", "Private bot token reference",
-                                   "Manage target registrations"],
-                                  redraw=lambda: self.header("Targets & bot lifecycle"))
+                action=t.choice(["Inventory","Settings","Integrations","Lifecycle"],
+                                redraw=lambda:self.header("Targets & bot lifecycle"))
             except Back:
                 return
             try:
-                if action == 0:
-                    self.add_target()
-                    continue
-                if action == 1:
-                    self.select_target()
-                    continue
-                if action == 9:
-                    from .operator_management import ManagementMenu
-                    ManagementMenu(self).targets()
-                    continue
-                if action in (7, 8):
-                    self.scope = self.scope or self.select_target()
-                    if action == 7:
-                        settings.webhook()
-                    else:
-                        settings.reference("token_file")
-                    continue
-                if action == 3:
-                    from .operator_management import ManagementMenu
-                    ManagementMenu(self).create_bot()
-                    continue
-                scope = self.scoped()
-                if action == 2:
-                    settings.inspect()
-                elif action == 4:
-                    settings.configure()
+                if action==0:
+                    registrations()
+                elif action==1:
+                    menu.group("Settings",lambda:self.scope or {},(("Inspect bot",lambda:selected_action("inspect")),
+                        ("Configure bot setting",lambda:selected_action("configure"))))
+                elif action==2:
+                    menu.group("Integrations",lambda:self.scope or {},(("Webhook Management",lambda:selected_action("webhook")),
+                        ("Private bot token reference",lambda:selected_action("reference"))))
                 else:
-                    # These are consequential dedicated-bot effects, not a
-                    # hidden implicit result of another menu action.
-                    t.line(f"{'Rotate token for' if action == 5 else 'Permanently delete'}: {scope['target']}", "warning")
-                    t.line(f"Account: {scope['account']} / Network: {scope['network']}", "warning")
-                    if t.ask("Type the exact target alias to confirm") != scope["target"]:
-                        self.notice = ("Target confirmation did not match. Nothing was changed.", "warning")
-                        continue
-                    self.perform("bot_rotate" if action == 5 else "bot_delete", {})
+                    menu.group("Lifecycle",lambda:self.scope or {},(("Create dedicated bot",management.create_bot),
+                        ("Rotate dedicated bot token",lambda:selected_action("rotate")),
+                        ("Delete dedicated bot",lambda:selected_action("delete")),
+                        ("Manage prepared target / reconcile creation",management.targets)))
             except Back:
                 continue
             except TelyxError as exc:
-                self.report({"ok": False, "error": exc.details})
+                self.report({"ok":False,"error":exc.details})
 
     def stage_local_file(self, path, *, validator=None):
         """Stage an explicitly selected regular file using the scoped artifact API."""
@@ -972,92 +1075,118 @@ class Operator:
             raise Back() from None
 
     def chat(self):
-        t = self.terminal
+        from .operator_tasks import TaskMenu,INTERACTIONS,DIALOG,TOPIC_DIALOG
+        t=self.terminal
         self.scoped()
+        menu=TaskMenu(self)
+        def old_actions(items):
+            return tuple((label,lambda action=action:self.chat_action(action)) for label,action in items)
         while True:
             self.snapshot()
-            self.header("Interactive chat")
             if not self.scope:
                 return
+            scope=dict(self.scope)
+            menu.heading("Interactive chat",scope)
             try:
-                action = t.choice(["Read chat history", "Send text / bot command", "Use observed button",
-                                   "Read observed events", "Wait for matching event", "Inspect operation",
-                                   "Send media file", "Inspect attachment digest", "Change active target",
-                                   "Reply to message", "Edit outgoing message", "Delete outgoing message",
-                                   "Formatted text / reply / edit", "Native media / albums / notes",
-                                   "Contact / location test data"],
-                                  redraw=lambda: self.header("Interactive chat"))
+                action=t.choice(["History & search","Send / reply / media","Forward / Copy",
+                                 "Draft / read / notifications","Native interactions",
+                                 "Select entire chat / forum topic","Change active target",
+                                 "Observation & operation evidence"],
+                                redraw=lambda:menu.heading("Interactive chat",scope))
             except Back:
                 return
             try:
-                scope = self.scoped()
-                if action in (0, 2):
-                    count = t.ask("Number of recent messages", lambda s: integer(s, 1))
-                    result = self.call("history", {**scope, "limit": count})
-                    if not result.get("ok"):
-                        self.report(result)
-                        continue
-                    messages = result["result"]
-                    if action == 0:
-                        lines = []
-                        for message in messages:
-                            lines.append(f"#{message['message_id']}  {'You' if message.get('outgoing') else 'Peer'}")
-                            lines.append(message.get("text", ""))
-                            if message.get("media"):
-                                lines.append("Attachment: " + json.dumps(message["media"], ensure_ascii=False))
-                            for row in message.get("buttons", []):
-                                lines.append("  " + " | ".join(button["text"] for button in row))
-                            lines.append("")
-                        t.show("Chat history (newest first)", lines)
-                    else:
-                        from .operator_content import ContentMenu
-                        ContentMenu(self).buttons(messages)
-                elif action == 1:
-                    self.perform("send", {"text": t.ask("Message (bot commands are sent verbatim)")})
-                elif action == 3:
-                    after = t.ask("Read events after sequence number (0 for first)", integer)
-                    self.report(self.call("events", {**scope, "after": after}))
-                elif action == 4:
-                    from .operator_content import ContentMenu
-                    ContentMenu(self).wait()
-                elif action == 5:
-                    self.inspect_operation()
-                elif action == 6:
-                    path = Path(t.ask("Local file path")).expanduser()
-                    caption = t.ask("Caption (optional)", allow_empty=True, cancel=False)
-                    document = t.choice(["Use provider media detection", "Send as document"]) == 1
-                    artifact = self.stage_local_file(path)
-                    self.perform("send_media", {"filename": path.name, "artifact": artifact,
-                                                "caption": caption, "force_document": document})
-                elif action == 7:
-                    msg = t.ask("Attachment message ID", lambda s: integer(s, 1))
-                    self.report(self.call("download_media", {**scope, "message_id": msg, "include_content": False}))
-                elif action == 8:
+                if action==0:
+                    menu.group("History & search",scope,old_actions((("Read chat history",0),("Use observed button",2),
+                        ("Inspect attachment digest",7)))+(("Search messages","message_search"),))
+                elif action==1:
+                    menu.group("Send / reply / media",scope,old_actions((("Send text / bot command",1),("Reply to message",9),
+                        ("Edit outgoing message",10),("Delete outgoing message",11),("Send media file",6),
+                        ("Formatted text / reply / edit",12),("Native media / albums / notes",13),("Contact / location test data",14))))
+                elif action==2:
+                    menu.execute("forward_messages",scope,label="Native Forward / Copy")
+                elif action==3:
+                    menu.group("Draft / read / notifications",scope,TOPIC_DIALOG if self.topic_arguments(scope) else DIALOG)
+                elif action==4:
+                    menu.group("Native interactions",scope,INTERACTIONS)
+                elif action==5:
+                    self.select_topic()
+                elif action==6:
                     self.select_target()
-                elif action in (9, 10, 11):
-                    msg = t.ask("Message ID in the selected chat", lambda s: integer(s, 1))
-                    if action == 9:
-                        self.perform("send", {"reply_to": msg, "text": t.ask("Reply text")})
-                    elif action == 10:
-                        self.perform("edit_message", {"message_id": msg, "text": t.ask("Replacement text")})
-                    else:
-                        revoke = t.choice(["Delete for me", "Delete for everyone"], prompt=f"Delete outgoing message #{msg}") == 1
-                        selected = f"{scope['network']} / {scope['account']} / {scope['target']}"
-                        audience = "for everyone" if revoke else "for me"
-                        if t.choice(["Confirm deletion", "Cancel"],
-                                    prompt=f"Delete message #{msg} {audience}? {selected}") == 0:
-                            self.perform("delete_message", {"message_id": msg, "revoke": revoke})
-                elif action in (12,13,14):
-                    from .operator_content import ContentMenu
-                    menu = ContentMenu(self)
-                    (menu.text, menu.media, menu.payload)[action - 12]()
+                else:
+                    menu.group("Observation & operation evidence (entire chat)",scope,old_actions((
+                        ("Read observed events",3),("Wait for matching event",4),("Inspect operation",5))))
             except Back:
                 continue
-            except KeyboardInterrupt:
-                self.notice = ("Wait cancelled. Check the previous operation before retrying.", "warning")
-                continue
             except TelyxError as exc:
-                self.report({"ok": False, "error": exc.details})
+                self.report({"ok":False,"error":exc.details})
+            except KeyboardInterrupt:
+                self.notice=("Wait cancelled. Check the previous operation before retrying.","warning")
+
+    def chat_action(self, action):
+        t=self.terminal
+        scope = self.scoped()
+        if action in (0, 2):
+            count = t.ask("Number of recent messages", lambda s: integer(s, 1))
+            result = self.call("history", {**scope, **self.topic_arguments(scope), "limit": count})
+            if not result.get("ok"):
+                self.report(result)
+                return
+            messages = result["result"]
+            if action == 0:
+                lines = []
+                for message in messages:
+                    lines.append(f"#{message['message_id']}  {'You' if message.get('outgoing') else 'Peer'}")
+                    lines.append(message.get("text", ""))
+                    if message.get("media"):
+                        lines.append("Attachment: " + json.dumps(message["media"], ensure_ascii=False))
+                    for row in message.get("buttons", []):
+                        lines.append("  " + " | ".join(button["text"] for button in row))
+                    lines.append("")
+                t.show("Chat history (newest first)", lines)
+            else:
+                from .operator_content import ContentMenu
+                ContentMenu(self).buttons(messages)
+        elif action == 1:
+            self.perform("send", {**self.topic_arguments(scope),"text": t.ask("Message (bot commands are sent verbatim)")})
+        elif action == 3:
+            after = t.ask("Read events after sequence number (0 for first)", integer)
+            self.report(self.call("events", {**scope, "after": after}))
+        elif action == 4:
+            from .operator_content import ContentMenu
+            ContentMenu(self).wait()
+        elif action == 5:
+            self.inspect_operation()
+        elif action == 6:
+            path = Path(t.ask("Local file path")).expanduser()
+            caption = t.ask("Caption (optional)", allow_empty=True, cancel=False)
+            document = t.choice(["Use provider media detection", "Send as document"]) == 1
+            artifact = self.stage_local_file(path)
+            self.perform("send_media", {"filename": path.name, "artifact": artifact,
+                                        "caption": caption, "force_document": document, **self.topic_arguments(scope)})
+        elif action == 7:
+            msg = t.ask("Attachment message ID", lambda s: integer(s, 1))
+            self.verify_topic_message(msg)
+            self.report(self.call("download_media", {**scope, "message_id": msg, "include_content": False}))
+        elif action in (9, 10, 11):
+            msg = t.ask("Message ID in the selected chat", lambda s: integer(s, 1))
+            if action == 9:
+                self.perform("send", {**self.topic_arguments(scope),"reply_to": msg, "text": t.ask("Reply text")})
+            elif action == 10:
+                self.verify_topic_message(msg)
+                self.perform("edit_message", {"message_id": msg, "text": t.ask("Replacement text")})
+            else:
+                self.verify_topic_message(msg)
+                revoke = t.choice(["Delete for me", "Delete for everyone"], prompt=f"Delete outgoing message #{msg}") == 1
+                selected = f"{scope['network']} / {scope['account']} / {scope['target']}"
+                audience = "for everyone" if revoke else "for me"
+                if t.choice(["Confirm deletion", "Cancel"],
+                            prompt=f"Delete message #{msg} {audience}? {selected}") == 0:
+                    self.perform("delete_message", {"message_id": msg, "revoke": revoke})
+        elif action in (12,13,14):
+            from .operator_content import ContentMenu
+            menu = ContentMenu(self)
+            (menu.text, menu.media, menu.payload)[action - 12]()
 
     def inspect_operation(self, *, scope=None):
         self.ready()

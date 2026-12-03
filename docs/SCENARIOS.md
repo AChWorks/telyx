@@ -485,6 +485,14 @@ event cursor reports that fact rather than asserting absence of an event.
 
 ### Native interaction and Quick Reply journeys
 
+Account-scoped profile actions also expose emoji-status inventory/set/clear,
+personal-channel inventory/set/clear and Business intro, greeting and away
+configuration. Greeting/away can reference the shortcut ID of an earlier
+Quick Reply creation step; use explicit recipient rules and a native
+schedule. Account-wide grants and related-peer authority are rechecked for
+stored evidence. Provider entitlement is not inferred from synthetic tests.
+
+
 The same scenario engine can connect search, pin/reaction, poll creation,
 voting, scheduled queue operations and assertions. Reference native IDs from
 prior results rather than guessing them. In a poll vote, an element of

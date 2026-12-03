@@ -9,6 +9,7 @@ Template message IDs never enter the normal message index. Operations
 reuse the enrolled native actor, authority and durable Core journal.
 """
 from dataclasses import asdict
+from datetime import datetime, timezone
 from hashlib import sha256
 import secrets
 
@@ -17,16 +18,17 @@ from telethon import errors,functions,types,utils
 from .bot_api import redact_json
 from .config import TelyxError
 from .message_content import native_entities,projected_entities,redact_projected_links,verify_text
-from .native_account import self_snapshot
+from .native_account import self_snapshot, contact_reference
 from .native_interactions import update_vector
 from .peers import describe_peer,dialog_summary,peer_id
 
 
 BUSINESS_READS={"business_profile_read","business_connected_bots_list","account_extended_profile_read",
-                "quick_reply_list","quick_reply_read"}
+                "quick_reply_list","quick_reply_read","account_emoji_status_list","account_personal_channels_list"}
 BUSINESS_MUTATIONS={"business_hours_set","business_location_set","account_birthday_set","quick_reply_append",
                     "quick_reply_edit","quick_reply_rename","quick_reply_order","quick_reply_delete",
-                    "quick_reply_delete_messages"}
+                    "quick_reply_delete_messages","business_intro_set","business_greeting_set","business_away_set",
+                    "account_emoji_status_set","account_personal_channel_set"}
 RECIPIENT_FLAGS=("existing_chats","new_chats","contacts","non_contacts","exclude_selected")
 BOT_RIGHTS=("reply","read_messages","delete_sent_messages","delete_received_messages","edit_name",
             "edit_bio","edit_profile_photo","edit_username","view_gifts","sell_gifts","change_gift_settings",
@@ -111,7 +113,7 @@ def automated_projection(native):
         elif isinstance(schedule,types.BusinessAwayMessageScheduleOutsideWorkHours):
             result["schedule"]={"kind":"outside_work_hours"}
         elif isinstance(schedule,types.BusinessAwayMessageScheduleCustom):
-            result["schedule"]={"kind":"custom","start":schedule.start_date.isoformat(),"end":schedule.end_date.isoformat()}
+            result["schedule"]={"kind":"custom","start":schedule.start_date.astimezone(timezone.utc).isoformat(),"end":schedule.end_date.astimezone(timezone.utc).isoformat()}
         else:
             raise TelyxError("business_schedule_unconfirmed")
         result["offline_only"]=bool(native.offline_only)
@@ -132,7 +134,7 @@ def emoji_projection(native):
     if not isinstance(native,(types.EmojiStatus,types.EmojiStatusCollectible)):
         raise TelyxError("emoji_status_unconfirmed")
     return {"kind":"collectible" if isinstance(native,types.EmojiStatusCollectible) else "document",
-            "document_id":native.document_id,"until":native.until.isoformat() if native.until else None,
+            "document_id":native.document_id,"until":native.until.astimezone(timezone.utc).isoformat() if native.until else None,
             **({"collectible_id":native.collectible_id} if isinstance(native,types.EmojiStatusCollectible) else {})}
 
 
@@ -165,18 +167,76 @@ async def connected_bots(client,actor,check):
     return safe({"peers":rows,"complete":True,"basis":"native_connected_business_bots"})
 
 
+def intro_projection(intro):
+    if intro is None:
+        return None
+    if not isinstance(intro,types.BusinessIntro):
+        raise TelyxError("business_intro_unconfirmed")
+    return {"title":intro.title,"description":intro.description,
+            "sticker_document_id":getattr(intro.sticker,"id",None)}
+
+
+async def personal_channels(client,actor,check):
+    response=await client(functions.channels.GetAdminedPublicChannelsRequest(for_personal=True))
+    check()
+    if not isinstance(response,(types.messages.Chats,types.messages.ChatsSlice)):
+        raise TelyxError("personal_channels_unconfirmed")
+    rows={}
+    for channel in response.chats:
+        if not isinstance(channel,types.Channel) or not channel.broadcast:
+            raise TelyxError("personal_channel_identity_unconfirmed")
+        identity=describe_peer(channel,actor_id=actor)
+        if identity.representation!="full" or identity.marked_id in rows:
+            raise TelyxError("personal_channel_identity_unconfirmed")
+        rows[identity.marked_id]=channel
+    complete=not isinstance(response,types.messages.ChatsSlice) or response.count==len(rows)
+    return rows,complete
+
+
+async def emoji_status_list(client,req,check):
+    requests={"recent":functions.account.GetRecentEmojiStatusesRequest,
+              "default":functions.account.GetDefaultEmojiStatusesRequest,
+              "collectible":functions.account.GetCollectibleEmojiStatusesRequest}
+    result=await client(requests[req.kind](0))
+    check()
+    if not isinstance(result,types.account.EmojiStatuses):
+        raise TelyxError("emoji_status_inventory_unconfirmed")
+    return safe({"kind":req.kind,"statuses":[emoji_projection(x) for x in result.statuses],
+                 "basis":"native_emoji_statuses","complete":True})
+
+
+def business_related_ids(method,req):
+    if method=="account_personal_channel_set":
+        return [] if req.personal_channel_id is None else [req.personal_channel_id]
+    if method in ("business_greeting_set","business_away_set"):
+        value=getattr(req,"greeting" if method=="business_greeting_set" else "away")
+        return list(value.recipients.recipient_peer_ids) if value else []
+    return []
+
+
+async def input_recipients(client,actor,value,check,authorize):
+    ids=value.recipient_peer_ids
+    users=[]
+    for mid in ids:
+        authorize(mid)
+        users.append(types.InputUserSelf() if mid==actor else await contact_reference(client,actor,mid,check))
+    return types.InputBusinessRecipients(**{k:getattr(value,k) for k in RECIPIENT_FLAGS},users=users or None)
+
+
+def equivalent_recipients(actual,desired):
+    return (all(actual.get(k)==desired[k] for k in RECIPIENT_FLAGS)
+            and set(actual["recipient_peer_ids"])==set(desired["recipient_peer_ids"]))
+
+
 async def business_profile(client,actor,check):
     user,full=await self_snapshot(client,actor,check)
-    intro=full.business_intro
-    if intro is not None and not isinstance(intro,types.BusinessIntro):
-        raise TelyxError("business_intro_unconfirmed")
+    intro=intro_projection(full.business_intro)
     return safe({"user_id":actor,"premium":bool(user.premium),
                  "hours":hours_projection(full.business_work_hours),
                  "location":location_projection(full.business_location),
                  "greeting":automated_projection(full.business_greeting_message),
                  "away":automated_projection(full.business_away_message),
-                 "intro":({"title":intro.title,"description":intro.description,
-                           "sticker_document_id":getattr(intro.sticker,"id",None)} if intro else None),
+                 "intro":intro,
                  "basis":"native_full_user"})
 
 
@@ -257,6 +317,12 @@ async def read_business(client,actor,req,method,check):
         return await connected_bots(client,actor,check)
     if method=="account_extended_profile_read":
         return await extended_profile(client,actor,check)
+    if method=="account_emoji_status_list":
+        return await emoji_status_list(client,req,check)
+    if method=="account_personal_channels_list":
+        rows,complete=await personal_channels(client,actor,check)
+        return safe({"peers":[asdict(dialog_summary(describe_peer(x,actor_id=actor),x)) for x in rows.values()],
+                     "complete":complete,"basis":"native_personal_channels"})
     if method=="quick_reply_list":
         rows=await shortcut_inventory(client,check)
         return safe({"shortcuts":list(rows.values()),"complete":True,"basis":"native_quick_replies"})
@@ -265,15 +331,16 @@ async def read_business(client,actor,req,method,check):
     raise TelyxError("unknown_business_read")
 
 
-async def change_profile(client,actor,req,method,check,authorize):
+async def change_profile(client,actor,req,method,check,authorize,progress):
     user,full=await self_snapshot(client,actor,check)
+    affected=set(business_related_ids(method,req))
     if method=="business_hours_set":
         name="hours"
         value=req.hours
         native=(None if value is None else types.BusinessWorkHours(value.timezone_id,
                   [types.BusinessWeeklyOpen(**r) for r in weekly_intervals(value.weekly_open)]))
         request=functions.account.UpdateBusinessWorkHoursRequest(native)
-        def observe(full):
+        def observe(user,full):
             return hours_projection(full.business_work_hours)
         def equivalent(actual):
             return ((actual is None and native is None) or (actual is not None and native is not None
@@ -283,7 +350,7 @@ async def change_profile(client,actor,req,method,check,authorize):
         value=req.location
         native=(None if value is None or value.latitude is None else types.InputGeoPoint(value.latitude,value.longitude))
         request=functions.account.UpdateBusinessLocationRequest(geo_point=native,address=value.address if value else None)
-        def observe(full):
+        def observe(user,full):
             return location_projection(full.business_location)
         def equivalent(actual):
             if actual is None or value is None:
@@ -292,29 +359,133 @@ async def change_profile(client,actor,req,method,check,authorize):
                     and all((actual[key] is None and getattr(value,key) is None)
                             or (actual[key] is not None and getattr(value,key) is not None
                                 and abs(actual[key]-getattr(value,key))<1e-6) for key in ("latitude","longitude")))
-    else:
+    elif method=="business_intro_set":
+        name="intro"
+        value=req.intro
+        existing=full.business_intro
+        intro_projection(existing)
+        sticker=existing.sticker if value is not None and value.keep_sticker and existing else None
+        try:
+            input_sticker=utils.get_input_document(sticker) if sticker is not None else None
+        except (TypeError,ValueError):
+            raise TelyxError("business_intro_sticker_unconfirmed") from None
+        native=types.InputBusinessIntro(value.title,value.description,sticker=input_sticker) if value is not None else None
+        request=functions.account.UpdateBusinessIntroRequest(native)
+        expected=None if value is None else {"title":value.title,"description":value.description,
+                                            "sticker_document_id":getattr(sticker,"id",None)}
+        def observe(user,full):
+            return intro_projection(full.business_intro)
+        def equivalent(actual):
+            return actual==expected
+    elif method in ("business_greeting_set","business_away_set"):
+        name="greeting" if method=="business_greeting_set" else "away"
+        value=getattr(req,name)
+        field="business_"+name+"_message"
+        previous=automated_projection(getattr(full,field))
+        if previous is not None:
+            affected.update(previous["recipients"]["recipient_peer_ids"])
+        for mid in affected:
+            authorize(mid)
+        expected=value.model_dump() if value is not None else None
+        if value is not None:
+            if value.shortcut_id not in await shortcut_inventory(client,check):
+                raise TelyxError("quick_reply_shortcut_unavailable")
+            recipients=await input_recipients(client,actor,value.recipients,check,authorize)
+            if name=="greeting":
+                native=types.InputBusinessGreetingMessage(value.shortcut_id,recipients,value.no_activity_days)
+            else:
+                schedule=value.schedule
+                if schedule.kind=="custom":
+                    native_schedule=types.BusinessAwayMessageScheduleCustom(
+                        datetime.fromisoformat(schedule.start),datetime.fromisoformat(schedule.end))
+                else:
+                    native_schedule=(types.BusinessAwayMessageScheduleAlways() if schedule.kind=="always"
+                                     else types.BusinessAwayMessageScheduleOutsideWorkHours())
+                native=types.InputBusinessAwayMessage(value.shortcut_id,native_schedule,recipients,value.offline_only)
+        else:
+            native=None
+        request=(functions.account.UpdateBusinessGreetingMessageRequest(native) if name=="greeting"
+                 else functions.account.UpdateBusinessAwayMessageRequest(native))
+        def observe(user,full):
+            return automated_projection(getattr(full,field))
+        def equivalent(actual):
+            if actual is None or expected is None:
+                return actual is None and expected is None
+            if not equivalent_recipients(actual["recipients"],expected["recipients"]):
+                return False
+            if actual["shortcut_id"]!=expected["shortcut_id"]:
+                return False
+            if name=="greeting":
+                return actual["no_activity_days"]==expected["no_activity_days"]
+            schedule={k:v for k,v in expected["schedule"].items() if v is not None}
+            return actual["schedule"]==schedule and actual["offline_only"]==expected["offline_only"]
+    elif method=="account_emoji_status_set":
+        name="emoji_status"
+        value=req.emoji_status
+        until=datetime.fromisoformat(value.until) if value is not None and value.until else None
+        native=(types.EmojiStatusEmpty() if value is None else
+                types.EmojiStatus(value.document_id,until) if value.kind=="document" else
+                types.InputEmojiStatusCollectible(value.collectible_id,until))
+        request=functions.account.UpdateEmojiStatusRequest(native)
+        def observe(user,full):
+            return emoji_projection(user.emoji_status)
+        def equivalent(actual):
+            if actual is None or value is None:
+                return actual is None and value is None
+            field="document_id" if value.kind=="document" else "collectible_id"
+            return actual["kind"]==value.kind and actual[field]==getattr(value,field) and actual["until"]==value.until
+    elif method=="account_personal_channel_set":
+        name="personal_channel_id"
+        value=req.personal_channel_id
+        if full.personal_channel_id is not None:
+            affected.add(peer_id(types.PeerChannel(full.personal_channel_id)))
+        for mid in affected:
+            authorize(mid)
+        if value is None:
+            native=types.InputChannelEmpty()
+        else:
+            eligible,complete=await personal_channels(client,actor,check)
+            if value not in eligible:
+                raise TelyxError("personal_channel_unavailable" if complete else "personal_channel_eligibility_unconfirmed")
+            native=utils.get_input_channel(eligible[value])
+        request=functions.account.UpdatePersonalChannelRequest(native)
+        def observe(user,full):
+            return peer_id(types.PeerChannel(full.personal_channel_id)) if full.personal_channel_id else None
+        def equivalent(actual):
+            return actual==value
+    elif method=="account_birthday_set":
         name="birthday"
         value=req.birthday
         request=functions.account.UpdateBirthdayRequest(types.Birthday(**value.model_dump()) if value is not None else None)
-        def observe(full):
+        def observe(user,full):
             return birthday_projection(full.birthday)
         def equivalent(actual):
             return actual==(value.model_dump() if value is not None else None)
+    else:
+        raise TelyxError("unknown_business_profile_action")
+    for mid in affected:
+        authorize(mid)
     authorize(None)
-    if equivalent(observe(full)):
-        return safe({name:observe(full),"transition":"already_in_requested_state","basis":"native_full_user"})
+    before=observe(user,full)
+    metadata={"affected_peer_ids":sorted(affected)} if affected else {}
+    if equivalent(before):
+        return safe({name:before,**metadata,"transition":"already_in_requested_state","basis":"native_full_user"})
+    if affected:
+        progress({"stage":"business_profile_prepared",**metadata})
     check()
     response=await client(request)
     try:
         check()
         if response is not True:
             raise TelyxError("business_profile_acknowledgement_unconfirmed")
-        _,after=await self_snapshot(client,actor,check)
-        actual=observe(after)
+        actual_user,after=await self_snapshot(client,actor,check)
+        actual=observe(actual_user,after)
         if not equivalent(actual):
             raise TelyxError("business_profile_effect_unconfirmed")
+        for mid in affected:
+            authorize(mid)
         authorize(None)
-        return safe({name:actual,"transition":"requested_state_verified","basis":"native_full_user"})
+        return safe({name:actual,**metadata,"transition":"requested_state_verified","basis":"native_full_user"})
     except Exception as exc:
         raise TelyxError("business_profile_readback_unconfirmed",error_type=type(exc).__name__,
                          reason=exc.details["kind"] if isinstance(exc,TelyxError) else "native_readback_failed") from None
@@ -443,7 +614,7 @@ async def change_shortcut(client,actor,req,method,check,authorize,progress):
 async def change_business(client,actor,req,method,check,authorize,progress):
     if method.startswith("quick_reply_"):
         return await change_shortcut(client,actor,req,method,check,authorize,progress)
-    return await change_profile(client,actor,req,method,check,authorize)
+    return await change_profile(client,actor,req,method,check,authorize,progress)
 
 
 def message_fidelity(message):

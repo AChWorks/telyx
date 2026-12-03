@@ -50,6 +50,51 @@ class WorkflowTests(unittest.TestCase):
         t, output = scripted(inputs)
         return Operator(self.state,t,**kwargs),output
 
+    def test_grouped_task_account_form_and_cancel(self):
+        from telyx.operator_tasks import TaskMenu
+        account={"network":"main","account":"alice"}
+        op,out=self.operator("1\n1\nFixture\n3\n1\n")
+        op.perform=Mock(return_value={"ok":True})
+        TaskMenu(op).execute("account_profile_update",account,label="Edit name / bio")
+        op.perform.assert_called_once_with("account_profile_update",{"first_name":"Fixture"},scope=account)
+        self.assertIn("main / alice",out.getvalue())
+        op,_=self.operator("1\n2\n")
+        op.topic_context=(SCOPE,73)
+        op.perform=Mock()
+        TaskMenu(op).execute("topic_pin",SCOPE,label="Pin topic")
+        op.perform.assert_not_called()
+
+    def test_grouped_topic_context_verification_and_scope(self):
+        from telyx.operator_tasks import TaskMenu
+        op,out=self.operator("2\n73\n\n")
+        op.scope=dict(SCOPE)
+        op.scoped=Mock(return_value=op.scope)
+        op.call=Mock(return_value={"ok":True,"result":{"state":"active"}})
+        op.select_topic()
+        op.call.assert_called_once_with("topic_read",{**SCOPE,"topic_id":73})
+        self.assertEqual(op.topic_arguments(SCOPE),{"topic_id":73})
+        self.assertEqual(op.topic_arguments({**SCOPE,"target":"other"}),{})
+        self.assertIn("Selected topic #73",out.getvalue())
+        op.terminal,_=scripted("1\n1\n")
+        op.perform=Mock(return_value={"ok":True})
+        TaskMenu(op).execute("topic_pin",SCOPE)
+        op.perform.assert_called_once_with("topic_pin",{"topic_id":73,"pinned":True},scope=SCOPE)
+        op.terminal,_=scripted("1\n")
+        op.select_topic()
+        self.assertEqual(op.topic_arguments(SCOPE),{})
+
+    def test_grouped_create_associates_verified_peer(self):
+        from telyx.operator_tasks import TaskMenu
+        account={"network":"main","account":"alice"}
+        op,_=self.operator("4\nPrivate fixture\n3\n1\n1\n\n")
+        op.perform=Mock(return_value={"ok":True,"result":{"marked_id":-1000000000102}})
+        op.call=Mock(return_value={"ok":True,"result":{"target":"forum"}})
+        op.snapshot=Mock()
+        TaskMenu(op).execute("chat_create",account,select_created=True)
+        op.perform.assert_called_once_with("chat_create",{"kind":"forum","title":"Private fixture"},scope=account)
+        op.call.assert_called_once_with("peer_associate",{**account,"marked_id":-1000000000102})
+        self.assertEqual(op.scope,{**account,"target":"forum"})
+
     def test_account_grant_and_wrong_identity_replacement_preserves_registry(self):
         op,_ = self.operator("1\n3\n1\n1\n")
         ManagementMenu(op).account()
@@ -325,8 +370,8 @@ class ConnectedWorkflowTests(unittest.IsolatedAsyncioTestCase):
         bold = str(span_entity_kinds().index("MessageEntityBold")+1)
         # First span splits the surrogate pair; the editor rejects it and
         # then builds an exact valid native span through the existing schema.
-        op,out = await self.run_menu(["3","13","1","A\U0001f600B",
-            "1","1","2","1",bold,"1","1","1","2",bold,"2","","0","0"])
+        op,out = await self.run_menu(["3","2","6","1","A\U0001f600B",
+            "1","1","2","1",bold,"1","1","1","2",bold,"2","","0","0","0"])
         self.assertIn("Invalid formatting span",out)
         self.assertIn("Completed successfully",out)
         self.assertEqual(self.client.send_message.await_count,1)
@@ -340,12 +385,12 @@ class ConnectedWorkflowTests(unittest.IsolatedAsyncioTestCase):
 
         path = self.state/"fixture.bin"
         path.write_bytes(CONTENT)
-        media = ["3","14","1",str(path),"File","2","1","1","0","4",bold,"2","2","1"]
+        media = ["3","2","7","1",str(path),"File","2","1","1","0","4",bold,"2","2","1"]
         # Cancelling at the final prompt may retain a staged artifact but must
         # not send it. The same file can then be used through the real API.
-        await self.run_menu([*media,"2","0","0"])
+        await self.run_menu([*media,"2","0","0","0"])
         self.assertFalse(self.uploads)
-        op,out = await self.run_menu([*media,"1","","0","0"])
+        op,out = await self.run_menu([*media,"1","","0","0","0"])
         self.assertIn("Completed successfully",out)
         self.assertEqual(len(self.uploads),1)
         filename,content,options = self.uploads[0]
@@ -360,7 +405,7 @@ class ConnectedWorkflowTests(unittest.IsolatedAsyncioTestCase):
 
         # Real terminal report on a provider rejection; no unknown retry.
         self.client.send_message.side_effect = errors.ChatWriteForbiddenError(request=None)
-        op,out = await self.run_menu(["3","13","1","rejected","2","","0","0"])
+        op,out = await self.run_menu(["3","2","6","1","rejected","2","","0","0","0"])
         self.assertIn("provider_rejected",out)
         self.assertEqual((await self.core.dispatch("operation",op.last_operation))["outcome"],"provider_rejected")
         self.assertEqual(Recovery(self.state).records("operation"),([],0))
@@ -370,7 +415,7 @@ class ConnectedWorkflowTests(unittest.IsolatedAsyncioTestCase):
             wrong.entities = result.entities
             return wrong
         self.client.send_file.side_effect = mismatched
-        op,out = await self.run_menu([*media,"1","","0","0"])
+        op,out = await self.run_menu([*media,"1","","0","0","0"])
         self.assertIn("unconfirmed_media_send_result",out)
         self.assertEqual((await self.core.dispatch("operation",op.last_operation))["outcome"],"outcome_unknown")
         entries,_ = Recovery(self.state).records("operation")

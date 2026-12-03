@@ -27,6 +27,7 @@ class NativeBusinessTests(unittest.IsolatedAsyncioTestCase):
         user=types.User(101,is_self=True,premium=True,access_hash=1)
         full=types.UserFull(101,types.PeerSettings(),types.PeerNotifySettings(),0,
             personal_channel_id=OTHER_CHANNEL.id,
+            business_intro=types.BusinessIntro("Original","Fixture",types.Document(44,7,b"fixture",STAMP,"image/webp",10,2,[])),
             business_greeting_message=types.BusinessGreetingMessage(1,types.BusinessRecipients(users=[HUMAN.id,999]),7))
         shortcuts={}
         delivered={}
@@ -50,6 +51,13 @@ class NativeBusinessTests(unittest.IsolatedAsyncioTestCase):
                     types.BusinessBotRecipients(users=[HUMAN.id,999]),
                     types.BusinessBotRights(reply=True),device="private fixture")],
                     [types.User(201,bot=True,username="business_fixture",access_hash=7)])
+            if isinstance(req,functions.channels.GetAdminedPublicChannelsRequest):
+                self.assertTrue(req.for_personal)
+                return types.messages.ChatsSlice(2,[OTHER_CHANNEL]) if state.get("partial") else types.messages.Chats([OTHER_CHANNEL])
+            if isinstance(req,(functions.account.GetRecentEmojiStatusesRequest,
+                               functions.account.GetDefaultEmojiStatusesRequest,
+                               functions.account.GetCollectibleEmojiStatusesRequest)):
+                return types.account.EmojiStatuses(1,[types.EmojiStatus(100)])
             if isinstance(req,functions.messages.GetQuickRepliesRequest):
                 return inventory()
             if isinstance(req,functions.messages.GetQuickReplyMessagesRequest):
@@ -69,6 +77,31 @@ class NativeBusinessTests(unittest.IsolatedAsyncioTestCase):
                     types.GeoPoint(req.geo_point.long,req.geo_point.lat,1) if req.geo_point else None) if req.address is not None else None
             elif isinstance(req,functions.account.UpdateBirthdayRequest):
                 full.birthday=req.birthday
+            elif isinstance(req,functions.account.UpdateBusinessIntroRequest):
+                full.business_intro=(types.BusinessIntro(req.intro.title,req.intro.description,
+                    full.business_intro.sticker if req.intro.sticker else None) if req.intro else None)
+            elif isinstance(req,(functions.account.UpdateBusinessGreetingMessageRequest,
+                                 functions.account.UpdateBusinessAwayMessageRequest)):
+                message=req.message
+                result=None
+                if message:
+                    recipients=types.BusinessRecipients(**{k:getattr(message.recipients,k)
+                        for k in ("existing_chats","new_chats","contacts","non_contacts","exclude_selected")},
+                        users=[u.user_id if isinstance(u,types.InputUser) else 101 for u in message.recipients.users or []])
+                    if isinstance(req,functions.account.UpdateBusinessGreetingMessageRequest):
+                        result=types.BusinessGreetingMessage(message.shortcut_id,recipients,message.no_activity_days)
+                    else:
+                        result=types.BusinessAwayMessage(message.shortcut_id,message.schedule,recipients,message.offline_only)
+                field=("business_greeting_message" if isinstance(req,functions.account.UpdateBusinessGreetingMessageRequest)
+                       else "business_away_message")
+                setattr(full,field,result)
+            elif isinstance(req,functions.account.UpdateEmojiStatusRequest):
+                value=req.emoji_status
+                if isinstance(value,types.InputEmojiStatusCollectible):
+                    value=types.EmojiStatusCollectible(value.collectible_id,123,"Fixture","fixture",456,0,0,0,0,value.until)
+                user.emoji_status=value
+            elif isinstance(req,functions.account.UpdatePersonalChannelRequest):
+                full.personal_channel_id=req.channel.channel_id if isinstance(req.channel,types.InputChannel) else None
             elif isinstance(req,functions.messages.SendMessageRequest):
                 selector=req.quick_reply_shortcut
                 if isinstance(selector,types.InputQuickReplyShortcutId):
@@ -148,6 +181,63 @@ class NativeBusinessTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("private fixture",str(bots))
         self.assertNotIn("access_hash",str(bots))
         self.assertNotIn(str(peer_id(OTHER_CHANNEL)),str(await self.account("account_extended_profile_read")))
+
+    async def test_intro_automation_and_profile_controls(self):
+        shortcuts,_,calls,state=self.fixture()
+        sid=(await self.account("quick_reply_append",operation_id="template",shortcut="hello",text="Fixture"))["shortcut_id"]
+        intro=await self.account("business_intro_set",operation_id="intro",intro={"title":"Welcome","description":"Fixture"})
+        self.assertEqual(intro["intro"]["title"],"Welcome")
+        self.assertEqual(intro["intro"]["sticker_document_id"],44)
+        removed=await self.account("business_intro_set",operation_id="intro-remove-sticker",intro={"title":"Welcome","description":"Fixture","keep_sticker":False})
+        self.assertIsNone(removed["intro"]["sticker_document_id"])
+        self.assertIsNone((await self.account("business_intro_set",operation_id="intro-clear",intro=None))["intro"])
+        recipients={"recipient_peer_ids":[HUMAN.id],"contacts":True}
+        greeting=await self.account("business_greeting_set",operation_id="greeting",
+                     greeting={"shortcut_id":sid,"recipients":recipients,"no_activity_days":14})
+        self.assertEqual(greeting["greeting"]["recipients"]["recipient_peer_ids"],[HUMAN.id])
+        self.assertEqual(greeting["greeting"]["no_activity_days"],14)
+        for kind in ("always","outside_work_hours","custom"):
+            schedule={"kind":kind}
+            if kind=="custom":schedule.update(start="2027-01-01T01:00:00+01:00",end="2027-01-02T00:00:00Z")
+            args={"operation_id":"away-"+kind,"away":{"shortcut_id":sid,"recipients":recipients,"schedule":schedule,"offline_only":True}}
+            actual=await self.account("business_away_set",**args)
+            self.assertEqual(actual["away"]["schedule"]["kind"],kind)
+            self.assertTrue(actual["away"]["offline_only"])
+            if kind=="custom":self.assertEqual(actual["away"]["schedule"]["start"],"2027-01-01T00:00:00+00:00")
+        self.assertIsNone((await self.account("business_away_set",operation_id="away-clear",away=None))["away"])
+        self.assertIsNone((await self.account("business_greeting_set",operation_id="greeting-clear",greeting=None))["greeting"])
+        self.assertEqual((await self.account("account_emoji_status_list",kind="default"))["statuses"][0]["document_id"],100)
+        status=await self.account("account_emoji_status_set",operation_id="emoji",emoji_status={"kind":"document","document_id":100})
+        self.assertEqual(status["emoji_status"]["document_id"],100)
+        status=await self.account("account_emoji_status_set",operation_id="collectible",emoji_status={"kind":"collectible","collectible_id":88})
+        self.assertEqual(status["emoji_status"]["collectible_id"],88)
+        self.assertIsNone((await self.account("account_emoji_status_set",operation_id="emoji-clear",emoji_status=None))["emoji_status"])
+        inventory=await self.account("account_personal_channels_list")
+        mid=peer_id(OTHER_CHANNEL)
+        self.assertEqual(inventory["peers"][0]["marked_id"],mid)
+        state["partial"]=True
+        self.assertFalse((await self.account("account_personal_channels_list"))["complete"])
+        state["partial"]=False
+        # Current selection is already requested, then explicitly clear and restore.
+        self.assertEqual((await self.account("account_personal_channel_set",operation_id="already",personal_channel_id=mid))["transition"],"already_in_requested_state")
+        self.assertIsNone((await self.account("account_personal_channel_set",operation_id="channel-clear",personal_channel_id=None))["personal_channel_id"])
+        self.assertEqual((await self.account("account_personal_channel_set",operation_id="channel",personal_channel_id=mid))["personal_channel_id"],mid)
+        self.assertFalse(any(isinstance(c,functions.account.UpdateBusinessGreetingMessageRequest) and c.message and c.message.shortcut_id!=sid for c in calls))
+
+    async def test_automation_scope_and_unavailable_shortcut(self):
+        _,_,calls,_=self.fixture()
+        self.core.accounts["alice"].ai_access=AccountAccess(mode="custom_access",methods=["business_greeting_set","account_personal_channel_set","account_personal_channels_list"],peer_ids=[HUMAN.id])
+        result=await self.core.dispatch("business_greeting_set",{**ACCOUNT,"operation_id":"clear-denied","greeting":None})
+        self.assertEqual(result["error"]["kind"],"authority_peer_denied")
+        result=await self.core.dispatch("account_personal_channel_set",{**ACCOUNT,"operation_id":"channel-denied","personal_channel_id":None})
+        self.assertEqual(result["error"]["kind"],"authority_peer_denied")
+        self.assertEqual((await self.account("account_personal_channels_list"))["peers"],[])
+        self.core.accounts["alice"].ai_access=AccountAccess(mode="full_management")
+        result=await self.core.dispatch("business_greeting_set",{**ACCOUNT,"operation_id":"missing",
+            "greeting":{"shortcut_id":999,"recipients":{},"no_activity_days":7}})
+        self.assertEqual(result["error"]["kind"],"quick_reply_shortcut_unavailable")
+        self.assertFalse(any(isinstance(c,(functions.account.UpdateBusinessGreetingMessageRequest,
+                                            functions.account.UpdatePersonalChannelRequest)) for c in calls))
 
     async def test_quick_reply_complete_lifecycle_and_delivery(self):
         shortcuts,delivered,calls,_=self.fixture()
