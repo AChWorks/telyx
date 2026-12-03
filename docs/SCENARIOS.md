@@ -482,3 +482,22 @@ executing steps. Obtain result.replay.new_id_prefix through capabilities
 before allocating a new run ID and append a unique caller suffix; do not
 replace the ID of an unresolved journey to rerun it. A wait with an expired
 event cursor reports that fact rather than asserting absence of an event.
+
+### Native interaction and Quick Reply journeys
+
+The same scenario engine can connect search, pin/reaction, poll creation,
+voting, scheduled queue operations and assertions. Reference native IDs from
+prior results rather than guessing them. In a poll vote, an element of
+`option_sha256` can reference a prior poll result; the literal elements of
+typed arrays still validate during preflight, and all resolved values validate
+again before any effect.
+
+Account-scoped Quick Reply creation yields `shortcut_id` and
+`shortcut_message_id`. A following peer-scoped `quick_reply_send` may use
+these references, including a reference within the optional
+`shortcut_message_ids` array. Its result contains ordinary delivered
+`message_id` values separately. Delete the template in an explicit teardown
+step if the scenario requires it. A stable run ID reuses recorded completed
+effects; unknown delivery is not silently retried. Use dedicated test
+resources with explicit authority; the included synthetic journeys do not
+connect to a real Telegram account.

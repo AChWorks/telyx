@@ -12,7 +12,7 @@ It is not a sandbox against arbitrary code running as the state owner.
 from contextvars import ContextVar
 
 from .config import TelyxError
-from .models import CORE_METHODS, PARTICIPANT_MUTATIONS, CHAT_MUTATIONS, Scope
+from .models import INTERACTION_ACTIONS, INTERACTION_MUTATIONS, CORE_METHODS, PARTICIPANT_MUTATIONS, CHAT_MUTATIONS, Scope
 from .store import binding_scope
 from .native_folders import PEER_LISTS
 
@@ -105,6 +105,44 @@ class EffectiveAuthority:
                 and grant.mode == "custom_access" and grant.peer_ids is not None):
             raise TelyxError("authority_peer_unverified")
 
+    def project_business(self,req,method,result):
+        # Keep the visible account-level fields while applying the same
+        # custom-peer selection to explicit linked/recipient identities.
+        def filter_recipients(row):
+            recipients=row.get("recipients")
+            if not isinstance(recipients,dict):
+                return
+            for key in ("recipient_peer_ids","excluded_peer_ids"):
+                if key in recipients:
+                    selected=[{"marked_id":mid} for mid in recipients[key]]
+                    visible=self.filter_rows(req,method,selected,"marked_id")
+                    if len(selected)!=len(visible):
+                        recipients["peer_selection_partial"]=True
+                    recipients[key]=[item["marked_id"] for item in visible]
+        if method=="business_connected_bots_list":
+            visible=self.filter_rows(req,method,result["peers"],"marked_id")
+            if len(visible)!=len(result["peers"]):
+                result["peer_selection_partial"]=True
+            result["peers"]=visible
+            for row in visible:
+                filter_recipients(row)
+        elif method=="business_profile_read":
+            for name in ("greeting","away"):
+                if isinstance(result.get(name),dict):
+                    filter_recipients(result[name])
+        elif method=="account_extended_profile_read":
+            mid=result.get("personal_channel_id")
+            if mid is not None:
+                try:
+                    self.check(req,method,marked_id=mid)
+                except TelyxError as exc:
+                    if exc.details["kind"]!="authority_peer_denied":
+                        raise
+                    result.pop("personal_channel_id",None)
+                    result.pop("personal_channel_message_id",None)
+                    result["personal_channel_outside_grant"]=True
+        return result
+
     def check_related_evidence(self, req, method, action, result, intent=None, progress=None):
         spec = CORE_METHODS.get(action)
         if spec is not None and spec.account_wide and self.account(req).ai_access is None:
@@ -175,10 +213,24 @@ class EffectiveAuthority:
             observed=result.get("marked_id",(progress or {}).get("marked_id"))
             if observed is not None:
                 self.check(req,method,marked_id=observed)
-        if action in ("monoforum_read","monoforum_history","monoforum_read_history"):
+        if action in ("monoforum_read","monoforum_history","monoforum_read_history") or action in INTERACTION_ACTIONS:
             thread=result.get("thread_peer_id",intent.get("thread_peer_id"))
             if thread is not None:
                 self.check(req,method,marked_id=thread)
+        if action in ("chat_send_as_read","chat_send_as_set"):
+            mid=result.get("send_as_id",result.get("stored_default_send_as_id",intent.get("send_as_id")))
+            if mid is not None:
+                self.check(req,method,marked_id=mid)
+        if action in ("business_profile_read","business_connected_bots_list"):
+            rows=([result.get(name) for name in ("greeting","away")] if action=="business_profile_read"
+                  else result.get("peers",[]))
+            for row in rows:
+                if isinstance(row,dict):
+                    for key in ("recipient_peer_ids","excluded_peer_ids"):
+                        for mid in row.get("recipients",{}).get(key,[]):
+                            self.check(req,method,marked_id=mid)
+        if action=="account_extended_profile_read" and result.get("personal_channel_id") is not None:
+            self.check(req,method,marked_id=result["personal_channel_id"])
         if action=="community_participant_chats":
             self.check(req,method,marked_id=result.get("participant_id"))
         if action=="community_link_requests":
@@ -249,7 +301,7 @@ class EffectiveAuthority:
         try:
             if intent.get("action") == "forward_messages":
                 self.check(req, method, target=intent["source_target"])
-            elif intent.get("action") in PARTICIPANT_MUTATIONS | CHAT_MUTATIONS:
+            elif intent.get("action") in PARTICIPANT_MUTATIONS | CHAT_MUTATIONS | INTERACTION_MUTATIONS:
                 self.check_related_evidence(req,method,intent["action"],None,intent)
             return True
         except TelyxError:

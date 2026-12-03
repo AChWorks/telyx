@@ -12,7 +12,7 @@ from contextlib import asynccontextmanager
 from io import BytesIO
 from datetime import datetime, timezone
 from dataclasses import dataclass
-from typing import Literal
+from typing import Annotated, Literal
 from urllib.parse import urlsplit, parse_qs
 import re
 
@@ -1353,6 +1353,236 @@ class BotConfigure(BotOperation, SettingSelectors):
         return result
 
 
+class BusinessWeeklyInterval(StrictModel):
+    start_minute: int = Field(ge=0,le=10080)
+    end_minute: int = Field(ge=1,le=11520)
+
+    @model_validator(mode="after")
+    def valid_interval(self):
+        if self.end_minute<=self.start_minute:
+            raise ValueError("end must follow start, including wrap into the next week")
+        return self
+
+
+class BusinessHours(StrictModel):
+    timezone_id: str = Field(min_length=1)
+    weekly_open: list[BusinessWeeklyInterval]
+
+
+class BusinessHoursSet(AccountOperation):
+    hours: BusinessHours | None
+
+
+class BusinessLocation(StrictModel):
+    address: str = Field(min_length=1)
+    latitude: float | None = Field(default=None,ge=-90,le=90)
+    longitude: float | None = Field(default=None,ge=-180,le=180)
+
+    @model_validator(mode="after")
+    def coordinate_pair(self):
+        if (self.latitude is None)!=(self.longitude is None):
+            raise ValueError("provide both native geographic coordinates or neither")
+        return self
+
+
+class BusinessLocationSet(AccountOperation):
+    location: BusinessLocation | None
+
+
+class BirthdayValue(StrictModel):
+    day: int = Field(ge=1,le=31)
+    month: int = Field(ge=1,le=12)
+    year: int | None = None
+
+    @model_validator(mode="after")
+    def valid_date(self):
+        datetime(self.year if self.year is not None else 2000,self.month,self.day)
+        return self
+
+
+class BirthdaySet(AccountOperation):
+    birthday: BirthdayValue | None
+
+
+class QuickReplySelection(AccountScope):
+    shortcut_id: int = Field(gt=0)
+
+
+class QuickReplyOperation(QuickReplySelection,AccountOperation):
+    pass
+
+
+class QuickReplyAppend(AccountOperation,TextContent):
+    shortcut_id: int | None = Field(default=None,gt=0)
+    shortcut: str | None = Field(default=None,min_length=1)
+
+    @model_validator(mode="after")
+    def selector(self):
+        if (self.shortcut_id is None)==(self.shortcut is None):
+            raise ValueError("select a shortcut ID or a shortcut name")
+        return self
+
+
+class QuickReplyEdit(QuickReplyOperation,TextContent):
+    shortcut_message_id: int = Field(gt=0)
+
+
+class QuickReplyRename(QuickReplyOperation):
+    shortcut: str = Field(min_length=1)
+
+
+class QuickReplyOrder(AccountOperation):
+    order: list[Annotated[int,Field(gt=0)]]
+
+    @field_validator("order")
+    @classmethod
+    def distinct_ids(cls,values):
+        if len(set(values))!=len(values):
+            raise ValueError("select each native shortcut once")
+        return values
+
+
+class QuickReplyDeleteMessages(QuickReplyOperation):
+    shortcut_message_ids: list[Annotated[int,Field(gt=0)]] = Field(min_length=1)
+
+    @field_validator("shortcut_message_ids")
+    @classmethod
+    def distinct_ids(cls,values):
+        if len(set(values))!=len(values):
+            raise ValueError("select distinct shortcut message IDs")
+        return values
+
+
+class QuickReplySend(Operation):
+    shortcut_id: int = Field(gt=0)
+    shortcut_message_ids: list[Annotated[int,Field(gt=0)]] | None = None
+
+    @field_validator("shortcut_message_ids")
+    @classmethod
+    def distinct_ids(cls,values):
+        if values is not None and len(set(values))!=len(values):
+            raise ValueError("select distinct shortcut message IDs")
+        return values
+
+
+class ChatSendAsSet(Operation):
+    send_as_id: int
+
+    @field_validator("send_as_id")
+    @classmethod
+    def exact_peer(cls,value):
+        if value == 0:
+            raise ValueError("select an exact marked native peer ID")
+        return value
+
+
+class InteractionScope(Scope):
+    topic_id: int | None = Field(default=None, gt=0)
+    thread_peer_id: int | None = Field(default=None, gt=0)
+
+    @model_validator(mode="after")
+    def thread_kind(self):
+        if self.topic_id is not None and self.thread_peer_id is not None:
+            raise ValueError("select a forum topic or a monoforum user thread")
+        return self
+
+
+class MessageSearch(InteractionScope):
+    query: str = ""
+    filter: Literal["all","photos","videos","photo_video","documents","links","music",
+                    "voice","gif","round_video","polls","pinned"] = "all"
+    limit: int = Field(default=20, gt=0)
+    before_id: int | None = Field(default=None, gt=0)
+
+
+class InteractionMessage(InteractionScope):
+    message_id: int = Field(gt=0)
+
+
+class InteractionOperation(InteractionMessage, Operation):
+    pass
+
+
+class MessageReactionsSet(InteractionOperation):
+    reactions: list[ChatReactionChoice]
+
+    @model_validator(mode="after")
+    def distinct_reactions(self):
+        keys = [(item.kind,item.emoji,item.document_id) for item in self.reactions]
+        if len(set(keys)) != len(keys):
+            raise ValueError("select distinct native reactions")
+        return self
+
+
+class MessagePinSet(InteractionOperation):
+    pinned: bool
+    silent: bool | None = None
+    one_side: bool | None = None
+
+
+class PollOperation(InteractionOperation):
+    poll_id: int
+
+
+class PollVote(PollOperation):
+    option_sha256: list[Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]]
+
+    @field_validator("option_sha256")
+    @classmethod
+    def exact_options(cls, values):
+        if len(set(values)) != len(values) or any(not re.fullmatch(r"[a-f0-9]{64}", v) for v in values):
+            raise ValueError("select distinct native poll option SHA-256 references")
+        return values
+
+
+class PollCreate(InteractionScope, Operation):
+    question: TextContent
+    answers: list[TextContent] = Field(min_length=2)
+    public_voters: bool = False
+    multiple_choice: bool = False
+    quiz: bool = False
+    correct_answers: list[int] | None = None
+    open_answers: bool = False
+    revoting_disabled: bool = False
+    shuffle_answers: bool = False
+    hide_results_until_close: bool = False
+
+    @model_validator(mode="after")
+    def validate_quiz(self):
+        if self.quiz != bool(self.correct_answers):
+            raise ValueError("a quiz requires explicit correct answer indices; ordinary polls do not")
+        if self.correct_answers is not None:
+            if (len(set(self.correct_answers)) != len(self.correct_answers)
+                    or any(not 0 <= i < len(self.answers) for i in self.correct_answers)):
+                raise ValueError("select distinct answer indices from the requested answers")
+        return self
+
+
+class ScheduledOperation(InteractionScope, Operation):
+    scheduled_id: int = Field(gt=0)
+
+
+class ScheduledCreate(InteractionScope, Operation, TextContent):
+    schedule_at: str = Field(description="Timezone-aware ISO 8601 timestamp, whole seconds.")
+    repeat_period: int | None = Field(default=None, gt=0)
+
+    @field_validator("schedule_at")
+    @classmethod
+    def native_date(cls, value):
+        value = datetime.fromisoformat(value)
+        if value.tzinfo is None or value.utcoffset() is None or value.microsecond:
+            raise ValueError("provide a timezone-aware native timestamp with whole seconds")
+        return value.astimezone(timezone.utc).isoformat()
+
+    @property
+    def schedule_date(self):
+        return datetime.fromisoformat(self.schedule_at)
+
+
+class ScheduledEdit(ScheduledCreate, ScheduledOperation):
+    pass
+
+
 @dataclass(frozen=True)
 class MethodContract:
     model: type[StrictModel] | None
@@ -1368,6 +1598,36 @@ class MethodContract:
 # reconciliation and scenario eligibility consume the same explicit contract.
 CORE_METHODS = {
     "capabilities": MethodContract(Capabilities, "Discover local runtime identity and supported method contracts; optional selected scope or schema, no Telegram call."),
+    "business_profile_read": MethodContract(AccountScope, "Read actual own Business hours, location, intro and automated message configuration plus current Premium entitlement.", scenario=True, account_wide=True),
+    "business_hours_set": MethodContract(BusinessHoursSet, "Replace or clear native Business hours with normalized weekly intervals and provider readback.", "account_mutation", scenario=True, account_wide=True),
+    "business_location_set": MethodContract(BusinessLocationSet, "Replace or clear Business public location with optional exact coordinates; verify native profile.", "account_mutation", scenario=True, account_wide=True),
+    "business_connected_bots_list": MethodContract(AccountScope, "Read connected Business bots, native rights and recipient selectors without credentials.", scenario=True, account_wide=True),
+    "account_extended_profile_read": MethodContract(AccountScope, "Read verified own birthday, Premium, emoji status and personal channel references; no session credentials.", scenario=True, account_wide=True),
+    "account_birthday_set": MethodContract(BirthdaySet, "Set or clear own birthday (year optional), with actual provider readback.", "account_mutation", scenario=True, account_wide=True),
+    "quick_reply_list": MethodContract(AccountScope, "List native Quick Reply shortcuts and count/top ID, separate from ordinary message identities.", scenario=True, account_wide=True),
+    "quick_reply_read": MethodContract(QuickReplySelection, "Read exact native Quick Reply shortcut and its message namespace, safe content metadata and completeness.", scenario=True, account_wide=True),
+    "quick_reply_append": MethodContract(QuickReplyAppend, "Create a named shortcut or append a formatted text message to a selected shortcut; verify exact native template ID.", "account_mutation", scenario=True, account_wide=True),
+    "quick_reply_edit": MethodContract(QuickReplyEdit, "Edit exact text/entities of a Quick Reply message in the selected shortcut namespace.", "account_mutation", scenario=True, account_wide=True),
+    "quick_reply_rename": MethodContract(QuickReplyRename, "Rename one exact native shortcut and verify inventory.", "account_mutation", scenario=True, account_wide=True),
+    "quick_reply_order": MethodContract(QuickReplyOrder, "Set native shortcut order using all currently existing shortcut IDs.", "account_mutation", scenario=True, account_wide=True),
+    "quick_reply_delete_messages": MethodContract(QuickReplyDeleteMessages, "Delete explicitly selected Quick Reply template messages, not ordinary chat messages.", "account_mutation", scenario=True, account_wide=True),
+    "quick_reply_delete": MethodContract(QuickReplyOperation, "Delete one exact Quick Reply shortcut and its own templates.", "account_mutation", scenario=True, account_wide=True),
+    "quick_reply_send": MethodContract(QuickReplySend, "Deliver an exact selected shortcut or selected messages to an authorized private user; correlate native output message IDs and verify actual content.", "message_mutation", scenario=True, account_wide=True),
+    "chat_send_as_read": MethodContract(Scope, "List eligible native send-as identities and verified stored default for this chat; distinguish Premium eligibility.", scenario=True, account_wide=True),
+    "chat_send_as_set": MethodContract(ChatSendAsSet, "Set the native chat-level default send-as identity used for sends, reactions and votes; verify actual readback.", "message_mutation", scenario=True, account_wide=True),
+    "account_owned_bots_list": MethodContract(AccountScope, "List actual bots owned by the verified account, active usernames and safe native identities; no tokens.", scenario=True, account_wide=True),
+    "message_search": MethodContract(MessageSearch, "Search native selected peer, optional exact forum/monoforum thread and media filter; explicit continuation.", scenario=True, account_wide=True),
+    "message_interaction_read": MethodContract(InteractionMessage, "Read actual exact message pin, reactions and poll state with native option references and partial-result evidence.", scenario=True, account_wide=True),
+    "message_reactions_set": MethodContract(MessageReactionsSet, "Replace the selected native account context's ordinary/custom reactions, empty clears; verify actual readback; no paid reaction.", "message_mutation", scenario=True, account_wide=True),
+    "message_pin_set": MethodContract(MessagePinSet, "Set pin state for one exact message with explicit native notification and one-sided options.", "message_mutation", scenario=True, account_wide=True),
+    "poll_create": MethodContract(PollCreate, "Create an ordinary poll or quiz with exact question, answer text/entities and native settings; verify provider message and poll identity.", "message_mutation", scenario=True, account_wide=True),
+    "poll_vote": MethodContract(PollVote, "Select exact native poll options by observed digest, empty retracts where permitted; verify vote readback.", "message_mutation", scenario=True, account_wide=True),
+    "poll_close": MethodContract(PollOperation, "Close an exact native poll by message and poll ID; verify closed state.", "message_mutation", scenario=True, account_wide=True),
+    "scheduled_list": MethodContract(InteractionScope, "Read the native scheduled queue, separate from normal message IDs.", scenario=True, account_wide=True),
+    "scheduled_create": MethodContract(ScheduledCreate, "Schedule explicit text and optional native repeat interval in the selected peer/thread; verify the queued message.", "message_mutation", scenario=True, account_wide=True),
+    "scheduled_edit": MethodContract(ScheduledEdit, "Replace text and schedule of one exact queued message, never a normal message ID.", "message_mutation", scenario=True, account_wide=True),
+    "scheduled_cancel": MethodContract(ScheduledOperation, "Cancel one exact scheduled message; verify native removal without send.", "message_mutation", scenario=True, account_wide=True),
+    "scheduled_send": MethodContract(ScheduledOperation, "Send one exact queued message now; correlate scheduled and real IDs and readback.", "message_mutation", scenario=True, account_wide=True),
     "account_identity": MethodContract(AccountScope, "Connect/reuse and verify the selected enrolled account without a bot target.", scenario=True),
     "chat_create": MethodContract(ChatCreate, "Create an explicitly selected basic group, supergroup, broadcast channel or forum with native acknowledgement, creator readback and durable identity. Use peer_associate on the returned marked ID.", "account_mutation", scenario=True, account_wide=True),
     "folder_list": MethodContract(AccountScope, "List native custom/shared dialog filters, order, tag state and permitted peer references.", scenario=True, account_wide=True),
@@ -1534,6 +1794,10 @@ PARTICIPANT_ACTIONS = PARTICIPANT_MUTATIONS | {"participant_read","participant_l
 CHAT_MUTATIONS = frozenset(
     name for name in MEMBERSHIP_MUTATIONS if name.startswith(("chat_","community_","monoforum_","invite_admin_","topic_","dialog_")))
 CHAT_ACTIONS = CHAT_MUTATIONS | {"chat_inspect","chat_links","chat_direct_messages_read","monoforum_list","monoforum_read","monoforum_history","community_inspect","community_link_requests","community_participant_chats","invite_admin_list","invite_admin_link","invite_admin_owners","invite_admin_importers","topic_list","topic_read","dialog_read"}
+INTERACTION_READS = frozenset({"message_search","message_interaction_read","scheduled_list","chat_send_as_read"})
+INTERACTION_MUTATIONS = frozenset({"quick_reply_send","chat_send_as_set","message_reactions_set","message_pin_set","poll_create","poll_vote","poll_close",
+                                  "scheduled_create","scheduled_edit","scheduled_cancel","scheduled_send"})
+INTERACTION_ACTIONS = INTERACTION_READS | INTERACTION_MUTATIONS
 MUTATIONS = LIFECYCLE_MUTATIONS | MESSAGE_MUTATIONS | MEMBERSHIP_MUTATIONS | ACCOUNT_MUTATIONS
 
 REGISTRY_OPERATIONS = frozenset({"target_prepare", "target_update", "target_remove"})

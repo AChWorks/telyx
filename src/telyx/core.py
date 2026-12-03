@@ -20,7 +20,7 @@ from pydantic import ValidationError
 
 from .config import (FileLease, TelyxError, load_accounts, load_backend_hooks,
                      load_config, state_directory, private_stat)
-from .models import REQUESTS, LIFECYCLE_MUTATIONS, MUTATIONS, ACCOUNT_MUTATIONS, MEMBERSHIP_MUTATIONS, PARTICIPANT_MUTATIONS, CHAT_MUTATIONS, Scope, AccountScope, AccountAccessChange, InviteAdminReference, FolderInviteReference, FolderInviteJoin, normalize_folder_invite, normalize_invite, validation_issues
+from .models import INTERACTION_READS, INTERACTION_MUTATIONS, INTERACTION_ACTIONS, REQUESTS, LIFECYCLE_MUTATIONS, MUTATIONS, ACCOUNT_MUTATIONS, MEMBERSHIP_MUTATIONS, PARTICIPANT_MUTATIONS, CHAT_MUTATIONS, Scope, AccountScope, AccountAccessChange, InviteAdminReference, FolderInviteReference, FolderInviteJoin, normalize_folder_invite, normalize_invite, validation_issues
 from .bot_api import redact
 from .native_folders import visible_folders, PEER_LISTS
 from .native_account_settings import SETTINGS_READS
@@ -70,6 +70,11 @@ def media_intent(item):
 
 
 def operation_intent(method, req):
+    if method in INTERACTION_MUTATIONS:
+        return {"action":method,
+                **{key:getattr(req,key) for key in ("message_id","scheduled_id","poll_id","topic_id","thread_peer_id","send_as_id","shortcut_id")
+                   if getattr(req,key,None) is not None},
+                "parameters_sha256":digest(req.model_dump(mode="json",exclude={"operation_id"}))}
     if method in ("send", "edit_message"):
         # Match a candidate in actual history without duplicating text or links.
         intent = {"action": method, "text_sha256": hashlib.sha256(req.text.encode()).hexdigest()}
@@ -154,7 +159,7 @@ def operation_intent(method, req):
 
 
 def operation_fingerprints(method, req):
-    payload = req.model_dump()
+    payload = req.model_dump(mode="json") if method in INTERACTION_MUTATIONS else req.model_dump()
     fingerprint = digest([method, payload])
     # Earlier Core/CLI requests with the omitted lifecycle timeout stored the
     # unvalidated integer default; explicit values (including old MCP defaults)
@@ -417,6 +422,8 @@ class Core:
                         action["configured_authority"] = self.authority.permits(req.scope, action["method"])
                 return {"ok": True, "result": result}
             self.authority.check(req, method)
+            if method in INTERACTION_ACTIONS and getattr(req,"thread_peer_id",None) is not None:
+                self.authority.check(req,method,marked_id=req.thread_peer_id)
             if method == "forward_messages":
                 self.authority.check(req, method, target=req.source_target)
             if method in ("participant_read","community_participant_chats") or method in PARTICIPANT_MUTATIONS:
@@ -442,7 +449,7 @@ class Core:
                 if method=="account_observation_recover":
                     return await self.observations.recover(req,method)
                 return {"ok":True,"result":await self.observations.page(req,method)}
-            if method in ("account_profile", "contacts_list", "folder_list", "community_list", "invite_inspect", "peer_history",
+            if method in ("account_owned_bots_list", "account_profile", "contacts_list", "folder_list", "community_list", "invite_inspect", "peer_history",
                           "folder_invites_list","folder_invite_link","folder_invite_inspect",
                           "folder_updates_read","folder_leave_suggestions","block_list","block_read",
                           "account_operation", "account_operation_list") or method in ACCOUNT_MUTATIONS or method in SETTINGS_READS:
@@ -515,6 +522,8 @@ class Core:
                                 if len(visible)!=len(rule["peer_ids"]):
                                     result["peer_selection_partial"]=True
                                 rule["peer_ids"]=[row["marked_id"] for row in visible]
+                    if method in ("business_profile_read","business_connected_bots_list","account_extended_profile_read"):
+                        result=self.authority.project_business(req,method,result)
                     if method=="close_friends_read":
                         visible=self.authority.filter_rows(req,method,result["peers"],"marked_id")
                         if len(visible)!=len(result["peers"]):
@@ -522,6 +531,12 @@ class Core:
                         result["peers"]=visible
                 elif method == "account_profile":
                     result = await session.account_profile()
+                elif method == "account_owned_bots_list":
+                    result=await session.account_owned_bots_list()
+                    visible=self.authority.filter_rows(req,method,result["peers"],"marked_id")
+                    if len(visible)!=len(result["peers"]):
+                        result["peer_selection_partial"]=True
+                    result["peers"]=visible
                 elif method == "community_list":
                     result=await session.community_list()
                     visible=self.authority.filter_rows(req,method,result["peers"],"marked_id")
@@ -737,6 +752,28 @@ class Core:
                 result = await session.read_registered_membership(req.target)
                 self.guard_evidence(req)
                 return {"ok": True, "result": asdict(result)}
+            if method in INTERACTION_READS:
+                result=await session.interaction_read(method,req)
+                self.guard_evidence(req)
+                self.authority.check(req,method)
+                if method=="chat_send_as_read":
+                    visible=self.authority.filter_rows(req,method,result["peers"],"marked_id")
+                    if len(visible)!=len(result["peers"]):
+                        result["peer_selection_partial"]=True
+                    result["peers"]=visible
+                    default=result.get("stored_default_send_as_id")
+                    if default is not None:
+                        try:
+                            self.authority.check(req,method,marked_id=default)
+                        except TelyxError as exc:
+                            if exc.details["kind"]!="authority_peer_denied":
+                                raise
+                            result.pop("stored_default_send_as_id")
+                            result["default_outside_grant"]=True
+                self.authority.check_related_evidence(req,method,method,result)
+                if method=="message_search":
+                    self.journal.remember_history(scope,result["messages"])
+                return {"ok":True,"result":result}
             if method == "history":
                 messages = (await session.history_forum_topic(req) if req.topic_id is not None
                             else await session.history(req.target,req.limit,req.before_id))
@@ -786,7 +823,7 @@ class Core:
                     if not self.authority.intent_visible(req,intent,method):
                         return False
                     try:
-                        if intent.get("action") in PARTICIPANT_MUTATIONS | CHAT_MUTATIONS:
+                        if intent.get("action") in PARTICIPANT_MUTATIONS | CHAT_MUTATIONS | INTERACTION_MUTATIONS:
                             self.authority.check_related_evidence(req,method,intent["action"],
                                 response.get("result"),intent,response.get("progress"))
                         return True
@@ -864,7 +901,7 @@ class Core:
                                                   record.get("result"), intent,record.get("progress"))
             return self.settle_operation_record(op_id, record)
         self.guard_evidence(req)
-        if intent.get("action") in PARTICIPANT_MUTATIONS | CHAT_MUTATIONS:
+        if intent.get("action") in PARTICIPANT_MUTATIONS | CHAT_MUTATIONS | INTERACTION_MUTATIONS:
             self.authority.check_related_evidence(req,access_method,intent["action"],
                                                   record.get("result"),intent,record.get("progress"))
         if intent.get("action") == "forward_messages":
@@ -1010,6 +1047,16 @@ class Core:
                 else:
                     invoke, intent = await session.prepare_account(method, req, check_account_authority,
                         progress=lambda value:self.journal.progress(req.operation_id,value))
+            elif method in INTERACTION_MUTATIONS:
+                def authorize_interaction(marked_id=None):
+                    guard(req)
+                    self.authority.check(req,method)
+                    for mid in (getattr(req,"thread_peer_id",None),getattr(req,"send_as_id",None),marked_id):
+                        if mid is not None:
+                            self.authority.check(req,method,marked_id=mid)
+                invoke=await session.prepare_interaction(method,req,authorize_interaction,
+                    progress=lambda value:self.journal.progress(req.operation_id,value))
+                intent=operation_intent(method,req)
             elif method in CHAT_MUTATIONS:
                 def authorize_chat(marked_id=None):
                     guard(req)
@@ -1095,6 +1142,8 @@ class Core:
             check_account_authority(intent.get("marked_id"))
             for mid in intent.get("affected_peer_ids",[]):
                 check_account_authority(mid)
+        elif method in INTERACTION_MUTATIONS:
+            authorize_interaction()
         elif method in CHAT_MUTATIONS:
             authorize_chat()
             if method in PARTICIPANT_MUTATIONS:
@@ -1106,7 +1155,7 @@ class Core:
                                              equivalent_fingerprint=equivalent)
         if not created:
             return self.operation_result(req, scope, fingerprint, equivalent_fingerprint=equivalent, access_method=method)
-        if account_only or method in MEMBERSHIP_MUTATIONS:
+        if account_only or method in MEMBERSHIP_MUTATIONS or method in INTERACTION_MUTATIONS:
             # Different session aliases may represent the same provider actor.
             # Serialize related account/peer transitions by verified native identity.
             identity = self.journal.recorded_identity(scope, verified=True, account_only=account_only)
@@ -1160,7 +1209,8 @@ class Core:
                 method in ("invite_join","invite_join_reference","chat_create"),
                 profile_effect=method == "account_profile_update" or method.startswith("account_username_"),
                 contact_effect=method in ("contact_add","contact_remove","block_set"),
-                authorization_effect=method in ("account_authorization_set","account_authorization_revoke"))}
+                authorization_effect=method in ("account_authorization_set","account_authorization_revoke"),
+                interaction_effect=method in INTERACTION_MUTATIONS)}
             # A rejected later BotFather/album group says nothing conclusive
             # about earlier accepted effects in the same logical operation.
             response.update(outcome="outcome_unknown" if method in LIFECYCLE_MUTATIONS or method == "send_album"

@@ -28,6 +28,9 @@ SUPPORTED_UPDATES=(
     types.UpdateChatParticipantDelete,types.UpdateChatParticipants,types.UpdateChatUserTyping,
     types.UpdateDialogFilter,types.UpdateDialogFilterOrder,types.UpdateDialogFilters,
     types.UpdateDialogPinned,types.UpdateDialogUnreadMark,types.UpdateDraftMessage,
+    types.UpdateNewScheduledMessage,types.UpdateDeleteScheduledMessages,
+    types.UpdateQuickReplies,types.UpdateNewQuickReply,types.UpdateDeleteQuickReply,
+    types.UpdateQuickReplyMessage,types.UpdateDeleteQuickReplyMessages,
     types.UpdateFolderPeers,types.UpdateMessagePoll,types.UpdateMessageReactions,
     types.UpdateNewAuthorization,types.UpdateNewChannelMessage,types.UpdateNewMessage,
     types.UpdateNotifySettings,types.UpdatePeerBlocked,types.UpdatePeerHistoryTTL,
@@ -119,7 +122,45 @@ def normalize(update,actor):
         if marked is not None:
             value["marked_id"]=marked
         return marked,redact_json(value)
-    if isinstance(update,(types.UpdateChannelParticipant,types.UpdateChatParticipant)):
+    if isinstance(update,(types.UpdateQuickReplies,types.UpdateNewQuickReply,types.UpdateDeleteQuickReply,
+                          types.UpdateQuickReplyMessage,types.UpdateDeleteQuickReplyMessages)):
+        fields={"readback_required":True}
+        if isinstance(update,types.UpdateQuickReplies):
+            fields["shortcut_ids"]=[item.shortcut_id for item in update.quick_replies if isinstance(item,types.QuickReply)]
+        elif isinstance(update,types.UpdateNewQuickReply):
+            fields["shortcut_id"]=update.quick_reply.shortcut_id
+        elif isinstance(update,types.UpdateQuickReplyMessage):
+            message=update.message
+            if (not isinstance(message,types.Message) or peer_id(message.peer_id)!=actor
+                    or message.quick_reply_shortcut_id is None):
+                raise ValueError("invalid quick reply observation")
+            fields.update(shortcut_id=message.quick_reply_shortcut_id,shortcut_message_id=message.id)
+        else:
+            fields["shortcut_id"]=update.shortcut_id
+            if isinstance(update,types.UpdateDeleteQuickReplyMessages):
+                fields["shortcut_message_ids"]=list(update.messages)
+        yield row(None,"quick_reply_changed",**fields)
+    elif isinstance(update,types.UpdateNewScheduledMessage):
+        message=update.message
+        if isinstance(message,types.Message) and message.id>0:
+            fields=thread_fields(message)
+            header=message.reply_to
+            if isinstance(header,types.MessageReplyHeader) and header.forum_topic:
+                fields["topic_id"]=header.reply_to_top_id or header.reply_to_msg_id
+            yield row(peer_id(message.peer_id),"scheduled_message_changed",scheduled_id=message.id,
+                      schedule_at=native_stamp(message.date),repeat_period=message.schedule_repeat_period,
+                      video_processing_pending=bool(message.video_processing_pending),**fields)
+    elif isinstance(update,types.UpdateDeleteScheduledMessages):
+        # Removal notices identify a queue, not an ordinary message deletion.
+        scheduled=list(update.messages)
+        sent=list(update.sent_messages or [])
+        if (any(type(i) is not int or i<=0 for i in scheduled+sent)
+                or len(set(scheduled))!=len(scheduled)
+                or (sent and (len(sent)!=len(scheduled) or len(set(sent))!=len(sent)))):
+            raise ValueError("invalid scheduled removal observation")
+        yield row(peer_id(update.peer),"scheduled_queue_changed",scheduled_ids=scheduled,
+                  sent_message_ids=sent,readback_required=True)
+    elif isinstance(update,(types.UpdateChannelParticipant,types.UpdateChatParticipant)):
         basic=isinstance(update,types.UpdateChatParticipant)
         marked=chat(update.chat_id) if basic else channel(update.channel_id)
         subject=user(update.user_id)

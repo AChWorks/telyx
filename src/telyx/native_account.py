@@ -23,7 +23,7 @@ def verify_self(user, actor):
         raise TelyxError("account_identity_changed")
 
 
-async def read_profile(client, actor, check_context):
+async def self_snapshot(client, actor, check_context):
     response = await client(functions.users.GetFullUserRequest(types.InputUserSelf()))
     check_context()
     if (not isinstance(response, types.users.UserFull)
@@ -35,8 +35,13 @@ async def read_profile(client, actor, check_context):
         raise TelyxError("profile_readback_unconfirmed")
     user = matches[0]
     verify_self(user, actor)
+    return user,response.full_user
+
+
+async def read_profile(client, actor, check_context):
+    user,full=await self_snapshot(client,actor,check_context)
     return {"user_id": actor, "first_name": user.first_name or "",
-            "last_name": user.last_name or "", "about": response.full_user.about or "",
+            "last_name": user.last_name or "", "about": full.about or "",
             "username": user.username, "premium": bool(user.premium),
             "basis": "native_full_user"}
 

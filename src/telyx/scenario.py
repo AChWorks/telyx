@@ -9,14 +9,14 @@ from __future__ import annotations
 import asyncio
 import json
 import math
-from typing import Literal
+from typing import Literal, get_args, get_origin
 
 from pydantic import ConfigDict, Field, JsonValue, TypeAdapter, ValidationError, field_validator, model_validator, model_serializer
 
 from .config import StrictModel, TelyxError
 from .diagnostic import exception_details, failure_log
 from .bot_api import contains_token, redact_json
-from .models import AccountScope, Scope, REQUESTS, CORE_METHODS, DURABLE_OPERATIONS, PARTICIPANT_MUTATIONS, PARTICIPANT_ACTIONS, CHAT_ACTIONS, WaitArgs, MediaItem, decode_media_content, validation_issues
+from .models import INTERACTION_ACTIONS, AccountScope, Scope, REQUESTS, CORE_METHODS, DURABLE_OPERATIONS, PARTICIPANT_MUTATIONS, PARTICIPANT_ACTIONS, CHAT_ACTIONS, WaitArgs, MediaItem, decode_media_content, validation_issues
 from .store import digest, encode, now
 from .backend import BackendAssertion, assert_backend, hook_for
 from .predicates import Assertion
@@ -463,7 +463,27 @@ def validate_literals(step, run_id):
             field = model.model_fields[key]
             literal = (entity_literals(value) if key == "entities" else artifact_literals(value) if key == "artifact"
                        else native_payload_literals(value, key) if step.action == "send_payload" and key in ("payload","button") else value)
-            TypeAdapter(field.rebuild_annotation(), config=ConfigDict(strict=True)).validate_python(literal)
+            annotation=field.annotation
+            alternatives=get_args(annotation)
+            if get_origin(annotation) is not list and len(alternatives)==2 and type(None) in alternatives:
+                annotation=next(a for a in alternatives if a is not type(None))
+            if (isinstance(literal,list) and get_origin(annotation) is list
+                    and not is_reference_free(literal)):
+                # Individual elements of an explicitly typed sequence can
+                # reference earlier results. Validate every known item now;
+                # resolve and validate the entire field before its effect.
+                # This cannot make a nested object stand in for a scalar.
+                item_type=get_args(annotation)[0]
+                for item in literal:
+                    if not (isinstance(item,dict) and "$ref" in item):
+                        TypeAdapter(item_type).validate_python(item,strict=True)
+                for constraint in field.metadata:
+                    if ((getattr(constraint,"min_length",0) or 0)>len(literal)
+                            or (getattr(constraint,"max_length",None) is not None
+                                and len(literal)>constraint.max_length)):
+                        raise TelyxError("invalid_request")
+            else:
+                TypeAdapter(field.rebuild_annotation(), config=ConfigDict(strict=True)).validate_python(literal)
             if step.action == "send_media" and key == "content_base64" and value is not None:
                 try:
                     decode_media_content(value)
@@ -617,7 +637,7 @@ class ScenarioRunner:
             if response.get("ok") is True and isinstance(response.get("result"),dict):
                 self.core.authority.check_event(scope,method,response["result"])
             return
-        if isinstance(scope,Scope) and action not in PARTICIPANT_ACTIONS | CHAT_ACTIONS:
+        if isinstance(scope,Scope) and action not in PARTICIPANT_ACTIONS | CHAT_ACTIONS | INTERACTION_ACTIONS:
             return
         self.core.authority.check_related_evidence(scope, method, action, response.get("result"),
                                                   response.get("intent"),response.get("progress"))
@@ -760,8 +780,10 @@ class ScenarioRunner:
                             self.core.authority.check(step.scope,step.action,marked_id=step.args["marked_id"])
                         if step.action=="community_participant_chats" and type(step.args.get("participant_id")) is int:
                             self.core.authority.check(step.scope,step.action,marked_id=step.args["participant_id"])
-                        if step.action in ("monoforum_read","monoforum_history","monoforum_read_history") and type(step.args.get("thread_peer_id")) is int:
+                        if (step.action in ("monoforum_read","monoforum_history","monoforum_read_history") or step.action in INTERACTION_ACTIONS) and type(step.args.get("thread_peer_id")) is int:
                             self.core.authority.check(step.scope,step.action,marked_id=step.args["thread_peer_id"])
+                        if step.action=="chat_send_as_set" and type(step.args.get("send_as_id")) is int:
+                            self.core.authority.check(step.scope,step.action,marked_id=step.args["send_as_id"])
                         if step.action=="chat_discussion_set" and type(step.args.get("group_id")) is int:
                             self.core.authority.check(step.scope,step.action,marked_id=step.args["group_id"])
                         if step.action.startswith("invite_admin_") and type(step.args.get("admin_id")) is int:

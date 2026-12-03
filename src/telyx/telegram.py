@@ -25,6 +25,7 @@ from .peers import (peer_id, peer_fields, peer_namespace, matches_context,
                     sent_by_actor, owned_outgoing, iter_dialog_identities, describe_peer, ResolvedNativePeer)
 from .native_membership import read_membership, read_invite, membership_request, change_membership, join_invite
 from .native_account import read_profile, update_profile, read_contacts, contact_reference, change_contact
+from .native_business import deliver_shortcut,quick_reply_selection
 from .native_account_settings import (read_account_setting, change_account_setting,
                                       SETTINGS_MUTATIONS, setting_peer_ids)
 from .native_participants import read_participant, list_participants, subject_reference, change_admin, change_participant
@@ -37,6 +38,9 @@ from .native_communities import (list_communities,read_community,link_requests a
                                  community_membership)
 from .native_dialogs import read_dialog, change_dialog
 from .native_updates import normalize as normalize_update,SUPPORTED_UPDATES
+from .native_interactions import (owned_bots, interaction_context, exact_message, interaction_state,
+                                  search_messages, scheduled_read, change_interaction, change_schedule,
+                                  create_poll, interaction_preflight, read_send_as, change_send_as, send_as_snapshot)
 from .native_monoforum import change_direct_messages, read_direct_messages, list_threads, read_thread, history_thread, read_thread_history
 from .native_folders import list_folders, change_folder, PEER_LISTS
 from .native_shared_folders import read_shared_folder, change_shared_folder, SHARED_READS, SHARED_MUTATIONS, digest_slug
@@ -288,7 +292,7 @@ def serialize_message(message, network, user_id, chat_id, *, peer_kind=None):
     return projected
 
 
-def provider_error(exc, *, membership_effect=False, profile_effect=False, contact_effect=False, authorization_effect=False):
+def provider_error(exc, *, membership_effect=False, profile_effect=False, contact_effect=False, authorization_effect=False, interaction_effect=False):
     # Explicit provider rejection is distinct from timeout/unknown delivery.
     # A callback timeout is NOT proof that the bot did nothing.
     definitive = (
@@ -321,6 +325,17 @@ def provider_error(exc, *, membership_effect=False, profile_effect=False, contac
                        errors.PinnedDialogsTooMuchError, errors.FilterIdInvalidError,
                        errors.FilterTitleEmptyError, errors.FilterIncludeEmptyError,
                        errors.FilterNotSupportedError, errors.SettingsInvalidError)
+    if interaction_effect:
+        definitive += (errors.ReactionInvalidError, errors.ReactionsTooManyError,
+                       errors.MessagePollClosedError, errors.OptionInvalidError,
+                       errors.OptionsTooMuchError, errors.PollAnswerInvalidError,
+                       errors.PollAnswersInvalidError, errors.PollOptionDuplicateError,
+                       errors.PollOptionInvalidError, errors.PollQuestionInvalidError,
+                       errors.PollUnsupportedError, errors.ChatSendPollForbiddenError,
+                       errors.BroadcastPublicVotersForbiddenError, errors.ScheduleBotNotAllowedError,
+                       errors.ScheduleDateInvalidError, errors.ScheduleDateTooLateError,
+                       errors.ScheduleStatusPrivateError, errors.ScheduleTooMuchError,
+                       errors.ChatAdminRequiredError, errors.PremiumAccountRequiredError, errors.SendAsPeerInvalidError)
     if profile_effect:
         definitive += (errors.FirstNameInvalidError, errors.AboutTooLongError,
                        errors.UsernameInvalidError,errors.UsernameOccupiedError,
@@ -535,7 +550,15 @@ class TelegramAccount:
                 if self.client is not client or self.user_id!=actor:
                     return
                 try:
-                    self.observe(alias,payload)
+                    event=payload
+                    if (alias is not None and payload["kind"] in ("scheduled_message_changed","scheduled_queue_changed")
+                            and describe_peer(self.targets[alias],actor_id=actor).kind=="monoforum"
+                            and payload.get("thread_peer_id") is None):
+                        # A native queue-level update may not identify a user
+                        # thread. Do not disclose its IDs across thread grants.
+                        event={k:payload[k] for k in ("native_type","basis","marked_id")}
+                        event.update(kind="scheduled_queue_changed",readback_required=True)
+                    self.observe(alias,event)
                 except Exception as exc:
                     self._observation_failed(alias,payload["kind"],exc)
 
@@ -896,6 +919,57 @@ class TelegramAccount:
     async def chat_direct_messages_read(self,req):
         client,entity,actor,check=await self.participant_context(req.target)
         return await read_direct_messages(client,entity,actor,check)
+
+    async def account_owned_bots_list(self):
+        client,actor,check=await self.account_context()
+        return await owned_bots(client,actor,check)
+
+    async def interaction_read(self,method,req):
+        client,entity,actor,check=await self.participant_context(req.target)
+        if method=="chat_send_as_read":
+            return await read_send_as(client,entity,actor,check)
+        peer,input_peer,subject=await interaction_context(client,entity,actor,req,check)
+        project=lambda m:serialize_message(m,self.account.network,actor,peer.marked_id,peer_kind=peer.kind)
+        if method=="message_search":
+            return await search_messages(client,entity,peer,input_peer,subject,req,check,project)
+        if method=="scheduled_list":
+            return await scheduled_read(client,peer,input_peer,req,check,project)
+        message=await exact_message(client,entity,peer,req,check)
+        return interaction_state(message,req)
+
+    async def prepare_interaction(self,method,req,authorize,*,progress):
+        client,entity,actor,check=await self.participant_context(req.target)
+        if method=="quick_reply_send":
+            peer=describe_peer(entity,actor_id=actor)
+            if peer.kind!="user" or peer.representation!="full":
+                raise TelyxError("quick_reply_private_user_required")
+            await quick_reply_selection(client,actor,req,check)
+            project=lambda m:serialize_message(m,self.account.network,actor,peer.marked_id,peer_kind=peer.kind)
+            async def invoke():
+                return await deliver_shortcut(client,entity,actor,req,check,authorize,progress,project)
+            return invoke
+        if method=="chat_send_as_set":
+            authorize(req.send_as_id)
+            _,choices,_=await send_as_snapshot(client,entity,actor,check)
+            if req.send_as_id not in choices:
+                raise TelyxError("send_as_peer_not_eligible")
+            async def invoke():
+                return await change_send_as(client,entity,actor,req,check,authorize)
+            return invoke
+        peer,input_peer,subject=await interaction_context(client,entity,actor,req,check)
+        project=lambda m:serialize_message(m,self.account.network,actor,peer.marked_id,peer_kind=peer.kind)
+        await interaction_preflight(client,entity,peer,input_peer,subject,req,method,check,project)
+        authorize()
+        async def invoke():
+            check()
+            authorize()
+            if method.startswith("scheduled_"):
+                return await change_schedule(client,entity,peer,input_peer,subject,actor,req,method,
+                                             check,authorize,progress,project)
+            if method=="poll_create":
+                return await create_poll(client,entity,peer,input_peer,subject,req,check,authorize,progress,project)
+            return await change_interaction(client,entity,peer,input_peer,req,method,check,authorize)
+        return invoke
 
     async def monoforum_read(self,method,req):
         client,entity,actor,check=await self.participant_context(req.target)

@@ -207,7 +207,7 @@ class Journal:
     def _remember_mutation_messages(self, scope, identity, action, result):
         if not isinstance(result, dict):
             return
-        if action in ("send_album", "forward_messages"):
+        if action in ("send_album", "forward_messages", "quick_reply_send"):
             for message in result.get("messages", []):
                 if isinstance(message, dict):
                     self._remember_message(scope, identity, message.get("message_id"))
@@ -343,12 +343,12 @@ class Journal:
             SELECT 1 FROM operations
             WHERE scope=? AND outcome='confirmed' AND identity=?
               AND (
-                (json_extract(intent,'$.action') IN ('send','send_media','send_payload')
+                (json_extract(intent,'$.action') IN ('send','send_media','send_payload','poll_create','scheduled_send')
                  OR (json_extract(intent,'$.action')='click'
                      AND json_extract(response,'$.result.button_action')='reply_text'))
                 AND json_extract(response,'$.result.message_id')=?
                 AND json_type(response,'$.result.outgoing')='true'
-                OR (json_extract(intent,'$.action') IN ('send_album','forward_messages')
+                OR (json_extract(intent,'$.action') IN ('send_album','forward_messages','quick_reply_send')
                     AND EXISTS (SELECT 1 FROM json_each(response,'$.result.messages') m
                         WHERE json_extract(m.value,'$.message_id')=?
                           AND json_type(m.value,'$.outgoing')='true'))

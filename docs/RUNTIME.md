@@ -1273,3 +1273,54 @@ privately. Use its recover mode after a verified service restart to check
 identity, history, durable operations and absence of duplicate sends. The
 qualification script uses the installed package; it does not enroll, create,
 delete, reconfigure or rotate bots.
+
+## Native message interactions and Business resources
+
+All methods below use the existing account, peer, operation journal and
+authority; discover their typed schemas through `capabilities` with
+`include_schema=true`. The same contracts drive REST, CLI and MCP.
+Account-wide capabilities require the existing account management grant.
+Writes retain the caller's operation ID and verify native readback; a lost
+acknowledgement or incomplete post-effect snapshot remains outcome_unknown,
+not a safe invitation to repeat an effect with a new operation ID.
+
+| Method family | Native resource and workflow |
+| --- | --- |
+| message_search | Selected peer, optional forum topic or monoforum user thread; query/filter, limit, before_id, native pagination and explicit completeness |
+| message_interaction_read, message_reactions_set, message_pin_set | Exact message ID within its selected scope; native reaction selection, pin state; silent/one_side are requested flags, not proof of counterparty state |
+| poll_create, poll_vote, poll_close | Create with typed formatted question/answers; vote or retract by native poll ID and option_sha256 references from readback; verify selected options or closure |
+| scheduled_list, scheduled_create, scheduled_edit, scheduled_cancel, scheduled_send | Separate scheduled_id namespace; ISO timestamp with timezone, optional repeat period, queue readback; delivery verifies mapping to ordinary message ID |
+| chat_send_as_read, chat_send_as_set | Native eligible identities and stored default; explicit marked peer ID, existing related-peer authority, provider entitlement and stored default readback |
+| account_owned_bots_list | Native owned bot inventory, not bot tokens or Managed Bots lifecycle |
+| account_extended_profile_read, account_birthday_set | Own birthday, Premium flag, emoji status and personal-channel metadata; set/clear birthday |
+| business_profile_read, business_hours_set, business_location_set | Verified own Business profile, greeting/away/intro metadata; set/clear native weekly hours or location |
+| business_connected_bots_list | Exact connected bots, rights and recipient rules; no credentials; existing custom peer grants filter related identities |
+| quick_reply_list, quick_reply_read | Native shortcut inventory and separate template message IDs; explicit completeness |
+| quick_reply_append, quick_reply_edit, quick_reply_rename, quick_reply_order | Create/append formatted text, edit selected template, rename and reorder shortcuts; authoritative native readback |
+| quick_reply_delete_messages, quick_reply_delete | Delete selected templates or exact shortcut and verify absence |
+| quick_reply_send | Selected shortcut/all or explicit template IDs in a private user chat; correlate random IDs to ordinary delivered IDs; verify text/entities and supported media identity |
+
+Scheduled operations address the queue, not the normal chat message store.
+Telegram may send immediately when a schedule is less than ten seconds away;
+the queue operation rejects that distinct effect; normal send remains
+available. Scheduled content and Quick Reply template identifiers never
+become ordinary-message callback references or ordinary-message index entries.
+Quick Reply append/edit currently construct formatted text templates; existing
+native media metadata can be read and supported delivery fidelity verified.
+Other rich template construction and per-message alternate identity remain
+follow-up capabilities, not claimed by the stored-default contract.
+
+Business profile values and associated bot/recipient identities use the
+same current account and custom peer authority for direct reads and retained
+scenario evidence. Weekly intervals are normalized as coverage of one native
+week, including wraparound. Clearing uses null. The native provider decides
+eligibility, rather than inferring it from Premium status alone. Greeting,
+away, intro and connection mutation/actor workflows remain separate work.
+The new scheduled/Quick Reply raw observations retain resource IDs and
+safe metadata, not template or scheduled bodies. They are observations,
+not proof of complete provider delivery; use exact readback/recovery.
+
+All these contracts have synthetic native-boundary coverage; this is not a
+claim of real Telegram Main/Test, Business, Premium or real-client
+qualification. No actual account mutation is part of automated acceptance.
+See Issue #22 for remaining obligations and current candidate evidence.
