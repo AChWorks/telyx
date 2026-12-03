@@ -1,0 +1,120 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (c) 2026 AChWorks contributors.
+# Original project: https://github.com/AChWorks/telyx
+# Additional attribution terms: see NOTICE.
+
+"""Effective application authority; never infer a caller from request JSON.
+
+The private operator transport is an OS-owner administrative surface. The
+delegated transport is shared by CLI/Agent, REST, MCP and nested scenarios.
+It is not a sandbox against arbitrary code running as the state owner.
+"""
+from contextvars import ContextVar
+
+from .config import TelyxError
+from .models import CORE_METHODS
+from .store import binding_scope
+
+caller = ContextVar("telyx_caller", default="delegated")
+
+_METADATA = frozenset({"status", "capabilities"})
+_READ_WORKFLOWS = frozenset({"scenario_run", "scenario_status", "scenario_list", "backend_assert"})
+
+
+def is_operator():
+    return caller.get() == "operator"
+
+
+def method_allowed(grant, method):
+    if is_operator() or grant is None or grant.mode == "full_management":
+        return True
+    if method in _METADATA:
+        return True
+    if grant.mode == "read_only":
+        spec = CORE_METHODS.get(method)
+        return method in _READ_WORKFLOWS or (spec is not None and spec.effect == "read")
+    return method in grant.methods
+
+
+class EffectiveAuthority:
+    def __init__(self, core):
+        self.core = core
+
+    def account(self, req):
+        account = self.core.accounts.get(req.account)
+        if account is None or account.network != req.network:
+            raise TelyxError("account_network_mismatch")
+        return account
+
+    def known_peer(self, req, target):
+        account = self.account(req)
+        entry = account.targets.get(target)
+        if entry is None:
+            return None
+        if entry.peer_id is not None:
+            return entry.peer_id
+        if entry.bot_id is not None:
+            return entry.bot_id
+        row = self.core.journal.binding(binding_scope(req.network, req.account, ("target", target)))
+        if row is None or row[2]:
+            return None
+        # A historical username binding is not authority after a selector
+        # change. Use the existing association guard before trusting it.
+        from .models import Scope
+        try:
+            self.core.guard_evidence(Scope(network=req.network, account=req.account, target=target))
+        except TelyxError:
+            return None
+        return row[0]
+
+    def visible(self, req, target):
+        grant = self.account(req).ai_access
+        if is_operator() or grant is None or grant.mode != "custom_access" or grant.peer_ids is None:
+            return True
+        return self.known_peer(req, target) in grant.peer_ids
+
+    def check(self, req, method, *, target=None, marked_id=None):
+        account = self.account(req)
+        if is_operator():
+            return
+        grant = account.ai_access
+        if not method_allowed(grant, method):
+            raise TelyxError("authority_method_denied", method=method)
+        if grant is None:
+            spec = CORE_METHODS.get(method)
+            if spec is not None and spec.account_wide:
+                raise TelyxError("account_management_grant_required", method=method)
+            return
+        if grant.mode != "custom_access" or grant.peer_ids is None:
+            return
+        selected = target if target is not None else getattr(req, "target", None)
+        if marked_id is None and selected is not None:
+            marked_id = self.known_peer(req, selected)
+            if marked_id is None:
+                raise TelyxError("authority_peer_unverified")
+        if marked_id is not None and marked_id not in grant.peer_ids:
+            raise TelyxError("authority_peer_denied")
+
+    def intent_visible(self, req, intent, method):
+        if intent.get("action") != "forward_messages":
+            return True
+        try:
+            self.check(req, method, target=intent["source_target"])
+            return True
+        except TelyxError:
+            return False
+
+    def permits(self, req, method):
+        try:
+            self.check(req, method)
+            return True
+        except TelyxError:
+            return False
+
+    def description(self, req):
+        grant = self.account(req).ai_access
+        return {"mode": "operator" if is_operator() else
+                        "legacy_registered_peers" if grant is None else grant.mode,
+                "methods": None if grant is None or is_operator() else grant.methods,
+                "peer_ids": None if grant is None or is_operator() else grant.peer_ids,
+                "basis": "configured_application_authority_not_provider_permission"}

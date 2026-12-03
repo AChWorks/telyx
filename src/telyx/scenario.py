@@ -537,19 +537,34 @@ class ScenarioRunner:
         self.store = ScenarioStore(core.journal.db)
         self.tasks = {}
 
-    def checked_scope(self, scope):
+    def checked_scope(self, scope, method="scenario_status"):
+        self.core.authority.check(scope, method)
         return self.core.observations.checked_scope(scope)
+
+    def check_forward_scope(self, scope, action, record, method):
+        if scope is None or action != "forward_messages":
+            return
+        # Completed evidence includes its verified source peer; do not disclose
+        # it through a destination-only grant.
+        response = json.loads(record).get("response", {}) if record else {}
+        intent = response.get("intent") or {}
+        if intent.get("source_target"):
+            self.checked_scope(Scope(network=scope.network, account=scope.account,
+                                     target=intent["source_target"]), method)
 
     def list_runs(self, req):
         if req.scope is not None:
-            self.checked_scope(req.scope)
+            self.checked_scope(req.scope, "scenario_list")
         rows = self.store.list_rows(req)
         runs = []
         skipped = 0
         for run_id, created_at, status, started, finished in rows:
             try:
                 for scope in self.store.scopes(run_id):
-                    self.checked_scope(scope)
+                    self.checked_scope(scope, "scenario_list")
+                for _, _, action, scope_json, _, record in self.store.rows(run_id):
+                    scope = Scope.model_validate_json(scope_json) if scope_json else None
+                    self.check_forward_scope(scope, action, record, "scenario_list")
             except TelyxError:
                 # Don't expose a reconfigured/removed identity's run ID or
                 # details through a new discovery surface.
@@ -563,7 +578,7 @@ class ScenarioRunner:
             "next_offset": req.offset + len(rows) if len(rows) == req.limit else None,
             "skipped_unavailable": skipped}})
 
-    def status(self, run_id):
+    def status(self, run_id, *, method="scenario_status"):
         row = self.store.run(run_id)
         if row is None:
             self.core.journal.require_new_id(run_id)
@@ -576,7 +591,7 @@ class ScenarioRunner:
         for _, step_id, action, scope_json, stamp, record in self.store.rows(run_id):
             scope = Scope.model_validate_json(scope_json) if scope_json else None
             if scope:
-                self.checked_scope(scope)
+                self.checked_scope(scope, method)
             if record is None:
                 item = {"id": step_id, "action": action,
                         "scope": scope.model_dump() if scope else None,
@@ -585,7 +600,9 @@ class ScenarioRunner:
                     item["operation_id"] = operation_id(run_id, step_id)
                 steps.append(item)
             else:
-                steps.append(json.loads(record))
+                item = json.loads(record)
+                self.check_forward_scope(scope, action, record, method)
+                steps.append(item)
         result = {"ok": row[2] == "passed", "run_id": run_id,
                   "status": row[2], "created_at": row[1], "steps": steps}
         if row[3] is not None:
@@ -596,7 +613,7 @@ class ScenarioRunner:
         checked = self.store.check_plan(plan)
         if checked[0] is None:
             self.core.journal.require_new_id(plan.run_id)
-        current = self.status(plan.run_id) if checked[0] is not None else None
+        current = self.status(plan.run_id, method="scenario_run") if checked[0] is not None else None
         replay = current is not None and current["status"] in ("passed", "failed", "running")
         completed = ({step_id for _, step_id, _, _, _, record in self.store.rows(plan.run_id)
                       if record is not None} if current is not None and not replay else set())
@@ -606,7 +623,15 @@ class ScenarioRunner:
         for index, step in enumerate(plan.steps):
             try:
                 if step.scope:
+                    self.core.authority.check(step.scope, "scenario_run")
                     self.core.select(step.scope)
+                    if not replay and step.id not in completed:
+                        self.core.authority.check(step.scope, step.action)
+                    if step.action == "forward_messages" and isinstance(step.args.get("source_target"), str):
+                        source = Scope(network=step.scope.network, account=step.scope.account,
+                                       target=step.args["source_target"])
+                        self.core.authority.check(source, "scenario_run" if replay or step.id in completed else step.action)
+                        self.core.select(source)
                 if step.action == "fixture":
                     fixtures[step.id] = {"ok": True, "result": step.args["value"]}
                 elif not replay and step.id not in completed:
@@ -641,6 +666,9 @@ class ScenarioRunner:
         self.store.running(plan.run_id)
         keys = {encode([step.scope.network, step.scope.account, step.scope.target])
                 for step in plan.steps if step.scope is not None}
+        keys.update(encode([step.scope.network, step.scope.account, step.args["source_target"]])
+                    for step in plan.steps if step.action == "forward_messages"
+                    and isinstance(step.args.get("source_target"), str))
         for key in keys:
             self.core.hold_scope(key)
         task = asyncio.create_task(self.execute(plan))
@@ -683,12 +711,12 @@ class ScenarioRunner:
                 if (response.get("error", {}).get("kind") == "core_stopping"
                         and "outcome" not in response):
                     self.store.interrupt(plan.run_id, "core_stopping")
-                    return self.status(plan.run_id)
+                    return self.status(plan.run_id, method="scenario_run")
                 if response.get("outcome") == "pending":
                     # A previously interrupted scenario may encounter an active
                     # mutation. Preserve its ID and allow explicit reconciliation.
                     self.store.interrupt(plan.run_id, "operation_pending")
-                    return self.status(plan.run_id)
+                    return self.status(plan.run_id, method="scenario_run")
                 scope = step.scope.model_dump() if step.scope else None
                 identity = None
                 if step.scope:
@@ -706,7 +734,7 @@ class ScenarioRunner:
                 results[step.id] = response
                 if status == "failed":
                     break
-            return self.status(plan.run_id)
+            return self.status(plan.run_id, method="scenario_run")
         except asyncio.CancelledError:
             try:
                 self.store.interrupt(plan.run_id, "core_stopping")
@@ -730,7 +758,7 @@ class ScenarioRunner:
                         correlation=plan.run_id)
             try:
                 self.store.interrupt(plan.run_id, "scenario_execution_interrupted", **details)
-                return self.status(plan.run_id)
+                return self.status(plan.run_id, method="scenario_run")
             except TelyxError as exc:
                 return {"ok": False, "run_id": plan.run_id, "error": exc.details}
             except Exception as recovery:
@@ -745,6 +773,7 @@ class ScenarioRunner:
         if step.action == "assert":
             req = Assertion.model_validate(args)
             return req.compare(req.actual)
+        self.core.authority.check(step.scope, step.action)
         if step.action == "backend_assert":
             return await assert_backend(self.core, step.scope, args)
         scope = step.scope.model_dump()

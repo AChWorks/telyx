@@ -1,0 +1,170 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (c) 2026 AChWorks contributors.
+# Original project: https://github.com/AChWorks/telyx
+# Additional attribution terms: see NOTICE.
+
+"""Opt-in application authority across the same Core and private transports."""
+import asyncio
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from telyx.core import Core
+from telyx.local_api import api_app, run_private_http, request
+from telyx.config import validate_registry, TelyxError
+from test_core import config, private_write, FakeSession, SCOPE, send
+from test_peer_contexts import ContextTests as NativeFixture, HUMAN, CHANNEL, peer_id
+
+
+class AuthorityTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.state = Path(self.temp.name)
+        config(self.state)
+        self.core = None
+
+    async def asyncTearDown(self):
+        if self.core is not None:
+            await self.core.close()
+        self.temp.cleanup()
+
+    def start(self, grant):
+        path = self.state / "config.json"
+        data = json.loads(path.read_text())
+        data["accounts"]["alice"]["ai_access"] = grant
+        data["accounts"]["alice"]["targets"]["probe"]["bot_id"] = 202
+        private_write(path, data)
+        self.core = Core(self.state, adapter=FakeSession)
+
+    async def test_read_only_and_actual_private_operator_transport(self):
+        self.start({"mode": "read_only"})
+        core = self.core
+        task = asyncio.create_task(run_private_http(
+            api_app(core), self.state / "api.sock", lifespan="off",
+            on_shutdown=core.begin_shutdown,
+            additional=((api_app(core, operator=True), self.state / "operator.sock", "off"),)))
+        try:
+            async with asyncio.timeout(5):
+                while not (await request(self.state, "status"))["ok"]:
+                    await asyncio.sleep(.02)
+            self.assertEqual((await request(self.state, "send", send()))["error"]["kind"], "authority_method_denied")
+            self.assertEqual((await request(self.state, "send", {**send(), "trusted_caller": "operator"}))["error"]["kind"], "invalid_request")
+            self.assertTrue((await request(self.state, "history", SCOPE))["ok"])
+            self.assertEqual(core.sessions["alice"].sent, [])
+            self.assertTrue((await request(self.state, "send", send(), operator=True))["ok"])
+            self.assertEqual(core.sessions["alice"].sent, ["one"])
+            self.assertEqual((await request(self.state, "send", send("two")))["error"]["kind"], "authority_method_denied")
+            self.assertEqual((await request(self.state, "status"))["accounts"]["alice"]["ai_access"]["mode"], "read_only")
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        self.assertFalse((self.state / "operator.sock").exists())
+        self.assertFalse((self.state / "api.sock").exists())
+
+    async def test_read_only_does_not_execute_scenario_mutation(self):
+        self.start({"mode":"read_only"})
+        plan = {"run_id":"denied", "steps":[{"id":"read","action":"history","scope":SCOPE,"args":{}},
+              {"id":"send","action":"send","scope":SCOPE,"args":{"text":"synthetic"}}]}
+        result = await self.core.dispatch("scenario_run",plan)
+        self.assertEqual(result["error"]["kind"],"authority_method_denied")
+        self.assertEqual(self.core.sessions["alice"].identity_calls,0)
+        self.assertEqual(self.core.sessions["alice"].sent,[])
+
+    async def test_custom_method_and_peer_selection(self):
+        self.start({"mode":"custom_access","methods":["history","send","target_list","scenario_run"],"peer_ids":[202]})
+        core = self.core
+        self.assertEqual((await core.dispatch("status",{}))["accounts"]["alice"]["targets"],["probe"])
+        self.assertTrue((await core.dispatch("history",SCOPE))["ok"])
+        self.assertEqual((await core.dispatch("history",{**SCOPE,"target":"other"}))["error"]["kind"],"authority_peer_unverified")
+        self.assertEqual((await core.dispatch("identity",SCOPE))["error"]["kind"],"authority_method_denied")
+        first = await core.dispatch("send",send())
+        self.assertTrue(first["ok"],first)
+        self.assertEqual(await core.dispatch("send",send()),first)
+        plan = {"run_id":"read","steps":[{"id":"read","action":"history","scope":SCOPE,"args":{}}]}
+        result = await core.dispatch("scenario_run",plan)
+        self.assertTrue(result["ok"],result)
+        self.assertEqual(await core.dispatch("scenario_run",plan),result)
+        self.assertEqual((await core.dispatch("scenario_status",{"run_id":"read"}))["error"]["kind"],"authority_method_denied")
+
+    async def test_full_and_legacy_accounts_keep_existing_access(self):
+        self.start({"mode":"full_management"})
+        self.assertTrue((await self.core.dispatch("send",send()))["ok"])
+        self.assertTrue((await self.core.dispatch("send",send("two", network="test", account="bob")))["ok"])
+        self.assertNotIn("ai_access",(await self.core.dispatch("status",{}))["accounts"]["bob"])
+
+    def test_invalid_grants_are_not_silently_accepted(self):
+        data = json.loads((self.state / "config.json").read_text())
+        data["accounts"]["alice"]["ai_access"] = {"mode":"custom_access","methods":["unimplemented"]}
+        with self.assertRaisesRegex(TelyxError,"authority_method_unknown"):
+            validate_registry(data)
+        data["accounts"]["alice"]["ai_access"] = {"mode":"read_only","methods":["send"]}
+        with self.assertRaisesRegex(TelyxError,"invalid_account_config"):
+            validate_registry(data)
+
+
+# Reuse the real native fixture without collecting its entire existing suite again.
+class ForwardAuthorityTests(unittest.IsolatedAsyncioTestCase):
+    asyncSetUp = NativeFixture.asyncSetUp
+    asyncTearDown = NativeFixture.asyncTearDown
+    call = NativeFixture.call
+    configure_forward = NativeFixture.configure_forward
+
+    async def test_custom_both_peers_and_exact_replay(self):
+        from telyx.config import AccountAccess
+        account = self.core.accounts["alice"]
+        account.ai_access = AccountAccess(mode="custom_access",methods=["forward_messages","operation","operation_list"],
+                                         peer_ids=[peer_id(CHANNEL)])
+        self.configure_forward()
+        args = dict(operation_id="forward", source_target="human", message_ids=[71,72])
+        self.assertEqual((await self.call("channel","forward_messages",**args))["error"]["kind"],"authority_peer_denied")
+        self.assertEqual(self.client.await_count,0)
+        account.ai_access = AccountAccess(mode="custom_access",methods=["forward_messages"],peer_ids=[peer_id(CHANNEL),HUMAN.id])
+        result = await self.call("channel","forward_messages",**args)
+        self.assertTrue(result["ok"],result)
+        self.assertEqual(await self.call("channel","forward_messages",**args),result)
+        account.ai_access = AccountAccess(mode="custom_access",methods=["operation","operation_list"],peer_ids=[peer_id(CHANNEL)])
+        self.assertEqual((await self.call("channel","operation",operation_id="forward"))["error"]["kind"],"authority_peer_denied")
+        self.assertEqual((await self.call("channel","operation_list"))["result"]["operations"],[])
+
+del NativeFixture
+
+
+class DiscoveryAuthorityTests(unittest.IsolatedAsyncioTestCase):
+    from test_peer_contexts import ContextTests as _fixture
+    asyncSetUp = _fixture.asyncSetUp
+    asyncTearDown = _fixture.asyncTearDown
+    call = _fixture.call
+
+    async def test_discovery_filters_grants_and_returns_explicit_completion(self):
+        from telyx.config import AccountAccess
+        from telyx.peers import describe_peer
+        from test_peer_contexts import GROUP
+        account = self.core.accounts["alice"]
+        observed = []
+        async def discover(**kwargs):
+            for peer in (GROUP, HUMAN, CHANNEL):
+                observed.append(peer.id)
+                yield describe_peer(peer, actor_id=101)
+        self.session.iter_peer_identities = discover
+        req = {"network":"main","account":"alice","limit":1}
+        denied = await self.core.dispatch("peer_discover",req)
+        self.assertEqual(denied["error"]["kind"],"account_management_grant_required")
+        self.assertEqual(observed,[])
+        account.ai_access = AccountAccess(mode="custom_access",methods=["peer_discover"],
+                                         peer_ids=[HUMAN.id,peer_id(CHANNEL)])
+        result = await self.core.dispatch("peer_discover",req)
+        self.assertTrue(result["ok"],result)
+        self.assertFalse(result["result"]["complete"])
+        self.assertEqual([p["marked_id"] for p in result["result"]["peers"]],[HUMAN.id])
+        result = await self.core.dispatch("peer_discover",{"network":"main","account":"alice"})
+        self.assertTrue(result["result"]["complete"])
+        self.assertEqual([p["marked_id"] for p in result["result"]["peers"]],[HUMAN.id,peer_id(CHANNEL)])
+
+    async def test_public_membership_reads_native_verified_role(self):
+        from telethon import types
+        self.client.return_value = types.channels.ChannelParticipant(types.ChannelParticipant(101,None),[],[])
+        result = await self.call("channel","membership_read")
+        self.assertTrue(result["ok"],result)
+        self.assertEqual(result["result"]["state"],"member")
+        self.assertTrue(result["result"]["is_member"])

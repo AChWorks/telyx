@@ -82,9 +82,9 @@ Network = Literal["main", "test"]
 
 
 class TargetConfig(StrictModel):
-    kind: Literal["bot","group","channel"] = "bot"
+    kind: Literal["bot","group","channel","user","self"] = "bot"
     username: str | None = Field(default=None, min_length=1)
-    peer_id: int | None = Field(default=None, lt=0)
+    peer_id: int | None = None
     bot_id: int | None = Field(default=None, gt=0)
     token_file: str | None = Field(default=None, min_length=1)
     webhook_secret_file: str | None = Field(default=None, min_length=1)
@@ -97,9 +97,15 @@ class TargetConfig(StrictModel):
         if self.kind == "bot":
             if self.username is None or self.peer_id is not None:
                 raise ValueError("bot target requires username, not a group/channel peer ID")
-        elif self.peer_id is None or any(value is not None for value in
-                                         (self.bot_id,self.token_file,self.webhook_secret_file)):
-            raise ValueError("group/channel context requires a marked peer ID, not bot credentials")
+        else:
+            if self.peer_id is None or any(value is not None for value in
+                                           (self.bot_id,self.token_file,self.webhook_secret_file)):
+                raise ValueError("non-bot target requires a marked peer ID, not bot credentials")
+            if self.kind in ("user", "self"):
+                if self.peer_id <= 0:
+                    raise ValueError("user context requires a positive native peer ID")
+            elif self.peer_id >= 0:
+                raise ValueError("group/channel context requires a negative marked peer ID")
         return self
 
     @model_serializer(mode="wrap")
@@ -111,6 +117,32 @@ class TargetConfig(StrictModel):
         return result
 
 
+class AccountAccess(StrictModel):
+    """Opt-in application-level delegation on one enrolled account.
+
+    Omitted grants preserve the existing registered-peer authority.
+    Custom null peer_ids is account-wide; an empty list permits no peers.
+    """
+    mode: Literal["full_management", "custom_access", "read_only"]
+    methods: list[str] | None = None
+    peer_ids: list[int] | None = None
+
+    @model_validator(mode="after")
+    def validate_selection(self):
+        if self.mode != "custom_access":
+            if self.methods is not None or self.peer_ids is not None:
+                raise ValueError("method and peer selections belong to custom access")
+        else:
+            if self.methods is None or any(not name for name in self.methods):
+                raise ValueError("custom access requires an explicit method selection")
+            if len(set(self.methods)) != len(self.methods):
+                raise ValueError("duplicate method selection")
+            if self.peer_ids is not None and (any(mid == 0 for mid in self.peer_ids)
+                    or len(set(self.peer_ids)) != len(self.peer_ids)):
+                raise ValueError("peer selection requires distinct marked IDs")
+        return self
+
+
 class AccountConfig(StrictModel):
     network: Network
     api_file: str
@@ -118,6 +150,7 @@ class AccountConfig(StrictModel):
     user_id: int | None = Field(default=None, gt=0)
     targets: dict[str, TargetConfig]
     allow_provisioning: bool | None = None
+    ai_access: AccountAccess | None = None
 
 
 class BackendHookConfig(StrictModel):
@@ -174,7 +207,21 @@ def config_validation_error(exc, model):
 
 def validate_registry(value) -> Config:
     try:
-        return Config.model_validate(value)
+        config = Config.model_validate(value)
+        # Local import avoids coupling the base configuration models to
+        # the action catalog at module import time.
+        from .models import CORE_METHODS
+        from .peers import peer_namespace
+        supported = set(CORE_METHODS) | {"scenario_run", "scenario_status",
+                                         "scenario_list", "backend_assert", "status"}
+        for account in config.accounts.values():
+            grant = account.ai_access
+            if grant is not None and grant.mode == "custom_access":
+                if set(grant.methods) - supported:
+                    raise TelyxError("authority_method_unknown")
+                for marked in grant.peer_ids or ():
+                    peer_namespace(marked)
+        return config
     except ValidationError as exc:
         raise config_validation_error(exc, Config) from None
 
@@ -219,6 +266,7 @@ class Account:
     user_id: int | None
     targets: dict[str, TargetConfig]
     allow_provisioning: bool = False
+    ai_access: AccountAccess | None = None
 
 
 def load_accounts(state: Path, config: Config | None = None) -> dict[str, Account]:
@@ -257,7 +305,7 @@ def load_accounts(state: Path, config: Config | None = None) -> dict[str, Accoun
                     target = target.model_copy(update={"webhook_secret_file": str(secret.parent.resolve() / secret.name)})
                 targets[alias] = target
             accounts[name] = Account(account.network, api, session.resolve(),
-                                     account.user_id, targets, bool(account.allow_provisioning))
+                                     account.user_id, targets, bool(account.allow_provisioning), account.ai_access)
         return accounts
     except ValidationError as exc:
         raise config_validation_error(exc, Config) from None

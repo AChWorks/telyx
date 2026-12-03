@@ -44,7 +44,7 @@ class Journal:
         self.db = sqlite3.connect(path)
         try:
             private_stat(path)
-            if self.db.execute("PRAGMA user_version").fetchone()[0] not in (0, 1, 2):
+            if self.db.execute("PRAGMA user_version").fetchone()[0] not in (0, 1, 2, 3):
                 raise TelyxError("unsupported_journal_version")
             self.db.executescript("""
                 PRAGMA journal_mode=WAL;
@@ -85,7 +85,13 @@ class Journal:
 
     def _migrate(self):
         version = self.db.execute("PRAGMA user_version").fetchone()[0]
+        if version == 3:
+            return
         if version in (1, 2):
+            self.db.execute("BEGIN IMMEDIATE")
+            with self.db:
+                self.db.execute("ALTER TABLE identities ADD COLUMN peer_kind TEXT")
+                self.db.execute("PRAGMA user_version=3")
             return
         if version != 0:
             raise TelyxError("unsupported_journal_version")
@@ -97,6 +103,7 @@ class Journal:
             for sql in (
                 "ALTER TABLE identities ADD COLUMN config_key TEXT",
                 "ALTER TABLE identities ADD COLUMN invalid INTEGER NOT NULL DEFAULT 0",
+                "ALTER TABLE identities ADD COLUMN peer_kind TEXT",
                 "ALTER TABLE operations ADD COLUMN identity TEXT",
                 "ALTER TABLE operations ADD COLUMN intent TEXT",
                 "ALTER TABLE operations ADD COLUMN submitted_at TEXT",
@@ -111,7 +118,7 @@ class Journal:
                         self.db.execute(f"UPDATE {table} SET identity=? WHERE scope=?",
                                         (encode(identity), scope))
             self.db.execute("UPDATE operations SET submitted_at=updated_at WHERE outcome='pending'")
-            self.db.execute("PRAGMA user_version=1")
+            self.db.execute("PRAGMA user_version=3")
 
     def _initialize_retention(self):
         self.db.executescript("""
@@ -200,7 +207,7 @@ class Journal:
     def _remember_mutation_messages(self, scope, identity, action, result):
         if not isinstance(result, dict):
             return
-        if action == "send_album":
+        if action in ("send_album", "forward_messages"):
             for message in result.get("messages", []):
                 if isinstance(message, dict):
                     self._remember_message(scope, identity, message.get("message_id"))
@@ -244,15 +251,18 @@ class Journal:
         return self.db.execute("SELECT remote_id,config_key,invalid FROM identities WHERE scope=?",
                                (scope,)).fetchone()
 
-    def bind_identity(self, scope, remote_id, config_key=None):
+    def bind_identity(self, scope, remote_id, config_key=None, peer_kind=None):
         row = self.binding(scope)
-        if row is not None and row[0] != remote_id:
-            self.invalidate(scope)
-            raise TelyxError("identity_changed")
+        if row is not None:
+            previous_kind = self.db.execute("SELECT peer_kind FROM identities WHERE scope=?",
+                                            (scope,)).fetchone()[0]
+            if row[0] != remote_id or previous_kind != peer_kind:
+                self.invalidate(scope)
+                raise TelyxError("identity_changed")
         with self.db:
             if row is None:
-                self.db.execute("INSERT INTO identities(scope,remote_id,config_key) VALUES (?,?,?)",
-                                (scope, remote_id, config_key))
+                self.db.execute("INSERT INTO identities(scope,remote_id,config_key,peer_kind) VALUES (?,?,?,?)",
+                                (scope, remote_id, config_key, peer_kind))
             else:
                 self.db.execute("UPDATE identities SET config_key=?,invalid=0 WHERE scope=?",
                                 (config_key, scope))
@@ -270,8 +280,11 @@ class Journal:
             if verified:
                 raise TelyxError("identity_verification_required")
             return None
+        kind = None if account_only else self.db.execute(
+            "SELECT peer_kind FROM identities WHERE scope=?",
+            (binding_scope(network, account, ("target", target)),)).fetchone()[0]
         return {"network": network, "account": account, "target": target,
-                "user_id": user[0], **peer_fields(None if account_only else bot[0])}
+                "user_id": user[0], **peer_fields(None if account_only else bot[0], kind)}
 
     @staticmethod
     def _metadata(identity, intent, submitted_at):
@@ -335,7 +348,7 @@ class Journal:
                      AND json_extract(response,'$.result.button_action')='reply_text'))
                 AND json_extract(response,'$.result.message_id')=?
                 AND json_type(response,'$.result.outgoing')='true'
-                OR (json_extract(intent,'$.action')='send_album'
+                OR (json_extract(intent,'$.action') IN ('send_album','forward_messages')
                     AND EXISTS (SELECT 1 FROM json_each(response,'$.result.messages') m
                         WHERE json_extract(m.value,'$.message_id')=?
                           AND json_type(m.value,'$.outgoing')='true'))
@@ -344,7 +357,7 @@ class Journal:
         """,(scope,encode(identity),message_id,message_id)).fetchone()
         return row is not None
 
-    def list_operations(self, scope, req, username):
+    def list_operations(self, scope, req, username, *, visible_intent=None):
         # Scope association is guarded by Core. Keep summaries lightweight;
         # the exact operation method retrieves complete historical evidence.
         filters, parameters = ["scope=?"], [scope]
@@ -364,6 +377,9 @@ class Journal:
         for op_id, outcome, submitted, updated, raw in rows:
             intent = json.loads(raw) if raw else {}
             if intent.get("action") in LIFECYCLE_MUTATIONS and intent.get("username") != username:
+                skipped += 1
+                continue
+            if visible_intent is not None and not visible_intent(intent):
                 skipped += 1
                 continue
             results.append({"operation_id": op_id, "outcome": outcome, "submitted_at": submitted,

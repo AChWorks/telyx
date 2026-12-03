@@ -6,6 +6,7 @@
 """Native provider-boundary qualification; no real Telegram sessions."""
 import unittest
 from dataclasses import asdict
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -88,9 +89,11 @@ class PeerIdentityTests(unittest.TestCase):
         self.assertEqual(SCENARIO_ACTIONS & DURABLE_OPERATIONS,
                          SCENARIO_ACTIONS & MESSAGE_MUTATIONS)
         for method in ("read_registered_membership","inspect_invite","iter_peer_identities",
-                       "peer_discover","membership_join","membership_leave"):
+                       "membership_join","membership_leave"):
             self.assertNotIn(method,CORE_METHODS)
             self.assertNotIn(method,PUBLIC_METHODS)
+        self.assertIn("peer_discover", PUBLIC_METHODS)
+        self.assertIn("membership_read", SCENARIO_ACTIONS)
 
 
 class MembershipTests(unittest.IsolatedAsyncioTestCase):
@@ -217,20 +220,71 @@ class MembershipTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(errors.InviteHashExpiredError):
             await read_invite(self.client,secret,ACTOR)
 
-    async def test_dialog_native_paging_and_mismatch(self):
-        yielded=[]
-        async def dialogs(*,limit,folder):
-            self.assertEqual((limit,folder),(None,1))
-            for entity in (USER,SELF,GROUP,CHANNEL,COMMUNITY):
-                yielded.append(entity.id)
-                yield SimpleNamespace(entity=entity,id=peer_id(entity))
-        self.client.iter_dialogs=dialogs
-        iterator=iter_dialog_identities(self.client,ACTOR,folder=1)
-        self.assertEqual((await anext(iterator)).kind,"user")
-        self.assertEqual(len(yielded),1)  # native iterator is consumed lazily
-        self.assertEqual([p.kind async for p in iterator],["self","basic_group","broadcast","community"])
-        async def wrong(**kwargs):
-            yield SimpleNamespace(entity=GROUP,id=peer_id(CHANNEL))
-        self.client.iter_dialogs=wrong
-        with self.assertRaisesRegex(TelyxError,"native_dialog_identity_mismatch"):
-            await anext(iter_dialog_identities(self.client,ACTOR))
+    @staticmethod
+    def dialog(entity, mid=71, pinned=False):
+        raw, kind = utils.resolve_id(peer_id(entity))
+        return types.Dialog(kind(raw), mid, 0, 0, 0, 0, 0, 0,
+                            types.PeerNotifySettings(), pinned=pinned)
+
+    async def test_dialog_native_mixed_paging(self):
+        # Real installed TL constructors, not a mocked SDK Dialog iterator.
+        date = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        other = types.Community(id=46, title="Community", photo=PHOTO,
+                                date=None, access_hash=10)
+        community = types.DialogCommunity(other.id, types.PeerNotifySettings())
+        first = types.messages.DialogsSlice(5,
+            [self.dialog(USER), self.dialog(CHANNEL), community],
+            [types.Message(71, types.PeerUser(USER.id), date=date),
+             types.Message(71, types.PeerChannel(CHANNEL.id), date=date)],
+            [CHANNEL, other], [USER])
+        second = types.messages.Dialogs(
+            [community, self.dialog(SELF), self.dialog(GROUP)], [],
+            [other, GROUP], [SELF])
+        self.client.side_effect = [first, second]
+        iterator = iter_dialog_identities(self.client, ACTOR, folder=1)
+        self.assertEqual((await anext(iterator)).kind, "user")
+        self.assertEqual(self.client.await_count, 1)
+        self.assertEqual([p.kind async for p in iterator],
+                         ["broadcast", "community", "self", "basic_group"])
+        start, next_page = [call.args[0] for call in self.client.await_args_list]
+        self.assertIsInstance(start, functions.messages.GetDialogsRequest)
+        self.assertEqual(start.folder_id, 1)
+        self.assertEqual(next_page.folder_id, 1)
+        self.assertTrue(next_page.exclude_pinned)
+        self.assertEqual((peer_id(next_page.offset_peer), next_page.offset_id, next_page.offset_date),
+                         (peer_id(CHANNEL), 71, date))
+
+    async def test_dialog_limit_and_unknown_cursor(self):
+        community = types.DialogCommunity(COMMUNITY.id, types.PeerNotifySettings())
+        self.client.return_value = types.messages.DialogsSlice(3, [community], [], [COMMUNITY], [])
+        iterator = iter_dialog_identities(self.client, ACTOR, limit=1)
+        self.assertEqual([p.kind async for p in iterator], ["community"])
+        self.client.assert_awaited_once()
+        iterator = iter_dialog_identities(self.client, ACTOR)
+        self.assertEqual((await anext(iterator)).kind, "community")
+        with self.assertRaisesRegex(TelyxError, "native_dialog_pagination_incomplete"):
+            await anext(iterator)
+
+    async def test_dialog_native_mismatch_and_missing_entity(self):
+        community = types.DialogCommunity(CHANNEL.id, types.PeerNotifySettings())
+        self.client.return_value = types.messages.Dialogs([community], [], [CHANNEL], [])
+        with self.assertRaisesRegex(TelyxError, "native_dialog_identity_mismatch"):
+            await anext(iter_dialog_identities(self.client, ACTOR))
+        self.client.return_value = types.messages.Dialogs([self.dialog(USER)], [], [], [])
+        with self.assertRaisesRegex(TelyxError, "native_dialog_pagination_incomplete"):
+            await anext(iter_dialog_identities(self.client, ACTOR))
+
+    async def test_dialog_repeated_cursor_and_pinned_only_page(self):
+        date = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        pinned = types.messages.DialogsSlice(3, [self.dialog(USER, pinned=True)],
+                                             [], [], [USER])
+        normal = types.messages.DialogsSlice(3, [self.dialog(CHANNEL)],
+            [types.Message(71, types.PeerChannel(CHANNEL.id), date=date)], [CHANNEL], [])
+        self.client.side_effect = [pinned, normal, normal]
+        iterator = iter_dialog_identities(self.client, ACTOR)
+        self.assertEqual((await anext(iterator)).kind, "user")
+        self.assertEqual((await anext(iterator)).kind, "broadcast")
+        with self.assertRaisesRegex(TelyxError, "native_dialog_pagination_incomplete"):
+            await anext(iterator)
+        self.assertTrue(self.client.await_args_list[1].args[0].exclude_pinned)
+        self.assertEqual(self.client.await_count, 3)

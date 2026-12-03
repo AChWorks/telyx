@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
 import json
 import os
 import signal
@@ -21,12 +22,13 @@ from starlette.applications import Starlette
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
-from .config import TelyxError, state_directory
+from .config import TelyxError, state_directory, load_config
 from .core import Core
 from .diagnostic import exception_details
 from .models import DURABLE_OPERATIONS, CORE_METHODS
 
 API_SOCKET = "api.sock"
+OPERATOR_SOCKET = "operator.sock"
 MCP_SOCKET = "mcp.sock"
 
 
@@ -79,9 +81,11 @@ class PrivateSocket:
                 pass
 
 
-def api_app(core):
+def api_app(core, *, operator=False):
+    role = "operator" if operator else "delegated"
+
     async def status(request):
-        return JSONResponse(await core.dispatch("status", {}))
+        return JSONResponse(await core.dispatch("status", {}, trusted_caller=role))
 
     async def invoke(request):
         try:
@@ -90,7 +94,7 @@ def api_app(core):
                 raise ValueError()
         except (ValueError, UnicodeError):
             return JSONResponse({"ok": False, "error": {"kind": "invalid_request"}}, status_code=400)
-        return JSONResponse(await core.dispatch(request.path_params["method"], payload))
+        return JSONResponse(await core.dispatch(request.path_params["method"], payload, trusted_caller=role))
 
     return Starlette(routes=[
         Route("/v1/status", status, methods=["GET"]),
@@ -98,43 +102,58 @@ def api_app(core):
     ])
 
 
-async def run_private_http(app, path, *, lifespan="auto", on_shutdown=None):
+async def run_private_http(app, path, *, lifespan="auto", on_shutdown=None, additional=()):
     class Server(uvicorn.Server):
+        @contextmanager
+        def capture_signals(self):
+            # One process owns the shutdown of every private listener.
+            yield
+
         async def shutdown(self, sockets=None):
-            # Release read-only observation waits before Uvicorn drains
-            # requests; never cancel already dispatched durable mutations.
             if on_shutdown is not None:
                 on_shutdown()
             await super().shutdown(sockets)
 
-    server = Server(uvicorn.Config(app, lifespan=lifespan,
-                                   log_level="warning", access_log=False))
-    # Uvicorn restores and re-raises a captured termination signal after its
-    # own shutdown. A default SIGTERM would kill the process before our
-    # outer socket/core/session cleanup. Give that signal a graceful owner.
-    previous = None
-    listener = None
-    if threading.current_thread() is threading.main_thread():
-        def terminate(_signal, _frame):
+    endpoints = ((app, path, lifespan), *additional)
+    servers = [Server(uvicorn.Config(endpoint, lifespan=life,
+                                     log_level="warning", access_log=False))
+               for endpoint, _, life in endpoints]
+    listeners, tasks, previous = [], [], {}
+
+    def terminate(_signal=None, _frame=None):
+        for server in servers:
             server.should_exit = True
-        previous = signal.signal(signal.SIGTERM, terminate)
+
     try:
-        listener = PrivateSocket(path)
-        await server.serve(sockets=[listener.sock])
-        if not server.started:
+        if threading.current_thread() is threading.main_thread():
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                previous[sig] = signal.signal(sig, terminate)
+        for _, socket_path, _ in endpoints:
+            listeners.append(PrivateSocket(socket_path))
+        tasks = [asyncio.create_task(server.serve(sockets=[listener.sock]))
+                 for server, listener in zip(servers, listeners)]
+        await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        terminate()
+        await asyncio.gather(*tasks)
+        if not all(server.started for server in servers):
             raise TelyxError("http_service_not_started")
     finally:
-        if listener is not None:
+        terminate()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        for listener in listeners:
             listener.close()
-        if previous is not None:
-            signal.signal(signal.SIGTERM, previous)
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
 
 
 async def serve(state):
     core = Core(state)
     try:
         await run_private_http(api_app(core), core.state / API_SOCKET, lifespan="off",
-                               on_shutdown=core.begin_shutdown)
+                               on_shutdown=core.begin_shutdown,
+                               additional=((api_app(core, operator=True),
+                                            core.state / OPERATOR_SOCKET, "off"),))
     finally:
         await core.close()
 
@@ -181,16 +200,26 @@ def verify_response(method, payload, status, value):
                 raise ResponseMismatch("scenario_status_mismatch")
 
 
-async def request(state, method, payload=None):
+async def request(state, method, payload=None, *, operator=False):
     payload = payload if payload is not None else {}
     fields = payload if isinstance(payload, dict) else {}
     # No retries across transport uncertainty. Mutations must retain their operation ID.
     unknown = method in DURABLE_OPERATIONS
     phase = "request"
     status = None
+    socket_name = OPERATOR_SOCKET if operator else API_SOCKET
+    if operator and not (state / OPERATOR_SOCKET).exists():
+        # Old, unconfigured installations can still serve the local operator.
+        # Never downgrade to the delegated surface after an opt-in grant.
+        try:
+            config = load_config(state / "config.json")
+            if all(account.ai_access is None for account in config.accounts.values()):
+                socket_name = API_SOCKET
+        except TelyxError:
+            pass
     try:
         async with httpx.AsyncClient(
-            transport=httpx.AsyncHTTPTransport(uds=str(state / API_SOCKET), retries=0),
+            transport=httpx.AsyncHTTPTransport(uds=str(state / socket_name), retries=0),
             base_url="http://localhost", timeout=httpx.Timeout(None, connect=5.0),
             trust_env=False,
         ) as client:

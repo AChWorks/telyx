@@ -40,7 +40,11 @@ supports Main/Test sign-in and adoption, manages API applications and
 private credentials, and provides guided target, interaction, scenario and
 evidence workflows. AI-assisted dedicated bot provisioning uses an explicit
 account grant and the same Core as the terminal. See
-[account and bot lifecycle](docs/LIFECYCLE.md).
+[account and bot lifecycle](docs/LIFECYCLE.md). The comprehensive development
+candidate extends typed peer identities, discovery, membership readback and
+native Forward/Copy, and introduces opt-in Core-level authority contracts;
+[the runtime guide](docs/RUNTIME.md) distinguishes implemented draft
+capabilities from remaining account-wide and Terminal qualification.
 Python 3.11+ with venv/ensurepip
 is required; see [installer prerequisites and recovery](docs/TERMINAL.md#install-or-update)
 for details. A complete local source checkout can still run `bash install.sh`.

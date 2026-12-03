@@ -83,7 +83,7 @@ class RetentionTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(expired_ref.exists())
         self.assertTrue(kept_ref.exists())
         with self.database() as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 2)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 3)
             self.assertEqual(db.execute("PRAGMA integrity_check").fetchone()[0], "ok")
         self.assertFalse(cleanup(self.state, stamp=STAMP, apply=True)["result"]["replay_generation_will_change"])
         await self.restart()

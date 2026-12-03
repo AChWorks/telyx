@@ -4,13 +4,14 @@
 # Additional attribution terms: see NOTICE.
 
 import json
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-from telethon import types
+from telethon import errors, functions, types, utils
 
 from telyx.config import Config, TelyxError
 from telyx.core import Core
@@ -21,6 +22,8 @@ from test_core import config, private_write, SCOPE
 
 
 BOT = types.User(id=202,bot=True,username="synthetic_bot")
+HUMAN = types.User(id=303,first_name="Synthetic human",access_hash=81)
+SELF = types.User(id=101,is_self=True,access_hash=82)
 GROUP = types.Chat(id=44,title="Synthetic group",photo=types.ChatPhotoEmpty(),
                    participants_count=2,date=None,version=1)
 CHANNEL = types.Channel(id=44,title="Synthetic channel",photo=types.ChatPhotoEmpty(),
@@ -45,6 +48,7 @@ class NativeContextSession(TelegramAccount):
         self.fake.get_entity.side_effect = lambda selector: {
             "synthetic_bot":BOT,peer_id(GROUP):GROUP,peer_id(CHANNEL):CHANNEL,
             peer_id(SUPERGROUP):SUPERGROUP,peer_id(OTHER_CHANNEL):OTHER_CHANNEL,
+            HUMAN.id:HUMAN, SELF.id:SELF,
         }[selector]
         self.user_id = 101
 
@@ -69,6 +73,8 @@ class ContextTests(unittest.IsolatedAsyncioTestCase):
             "channel":{"kind":"channel","peer_id":peer_id(CHANNEL)},
             "supergroup":{"kind":"group","peer_id":peer_id(SUPERGROUP)},
             "other_channel":{"kind":"channel","peer_id":peer_id(OTHER_CHANNEL)},
+            "human":{"kind":"user","peer_id":HUMAN.id},
+            "saved":{"kind":"self","peer_id":SELF.id},
         })
         private_write(path,data)
         self.core = Core(self.state,adapter=NativeContextSession)
@@ -184,6 +190,190 @@ class ContextTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(data["accounts"]["alice"]["targets"]["probe"],{"username":"synthetic_bot"})
         self.assertEqual(data["accounts"]["alice"]["targets"]["group"],{"kind":"group","peer_id":peer_id(GROUP)})
 
+    async def test_human_and_self_identity_persist_without_bot_projection(self):
+        for alias, entity, kind in (("human", HUMAN, "user"), ("saved", SELF, "self")):
+            result = await self.call(alias, "identity")
+            expected = {"user_id":101, "peer_id":entity.id, "peer_namespace":"user", "peer_kind":kind}
+            self.assertEqual(result["result"], expected)
+            self.client.get_messages.return_value = [native_message(entity)]
+            result = await self.call(alias, "history")
+            self.assertTrue(result["ok"], result)
+            self.session.observe(alias, {"kind":"message","message_id":71})
+            scope = encode(["main","alice",alias])
+            self.assertEqual(self.core.journal.recorded_identity(scope)["peer_kind"], kind)
+            self.assertNotIn("bot_id", self.core.journal.recorded_identity(scope))
+            self.assertEqual((await self.call(alias, "events"))["result"][0]["identity"]["peer_id"], entity.id)
+        await self.core.close()
+        self.core = Core(self.state, adapter=NativeContextSession)
+        self.session = self.core.sessions["alice"]
+        self.client = self.session.fake
+        self.assertEqual((await self.call("human","identity"))["result"]["peer_kind"], "user")
+        self.assertEqual((await self.call("saved","identity"))["result"]["peer_kind"], "self")
+        self.assertEqual((await self.call("human","bot_inspect"))["error"]["kind"], "bot_target_required")
+
+    async def test_upgrade_v2_preserves_bot_identity_and_history(self):
+        self.assertTrue((await self.call("probe","identity"))["ok"])
+        self.session.observe("probe", {"kind":"message","message_id":71})
+        old = (await self.call("probe","events"))["result"]
+        await self.core.close()
+        with sqlite3.connect(self.state / "journal.sqlite3") as db:
+            db.execute("ALTER TABLE identities DROP COLUMN peer_kind")
+            db.execute("PRAGMA user_version=2")
+        self.core = Core(self.state, adapter=NativeContextSession)
+        self.session = self.core.sessions["alice"]
+        self.client = self.session.fake
+        self.assertEqual((await self.call("probe","events"))["result"], old)
+        self.assertEqual((await self.call("probe","identity"))["result"], {"user_id":101,"bot_id":202})
+        self.assertEqual(self.core.journal.db.execute("PRAGMA user_version").fetchone()[0],3)
+
+    async def test_human_target_never_accepts_bot_or_wrong_actor(self):
+        self.client.get_entity.side_effect = None
+        self.client.get_entity.return_value = BOT
+        result = await self.call("human","identity")
+        self.assertEqual(result["error"]["kind"],"peer_identity_mismatch")
+        self.client.get_entity.return_value = HUMAN
+        result = await self.call("saved","identity")
+        self.assertEqual(result["error"]["kind"],"peer_identity_mismatch")
+
+    async def test_native_forward_header_preserves_hidden_origin(self):
+        message = native_message(HUMAN)
+        message.fwd_from = types.MessageFwdHeader(None, from_name="Synthetic hidden")
+        message.noforwards = True
+        result = serialize_message(message,"main",101,HUMAN.id)
+        self.assertEqual(result["forward"], {"origin":"hidden","from_name":"Synthetic hidden"})
+        self.assertTrue(result["protected_content"])
+        message.fwd_from = types.MessageFwdHeader(None, from_id=types.PeerChannel(CHANNEL.id),
+                                                   channel_post=5)
+        result = serialize_message(message,"main",101,HUMAN.id)
+        self.assertEqual(result["forward"], {"origin":"peer","from_id":peer_id(CHANNEL),"channel_post":5})
+        message.fwd_from = None
+        self.assertNotIn("forward",serialize_message(message,"main",101,HUMAN.id))
+
+    def configure_forward(self, *, copy=False, partial=False, wrong_peer=False):
+        original = native_message(HUMAN, mid=71, text="Synthetic text", outgoing=False)
+        original.entities = [types.MessageEntityBold(0, 9)]
+        next_message = native_message(HUMAN, mid=72, text="Synthetic album", outgoing=False)
+        delivered = [native_message(CHANNEL, mid=81, text=original.raw_text),
+                     native_message(CHANNEL, mid=82, text=next_message.raw_text)]
+        delivered[0].entities = original.entities
+        if not copy:
+            for message in delivered:
+                message.fwd_from = types.MessageFwdHeader(None, from_id=types.PeerUser(HUMAN.id))
+        if wrong_peer:
+            delivered[1] = native_message(OTHER_CHANNEL, mid=82, text=next_message.raw_text)
+        self.client.get_input_entity.side_effect = utils.get_input_peer
+
+        async def read(entity, *, ids):
+            self.assertIsInstance(ids, list)
+            if entity is HUMAN:
+                self.assertEqual(ids, [71, 72])
+                return [original, next_message]
+            self.assertIs(entity, CHANNEL)
+            self.assertEqual(ids, [81, 82])
+            return delivered
+
+        async def native(request):
+            self.assertIsInstance(request, functions.messages.ForwardMessagesRequest)
+            self.assertEqual(peer_id(request.from_peer), HUMAN.id)
+            self.assertEqual(peer_id(request.to_peer), peer_id(CHANNEL))
+            self.assertEqual(request.id, [71, 72])
+            self.assertEqual(bool(request.drop_author), copy)
+            self.assertEqual(len(set(request.random_id)), 2)
+            ack = [types.UpdateMessageID(81, request.random_id[0])]
+            if not partial:
+                ack.insert(0, types.UpdateMessageID(82, request.random_id[1]))
+            return types.Updates(ack, [], [], None, 1)
+
+        self.client.get_messages.side_effect = read
+        self.client.side_effect = native
+        return original, delivered
+
+    async def test_forward_native_correlation_and_replay(self):
+        self.configure_forward()
+        args = dict(operation_id="native-forward", source_target="human", message_ids=[71, 72])
+        first = await self.call("channel", "forward_messages", **args)
+        self.assertTrue(first["ok"], first)
+        self.assertEqual(first["intent"]["source_identity"]["peer_kind"], "user")
+        self.assertEqual(first["intent"]["source_identity"]["peer_id"], HUMAN.id)
+        result = first["result"]
+        self.assertEqual(result["source_peer_id"], HUMAN.id)
+        self.assertEqual(result["destination_peer_id"], peer_id(CHANNEL))
+        self.assertEqual([m["message_id"] for m in result["messages"]], [81, 82])
+        self.assertTrue(all(m["content_matches"] and m["forward"]["from_id"] == HUMAN.id
+                            for m in result["messages"]))
+        self.assertEqual(self.core.journal.has_confirmed_send(encode(["main","alice","channel"]), 81), True)
+        self.assertEqual(self.core.journal.has_confirmed_send(encode(["main","alice","channel"]), 82), True)
+        request_count = self.client.await_count
+        self.assertEqual(await self.call("channel", "forward_messages", **args), first)
+        self.assertEqual(self.client.await_count, request_count)
+        conflict = await self.call("channel", "forward_messages", **dict(args, mode="copy"))
+        self.assertEqual(conflict["error"]["kind"], "operation_identity_conflict")
+
+    async def test_copy_actual_native_readback(self):
+        self.configure_forward(copy=True)
+        result = await self.call("channel","forward_messages", operation_id="native-copy",
+                                 source_target="human", message_ids=[71,72], mode="copy")
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(all(m["forward_header"] == "absent" and "forward" not in m
+                            for m in result["result"]["messages"]))
+
+    async def test_forward_scenario_grouping_and_native_emoji(self):
+        original, delivered = self.configure_forward()
+        # Synthetic provider assigns a new album group ID on delivery.
+        original.grouped_id = 10
+        delivered[0].grouped_id = 20
+        original.message = "🧪 synthetic"
+        original.entities = [types.MessageEntityBold(0, 2)]
+        delivered[0].message = original.message
+        delivered[0].entities = original.entities
+        plan = {"run_id": "forward-album-scenario", "steps": [
+            {"id": "forward", "action": "forward_messages",
+             "scope": {**SCOPE, "target": "channel"},
+             "args": {"source_target": "human", "message_ids": [71, 72]}}
+        ]}
+        result = await self.core.dispatch("scenario_run", plan)
+        self.assertTrue(result["ok"], result)
+        evidence = result["steps"][0]["response"]["result"]
+        self.assertTrue(evidence["grouping_matches"])
+        self.assertTrue(evidence["messages"][0]["content_matches"])
+        self.assertEqual(evidence["messages"][0]["source_grouped_id"], 10)
+        self.assertEqual(evidence["messages"][0]["grouped_id"], 20)
+        count = self.client.await_count
+        self.assertEqual(await self.core.dispatch("scenario_run", plan), result)
+        self.assertEqual(self.client.await_count, count)
+
+    async def test_partial_acknowledgement_is_unknown_and_never_replayed(self):
+        self.configure_forward(partial=True)
+        args = dict(operation_id="partial-forward", source_target="human", message_ids=[71,72])
+        result = await self.call("channel", "forward_messages", **args)
+        self.assertFalse(result["ok"], result)
+        self.assertEqual(result["outcome"], "outcome_unknown")
+        self.assertEqual(result["error"]["acknowledged_pairs"],
+                         [{"source_message_id":71,"destination_message_id":81}])
+        count = self.client.await_count
+        self.assertEqual(await self.call("channel", "forward_messages", **args), result)
+        self.assertEqual(self.client.await_count, count)
+
+    async def test_forward_rejects_wrong_destination_readback(self):
+        self.configure_forward(wrong_peer=True)
+        result = await self.call("channel", "forward_messages", operation_id="wrong-destination",
+                                 source_target="human", message_ids=[71,72])
+        self.assertFalse(result["ok"], result)
+        self.assertEqual(result["outcome"], "outcome_unknown")
+        self.assertEqual(result["error"]["kind"], "forward_readback_mismatch")
+
+    async def test_protected_messages_and_missing_source_do_not_send(self):
+        original, _ = self.configure_forward()
+        original.noforwards = True
+        result = await self.call("channel", "forward_messages", operation_id="protected",
+                                 source_target="human", message_ids=[71,72])
+        self.assertEqual(result["error"]["kind"], "provider_content_protected")
+        self.client.assert_not_awaited()
+        result = await self.call("channel", "forward_messages", operation_id="unknown-source",
+                                 source_target="missing", message_ids=[71,72])
+        self.assertEqual(result["error"]["kind"], "unknown_target")
+        self.client.assert_not_awaited()
+
     async def test_registered_identity_and_provider_readback(self):
         self.client.return_value=types.channels.ChannelParticipant(types.ChannelParticipant(101,None),[],[])
         result=await self.session.read_registered_membership("channel")
@@ -202,13 +392,13 @@ class ContextTests(unittest.IsolatedAsyncioTestCase):
 
 
     async def test_selected_account_discovery_stops_on_client_replacement(self):
-        async def dialogs(**kwargs):
-            yield SimpleNamespace(entity=BOT,id=peer_id(BOT))
-            self.session.client=AsyncMock()
-            yield SimpleNamespace(entity=GROUP,id=peer_id(GROUP))
-        self.client.iter_dialogs=dialogs
+        self.client.return_value = types.messages.Dialogs([
+            types.Dialog(types.PeerUser(BOT.id), 0, 0, 0, 0, 0, 0, 0, types.PeerNotifySettings()),
+            types.Dialog(types.PeerChat(GROUP.id), 0, 0, 0, 0, 0, 0, 0, types.PeerNotifySettings()),
+        ], [], [GROUP], [BOT])
         iterator=self.session.iter_peer_identities(limit=2)
         self.assertEqual((await anext(iterator)).kind,"bot")
+        self.session.client=AsyncMock()
         with self.assertRaisesRegex(TelyxError,"account_identity_changed"):
             await anext(iterator)
 

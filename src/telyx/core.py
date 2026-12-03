@@ -12,6 +12,7 @@ import hashlib
 import os
 import sqlite3
 from collections import Counter
+from dataclasses import asdict
 from pathlib import Path
 
 from pydantic import ValidationError
@@ -31,6 +32,7 @@ from .observations import Observations
 from .surface import describe_methods, runtime_identity
 from .lifecycle import ConfigurationRejected, Lifecycle, username_key
 from .registry import TargetRegistry, REGISTRY_METHODS
+from .authority import EffectiveAuthority, caller
 
 
 def binding_config(account, kind, session_file):
@@ -72,6 +74,9 @@ def operation_intent(method, req):
         elif req.reply_to is not None:
             intent["reply_to"] = req.reply_to
         return intent
+    if method == "forward_messages":
+        return {"action":method, "source_target":req.source_target,
+                "message_ids":req.message_ids, "mode":req.mode}
     if method == "send_payload":
         intent = {"action":method, "payload_kind":req.payload.kind,
                   "fields_sha256":digest(comparable_payload(req.payload))}
@@ -162,7 +167,13 @@ class Core:
                         invalidate(kind)
                         raise TelyxError("user_identity_mismatch" if kind == "user" else
                                          "bot_identity_mismatch" if account.targets[kind[1]].kind == "bot" else "peer_identity_mismatch")
-                    self.journal.bind_identity(key, remote_id, binding_config(account, kind, self.session_files[alias]))
+                    # The existing journal projection remains unchanged for
+                    # old bot/group/channel bindings. Persist human/self kind
+                    # only when established by the exact configured peer.
+                    peer_kind = None if kind == "user" else account.targets[kind[1]].kind
+                    self.journal.bind_identity(key, remote_id,
+                        binding_config(account, kind, self.session_files[alias]),
+                        peer_kind=peer_kind if peer_kind in ("user", "self") else None)
                 def observe(target, payload, alias=alias, account=account):
                     self.guard_evidence(Scope(network=account.network, account=alias, target=target))
                     self.journal.observe(encode([account.network, alias, target]), payload)
@@ -184,6 +195,7 @@ class Core:
             self.scenarios = ScenarioRunner(self)
             self.lifecycle = Lifecycle(self)
             self.registry = TargetRegistry(self, config)
+            self.authority = EffectiveAuthority(self)
         except BaseException:
             if self.journal is not None:
                 self.journal.close()
@@ -192,10 +204,19 @@ class Core:
             raise
 
     def status(self):
-        return {"ok": True, "accounts": {
-            name: {"network": account.network, "targets": list(account.targets),
-                   **({"allow_provisioning": True} if account.allow_provisioning else {})}
-            for name, account in self.accounts.items()}}
+        from .models import AccountScope
+        result = {}
+        for name, account in self.accounts.items():
+            scope = AccountScope(network=account.network, account=name)
+            info = {"network": account.network,
+                    "targets": [alias for alias in account.targets
+                                if self.authority.visible(scope, alias)]}
+            if account.allow_provisioning:
+                info["allow_provisioning"] = True
+            if account.ai_access is not None:
+                info["ai_access"] = self.authority.description(scope)
+            result[name] = info
+        return {"ok": True, "accounts": result}
 
     def select_account(self, req):
         account = self.accounts.get(req.account)
@@ -264,16 +285,24 @@ class Core:
                       binding_config(account, ("target", req.target), self.session_files[req.account])])
         return ArtifactStore(self.state, key)
 
-    async def dispatch(self, method, payload, *, scenario_run_id=None):
-        key = None
+    async def dispatch(self, method, payload, *, scenario_run_id=None, trusted_caller=None):
+        # Only local transport code supplies trusted_caller, never an input
+        # model. Nested scenario calls inherit the originating context.
+        context = caller.set(trusted_caller) if trusted_caller is not None else None
+        keys = set()
         if isinstance(payload, dict) and all(isinstance(payload.get(k), str) for k in ("network", "account", "target")):
-            key = encode([payload[k] for k in ("network", "account", "target")])
+            keys.add(encode([payload[k] for k in ("network", "account", "target")]))
+            if method == "forward_messages" and isinstance(payload.get("source_target"), str):
+                keys.add(encode([payload["network"], payload["account"], payload["source_target"]]))
+        for key in keys:
             self.hold_scope(key)
         try:
             return await self._dispatch(method, payload, scenario_run_id=scenario_run_id)
         finally:
-            if key is not None:
+            for key in keys:
                 self.release_scope(key)
+            if context is not None:
+                caller.reset(context)
 
     async def _dispatch(self, method, payload, *, scenario_run_id=None):
         model = None
@@ -308,17 +337,54 @@ class Core:
             if method == "capabilities":
                 target = None
                 if req.scope is not None:
+                    self.authority.check(req.scope, "capabilities")
                     self.select(req.scope)
                     target = self.accounts[req.scope.account].targets[req.scope.target]
                 result = describe_methods(req, self.runtime_identity,
                     token_reference=target.token_file is not None if target else None,
                     target_kind=target.kind if target else None)
                 result["replay"] = self.journal.replay_policy()
+                if req.scope is not None:
+                    result["effective_authority"] = self.authority.description(req.scope)
+                    for action in result["actions"]:
+                        action["configured_authority"] = self.authority.permits(req.scope, action["method"])
                 return {"ok": True, "result": result}
+            self.authority.check(req, method)
+            if method == "forward_messages":
+                self.authority.check(req, method, target=req.source_target)
             if method == "account_identity":
                 session = self.select_account(req)
                 stage = "account_identity"
                 return {"ok": True, "result": await session.account_identity()}
+            if method == "peer_discover":
+                session = self.select_account(req)
+                stage = "peer_discover"
+                peers = []
+                complete = True
+                try:
+                    async for identity in session.iter_peer_identities(folder=req.folder):
+                        try:
+                            self.authority.check(req, method, marked_id=identity.marked_id)
+                        except TelyxError as exc:
+                            if exc.details["kind"] != "authority_peer_denied":
+                                raise
+                            continue
+                        if req.limit is not None and len(peers) >= req.limit:
+                            complete = False
+                            break
+                        peers.append(asdict(identity))
+                except TelyxError as exc:
+                    if exc.details["kind"] != "native_dialog_pagination_incomplete":
+                        raise
+                    # Preserve verified partial results without disclosing a
+                    # failed, potentially out-of-grant provider peer reference.
+                    self.guard_account(req)
+                    complete = False
+                    return {"ok": True, "result": {"peers": peers, "complete": complete,
+                        "reason": exc.details["reason"], "basis": "native_dialogs_partial"}}
+                self.guard_account(req)
+                return {"ok": True, "result": {"peers": peers, "complete": complete,
+                    "basis": "native_dialogs"}}
             if method in REGISTRY_METHODS:
                 session = self.select_account(req)
                 if method == "target_list":
@@ -356,6 +422,10 @@ class Core:
                 return {"ok": True, "result": self.observations.diagnostics(req)}
             if method == "identity":
                 return {"ok": True, "result": await session.identity(req.target)}
+            if method == "membership_read":
+                result = await session.read_registered_membership(req.target)
+                self.guard_evidence(req)
+                return {"ok": True, "result": asdict(result)}
             if method == "history":
                 messages = await session.history(req.target, req.limit, req.before_id)
                 self.guard_evidence(req)
@@ -401,7 +471,8 @@ class Core:
             if method == "operation_list":
                 self.guard_evidence(req)
                 return {"ok": True, "result": self.journal.list_operations(
-                    scope, req, username_key(target.username) if target.kind == "bot" else None)}
+                    scope, req, username_key(target.username) if target.kind == "bot" else None,
+                    visible_intent=lambda intent: self.authority.intent_visible(req, intent, method))}
             if method == "event_search":
                 return await self.observations.search(req)
             if method == "events":
@@ -457,7 +528,7 @@ class Core:
             failure_log("operation_finalize_failed", unknown["error"], correlation=op_id)
             return self._terminal(record, unknown)
 
-    def operation_result(self, req, scope, fingerprint=None, *, equivalent_fingerprint=None):
+    def operation_result(self, req, scope, fingerprint=None, *, equivalent_fingerprint=None, access_method="operation"):
         op_id = req.operation_id
         record = self.journal.lookup(op_id, scope, fingerprint,
                                      equivalent_fingerprint=equivalent_fingerprint)
@@ -465,6 +536,13 @@ class Core:
             return None
         self.guard_evidence(req)
         intent = record.get("intent") or {}
+        if intent.get("action") == "forward_messages":
+            source = Scope(network=req.network, account=req.account, target=intent["source_target"])
+            self.authority.check(source, access_method)
+            _, source_key = self.select(source)
+            self.guard_evidence(source)
+            if self.journal.recorded_identity(source_key, verified=True) != intent.get("source_identity"):
+                raise TelyxError("identity_configuration_changed")
         if intent.get("action") in LIFECYCLE_MUTATIONS:
             target = self.accounts[req.account].targets[req.target]
             if target.kind != "bot" or intent["username"] != username_key(target.username):
@@ -497,7 +575,7 @@ class Core:
         fingerprint, equivalent = operation_fingerprints(method, req)
         # Do not reconcile a journal-only replay under an incompatible current
         # configuration; new requests may verify a relocated/renamed identity.
-        existing = self.operation_result(req, scope, fingerprint, equivalent_fingerprint=equivalent)
+        existing = self.operation_result(req, scope, fingerprint, equivalent_fingerprint=equivalent, access_method=method)
         if existing is not None:
             return existing
         # Only the internal runner of a retained, unfinished scenario can
@@ -508,6 +586,11 @@ class Core:
             row = self.scenarios.store.run(scenario_run_id)
             if row is None or row[2] != "running":
                 raise TelyxError("scenario_not_active")
+        source_scope = None
+        source_key = None
+        if method == "forward_messages":
+            source_scope = Scope(network=req.network, account=req.account, target=req.source_target)
+            _, source_key = self.select(source_scope)
         try:
             if method in LIFECYCLE_MUTATIONS:
                 invoke, intent = await self.lifecycle.prepare(method, req, session)
@@ -525,6 +608,9 @@ class Core:
                             item.attach_store(store)
                 invoke = await session.prepare(method, req)
                 intent = operation_intent(method, req)
+                if source_scope is not None:
+                    self.guard_evidence(source_scope)
+                    intent["source_identity"] = self.journal.recorded_identity(source_key, verified=True)
                 if target.kind == "bot" and username_key(target.username) == "botfather":
                     # A normal call to the same chat must not interleave with
                     # the stateful provider dialog. Recheck its button after waiting.
@@ -536,7 +622,7 @@ class Core:
         except Exception:
             # A concurrent identical request may have completed while this
             # preflight was awaiting the provider. Prefer its durable outcome.
-            existing = self.operation_result(req, scope, fingerprint, equivalent_fingerprint=equivalent)
+            existing = self.operation_result(req, scope, fingerprint, equivalent_fingerprint=equivalent, access_method=method)
             if existing is not None:
                 return existing
             raise
@@ -547,13 +633,16 @@ class Core:
                                              intent, account_only=method == "bot_create",
                                              equivalent_fingerprint=equivalent)
         if not created:
-            return self.operation_result(req, scope, fingerprint, equivalent_fingerprint=equivalent)
-        self.hold_scope(scope)
+            return self.operation_result(req, scope, fingerprint, equivalent_fingerprint=equivalent, access_method=method)
+        held = {scope} if source_key is None else {scope, source_key}
+        for key in held:
+            self.hold_scope(key)
         task = asyncio.create_task(self._run_mutation(req.operation_id, record, invoke, method))
         self.mutations[req.operation_id] = task
         def done(_):
             self.mutations.pop(req.operation_id, None)
-            self.release_scope(scope)
+            for key in held:
+                self.release_scope(key)
         task.add_done_callback(done)
         return await asyncio.shield(task)
 

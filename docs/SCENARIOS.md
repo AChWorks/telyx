@@ -27,7 +27,9 @@ Supported actions:
 | checkpoint | No arguments. Verify the selected identity, establish observation and return the latest local event sequence as `result.cursor`. |
 | identity | Same identity verification as the direct core method. |
 | history | Optional `limit`, `before_id`, same as the direct core method. |
+| membership_read | Read actual group/channel membership and role of the selected account. |
 | send | `text`, optional `reply_to`, `entities`; core returns the recorded send operation. |
+| forward_messages | Literal `source_target` in the destination account/network, ordered `message_ids`, optional `mode` (forward or copy); native acknowledgement and readback. |
 | edit_message | `message_id`, `text`, optional `entities`; exact outgoing message. |
 | delete_message | `message_id`, explicit `revoke`; exact outgoing message. |
 | send_media | `filename`, exactly one of `content_base64` or `artifact`, and optional caption/entities, document, voice/video, reply and streaming options; same as the [runtime media method](RUNTIME.md#media-and-deletion-observations). |
@@ -46,7 +48,10 @@ Arguments may contain references to earlier successful step responses:
 String path components select object keys; nonnegative integer components
 select array positions. A reference resolves to a JSON value, never to
 executable code or a second interpreted reference. Scopes and actions are
-explicit; a top-level `scopes` object can name reusable literal scope objects
+explicit; delegated account, action and peer grants apply to every scoped
+step, including both source and destination for Forward/Copy. The source
+selector is a literal so its authority can be checked before earlier effects.
+A top-level `scopes` object can name reusable literal scope objects
 and a step can refer to one by its string alias. A fixture step has no scope
 and returns its JSON value without evaluating any embedded references.
 Use it for test inputs and expected values, not credential material or

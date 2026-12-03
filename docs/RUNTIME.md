@@ -2,7 +2,7 @@
 
 The installable runtime owns already-enrolled Telegram user sessions
 and offers machine-readable text, media and inline-callback interaction with
-explicitly configured bots, groups and channels. Python 3.11+ follows the official MCP SDK requirement. Telethon
+explicitly configured bots, users, Saved Messages, groups and channels. Python 3.11+ follows the official MCP SDK requirement. Telethon
 1.45.0 and the MCP Python SDK 2.3.0 are the qualified integration versions.
 
 ## Install and configure
@@ -82,7 +82,9 @@ The core holds advisory Linux locks on its private state and the actual session
 file(s). This prevents competing Telyx owners, not unrelated Telegram clients
 that ignore these locks. Stop other software using those files before startup.
 The local HTTP API uses an owner-only Unix socket `api.sock`; there is no TCP
-listener. Run the process in the foreground, via an existing service supervisor
+listener. The same Core also provides the private OS-owner Terminal path
+through `operator.sock`. The delegated CLI/API/MCP path uses `api.sock`.
+Run the process in the foreground, via an existing service supervisor
 (e.g. the Agent's service/job tools), or use the optional
 [persistent Secure MCP Tunnel setup](TERMINAL.md#optional-persistent-mcp-tunnel)
 for the operator's own systemd-managed Core and private native stdio adapter.
@@ -149,15 +151,18 @@ JSON request/result. CLI and API operations:
 | --- | --- |
 | capabilities | optional scope object, method name, include_schema (default false), provider_types category; installed runtime, typed contracts and SDK discovery without a Telegram request |
 | target_list | explicit network/account; configured target metadata and dedicated provisioning grant |
+| peer_discover | explicit network/account, optional folder and limit; enumerate actual native dialogs under an opted-in grant |
 | target_prepare, target_update, target_remove | live dedicated target registration transactions with stable operation IDs; see [lifecycle](LIFECYCLE.md#ai-assisted-dedicated-target-provisioning) |
 | target_reconcile | original creation/rotation operation ID; verify retained credentials without repeating a provider mutation |
 | identity | none; connects/reuses the session and resolves the selected peer |
 | history | optional positive limit, before_id |
+| membership_read | read the selected account's actual group/channel membership and role; unknown is not absence |
 | checkpoint | none; resolve the target and return the current scoped event cursor |
 | wait_event | after (exclusive cursor), match and/or predicate, finite nonnegative timeout_seconds |
 | diagnostics | none; read local session/cache, historical association, cursor and observation-failure evidence without connecting |
 | events | optional after (sequence cursor), positive limit |
 | send | caller-generated operation_id, text, optional reply_to and entities |
+| forward_messages | operation_id, source_target, ordered distinct message_ids, optional mode (forward or copy); exact native acknowledgement and destination readback |
 | edit_message | operation_id, message_id, text, optional entities; exact outgoing message |
 | delete_message | operation_id, message_id, explicit revoke boolean; exact outgoing message |
 | send_media | operation_id, filename, exactly one of content_base64 or artifact; optional caption, entities, force_document, reply_to, voice_note, video_note, supports_streaming, mime_type, expected_kind |
@@ -202,7 +207,45 @@ belongs to an explicit browser/client workflow, not click. Live enrollment, expa
 network qualification require
 separate actual provider evidence.
 
-## Scoped groups and channels
+## Configured authority (development candidate)
+
+Each account may optionally have an `ai_access` object with
+`mode` equal to `full_management`, `custom_access`, or `read_only`.
+Omitting it preserves the existing registered-target/provisioning model.
+Custom access takes an explicit `methods` array of supported public
+method names and optional `peer_ids` array of marked Telegram identities.
+Omitting peer_ids (or null) means account-wide; an empty array selects
+no peers. For example, in an authorized account's private configuration:
+
+```json
+"ai_access": {"mode":"custom_access","methods":["history","identity","forward_messages"],"peer_ids":[123456,-1001234567891]}
+```
+
+These are synthetic IDs. This candidate checks the same effective grant in
+Core for delegated CLI/API/MCP requests and each scoped scenario step.
+For Forward/Copy both peers must be authorized. Read-only authority permits
+read contracts and read-only scenarios, not provider mutations. The local
+operator transport is separate from delegated requests but shares the
+session owner and registry. A request body cannot select a trusted caller
+role. A process able to execute arbitrary code as the state-directory owner
+has administrative OS access; these application grants do not sandbox that
+process. Protect the owner and its sockets, and expose only the intended
+delegated transport to external clients.
+
+`peer_discover` enumerates verified native identities and handles mixed
+Dialog/Community pages. It filters selected peer IDs, returns `complete`
+explicitly and reports verified partial results when no valid native
+continuation can be established. An optional limit bounds the caller's
+requested results, not the total provider traversal. It does not join,
+register or imply access to a discovered peer. Public continuation tokens,
+automatic peer association, complete account-wide management, and guided
+Terminal grant editing/revocation remain in the comprehensive Issue #22
+development program; the presence of these configuration modes alone does
+not establish completion of that program. This draft does not expand existing
+installed access. The existing dedicated-bot provisioning grant still
+governs dedicated-bot provisioning.
+
+## Scoped peers
 
 The existing bot target shape remains valid. Register an already accessible,
 authorized group or channel explicitly in the same account's targets object.
@@ -213,12 +256,15 @@ with optional username for resolution. For example (illustrative IDs):
 {
   "test-group": {"kind":"group","peer_id":-123456},
   "test-supergroup": {"kind":"group","peer_id":-1001234567890},
-  "test-channel": {"kind":"channel","peer_id":-1001234567891}
+  "test-channel": {"kind":"channel","peer_id":-1001234567891},
+  "test-user": {"kind":"user","peer_id":123456},
+  "saved": {"kind":"self","peer_id":654321}
 }
 ```
 
 The resolved native entity must match both the configured ID and kind.
-This does not join, create or discover unrelated chats. Results distinguish
+The selected account must be the actual actor for Saved Messages. A positive
+ID alone does not establish bot identity. This does not join or create chats. Results distinguish
 peer namespace and actual sender identity; existing bot results retain bot_id.
 Channel/supergroup deletion events use their native channel namespace.
 Peerless basic-group deletion requires prior unambiguous association. Edit
@@ -229,6 +275,23 @@ revoke:false is not silently converted into a remote revoke. Bot lifecycle
 methods still require a bot target. Group/channel live qualification is separate
 from local synthetic tests. Registration is via private JSON; the existing
 interactive menu remains bot-oriented.
+
+## Native Forward and Copy
+
+Use `forward_messages` with a destination scope, a configured source
+target on the same selected account/network, distinct positive message IDs,
+and a stable operation ID. Forward preserves provider-origin semantics;
+copy requests the provider's native drop-author behavior. Protected content
+is not circumvented. The Core verifies both peer identities and uses
+provider random-ID acknowledgement mappings to verify exact destination
+history. Results record native forward headers where observed, with
+hidden/unspecified origin distinguished from a known sender. Content
+verification compares text, typed entities and native media metadata;
+it is not proof of byte-level media equality. Group partition comparison
+does not assume identical album IDs. Partial or uncorrelated acknowledgement
+and failed readback produce an uncertain durable outcome; reuse the operation
+ID for reconciliation, never assume a new send is safe. Actual Telegram
+network/client qualification remains separate from synthetic provider tests.
 
 ## Artifacts and evidence
 
@@ -782,8 +845,9 @@ inspection only; retrieve a fresh scoped callback_key from live history
 before any new click. Exact replay of an already recorded operation remains
 non-mutating, including an older click request. The v1 journal's additive
 message-peer table is populated transactionally on first startup, without
-rewriting existing operation/event/identity/scenario rows. The journal version stays unchanged during additive startup migration;
-explicit retention retirement advances it as documented above. Retain the private backup for migration
+rewriting existing operation/event/identity/scenario rows. The additive v3 migration preserves existing identity/evidence rows while
+recording verified human/self identity kinds separately from legacy bot IDs;
+retention retirement preserves the current schema version. Retain the private backup for migration
 recovery; never restore an older snapshot over newer evidence without
 reconciling intervening operations.
 

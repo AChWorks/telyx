@@ -184,6 +184,28 @@ def media_groups(messages):
     return groups
 
 
+def forward_metadata(header):
+    """Project actual native origin evidence, not a guessed sender."""
+    if not isinstance(header, types.MessageFwdHeader):
+        return None
+    result = {"origin": ("peer" if header.from_id is not None else
+                         "hidden" if header.from_name is not None else "unspecified")}
+    for name in ("from_id", "saved_from_peer", "saved_from_id"):
+        value = getattr(header, name, None)
+        if value is not None:
+            result[name] = peer_id(value)
+    for name in ("from_name", "channel_post", "post_author", "saved_from_msg_id",
+                 "saved_from_name", "imported", "saved_out", "psa_type"):
+        value = getattr(header, name, None)
+        if value is not None:
+            result[name] = value
+    for name in ("date", "saved_date"):
+        value = getattr(header, name, None)
+        if value is not None:
+            result[name] = value.isoformat()
+    return result
+
+
 def serialize_message(message, network, user_id, chat_id):
     buttons = []
     for r, row in enumerate(button_rows(message)):
@@ -224,6 +246,11 @@ def serialize_message(message, network, user_id, chat_id):
     keyboard = keyboard_metadata(message.reply_markup)
     if keyboard is not None:
         result["keyboard"] = keyboard
+    forwarded = forward_metadata(getattr(message, "fwd_from", None))
+    if forwarded is not None:
+        result["forward"] = forwarded
+    if getattr(message, "noforwards", None) is True:
+        result["protected_content"] = True
     grouped_id = getattr(message, "grouped_id", None)
     if type(grouped_id) is int:
         result["grouped_id"] = grouped_id
@@ -242,7 +269,7 @@ def provider_error(exc):
         errors.FloodWaitError, errors.SlowModeWaitError, errors.PeerIdInvalidError,
         errors.MessageIdInvalidError, errors.ChatWriteForbiddenError,
         errors.ButtonDataInvalidError, errors.UserIsBlockedError, errors.MessageTooLongError,
-        errors.MessageEmptyError,
+        errors.MessageEmptyError, errors.ChatForwardsRestrictedError,
     )
     error = {"kind": "provider_rejected" if isinstance(exc, definitive) else "outcome_unknown",
              "provider_error": type(exc).__name__, **exception_details(exc)}
@@ -469,7 +496,7 @@ class TelegramAccount:
                     raise TelyxError("bot_username_mismatch")
             else:
                 entity = await self.client.get_entity(config.username or config.peer_id)
-                if not matches_context(config,entity):
+                if not matches_context(config,entity,self.user_id):
                     self.invalidate(("target", target))
                     raise TelyxError("peer_identity_mismatch")
             self.bind(("target", target), peer_id(entity))
@@ -484,19 +511,21 @@ class TelegramAccount:
 
     async def identity(self, target):
         _, bot = await self.resolve(target)
-        return {"user_id": self.user_id, **peer_fields(peer_id(bot))}
+        return {"user_id": self.user_id, **peer_fields(peer_id(bot), self.account.targets[target].kind)}
 
     async def iter_peer_identities(self, *, limit=None, folder=None):
-        # Internal native iterator, not a machine or terminal grant.
+        # Core establishes the selected account grant before enumeration.
         await self.connect()
         client, actor = self.client, self.user_id
-        async for identity in iter_dialog_identities(client, actor, limit=limit, folder=folder):
+        def check_context():
             if self.client is not client or self.user_id != actor:
                 raise TelyxError("account_identity_changed")
+        async for identity in iter_dialog_identities(client, actor, limit=limit, folder=folder,
+                                                     check_context=check_context):
             yield identity
 
     async def read_registered_membership(self, target):
-        # Internal readback, not a public action. Use the same verified
+        # Use the same verified
         # session owner and registered peer binding as existing workflows.
         client, entity = await self.resolve(target)
         actor = self.user_id
@@ -571,9 +600,122 @@ class TelegramAccount:
             result["content_base64"] = base64.b64encode(content).decode("ascii")
         return result
 
+    async def prepare_forward(self, client, destination, req):
+        actor, destination_id = self.user_id, peer_id(destination)
+        source_client, source = await self.resolve(req.source_target)
+        source_id = peer_id(source)
+
+        def verify_context():
+            if (source_client is not client or self.client is not client or self.user_id != actor
+                    or self.targets.get(req.target) is not destination
+                    or self.targets.get(req.source_target) is not source):
+                raise TelyxError("forward_context_changed")
+
+        verify_context()
+        originals = await client.get_messages(source, ids=req.message_ids)
+        if not isinstance(originals, (list, tuple)) or len(originals) != len(req.message_ids):
+            raise TelyxError("forward_source_unavailable")
+        for mid, original in zip(req.message_ids, originals):
+            if (not isinstance(original, types.Message) or original.id != mid
+                    or original.chat_id != source_id):
+                raise TelyxError("forward_source_mismatch")
+            if original.noforwards:
+                raise TelyxError("provider_content_protected")
+        if getattr(source, "noforwards", False):
+            raise TelyxError("provider_content_protected")
+        from_peer = await client.get_input_entity(source)
+        to_peer = await client.get_input_entity(destination)
+
+        def matches_reference(reference, marked):
+            return (marked == actor if isinstance(reference, types.InputPeerSelf)
+                    else peer_id(reference) == marked)
+
+        if not matches_reference(from_peer, source_id) or not matches_reference(to_peer, destination_id):
+            raise TelyxError("forward_reference_mismatch")
+        # Stable native request identities derived from the same durable
+        # intent. The journal prevents blind replay after uncertain effects.
+        random_ids = [int.from_bytes(hashlib.sha256(encode([
+            self.account.network, actor, source_id, destination_id,
+            req.operation_id, mid]).encode()).digest()[:8], "big", signed=True) or 1
+            for mid in req.message_ids]
+        if len(set(random_ids)) != len(random_ids):
+            raise TelyxError("forward_random_identity_conflict")
+        verify_context()
+
+        async def invoke():
+            verify_context()
+            response = await client(functions.messages.ForwardMessagesRequest(
+                from_peer=from_peer, id=req.message_ids, to_peer=to_peer,
+                random_id=random_ids, drop_author=req.mode == "copy"))
+            if not isinstance(response, (types.Updates, types.UpdatesCombined)):
+                raise TelyxError("forward_acknowledgement_incomplete")
+            acknowledged = {}
+            for update in response.updates:
+                if isinstance(update, types.UpdateMessageID) and update.random_id in random_ids:
+                    if update.random_id in acknowledged or type(update.id) is not int or update.id <= 0:
+                        raise TelyxError("forward_acknowledgement_conflict")
+                    acknowledged[update.random_id] = update.id
+            pairs = [{"source_message_id": mid, "destination_message_id": acknowledged[rid]}
+                     for mid, rid in zip(req.message_ids, random_ids) if rid in acknowledged]
+            if len(pairs) != len(req.message_ids) or len(set(acknowledged.values())) != len(pairs):
+                raise TelyxError("forward_acknowledgement_incomplete", acknowledged_pairs=pairs)
+            try:
+                verify_context()
+                delivered = await client.get_messages(destination, ids=[p["destination_message_id"] for p in pairs])
+                verify_context()
+            except Exception as exc:
+                # A post-effect read failure cannot prove provider rejection.
+                raise TelyxError("forward_readback_unavailable", acknowledged_pairs=pairs,
+                                 error_type=type(exc).__name__) from None
+            if not isinstance(delivered, (list, tuple)) or len(delivered) != len(pairs):
+                raise TelyxError("forward_readback_incomplete", acknowledged_pairs=pairs)
+            projected = []
+            source_groups = {}
+            destination_groups = {}
+            for pair, original, message in zip(pairs, originals, delivered):
+                if (not isinstance(message, types.Message)
+                        or message.id != pair["destination_message_id"]
+                        or message.chat_id != destination_id
+                        or not sent_by_actor(message, actor, destination_id)):
+                    raise TelyxError("forward_readback_mismatch", acknowledged_pairs=pairs)
+                # The actual native payload is returned separately from the
+                # acknowledgement; never invent a forward header for a copy.
+                header = forward_metadata(message.fwd_from)
+                if req.mode == "copy" and header is not None:
+                    raise TelyxError("copy_header_unexpected", acknowledged_pairs=pairs)
+                content_matches = (
+                    (message.raw_text or "") == (original.raw_text or "") and
+                    projected_entities(message.entities, message.raw_text or "") ==
+                    projected_entities(original.entities, original.raw_text or "") and
+                    _media_metadata(message.media) == _media_metadata(original.media))
+                # Native transforms can be provider-specific. Report the
+                # observed difference, not fabricated fidelity.
+                result = serialize_message(message, self.account.network, actor, destination_id)
+                original_group = getattr(original, "grouped_id", None)
+                destination_group = getattr(message, "grouped_id", None)
+                if original_group is not None:
+                    source_groups.setdefault(original_group, []).append(pair["source_message_id"])
+                if destination_group is not None:
+                    destination_groups.setdefault(destination_group, []).append(pair["source_message_id"])
+                projected.append({**result, **pair, "content_matches": content_matches,
+                                  "source_grouped_id": original_group,
+                                  "forward_header": "observed" if header is not None else "absent"})
+            # Group IDs are newly assigned by the provider; compare the
+            # partition of source message IDs, not numeric group IDs.
+            group_matches = (sorted(sorted(group) for group in source_groups.values()) ==
+                             sorted(sorted(group) for group in destination_groups.values()))
+            return {"mode": req.mode, "source_peer_id": source_id,
+                    "destination_peer_id": destination_id, "messages": projected,
+                    "acknowledgement": "native_random_id", "readback": "verified",
+                    "content_match_basis": "text_entities_media_metadata_not_media_bytes",
+                    "grouping_matches": group_matches}
+        return invoke
+
     async def prepare(self, action, req):
         client, bot = await self.resolve(req.target)
         chat_id = peer_id(bot)
+        if action == "forward_messages":
+            return await self.prepare_forward(client, bot, req)
         if action in ("send", "edit_message"):
             options = {"parse_mode": None}
             if req.entities is not None:

@@ -156,7 +156,7 @@ def preserve_ownership(db, row):
     result = response.get("result")
     if not isinstance(result, dict):
         return
-    if action == "send_album":
+    if action in ("send_album", "forward_messages"):
         messages = result.get("messages", [])
     elif action in ("send", "send_media", "send_payload") or (
             action == "click" and result.get("button_action") == "reply_text"):
@@ -195,7 +195,7 @@ def cleanup(state, *, apply=False, stamp=None, expected_preview=None):
             db.execute("PRAGMA synchronous=FULL")
         version = db.execute("PRAGMA user_version").fetchone()[0]
         tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        if version not in (1, 2) or not {
+        if version not in (1, 2, 3) or not {
             "scenario_runs", "scenario_steps", "scenario_hook_bindings", "retention_epoch",
             "event_floors", "message_peer_activity", "owned_messages"
         }.issubset(tables):
@@ -274,7 +274,7 @@ def cleanup(state, *, apply=False, stamp=None, expected_preview=None):
                 db.execute("DELETE FROM message_peer_activity WHERE network=? AND account=? AND user_id=? AND message_id=?", group)
             if expired_ops or runs or floors or peers:
                 # Older binaries must not ignore the replay/cursor boundary.
-                db.execute("PRAGMA user_version=2")
+                db.execute("PRAGMA user_version=" + str(max(version, 2)))
         report["journal_applied"] = True
         removed, removed_bytes = 0, 0
         from .artifacts import sync_dir

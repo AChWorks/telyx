@@ -5,9 +5,8 @@
 
 """Private provider readback for membership and invite inspection.
 
-No public method, authorization grant, registry entry or remote mutation is
-created here. Callers use the existing verified account/session owner and
-later Core authorization. Results contain no access hashes or invite secret.
+No authorization grant, registry entry or remote mutation is created here.
+Callers use the existing verified account/session owner and Core authorization. Results contain no access hashes or invite secret.
 """
 from dataclasses import dataclass
 from typing import Literal

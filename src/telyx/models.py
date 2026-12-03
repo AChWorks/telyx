@@ -40,6 +40,11 @@ class Capabilities(StrictModel):
     provider_types: Literal["entities", "buttons", "media", "document_attributes"] | None = None
 
 
+class PeerDiscovery(AccountScope):
+    limit: int | None = Field(default=None, gt=0)
+    folder: int | None = Field(default=None, ge=0)
+
+
 class History(Scope):
     limit: int = Field(default=20, gt=0)
     before_id: int | None = Field(default=None, gt=0)
@@ -84,6 +89,19 @@ class Operation(Scope):
 
 class Send(Operation, TextContent):
     reply_to: int | None = Field(default=None, gt=0)
+
+
+class ForwardMessages(Operation):
+    source_target: str = Field(min_length=1)
+    message_ids: list[int] = Field(min_length=1)
+    mode: Literal["forward", "copy"] = "forward"
+
+    @field_validator("message_ids")
+    @classmethod
+    def distinct_messages(cls, value):
+        if any(mid <= 0 for mid in value) or len(set(value)) != len(value):
+            raise ValueError("provide distinct positive native message IDs")
+        return value
 
 
 class EditMessage(Operation, TextContent):
@@ -376,6 +394,7 @@ class MethodContract:
     scenario: bool = False
     scenario_omit: tuple[str, ...] = ()
     token_reference: bool = False
+    account_wide: bool = False
 
 
 # An action is registered once here; Core, API/CLI/MCP discovery, operation
@@ -383,6 +402,7 @@ class MethodContract:
 CORE_METHODS = {
     "capabilities": MethodContract(Capabilities, "Discover local runtime identity and supported method contracts; optional selected scope or schema, no Telegram call."),
     "account_identity": MethodContract(AccountScope, "Connect/reuse and verify the selected enrolled account without a bot target."),
+    "peer_discover": MethodContract(PeerDiscovery, "Enumerate native dialogs of the selected account, with optional folder and result limit; actual provider identity, no implicit registration or membership.", account_wide=True),
     "target_list": MethodContract(AccountScope, "List configured target identities and dedicated provisioning grant; no credential paths or contents."),
     "target_prepare": MethodContract(TargetPrepare, "Prepare a new dedicated bot intent under an operator-granted account; allocate private token storage automatically. Use a stable operation ID.", "local_write"),
     "target_update": MethodContract(TargetUpdate, "Correct a prepared dedicated bot username before any creation effect; use the exact provision ID and a stable operation ID.", "local_write"),
@@ -394,6 +414,7 @@ CORE_METHODS = {
     "bot_rotate": MethodContract(BotOperation, "Rotate an authorized dedicated bot token, verify the same bot and old-token rejection.", "bot_mutation", token_reference=True),
     "bot_delete": MethodContract(BotOperation, "Irreversibly delete only the explicitly authorized dedicated bot after exact target confirmation.", "bot_mutation", token_reference=True),
     "identity": MethodContract(Scope, "Connect/reuse the selected session and verify the actual user and configured bot/group/channel identity.", scenario=True),
+    "membership_read": MethodContract(Scope, "Read actual selected-account membership and role in a configured group or channel; unknown is not absence.", scenario=True),
     "history": MethodContract(History, "Read actual history of the configured peer, including observed keyboard identities.", scenario=True),
     "events": MethodContract(Events, "Read locally retained message/edit/correlated deletion observations after the event cursor."),
     "operation": MethodContract(Operation, "Inspect a durable operation outcome without performing a remote mutation."),
@@ -401,6 +422,7 @@ CORE_METHODS = {
     "wait_event": MethodContract(WaitEvent, "Wait for a scoped exact field match and/or typed JSON predicate; inspect timeout diagnostics.", scenario=True),
     "diagnostics": MethodContract(Scope, "Inspect local connection/cache, historical association, cursor and observation failures."),
     "send": MethodContract(Send, "Send text with optional native UTF-16 entities or a reply to an exact message in the selected peer. Reuse the operation ID.", "message_mutation", scenario=True),
+    "forward_messages": MethodContract(ForwardMessages, "Native forward or copy exact messages from another configured peer of the selected account; correlate provider acknowledgement and destination readback. Reuse the operation ID.", "message_mutation", scenario=True),
     "edit_message": MethodContract(EditMessage, "Edit text/entities of an exact owned outgoing message in the selected peer; verify the returned message.", "message_mutation", scenario=True),
     "delete_message": MethodContract(DeleteMessage, "Delete an exact outgoing message with explicit revoke choice; verify acknowledgement and local absence.", "message_mutation", scenario=True),
     "send_media": MethodContract(SendMedia, "Send supplied media, native voice/video notes, optional caption entities and reply; no path/URL access.", "message_mutation", scenario=True),

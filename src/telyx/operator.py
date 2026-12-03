@@ -234,10 +234,10 @@ class Operator:
         async def invoke():
             if method in ("status", "diagnostics"):
                 try:
-                    return await asyncio.wait_for(request(self.state, method, payload), timeout=5)
+                    return await asyncio.wait_for(request(self.state, method, payload, operator=True), timeout=5)
                 except TimeoutError:
                     return {"ok": False, "error": {"kind": "core_transport_unavailable", "stage": "local_health"}}
-            return await request(self.state, method, payload)
+            return await request(self.state, method, payload, operator=True)
         return asyncio.run(invoke())
 
     def call(self, method, payload=None):

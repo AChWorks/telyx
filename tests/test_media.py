@@ -469,7 +469,7 @@ class MediaAndDeletionTests(unittest.IsolatedAsyncioTestCase):
             self.core.journal.db.execute("DROP TABLE message_peers")
         await self.restart()
         self.assertEqual(original_rows(), before)
-        self.assertEqual(self.core.journal.db.execute("PRAGMA user_version").fetchone()[0], 1)
+        self.assertEqual(self.core.journal.db.execute("PRAGMA user_version").fetchone()[0], 3)
         self.assertEqual(self.core.journal.db.execute("PRAGMA integrity_check").fetchone()[0], "ok")
         await self.identity()
         self.core.sessions["alice"].deleted(101, {"probe": 202}, [31, 32])

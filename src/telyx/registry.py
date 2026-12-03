@@ -39,7 +39,8 @@ class TargetRegistry:
                          "bot_id": target.bot_id, "provision_id": target.provision_id,
                          "provisioning_pending": bool(target.provision_id and not target.bot_id),
                          "managed_token": target.token_file is not None}
-                        for alias, target in account.targets.items()]}}
+                        for alias, target in account.targets.items()
+                        if self.core.authority.visible(req, alias)]}}
 
     def assert_current(self):
         private_stat(self.path)

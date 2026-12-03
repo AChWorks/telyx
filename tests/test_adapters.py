@@ -39,13 +39,13 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                                      base_url="http://local") as client:
             response = await client.post("/v1/history", json={"account": "a"})
             self.assertEqual(response.json(), {"ok": True, "result": [1]})
-            core.dispatch.assert_awaited_with("history", {"account": "a"})
+            core.dispatch.assert_awaited_with("history", {"account": "a"}, trusted_caller="delegated")
             media = {"network": "main", "account": "a", "target": "b",
                      "operation_id": "media", "filename": "fixture.bin",
                      "content_base64": "eA==", "force_document": True}
             response = await client.post("/v1/send_media", json=media)
             self.assertEqual(response.json(), {"ok": True, "result": [1]})
-            core.dispatch.assert_awaited_with("send_media", media)
+            core.dispatch.assert_awaited_with("send_media", media, trusted_caller="delegated")
             response = await client.post("/v1/history", json=[1])
             self.assertEqual(response.status_code, 400)
             self.assertEqual(response.json()["error"]["kind"], "invalid_request")
@@ -132,12 +132,12 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual({tool.name for tool in tools.tools},
                                  {"telyx_status", "telyx_capabilities", "telyx_identity", "telyx_history",
                                   "telyx_events", "telyx_operation", "telyx_send", "telyx_send_media", "telyx_download_media", "telyx_click",
-                                  "telyx_edit_message", "telyx_delete_message", "telyx_send_album", "telyx_send_payload", "telyx_artifact_put", "telyx_artifact_info",
+                                  "telyx_membership_read", "telyx_forward_messages", "telyx_edit_message", "telyx_delete_message", "telyx_send_album", "telyx_send_payload", "telyx_artifact_put", "telyx_artifact_info",
                                   "telyx_artifact_read", "telyx_artifact_list", "telyx_artifact_delete",
                                   "telyx_download_artifact", "telyx_operation_list", "telyx_event_search",
                                   "telyx_scenario_run", "telyx_scenario_status", "telyx_scenario_list",
                                   "telyx_checkpoint", "telyx_wait_event", "telyx_diagnostics",
-                                  "telyx_account_identity", "telyx_target_list", "telyx_target_prepare", "telyx_target_update", "telyx_target_remove", "telyx_target_reconcile", "telyx_bot_inspect", "telyx_bot_create",
+                                  "telyx_account_identity", "telyx_peer_discover", "telyx_target_list", "telyx_target_prepare", "telyx_target_update", "telyx_target_remove", "telyx_target_reconcile", "telyx_bot_inspect", "telyx_bot_create",
                                   "telyx_bot_configure", "telyx_bot_rotate", "telyx_bot_delete"})
                 models = {**REQUESTS, "scenario_run": ScenarioRun, "scenario_status": ScenarioStatus, "scenario_list": ScenarioList}
                 for tool in tools.tools:
@@ -582,6 +582,8 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                     await asyncio.wait_for(process.wait(), 10)
                     self.assertEqual(process.returncode, 0)
                     self.assertFalse(socket_path.exists())
+                    if command == ["serve"]:
+                        self.assertFalse((state / "operator.sock").exists())
                 finally:
                     if process.returncode is None:
                         process.kill()
