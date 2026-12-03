@@ -1040,7 +1040,9 @@ class MessageRouteFields(StrictModel):
 
 
 class SendRouteFields(MessageRouteFields):
-    send_as_id: int | None = None
+    send_as_id: int | None = Field(default=None, description=
+        "Exact eligible sender ID for this operation. Telegram may also persist it as the chat default; "
+        "use chat_send_as_read to observe the default and chat_send_as_set for an intentional change.")
 
     @field_validator("send_as_id")
     @classmethod

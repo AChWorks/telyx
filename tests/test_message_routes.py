@@ -211,14 +211,16 @@ class MessageRouteTests(unittest.IsolatedAsyncioTestCase):
             functions.messages.GetSavedDialogsByIDRequest,functions.messages.GetSavedHistoryRequest,
             functions.messages.ReadSavedHistoryRequest)) for c in calls))
 
-    async def test_explicit_sender_without_changing_native_default(self):
+    async def test_explicit_sender_observes_provider_default_without_implicit_restore(self):
         self.core.accounts["alice"].ai_access=AccountAccess(mode="full_management")
         calls=[];messages={}
+        default=types.PeerUser(ACTOR)
         sender=peer_id(OTHER_CHANNEL)
         async def native(req):
+            nonlocal default
             calls.append(req);bytes(req)
             if isinstance(req,functions.channels.GetFullChannelRequest):
-                full=channel_full(CHANNEL,"fixture");full.full_chat.default_send_as=types.PeerUser(ACTOR)
+                full=channel_full(CHANNEL,"fixture");full.full_chat.default_send_as=default
                 return full
             if isinstance(req,functions.channels.GetSendAsRequest):
                 return types.channels.SendAsPeers([types.SendAsPeer(types.PeerChannel(OTHER_CHANNEL.id))],
@@ -227,6 +229,7 @@ class MessageRouteTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(peer_id(req.send_as),sender)
                 m=native_message(CHANNEL,mid=77,sender=types.PeerChannel(OTHER_CHANNEL.id),text=req.message)
                 messages[77]=m
+                default=types.PeerChannel(OTHER_CHANNEL.id)
                 return types.Updates([types.UpdateMessageID(77,req.random_id)],[],[],STAMP,1)
             raise AssertionError(type(req))
         self.client.side_effect=native
@@ -235,7 +238,7 @@ class MessageRouteTests(unittest.IsolatedAsyncioTestCase):
         r=await self.good("channel","send",**args)
         self.assertEqual(r["send_as_id"],sender)
         self.assertEqual(r["sender_id"],sender)
-        self.assertEqual((await self.good("channel","chat_send_as_read"))["stored_default_send_as_id"],ACTOR)
+        self.assertEqual((await self.good("channel","chat_send_as_read"))["stored_default_send_as_id"],sender)
         self.assertEqual((await self.good("channel","send",**args))["message_id"],77)
         self.assertEqual(sum(isinstance(c,functions.messages.SendMessageRequest) for c in calls),1)
         self.assertFalse(any(isinstance(c,functions.messages.SaveDefaultSendAsRequest) for c in calls))

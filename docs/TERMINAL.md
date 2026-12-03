@@ -426,7 +426,9 @@ service, Select active target and MCP Tunnel Management.
   passed to supported operations; switching peers clears it. Peer-wide
   operations are identified separately. Draft/read controls match the
   conversation kind. Native-options send forms allow selection of an eligible
-  Send As identity for the operation without changing the stored default.
+  Send As identity for the operation. Telegram may persist the choice as
+  its chat default; inspect or intentionally set that default through the
+  existing Native interactions actions.
   Chat history displays message IDs, text, media summaries and keyboard
   labels. Select a current observed inline callback or ordinary reply-keyboard
   button, or explicitly enter contact/location test data for a supported

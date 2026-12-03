@@ -522,8 +522,12 @@ history, interaction and scheduled creation share the verified route.
 Thread read-through is limited to the observed top message, not an arbitrary
 future ID. Use send_as_id on send, send_payload, send_media, send_album,
 forward_messages, poll_create or scheduled_create for an explicitly eligible
-native sender without changing the chat default. The exact sender and route
-are verified; omitted send_as_id does not change the existing default.
+native sender. The exact sender and route are verified. Telegram itself may
+persist the explicit choice as the chat default (observed live). Telyx does
+not issue an implicit save/restore RPC. Use chat_send_as_read to observe the
+stored default and chat_send_as_set for an intentional change; reactions and
+poll votes use that native default. Omitting send_as_id leaves sender
+selection to Telegram.
 Suggested posts, attachment/artifact and callback thread scoping and actual
 provider qualification remain tracked in Issue #22.
 
