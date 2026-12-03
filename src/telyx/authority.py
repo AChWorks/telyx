@@ -283,6 +283,9 @@ class EffectiveAuthority:
             observed=result.get("marked_id",(progress or {}).get("marked_id"))
             if observed is not None:
                 self.check(req,method,marked_id=observed)
+        if action=="click":
+            for mid in {v.get("via_bot_id") for v in (result,intent,progress)}-{None}:
+                self.check(req,method,marked_id=mid)
         for field in ("thread_peer_id","source_thread_peer_id","send_as_id"):
             for mid in {v.get(field) for v in (result,intent,progress or {})}-{None}:
                 self.check(req,method,marked_id=mid)

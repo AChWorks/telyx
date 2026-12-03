@@ -812,7 +812,7 @@ class ScenarioRunner:
             if response.get("ok") is True and isinstance(response.get("result"),dict):
                 self.core.authority.check_event(scope,method,response["result"])
             return
-        if isinstance(scope,Scope) and action not in PARTICIPANT_ACTIONS | CHAT_ACTIONS | INTERACTION_ACTIONS | BOT_ACTOR_METHODS:
+        if isinstance(scope,Scope) and action not in PARTICIPANT_ACTIONS | CHAT_ACTIONS | INTERACTION_ACTIONS | BOT_ACTOR_METHODS | {"click"}:
             return
         self.core.authority.check_related_evidence(scope, method, action, response.get("result"),
                                                   response.get("intent"),response.get("progress"))

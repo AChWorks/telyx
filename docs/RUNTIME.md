@@ -1434,7 +1434,9 @@ verifies destination, sender, via-bot ID, reply routing when requested and
 available content fields. `content_verified` is separate from confirmed
 delivery: provider-transformed or incompletely observable content is
 reported explicitly rather than assumed identical. Raw external media URLs
-are not used as download selectors. Both identities use the existing grant.
+are not used as download selectors. Both identities use the existing grant. The existing `click` action also
+accepts a user-sent inline result with a verified native via-bot identity
+and exact callback button; ordinary outgoing messages are not reply prompts.
 
 Writes retain the caller's operation ID and verify native readback; a lost
 acknowledgement or incomplete post-effect snapshot remains outcome_unknown,

@@ -1015,7 +1015,7 @@ class Core:
                                                   record.get("result"), intent,record.get("progress"))
             return self.settle_operation_record(op_id, record)
         self.guard_evidence(req)
-        if intent.get("manager_bot_id") is not None or intent.get("action") in PARTICIPANT_MUTATIONS | CHAT_MUTATIONS | INTERACTION_MUTATIONS | BOT_ACTOR_MUTATIONS or any(
+        if intent.get("manager_bot_id") is not None or intent.get("action") in PARTICIPANT_MUTATIONS | CHAT_MUTATIONS | INTERACTION_MUTATIONS | BOT_ACTOR_MUTATIONS | {"click"} or any(
                 k in value for k in ("thread_peer_id","source_thread_peer_id","send_as_id")
                 for value in (intent,record.get("result") or {},record.get("progress") or {})):
             self.authority.check_related_evidence(req,access_method,intent["action"],
@@ -1263,11 +1263,22 @@ class Core:
                 invoke = await session.prepare_participant(method, req, check_subject_authority,
                     progress=lambda value:self.journal.progress(req.operation_id,value))
                 intent = operation_intent(method, req)
-            elif method=="click" and (req.topic_id is not None or req.thread_peer_id is not None
-                    or self.accounts[req.account].targets[req.target].kind=="monoforum"):
-                invoke,fields=await session.prepare_context_click(req,self.route_authorizer(req,method),
-                    progress=lambda value:self.journal.progress(req.operation_id,value))
+            elif method=="click":
+                authorize_click=self.route_authorizer(req,method)
+                progress_click=lambda value:self.journal.progress(req.operation_id,value)
+                invoke,fields=await session.prepare_context_click(req,authorize_click,progress=progress_click)
                 intent={**operation_intent(method,req),**fields}
+                target=self.accounts[req.account].targets[req.target]
+                resolved=getattr(session,"targets",{}).get(req.target)
+                if target.kind=="bot" and "botfather" in (
+                        username_key(target.username),username_key(getattr(resolved,"username",None))):
+                    async def invoke():
+                        async with self.lifecycle.account_lock(req,session):
+                            authorize_click()
+                            action,current=await session.prepare_context_click(req,authorize_click,progress=progress_click)
+                            if current!=fields:
+                                raise TelyxError("button_identity_changed")
+                            return await action()
             elif method in ("send","send_payload","send_media","send_album","edit_message","delete_message") and (
                     any(getattr(req,k,None) is not None for k in ("topic_id","thread_peer_id","send_as_id"))
                     or self.accounts[req.account].targets[req.target].kind=="monoforum"):

@@ -118,6 +118,59 @@ class InlineTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["ok"],result)
         self.assertEqual(await self.core.dispatch("scenario_run",plan),result)
 
+    async def test_user_sent_inline_callback_and_existing_grants(self):
+        args=await self.query()
+        self.prepare_send()
+        sent=await self.call("human","inline_result_send",operation_id="inline",**args)
+        self.assertTrue(sent["ok"],sent)
+        button=sent["result"]["buttons"][0][0]
+        callback={"message_id":71,"row":0,"column":0,"callback_key":button["callback_key"]}
+        calls=[]
+        async def answer(req):
+            self.assertIsInstance(req,functions.messages.GetBotCallbackAnswerRequest)
+            self.assertEqual((req.peer.user_id,req.msg_id,req.data),(HUMAN.id,71,b"fixture"))
+            calls.append(req)
+            return types.messages.BotCallbackAnswer(cache_time=0,message="Confirmed")
+        self.client.side_effect=answer
+        self.core.accounts["alice"].ai_access=AccountAccess(mode="custom_access",
+            methods=["click","operation"],peer_ids=[HUMAN.id])
+        denied=await self.call("human","click",operation_id="denied",**callback)
+        self.assertEqual(denied["error"]["kind"],"authority_peer_denied",denied)
+        self.assertFalse(calls)
+        self.core.accounts["alice"].ai_access=AccountAccess(mode="full_management")
+        clicked=await self.call("human","click",operation_id="clicked",**callback)
+        self.assertTrue(clicked["ok"],clicked)
+        self.assertEqual(clicked["result"]["via_bot_id"],BOT.id)
+        self.assertEqual(clicked["intent"]["via_bot_id"],BOT.id)
+        self.assertEqual(await self.call("human","click",operation_id="clicked",**callback),clicked)
+        self.assertEqual(len(calls),1)
+        self.core.accounts["alice"].ai_access=AccountAccess(mode="custom_access",
+            methods=["click","operation"],peer_ids=[HUMAN.id])
+        for method,extra in (("click",callback),("operation",{})):
+            denied=await self.call("human",method,operation_id="clicked",**extra)
+            self.assertEqual(denied["error"]["kind"],"authority_peer_denied",denied)
+        self.assertEqual(len(calls),1)
+        self.core.accounts["alice"].ai_access=AccountAccess(mode="full_management")
+        self.client.get_messages.return_value.via_bot_id=None
+        denied=await self.call("human","click",operation_id="not-inline",**callback)
+        self.assertEqual(denied["error"]["kind"],"callback_message_mismatch",denied)
+        self.assertEqual(len(calls),1)
+
+    async def test_inline_callback_rechecks_via_identity_before_effect(self):
+        await self.query()
+        self.prepare_send()
+        message=self.client.get_messages.return_value
+        from telyx.telegram import serialize_message
+        key=serialize_message(message,"main",101,HUMAN.id)["buttons"][0][0]["callback_key"]
+        other=native_message(HUMAN,text="Answer")
+        other.via_bot_id=909
+        other.reply_markup=self.keyboard
+        self.client.get_messages.side_effect=[message,other]
+        count=self.client.await_count
+        result=await self.call("human","click",operation_id="changed",message_id=71,row=0,column=0,callback_key=key)
+        self.assertEqual(result["error"]["kind"],"button_identity_changed",result)
+        self.assertEqual(self.client.await_count,count)
+
     async def test_explicit_expiry_is_provider_rejection(self):
         args=await self.query()
         self.prepare_send(failure=errors.InlineResultExpiredError(None))

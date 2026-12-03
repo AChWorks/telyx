@@ -1599,27 +1599,40 @@ class TelegramAccount:
             return invoke
         if action != "click":
             raise TelyxError("unknown_message_action")
-        return await self.prepare_click(client,bot,req)
+        invoke,_=await self.prepare_click(client,bot,req)
+        return invoke
 
     async def prepare_context_click(self,req,authorize,*,progress):
         route,client,entity,check=await self.attachment_context(req,authorize)
-        invoke=await self.prepare_click(client,entity,req,route=route,check=check,
+        return await self.prepare_click(client,entity,req,route=route,check=check,
                                         authorize=authorize,progress=progress)
-        return invoke,route.fields()
 
     async def prepare_click(self,client,bot,req,*,route=None,check=lambda:None,authorize=lambda mid=None:None,progress=lambda value:None):
         chat_id=peer_id(bot)
         kind=describe_peer(bot,actor_id=self.user_id).kind
         fields=route.fields() if route is not None else {}
         async def selected():
-            message=await self.scoped_message(client,bot,req.message_id,"callback_message_mismatch",outgoing=False)
+            message=await self.scoped_message(client,bot,req.message_id,"callback_message_mismatch")
             check()
             if route is not None and not route.belongs(message):
                 raise TelyxError("callback_message_context_mismatch")
+            if message.out:
+                via=getattr(message,"via_bot_id",None)
+                # A user-authored inline result can carry a legitimate bot
+                # callback. Ordinary outgoing messages are not reply prompts.
+                if (type(via) is not int or via<=0 or req.callback_key is None
+                        or not isinstance(message.reply_markup,types.ReplyInlineMarkup)):
+                    raise TelyxError("callback_message_mismatch")
+                authorize(via)
+            elif chat_id>0 and message.sender_id!=chat_id:
+                raise TelyxError("callback_message_mismatch")
             if route is not None:
                 route.authorize(authorize)
             return message
         message=await selected()
+        if message.out:
+            fields["via_bot_id"]=message.via_bot_id
+        outgoing=bool(message.out)
         rows = button_rows(message)
         if req.row >= len(rows) or req.column >= len(rows[req.row]):
             raise TelyxError("button_not_found")
@@ -1634,7 +1647,9 @@ class TelegramAccount:
             actual=current[req.row][req.column]
             # Bind to the same native button type and exact current data;
             # a stale observation must not invoke a changed button.
-            if bytes(actual)!=original_button or type(fresh.reply_markup) is not original_markup:
+            if (bytes(actual)!=original_button or type(fresh.reply_markup) is not original_markup
+                    or bool(fresh.out)!=outgoing
+                    or (outgoing and fresh.via_bot_id!=fields["via_bot_id"])):
                 raise TelyxError("button_identity_changed")
             if route is not None:
                 progress({"stage":"button_context_prepared","message_id":message.id,**fields})
@@ -1662,7 +1677,7 @@ class TelegramAccount:
                     raise TelyxError("unconfirmed_reply_button_result")
                 return {**serialize_message(sent, self.account.network, self.user_id, chat_id, peer_kind=kind),
                         "button_action": "reply_text", "button_message_id": message.id}
-            return invoke_reply_button
+            return invoke_reply_button,fields
         if not isinstance(button.type, types.InlineButtonTypeCallback):
             raise TelyxError("callback_button_required")
         expected_key = callback_key(self.account.network, self.user_id, chat_id,
@@ -1681,9 +1696,11 @@ class TelegramAccount:
             check()
             if route is not None:
                 route.authorize(authorize)
+            if outgoing:
+                authorize(fields["via_bot_id"])
             return {"message_id": message.id, "callback_acknowledged": True,
                     "alert": bool(result.alert), "message": redact(result.message),**fields}
-        return invoke
+        return invoke,fields
 
     async def close(self):
         async with self._lock:

@@ -83,6 +83,9 @@ class FakeSession:
             return {"message_id": 12, "text": getattr(req, "text", "")}
         return invoke
 
+    async def prepare_context_click(self,req,authorize,*,progress):
+        return await self.prepare("click",req),{}
+
     async def close(self):
         self.closed = True
 
