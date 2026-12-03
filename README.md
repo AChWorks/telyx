@@ -43,9 +43,9 @@ account grant and the same Core as the terminal. See
 [account and bot lifecycle](docs/LIFECYCLE.md). The comprehensive development
 candidate extends native peer discovery and stable association, ordinary
 channel/group membership workflows, private invitation inspection and join,
-account profile, known-user contact and main/Stories blocklist management, native group/channel/forum
+account profile, ordered privacy rules, global privacy/preferences, native notification defaults, editable/collectible usernames, Close Friends, known-user contacts and main/Stories blocklists, native group/channel/forum
 creation and one-way conversion, extended chat settings, reaction policies,
-discussion links, native Community management, direct-message channel/monoforum
+discussion links, native Community configuration, administration, moderation and link-request management, direct-message channel/monoforum
 configuration and scoped user-thread reads, topic lifecycle, scoped media/album
 and account-specific topic interactions, custom and shared dialog folders with
 invite administration, selected import/update/leave and cross-account reference

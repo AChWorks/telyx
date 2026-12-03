@@ -161,7 +161,7 @@ async def relationship(client, entity, actor_id, subject_id, subject_input):
 
     if peer.namespace == "user":
         raise TelyxError("membership_chat_required")
-    if peer.kind in ("community", "monoforum"):
+    if peer.kind == "monoforum":
         return result("unknown", None, "membership_semantics_unqualified")
     if peer.namespace == "channel":
         channel = channel_reference(entity,peer)

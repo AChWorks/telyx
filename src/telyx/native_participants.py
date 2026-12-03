@@ -78,7 +78,7 @@ async def list_participants(client, entity, actor, offset, limit, mode, query, c
                 "next_offset":next_offset,"reason":reason,"basis":"native_participants"}
     if peer.namespace == "user":
         raise TelyxError("membership_chat_required")
-    if peer.kind in ("community","monoforum"):
+    if peer.kind=="monoforum":
         return page([],False,reason="membership_semantics_unqualified")
     if peer.namespace == "chat":
         snapshot=await basic_snapshot(client,peer,actor)
@@ -150,9 +150,14 @@ async def change_admin(client, entity, actor, subject_id, subject, request, chec
     check_authority()
     if before["state"] == "creator":
         raise TelyxError("ownership_transfer_required")
-    if before["is_member"] is not True:
-        raise TelyxError("participant_membership_unconfirmed")
     peer=describe_peer(entity,actor_id=actor)
+    # A Community may grant an administrative role to an exact user
+    # without ordinary group membership. Native EditAdmin determines eligibility.
+    if peer.kind=="community" and not request.is_admin and before["is_member"] is False:
+        return redact_json({**before,"transition":"already_in_requested_state"})
+    if before["is_member"] is not True and not (peer.kind=="community" and
+            request.is_admin and before["is_member"] is False):
+        raise TelyxError("participant_membership_unconfirmed")
     input_user=types.InputUserSelf() if subject_id==actor else utils.get_input_user(subject)
     if peer.namespace=="chat":
         if request.rights is not None or request.rank is not None:
@@ -162,7 +167,7 @@ async def change_admin(client, entity, actor, subject_id, subject, request, chec
         native=functions.messages.EditChatAdminRequest(entity.id,input_user,request.is_admin)
         desired_rights=None
         desired_rank=None
-    elif peer.kind in ("supergroup","broadcast","gigagroup"):
+    elif peer.kind in ("supergroup","broadcast","gigagroup","community"):
         channel=channel_reference(entity,peer)
         if channel is None:
             raise TelyxError("channel_reference_unavailable")
@@ -188,8 +193,12 @@ async def change_admin(client, entity, actor, subject_id, subject, request, chec
         after=await read_participant(client,entity,actor,subject_id,check_context,subject=subject,project=False)
     except Exception as exc:
         raise TelyxError("admin_readback_unavailable",error_type=type(exc).__name__) from None
-    if after["is_member"] is not True or (after["state"]=="admin")!=request.is_admin:
+    if ((after["state"]=="admin")!=request.is_admin or
+            after["state"] in ("unknown","creator") or
+            (after["is_member"] is not True and not (peer.kind=="community" and
+             not request.is_admin and after["is_member"] is False))):
         raise TelyxError("admin_effect_unconfirmed")
+    check_authority()
     if desired_rights is not None and request.is_admin:
         if after["admin_rights"]!=desired_rights or (after.get("rank") or "")!=desired_rank:
             raise TelyxError("admin_rights_readback_mismatch")

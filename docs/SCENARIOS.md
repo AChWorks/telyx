@@ -28,6 +28,12 @@ Supported actions:
 | --- | --- |
 | account_identity | Verify the selected enrolled account (account scope). |
 | account_profile, account_profile_update | Read own native profile or patch explicit first_name/last_name/about fields (account scope). |
+| account_privacy_read, account_privacy_set | Account scope; native key and exact ordered rules for replacement, including marked peer exceptions. |
+| account_global_privacy_read, account_global_privacy_set | Account scope; explicit native field patches including gift settings, preserve omitted fields. |
+| account_notification_read, account_notification_set | Account scope; category users/chats/broadcasts, explicit notification patch for set. |
+| account_preference_read, account_preference_set | Account scope; native preference field and typed value, including signup notification and retention durations. |
+| account_usernames_read, account_username_check, account_username_set, account_username_toggle, account_username_order | Account scope; inventory, availability, editable username, associated collectible activation or active order; no purchase. |
+| close_friends_read, close_friends_set | Account scope; native contact flags or exact replacement peer_ids; retained related effect evidence. |
 | folder_list, folder_set, folder_delete, folder_order, folder_tags_set | Account scope; native filters and explicit field/peer-list patches, ID, order or tag state. |
 | folder_invites_list, folder_invite_inspect | Account scope; folder_id inventory or private invite_slug inspection; digest references and native peer identities, not links. |
 | folder_invite_export, folder_invite_edit, folder_invite_delete | Account scope; folder_id, explicit peer_ids/title for export, digest reference for edit/revoke; native migration evidence if export converts a basic group. |
@@ -55,8 +61,10 @@ Supported actions:
 | chat_direct_messages_read, chat_direct_messages_set | Broadcast scope; verified availability, linked monoforum and configured Stars price; set requires enabled and price_stars; no payment. |
 | monoforum_list, monoforum_read, monoforum_history, monoforum_read_history | Monoforum scope; user-thread pagination, exact thread_peer_id, history or verified read pointer. |
 | community_list | Account scope; joined native Communities. |
-| community_inspect, community_create, community_collapsed_set | Peer scope; exact Community metadata, verified creation or account-local collapse state. |
+| community_inspect, community_create, community_collapsed_set, community_configure | Peer scope; exact Community metadata, creation, account-local collapse or typed title/about/linked-peer administration setting. |
 | community_link_requests, community_link_set, community_request_decide, community_participant_chats | Community scope; native link-request pages, exact related marked identity or selected participant. Distinguish pending approval from verified linkage. |
+| community_participant_ban_set | Community scope; exact participant_id, banned, verify related link/membership effects without automatic restoration. |
+| community_requests_decide | Community scope; approve boolean; decide initial pending snapshot and retain per-peer verified outcomes if partial. |
 | topic_list, topic_read | Peer scope; native topic pages or one topic_id with available account-specific state. |
 | topic_create, topic_edit, topic_pin, topic_delete | Peer scope; verified creation returns topic_id for later references; edit/pin/delete use exact ID and explicit typed fields. |
 | topic_notifications_set, topic_draft_set, topic_read_history | Peer scope; exact topic_id plus notification patch, replacement text draft or optional max_id respectively; verify native account-specific state. |

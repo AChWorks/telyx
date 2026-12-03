@@ -23,6 +23,7 @@ from .config import (FileLease, TelyxError, load_accounts, load_backend_hooks,
 from .models import REQUESTS, LIFECYCLE_MUTATIONS, MUTATIONS, ACCOUNT_MUTATIONS, MEMBERSHIP_MUTATIONS, PARTICIPANT_MUTATIONS, CHAT_MUTATIONS, Scope, AccountAccessChange, InviteAdminReference, FolderInviteReference, FolderInviteJoin, normalize_folder_invite, normalize_invite, validation_issues
 from .bot_api import redact
 from .native_folders import visible_folders, PEER_LISTS
+from .native_account_settings import SETTINGS_READS
 from .diagnostic import exception_details, failure_log
 from .artifacts import ArtifactStore, ArtifactRef, disk_io
 from .native_payload import comparable_payload
@@ -95,6 +96,8 @@ def operation_intent(method, req):
     if method=="chat_discussion_set":
         return {"action":method,"group_id":req.group_id,
                 "affected_peer_ids":[] if req.group_id is None else [req.group_id]}
+    if method=="community_participant_ban_set":
+        return {"action":method,"participant_id":req.participant_id,"affected_peer_ids":[req.participant_id],"banned":req.banned}
     if method in ("community_link_set","community_request_decide"):
         return {"action":method,"affected_peer_ids":[req.marked_id],
                 "parameters_sha256":digest(req.model_dump(exclude={"operation_id"}))}
@@ -426,7 +429,7 @@ class Core:
             if method in ("account_profile", "contacts_list", "folder_list", "community_list", "invite_inspect", "peer_history",
                           "folder_invites_list","folder_invite_link","folder_invite_inspect",
                           "folder_updates_read","folder_leave_suggestions","block_list","block_read",
-                          "account_operation", "account_operation_list") or method in ACCOUNT_MUTATIONS:
+                          "account_operation", "account_operation_list") or method in ACCOUNT_MUTATIONS or method in SETTINGS_READS:
                 session = self.select_account(req)
                 stage = method
                 scope = encode([req.network, req.account, None])
@@ -477,6 +480,21 @@ class Core:
                         self.authority.check(req,method,marked_id=req.marked_id)
                     result=await session.blocklist_read(method,req)
                     if method=="block_list":
+                        visible=self.authority.filter_rows(req,method,result["peers"],"marked_id")
+                        if len(visible)!=len(result["peers"]):
+                            result["peer_selection_partial"]=True
+                        result["peers"]=visible
+                elif method in SETTINGS_READS:
+                    result=await session.account_setting(method,req)
+                    if method=="account_privacy_read":
+                        for rule in result["rules"]:
+                            if "peer_ids" in rule:
+                                visible=self.authority.filter_rows(req,method,
+                                    [{"marked_id":mid} for mid in rule["peer_ids"]],"marked_id")
+                                if len(visible)!=len(rule["peer_ids"]):
+                                    result["peer_selection_partial"]=True
+                                rule["peer_ids"]=[row["marked_id"] for row in visible]
+                    if method=="close_friends_read":
                         visible=self.authority.filter_rows(req,method,result["peers"],"marked_id")
                         if len(visible)!=len(result["peers"]):
                             result["peer_selection_partial"]=True
@@ -985,6 +1003,8 @@ class Core:
                         authorize_chat()
                     if method=="monoforum_read_history":
                         authorize_chat(req.thread_peer_id)
+                    if method=="community_participant_ban_set":
+                        authorize_chat(req.participant_id)
                     if method=="chat_discussion_set" and req.group_id is not None:
                         authorize_chat(req.group_id)
                     invoke = await session.prepare_chat_management(method,req,authorize_chat,
@@ -1053,6 +1073,10 @@ class Core:
             check_account_authority(intent.get("marked_id"))
             for mid in intent.get("affected_peer_ids",[]):
                 check_account_authority(mid)
+        elif method in CHAT_MUTATIONS:
+            authorize_chat()
+            if method in PARTICIPANT_MUTATIONS:
+                authorize_chat(req.participant_id)
         elif method in PARTICIPANT_MUTATIONS:
             check_subject_authority()
         created, record = self.journal.begin(req.operation_id, scope, fingerprint,
@@ -1066,13 +1090,14 @@ class Core:
             identity = self.journal.recorded_identity(scope, verified=True, account_only=account_only)
             resource = (intent.get("marked_id") or ("invite", intent["invite_sha256"])
                         if method in ("invite_join","invite_join_reference") else
-                        ("contact",req.marked_id) if method in ("contact_add","contact_remove") else
+                        "contacts" if method in ("contact_add","contact_remove","close_friends_set") else
                         ("blocklist",req.kind) if method=="block_set" else
                         "chat_create" if method=="chat_create" else
                         "folders" if method.startswith("folder_") else
                         "profile" if account_only else
                         "chat_discussion" if method=="chat_discussion_set" else
-                        "community_relationships" if method.startswith("community_") else
+                        "community_relationships" if (method.startswith("community_") or
+                            (method in PARTICIPANT_MUTATIONS and self.accounts[req.account].targets[req.target].kind=="community")) else
                         ("participant",identity_peer(identity),req.participant_id) if method in PARTICIPANT_MUTATIONS
                         else identity_peer(identity))
             key = (req.network, identity["user_id"], resource)
@@ -1111,7 +1136,7 @@ class Core:
             error = {"stage": "operation_effect", **provider_error(
                 exc, membership_effect=method in MEMBERSHIP_MUTATIONS or method.startswith("folder_") or
                 method in ("invite_join","invite_join_reference","chat_create"),
-                profile_effect=method == "account_profile_update",
+                profile_effect=method == "account_profile_update" or method.startswith("account_username_"),
                 contact_effect=method in ("contact_add","contact_remove","block_set"))}
             # A rejected later BotFather/album group says nothing conclusive
             # about earlier accepted effects in the same logical operation.

@@ -111,16 +111,27 @@ def notification_patch(before,notify,options):
 
 async def read_dialog(client,entity,actor,check,*,project=True,include_native=False):
     peer,input_peer=dialog_context(entity,actor)
-    response=await client(functions.messages.GetPeerDialogsRequest([types.InputDialogPeer(input_peer)]))
+    community=peer.kind=="community"
+    channel=channel_reference(entity,peer) if community else None
+    if community and channel is None:
+        raise TelyxError("dialog_peer_reference_unavailable")
+    selector=types.InputDialogPeerCommunity(channel) if community else types.InputDialogPeer(input_peer)
+    response=await client(functions.messages.GetPeerDialogsRequest([selector]))
     check()
     if not isinstance(response,types.messages.PeerDialogs):
         raise TelyxError("dialog_snapshot_unavailable")
-    matches=[d for d in response.dialogs if isinstance(d,types.Dialog)
-             and peer_id(d.peer)==peer.marked_id]
+    matches=([d for d in response.dialogs if isinstance(d,types.DialogCommunity)
+              and d.community_id==entity.id] if community else
+             [d for d in response.dialogs if isinstance(d,types.Dialog)
+              and peer_id(d.peer)==peer.marked_id])
     if len(matches)!=1:
         raise TelyxError("dialog_snapshot_unconfirmed")
     dialog=matches[0]
     notify=dialog.notify_settings
+    if community:
+        value={"peer":asdict(peer),"pinned":bool(dialog.pinned),
+               **notification_projection(notify),"basis":"native_community_dialog"}
+        return (value,notify) if include_native else value
     value={"peer":asdict(peer),"top_message_id":dialog.top_message,
            "read_inbox_max_id":dialog.read_inbox_max_id,"read_outbox_max_id":dialog.read_outbox_max_id,
            "unread_count":dialog.unread_count,"unread_mentions_count":dialog.unread_mentions_count,
@@ -137,7 +148,20 @@ async def change_dialog(client,entity,actor,req,method,check,authorize):
     peer,input_peer=dialog_context(entity,actor)
     before,notify=await read_dialog(client,entity,actor,check,project=False,include_native=True)
     authorize()
-    dialog_peer=types.InputDialogPeer(input_peer)
+    community=peer.kind=="community"
+    if community:
+        channel=channel_reference(entity,peer)
+        if channel is None:
+            raise TelyxError("dialog_peer_reference_unavailable")
+        # Community rows expose pin and notifications, not an independent
+        # message history, archive folder or text draft.
+        if method!="dialog_configure" or req.field not in ("pinned","notifications"):
+            raise TelyxError("dialog_setting_not_applicable_to_community")
+        dialog_peer=types.InputDialogPeerCommunity(channel)
+        notify_peer=types.InputNotifyCommunity(channel)
+    else:
+        dialog_peer=types.InputDialogPeer(input_peer)
+        notify_peer=types.InputNotifyPeer(input_peer)
 
     if method=="dialog_configure":
         field,value=req.field,req.value
@@ -149,7 +173,7 @@ async def change_dialog(client,entity,actor,req,method,check,authorize):
             native=functions.messages.MarkDialogUnreadRequest(dialog_peer,unread=value)
         else:
             settings,match_notifications=notification_patch(before,notify,value)
-            native=functions.account.UpdateNotifySettingsRequest(types.InputNotifyPeer(input_peer),settings)
+            native=functions.account.UpdateNotifySettingsRequest(notify_peer,settings)
         def matches(actual):
             return match_notifications(actual) if field=="notifications" else actual[field]==value
     elif method=="dialog_read_history":

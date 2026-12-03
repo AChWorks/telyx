@@ -5,6 +5,8 @@
 
 """Native Community management, distinct from ordinary group membership."""
 from dataclasses import asdict
+from types import SimpleNamespace
+from telethon import errors
 from telethon import functions,types,utils
 from telethon.tl.types import communities
 
@@ -14,6 +16,7 @@ from .peers import describe_peer,peer_id
 from .native_chats import full_chat
 from .native_membership import Membership
 from .native_folders import resolve_inputs
+from .native_participants import read_participant,subject_reference,rights_projection,banned_fields
 
 _PAGE_SIZE=100
 
@@ -96,7 +99,11 @@ async def read_community(client,entity,actor,check):
     membership=await community_membership(client,actual,actor,check)
     return redact_json({"marked_id":identity.marked_id,"peer":asdict(identity),"title":actual.title,
               "about":native.about,"is_joined":membership.is_member,"role":membership.state,
-              "collapsed":bool(actual.collapsed_in_dialogs),"admins_count":native.admins_count,
+              "collapsed":bool(actual.collapsed_in_dialogs),
+              "admin_rights":rights_projection(actual.admin_rights,types.ChatAdminRights),
+              "default_restrictions":{name:bool(getattr(actual.default_banned_rights,name,None)) for name in banned_fields()},
+              "manage_linked_peers_admin_only":bool(getattr(actual.default_banned_rights,"manage_linked_peers",None)),
+              "admins_count":native.admins_count,
               "kicked_count":native.kicked_count,"pending_link_requests":native.peer_link_requests_pending,
               "peers":list(links.values()),"basis":"native_community_snapshot"})
 
@@ -108,6 +115,7 @@ async def link_requests(client,entity,actor,check,*,offset=0,limit=None):
     cursors=set()
     cursor=""
     consumed=0
+    expected_count=None
     def result(complete,reason=None,next_offset=None):
         return {"marked_id":identity.marked_id,"peers":rows,"complete":complete,
                 "next_offset":next_offset,"reason":reason,"basis":"native_community_link_requests"}
@@ -120,6 +128,9 @@ async def link_requests(client,entity,actor,check,*,offset=0,limit=None):
         if (type(response.total_count) is not int or response.total_count<len(response.requests)
                 or len(response.requests)>size):
             return result(False,"community_request_page_unconfirmed")
+        if expected_count is not None and expected_count!=response.total_count:
+            return result(False,"community_request_snapshot_changed")
+        expected_count=response.total_count
         for row in response.requests:
             if (not isinstance(row,types.CommunityPeerRequest) or row.date is None or
                     type(row.requested_by) is not int or row.requested_by<=0):
@@ -225,7 +236,197 @@ async def create_community(client,entity,actor,req,check,authorize,progress):
                          reason=exc.details["kind"] if isinstance(exc,TelyxError) else "native_readback_failed") from None
 
 
+async def configure_community(client,entity,actor,req,check,authorize):
+    identity,channel=community_context(entity,actor)
+    actual,native,_=await community_snapshot(client,entity,actor,check)
+    def projection(row,full):
+        return {"title":row.title,"about":full.about,
+                "manage_linked_peers_admin_only":bool(getattr(row.default_banned_rights,"manage_linked_peers",None)),
+                "default_restrictions":{name:bool(getattr(row.default_banned_rights,name,None)) for name in banned_fields()},
+                "restrictions_until_date":(rights_projection(row.default_banned_rights,types.ChatBannedRights) or {}).get("until_date")}
+    before=projection(actual,native)
+    expected={**before,req.field:req.value}
+    if req.field=="title":
+        request=functions.channels.EditTitleRequest(channel,req.value)
+    elif req.field=="about":
+        request=functions.messages.EditChatAboutRequest(utils.get_input_peer(actual),req.value)
+    else:
+        flags={**before["default_restrictions"],"manage_linked_peers":req.value}
+        expected["default_restrictions"]=flags
+        until=getattr(actual.default_banned_rights,"until_date",None)
+        request=functions.messages.EditChatDefaultBannedRightsRequest(utils.get_input_peer(actual),
+                                                    types.ChatBannedRights(until,**flags))
+    authorize()
+    if expected==before:
+        return redact_json({"marked_id":identity.marked_id,**before,"transition":"already_in_requested_state"})
+    check()
+    try:
+        await client(request)
+    except errors.ChatNotModifiedError:
+        pass
+    try:
+        current,full,_=await community_snapshot(client,entity,actor,check)
+        after=projection(current,full)
+        if after!=expected:
+            raise TelyxError("community_configuration_unconfirmed")
+        authorize()
+    except Exception as exc:
+        raise TelyxError("community_configuration_readback_unconfirmed",error_type=type(exc).__name__,
+                         reason=exc.details["kind"] if isinstance(exc,TelyxError) else "native_readback_failed") from None
+    return redact_json({"marked_id":identity.marked_id,**after,"transition":"requested_state_verified"})
+
+
+async def ban_community_participant(client,entity,actor,req,check,authorize,progress):
+    identity,channel=community_context(entity,actor)
+    authorize(req.participant_id)
+    subject=await subject_reference(client,req.participant_id,actor)
+    check()
+    before=await read_participant(client,entity,actor,req.participant_id,check,subject=subject,project=False)
+    def ban_state(row):
+        if row["state"]=="unknown":
+            return None
+        return bool((row["banned_rights"] or {}).get("view_messages"))
+    if ban_state(before) is req.banned:
+        authorize(req.participant_id)
+        return {"marked_id":identity.marked_id,"participant_id":req.participant_id,
+                "banned":req.banned,"affected_peer_ids":[req.participant_id],
+                "basis":"native_community_participant","transition":"already_in_requested_state"}
+    affected={req.participant_id}
+    created=set()
+    joined=set()
+    if req.banned:
+        # The native ban can remove this participant from linked chats and
+        # detach chats they created. Scope those actual related effects.
+        _,_,links=await community_snapshot(client,entity,actor,check)
+        affected.update(links)
+        chats=await participant_chats(client,entity,actor,req,check,authorize)
+        created={row["marked_id"] for row in chats["peers"] if row["creator"]}
+        joined={row["marked_id"] for row in chats["peers"] if row["joined"]}
+        affected.update(created|joined)
+    for mid in affected:
+        authorize(mid)
+    check()
+    evidence={"stage":"community_ban_intent","affected_peer_ids":sorted(affected),
+              "creator_chat_ids":sorted(created),"joined_chat_ids":sorted(joined)}
+    progress(evidence)
+    acknowledgement=await client(functions.communities.ToggleParticipantBannedRequest(
+        channel,subject,unban=not req.banned))
+    try:
+        check()
+        if acknowledgement is not True:
+            raise TelyxError("community_ban_acknowledgement_unconfirmed")
+        after=await read_participant(client,entity,actor,req.participant_id,check,subject=subject,project=False)
+        if ban_state(after) is not req.banned or (req.banned and after["is_member"] is not False):
+            raise TelyxError("community_ban_effect_unconfirmed")
+        if req.banned:
+            _,_,links=await community_snapshot(client,entity,actor,check)
+            if created&set(links):
+                raise TelyxError("community_ban_creator_link_unconfirmed")
+            for mid in created:
+                other=await client.get_entity(mid)
+                check()
+                if peer_id(other)!=mid:
+                    raise TelyxError("community_ban_related_identity_mismatch")
+                if isinstance(other,types.Channel):
+                    actual=await linked_peer_snapshot(client,other,actor,check)
+                    if actual.linked_community_id==entity.id:
+                        raise TelyxError("community_ban_creator_link_unconfirmed")
+            observed=await participant_chats(client,entity,actor,req,check,authorize)
+            if any(row["joined"] for row in observed["peers"]):
+                raise TelyxError("community_ban_joined_chats_unconfirmed")
+            for mid in joined-created:
+                other=await client.get_entity(mid)
+                check()
+                if peer_id(other)!=mid:
+                    raise TelyxError("community_ban_related_identity_mismatch")
+                member=await read_participant(client,other,actor,req.participant_id,check,subject=subject)
+                if member["is_member"] is not False:
+                    raise TelyxError("community_ban_related_membership_unconfirmed")
+        for mid in affected:
+            authorize(mid)
+        progress({**evidence,"stage":"community_ban_verified"})
+    except Exception as exc:
+        raise TelyxError("community_ban_readback_unconfirmed",error_type=type(exc).__name__,
+                         reason=exc.details["kind"] if isinstance(exc,TelyxError) else "native_readback_failed") from None
+    return {"marked_id":identity.marked_id,"participant_id":req.participant_id,
+            "banned":req.banned,"detached_creator_chat_ids":sorted(created),
+            "removed_from_chat_ids":sorted(joined-created),"affected_peer_ids":sorted(affected),
+            "basis":"native_community_participant","transition":"requested_state_verified"}
+
+
+async def decide_community_snapshot(client,entity,actor,req,check,authorize,progress):
+    identity,_=community_context(entity,actor)
+    snapshot=await link_requests(client,entity,actor,check)
+    if not snapshot["complete"]:
+        raise TelyxError("community_request_snapshot_incomplete")
+    requested=[row["marked_id"] for row in snapshot["peers"]]
+    affected=set(requested)
+    # Resolve the whole observed set before any mutation. A native all-at-once
+    # request could also decide newly arrived, unrelated requests. Use the
+    # same verified exact-peer operation for this explicit snapshot instead.
+    for mid in requested:
+        authorize(mid)
+        if req.approve:
+            other=await client.get_entity(mid)
+            check()
+            if peer_id(other)!=mid:
+                raise TelyxError("community_link_identity_mismatch")
+            if isinstance(other,(types.Channel,types.User)):
+                actual=await linked_peer_snapshot(client,other,actor,check)
+                if actual.linked_community_id is not None:
+                    previous=peer_id(types.PeerChannel(actual.linked_community_id))
+                    if previous!=identity.marked_id:
+                        authorize(previous)
+                        affected.add(previous)
+    confirmed=[]
+    def record(stage,extra=None):
+        if extra is not None:
+            affected.update(extra.get("affected_peer_ids",[]))
+        progress({"stage":stage,"affected_peer_ids":sorted(affected),
+                  "selected_peer_ids":requested,"confirmed":confirmed,
+                  **({"current":extra} if extra is not None else {})})
+    if requested:
+        record("community_requests_snapshot")
+    for mid in requested:
+        try:
+            value=await change_community(client,entity,actor,SimpleNamespace(marked_id=mid,approve=req.approve),
+                "community_request_decide",check,authorize,
+                lambda evidence:record("community_request_effect_intent",evidence))
+            affected.update(value["affected_peer_ids"])
+            confirmed.append({"marked_id":mid,"linked_state":value["linked_state"],"approved":value["approved"]})
+            record("community_request_verified")
+        except Exception as exc:
+            # The preceding confirmed decisions are durable even if this
+            # exact request changed concurrently or was rejected.
+            raise TelyxError("community_requests_partial",error_type=type(exc).__name__,
+                             reason=exc.details["kind"] if isinstance(exc,TelyxError) else type(exc).__name__) from None
+    return {"marked_id":identity.marked_id,"approved":req.approve,
+            "decisions":confirmed,"affected_peer_ids":sorted(affected),
+            "basis":"native_community_request_snapshot",
+            "transition":"requested_state_verified" if requested else "already_in_requested_state"}
+
+
+async def linked_peer_snapshot(client,entity,actor,check):
+    if isinstance(entity,types.Channel):
+        _,actual,_=await full_chat(client,entity,actor,check,allow_monoforum=True)
+        return actual
+    if isinstance(entity,types.User):
+        response=await client(functions.users.GetUsersRequest([utils.get_input_user(entity)]))
+        check()
+        if (not isinstance(response,list) or len(response)!=1 or
+                not isinstance(response[0],types.User) or response[0].id!=entity.id or response[0].min):
+            raise TelyxError("community_link_identity_mismatch")
+        return response[0]
+    raise TelyxError("community_link_identity_mismatch")
+
+
 async def change_community(client,entity,actor,req,method,check,authorize,progress):
+    if method=="community_configure":
+        return await configure_community(client,entity,actor,req,check,authorize)
+    if method=="community_participant_ban_set":
+        return await ban_community_participant(client,entity,actor,req,check,authorize,progress)
+    if method=="community_requests_decide":
+        return await decide_community_snapshot(client,entity,actor,req,check,authorize,progress)
     identity,channel=community_context(entity,actor)
     actual,_,links=await community_snapshot(client,entity,actor,check)
     result={"marked_id":identity.marked_id,"basis":"native_community_snapshot"}
@@ -278,8 +479,8 @@ async def change_community(client,entity,actor,req,method,check,authorize,progre
     # A link may replace a relationship to another Community. Scope it
     # through the same existing peer grant and retain it for readback.
     previous=None
-    if isinstance(other,types.Channel):
-        _,other,_=await full_chat(client,other,actor,check,allow_monoforum=True)
+    if isinstance(other,(types.Channel,types.User)):
+        other=await linked_peer_snapshot(client,other,actor,check)
         if expected is not None and (method=="community_link_set" or req.approve) and other.linked_community_id is not None:
             previous=peer_id(types.PeerChannel(other.linked_community_id))
             if previous!=identity.marked_id:
@@ -301,8 +502,8 @@ async def change_community(client,entity,actor,req,method,check,authorize,progre
         _,_,after=await community_snapshot(client,entity,actor,check)
         observed=after.get(mid)
         if (expected is None and observed is None) or (observed is not None and observed["visible"]==expected):
-            if isinstance(other,types.Channel):
-                _,after_peer,_=await full_chat(client,other,actor,check,allow_monoforum=True)
+            if isinstance(other,(types.Channel,types.User)):
+                after_peer=await linked_peer_snapshot(client,other,actor,check)
                 if (after_peer.linked_community_id==entity.id)!=(expected is not None):
                     raise TelyxError("community_link_effect_unconfirmed")
             if method=="community_request_decide" or (expected is None and related is None):

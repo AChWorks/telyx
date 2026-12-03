@@ -25,6 +25,8 @@ from .peers import (peer_id, peer_fields, peer_namespace, matches_context,
                     sent_by_actor, owned_outgoing, iter_dialog_identities, describe_peer, ResolvedNativePeer)
 from .native_membership import read_membership, read_invite, membership_request, change_membership, join_invite
 from .native_account import read_profile, update_profile, read_contacts, contact_reference, change_contact
+from .native_account_settings import (read_account_setting, change_account_setting,
+                                      SETTINGS_MUTATIONS, setting_peer_ids)
 from .native_participants import read_participant, list_participants, subject_reference, change_admin, change_participant
 from .native_chats import (read_chat, change_chat, prepare_creation, change_reactions,
                            convert_chat, read_chat_links, change_discussion)
@@ -319,7 +321,9 @@ def provider_error(exc, *, membership_effect=False, profile_effect=False, contac
                        errors.FilterTitleEmptyError, errors.FilterIncludeEmptyError,
                        errors.FilterNotSupportedError, errors.SettingsInvalidError)
     if profile_effect:
-        definitive += (errors.FirstNameInvalidError, errors.AboutTooLongError)
+        definitive += (errors.FirstNameInvalidError, errors.AboutTooLongError,
+                       errors.UsernameInvalidError,errors.UsernameOccupiedError,
+                       errors.UsernamePurchaseAvailableError)
     if contact_effect:
         definitive += (errors.UserIdInvalidError,errors.FirstNameInvalidError,errors.UserPrivacyRestrictedError)
     # New native error identifiers can precede generated SDK classes.
@@ -889,7 +893,8 @@ class TelegramAccount:
     async def prepare_participant(self, method, req, check_authority, *, progress):
         client, entity, actor, check = await self.participant_context(req.target)
         peer = describe_peer(entity, actor_id=actor)
-        if peer.kind not in ("basic_group","supergroup","broadcast","gigagroup"):
+        if peer.kind not in ("basic_group","supergroup","broadcast","gigagroup") and not (
+                peer.kind=="community" and method=="participant_admin_set"):
             raise TelyxError("membership_semantics_unqualified")
         if method=="participant_admin_set" and peer.namespace=="chat" and (req.rights is not None or req.rank is not None):
             raise TelyxError("basic_group_admin_rights_unavailable")
@@ -935,6 +940,10 @@ class TelegramAccount:
         client,actor,check=await self.account_context()
         return await list_communities(client,actor,check)
 
+    async def account_setting(self,method,req):
+        client,actor,check=await self.account_context()
+        return await read_account_setting(client,actor,req,method,check)
+
     async def account_profile(self):
         client, actor, check = await self.account_context()
         return redact_json(await read_profile(client, actor, check))
@@ -951,6 +960,15 @@ class TelegramAccount:
 
     async def prepare_account(self, method, req, check_authority, *, progress=None):
         client, actor, check = await self.account_context()
+        if method in SETTINGS_MUTATIONS:
+            ids=setting_peer_ids(method,req)
+            for mid in ids:
+                check_authority(mid)
+            async def invoke():
+                return await change_account_setting(client,actor,req,method,check,check_authority,progress)
+            return invoke,{"action":method,"affected_peer_ids":ids,
+                           "field":getattr(req,"field",None),"key":getattr(req,"key",None),
+                           "parameters_sha256":hashlib.sha256(encode(req.model_dump(exclude={"operation_id"})).encode()).hexdigest()}
         if method in SHARED_MUTATIONS:
             ids=list(getattr(req,"peer_ids",None) or [])
             for mid in ids:

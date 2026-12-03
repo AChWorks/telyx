@@ -143,10 +143,14 @@ class EffectiveAuthority:
             selected=result.get("selected_admin_id",intent.get("admin_id"))
             if selected is not None:
                 self.check(req,method,marked_id=selected)
-        if action=="chat_discussion_set" or (action and action.startswith(("folder_","community_"))):
+        if action in ("chat_discussion_set","account_privacy_set","close_friends_set") or (action and action.startswith(("folder_","community_"))):
             for identifier in (set(intent.get("affected_peer_ids",[]))|set(result.get("affected_peer_ids",[]))|
                                set((progress or {}).get("affected_peer_ids",[]))):
                 self.check(req,method,marked_id=identifier)
+        if action in ("account_privacy_read","account_privacy_set"):
+            for rule in result.get("rules",[]):
+                for identifier in rule.get("peer_ids",[]):
+                    self.check(req,method,marked_id=identifier)
         if action and action.startswith("folder_"):
             # A verified migration reference is evidence of the selected
             # source's native effect, not an implicit grant to its new ID.

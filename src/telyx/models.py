@@ -417,6 +417,145 @@ def validate_notification_patch(values):
             raise ValueError("notification flag requires a boolean")
 
 
+PrivacyKeyName = Literal["status_timestamp","chat_invite","phone_call","phone_p2p",
+    "forwards","profile_photo","phone_number","added_by_phone","voice_messages",
+    "about","birthday","star_gifts_auto_save","no_paid_messages","saved_music"]
+
+
+class PrivacyRule(StrictModel):
+    kind: Literal["allow_all","disallow_all","allow_contacts","disallow_contacts",
+                  "allow_users","disallow_users","allow_chat_participants","disallow_chat_participants",
+                  "allow_close_friends","allow_premium","allow_bots","disallow_bots"]
+    peer_ids: list[int] | None = None
+
+    @model_validator(mode="after")
+    def native_shape(self):
+        from .peers import peer_namespace
+        vector=self.kind.endswith(("_users","_chat_participants"))
+        if vector != (self.peer_ids is not None):
+            raise ValueError("explicit peer_ids required only for native exception vectors")
+        if self.peer_ids is not None:
+            if len(set(self.peer_ids))!=len(self.peer_ids):
+                raise ValueError("provide distinct marked peer IDs")
+            for mid in self.peer_ids:
+                try:
+                    namespace=peer_namespace(mid)
+                except TelyxError:
+                    raise ValueError("provide valid marked peer IDs") from None
+                if (namespace=="user")!=self.kind.endswith("_users"):
+                    raise ValueError("native privacy exception namespace mismatch")
+        return self
+
+
+class PrivacyRead(AccountScope):
+    key: PrivacyKeyName
+
+
+class PrivacySet(PrivacyRead,AccountOperation):
+    rules: list[PrivacyRule]
+
+
+class GlobalPrivacySet(AccountOperation):
+    archive_and_mute_new_noncontact_peers: bool | None = None
+    keep_archived_unmuted: bool | None = None
+    keep_archived_folders: bool | None = None
+    hide_read_marks: bool | None = None
+    new_noncontact_peers_require_premium: bool | None = None
+    display_gifts_button: bool | None = None
+    noncontact_peers_paid_stars: int | None = Field(default=None,ge=0)
+    disallowed_gifts: dict[Literal["disallow_unlimited_stargifts","disallow_limited_stargifts",
+        "disallow_unique_stargifts","disallow_premium_gifts","disallow_stargifts_from_channels"],bool] | None = None
+
+    @model_validator(mode="after")
+    def patch(self):
+        if not any(getattr(self,k) is not None for k in type(self).model_fields
+                   if k not in AccountOperation.model_fields):
+            raise ValueError("provide an explicit global privacy patch")
+        return self
+
+
+class AccountNotificationRead(AccountScope):
+    category: Literal["users","chats","broadcasts"]
+
+
+class AccountNotificationSet(AccountNotificationRead,AccountOperation):
+    value: dict[str,bool | str]
+
+    @model_validator(mode="after")
+    def patch(self):
+        validate_notification_patch(self.value)
+        return self
+
+
+class AccountPreferenceRead(AccountScope):
+    field: Literal["contact_signup_silent","default_history_ttl_seconds",
+                   "account_ttl_days","authorization_ttl_days"]
+
+
+class AccountPreferenceSet(AccountPreferenceRead,AccountOperation):
+    value: bool | int
+
+    @model_validator(mode="after")
+    def native_shape(self):
+        if self.field=="contact_signup_silent":
+            if type(self.value) is not bool:
+                raise ValueError("provide a boolean")
+        elif type(self.value) is not int or self.value<0:
+            raise ValueError("provide a nonnegative native duration")
+        return self
+
+
+def account_username(value):
+    name=value.removeprefix("@")
+    if name and not re.fullmatch(r"[A-Za-z0-9_]+",name):
+        raise ValueError("provide a public username")
+    return name
+
+
+class UsernameCheck(AccountScope):
+    username: str = Field(min_length=1)
+
+    @field_validator("username")
+    @classmethod
+    def valid_name(cls,value):
+        result=account_username(value)
+        if not result:
+            raise ValueError("provide a username")
+        return result
+
+
+class UsernameSet(AccountOperation):
+    username: str
+    _name=field_validator("username")(account_username)
+
+
+class UsernameToggle(UsernameCheck,AccountOperation):
+    active: bool
+
+
+class UsernameOrder(AccountOperation):
+    order: list[str]
+
+    @field_validator("order")
+    @classmethod
+    def valid_order(cls,value):
+        result=[account_username(name) for name in value]
+        if any(not name for name in result) or len({name.casefold() for name in result})!=len(result):
+            raise ValueError("provide distinct nonempty usernames")
+        return result
+
+
+class CloseFriendsSet(AccountOperation):
+    peer_ids: list[int]
+
+    @field_validator("peer_ids")
+    @classmethod
+    def native_users(cls,value):
+        if any(mid<=0 for mid in value) or len(set(value))!=len(value):
+            raise ValueError("provide distinct positive user IDs")
+        return value
+
+
 class DialogConfigure(Operation):
     field: Literal["archived","pinned","unread_mark","notifications"]
     value: bool | dict[str,bool | str]
@@ -571,6 +710,20 @@ class CommunityCreate(Operation):
     hidden: bool = False
 
 
+class CommunityConfigure(Operation):
+    field: Literal["title","about","manage_linked_peers_admin_only"]
+    value: str | bool
+
+    @model_validator(mode="after")
+    def native_shape(self):
+        if self.field=="manage_linked_peers_admin_only":
+            if type(self.value) is not bool:
+                raise ValueError("provide a boolean")
+        elif not isinstance(self.value,str) or (self.field=="title" and not self.value):
+            raise ValueError("provide native title/about text")
+        return self
+
+
 class CommunityCollapsedSet(Operation):
     collapsed: bool
 
@@ -614,6 +767,14 @@ class CommunityParticipantChats(Scope):
         except TelyxError:
             raise ValueError("provide a valid marked participant ID") from None
         return value
+
+
+class CommunityBanSet(CommunityParticipantChats,Operation):
+    banned: bool
+
+
+class CommunityRequestsDecide(Operation):
+    approve: bool
 
 
 class TopicList(Scope):
@@ -1192,6 +1353,21 @@ CORE_METHODS = {
     "block_list": MethodContract(BlockList, "List native main or Stories blocklist with actual pagination and permitted peer identities.", scenario=True, account_wide=True),
     "block_read": MethodContract(BlockRead, "Read one exact peer's membership in the selected account's main or Stories blocklist; unknown is not absence.", scenario=True, account_wide=True),
     "block_set": MethodContract(BlockSet, "Block or unblock one explicit peer in the selected main or Stories blocklist; verify actual readback.", "account_mutation", scenario=True, account_wide=True),
+    "account_privacy_read": MethodContract(PrivacyRead, "Read ordered native rules and marked peer exceptions for one privacy key.", scenario=True, account_wide=True),
+    "account_privacy_set": MethodContract(PrivacySet, "Replace one explicit native privacy key's ordered rule vector; verify readback and related peers.", "account_mutation", scenario=True, account_wide=True),
+    "account_global_privacy_read": MethodContract(AccountScope, "Read account-wide native privacy settings, including entitlement flags and gift settings.", scenario=True, account_wide=True),
+    "account_global_privacy_set": MethodContract(GlobalPrivacySet, "Patch explicitly supplied global privacy settings, preserving omitted fields; no Stars purchase.", "account_mutation", scenario=True, account_wide=True),
+    "account_notification_read": MethodContract(AccountNotificationRead, "Read native account notification defaults for private chats, groups or broadcasts.", scenario=True, account_wide=True),
+    "account_notification_set": MethodContract(AccountNotificationSet, "Patch explicit notification defaults for one category, preserving omitted settings and verifying readback.", "account_mutation", scenario=True, account_wide=True),
+    "account_preference_read": MethodContract(AccountPreferenceRead, "Read one native signup-notification or default message/account/session retention setting.", scenario=True, account_wide=True),
+    "account_preference_set": MethodContract(AccountPreferenceSet, "Set one explicit native preference with readback; provider determines allowed duration values.", "account_mutation", scenario=True, account_wide=True),
+    "account_usernames_read": MethodContract(AccountScope, "Read own editable username and ordered active/inactive collectible usernames.", scenario=True, account_wide=True),
+    "account_username_check": MethodContract(UsernameCheck, "Check native availability of a public username without acquiring it.", scenario=True, account_wide=True),
+    "account_username_set": MethodContract(UsernameSet, "Set or remove own editable username; verify native identity and preserve collectible usernames.", "account_mutation", scenario=True, account_wide=True),
+    "account_username_toggle": MethodContract(UsernameToggle, "Activate/deactivate an already associated collectible username, no purchase.", "account_mutation", scenario=True, account_wide=True),
+    "account_username_order": MethodContract(UsernameOrder, "Reorder the native active username inventory.", "account_mutation", scenario=True, account_wide=True),
+    "close_friends_read": MethodContract(AccountScope, "Read native close friends from the selected account's contact snapshot.", scenario=True, account_wide=True),
+    "close_friends_set": MethodContract(CloseFriendsSet, "Replace the explicit close-friends user list; verify the native contact flags.", "account_mutation", scenario=True, account_wide=True),
     "account_profile": MethodContract(AccountScope, "Read the selected account's verified native profile and entitlement flags; no phone or credentials.", scenario=True, account_wide=True),
     "account_profile_update": MethodContract(ProfileUpdate, "Change explicitly supplied own name or bio fields; verify native readback and retain durable operation identity.", "account_mutation", scenario=True, account_wide=True),
     "contacts_list": MethodContract(AccountScope, "Read native contacts of the selected account, filtered by its effective grant; no phone or access hash.", scenario=True, account_wide=True),
@@ -1237,6 +1413,9 @@ CORE_METHODS = {
     "community_list": MethodContract(AccountScope, "Read the selected account's actual joined native Communities.", scenario=True, account_wide=True),
     "community_inspect": MethodContract(Scope, "Read exact Community metadata, linked peer visibility and selected-account joined state.", scenario=True, account_wide=True),
     "community_create": MethodContract(CommunityCreate, "Create a native Community from the selected chat and verify its new identity and initial link.", "membership_mutation", scenario=True, account_wide=True),
+    "community_configure": MethodContract(CommunityConfigure, "Set native Community title/about or restrict linked-peer management to admins; preserve omitted rights.", "membership_mutation", scenario=True, account_wide=True),
+    "community_participant_ban_set": MethodContract(CommunityBanSet, "Ban/unban one exact Community participant using the native Community moderation operation and verify state.", "membership_mutation", scenario=True, account_wide=True),
+    "community_requests_decide": MethodContract(CommunityRequestsDecide, "Approve or decline the verified pending Community link-request inventory, preserving per-peer effects and recovery.", "membership_mutation", scenario=True, account_wide=True),
     "community_collapsed_set": MethodContract(CommunityCollapsedSet, "Change this account's native Community collapsed-in-dialogs state; verify readback.", "membership_mutation", scenario=True, account_wide=True),
     "community_link_requests": MethodContract(CommunityLinkRequests, "Read pending Community peer-link requests using native provider pagination.", scenario=True, account_wide=True),
     "community_link_set": MethodContract(CommunityLinkSet, "Link, hide, show or unlink an exact native peer in a Community; distinguish pending approval from verified linkage.", "membership_mutation", scenario=True, account_wide=True),

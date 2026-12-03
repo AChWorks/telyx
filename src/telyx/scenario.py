@@ -731,6 +731,16 @@ class ScenarioRunner:
                                 for identifier in step.args.get(field,[]) if isinstance(step.args.get(field),list) else []:
                                     if type(identifier) is int:
                                         self.core.authority.check(step.scope,step.action,marked_id=identifier)
+                        if step.action=="close_friends_set":
+                            for identifier in step.args.get("peer_ids",[]) if isinstance(step.args.get("peer_ids"),list) else []:
+                                if type(identifier) is int:
+                                    self.core.authority.check(step.scope,step.action,marked_id=identifier)
+                        if step.action=="account_privacy_set" and isinstance(step.args.get("rules"),list):
+                            for rule in step.args["rules"]:
+                                if isinstance(rule,dict) and isinstance(rule.get("peer_ids"),list):
+                                    for identifier in rule["peer_ids"]:
+                                        if type(identifier) is int:
+                                            self.core.authority.check(step.scope,step.action,marked_id=identifier)
                         if step.action=="chat_create":
                             self.core.authority.check_peer_result(step.scope,step.action,None)
                             for identifier in step.args.get("initial_member_ids",[]) if isinstance(step.args.get("initial_member_ids",[]),list) else []:

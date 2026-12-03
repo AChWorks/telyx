@@ -152,6 +152,17 @@ JSON request/result. CLI and API operations:
 | capabilities | optional scope object, method name, include_schema (default false), provider_types category; installed runtime, typed contracts and SDK discovery without a Telegram request |
 | account_profile | network/account; verified native own profile and Premium flag, without phone or credentials |
 | account_profile_update | network/account, operation_id and explicit first_name, last_name and/or about; omitted fields preserved |
+| account_privacy_read | network/account, key; ordered native rule vector and exact marked peer exceptions, completeness |
+| account_privacy_set | network/account, operation_id, key, rules (complete ordered vector of kind and peer_ids where applicable); verified replacement, not a merge |
+| account_global_privacy_read, account_global_privacy_set | network/account; set adds operation_id and explicit native field patches (including nested disallowed_gifts and noncontact_peers_paid_stars) |
+| account_notification_read, account_notification_set | network/account, category (users/chats/broadcasts); set adds operation_id and value (native notification patch) |
+| account_preference_read, account_preference_set | network/account, field (contact_signup_silent, default_history_ttl_seconds, account_ttl_days, authorization_ttl_days); set adds operation_id and typed value |
+| account_usernames_read | network/account; editable username, collectible usernames, active order |
+| account_username_check | network/account, username; native availability, not acquisition |
+| account_username_set | network/account, operation_id, username (empty removes editable username) |
+| account_username_toggle | network/account, operation_id, associated collectible username, active |
+| account_username_order | network/account, operation_id, order (exact complete active username inventory) |
+| close_friends_read, close_friends_set | network/account; read contact flags; set adds operation_id and explicit peer_ids (complete replacement, empty clears) |
 | folder_list | network/account; native custom/shared folder IDs, order, tags and permitted explicit peers |
 | folder_set | network/account, operation_id, positive folder_id, explicit title/title_entities, peer lists, filters, icon/color and title animation options; create or patch |
 | folder_delete | network/account, operation_id, folder_id; delete filter only, not chats |
@@ -185,7 +196,7 @@ JSON request/result. CLI and API operations:
 | target_reconcile | original creation/rotation operation ID; verify retained credentials without repeating a provider mutation |
 | identity | none; connects/reuses the session and resolves the selected peer |
 | history | optional positive limit, before_id and topic_id (native forum thread) |
-| dialog_read | native scoped dialog state, notifications, read pointers and draft |
+| dialog_read | native scoped dialog state, notifications, read pointers and draft; Community returns its own pin and notification state |
 | dialog_configure | operation_id, field (archived/pinned/unread_mark/notifications), boolean or explicit notification patch |
 | dialog_read_history | operation_id, optional max_id; mark through at most the observed latest message, verify read pointer |
 | dialog_draft_set | operation_id, text (empty clears), optional entities, same-peer reply_to, no_webpage; replace native text draft |
@@ -208,6 +219,9 @@ JSON request/result. CLI and API operations:
 | community_inspect | native Community metadata, role, linked peers and visibility |
 | community_create | operation_id, title, optional about/hidden; create Community around the selected chat, verify new peer |
 | community_collapsed_set | operation_id, collapsed; account-local display state |
+| community_configure | operation_id, field (title/about/manage_linked_peers_admin_only), typed value; preserve other native restrictions |
+| community_participant_ban_set | operation_id, participant_id, banned; verify native moderation, detached creator chats and removed memberships; unban does not restore those effects |
+| community_requests_decide | operation_id, approve; decide the verified initial pending-link snapshot, retain per-peer outcomes, do not decide later arrivals |
 | community_link_requests | optional offset/limit; exact pending peer-link request inventory |
 | community_link_set | operation_id, marked_id, state (visible/hidden/deleted); native link effect or pending approval |
 | community_request_decide | operation_id, marked_id, approve; verify exact pending request decision |
@@ -332,6 +346,28 @@ ID after an uncertain local response; no implicit join, credential
 allocation or provider mutation occurs. Private access hashes are never
 returned. ID-only bot associations are unmanaged and have no Bot API token.
 
+Account settings use the authenticated selected actor and exact native readback.
+Privacy rules preserve rule-vector order; user exceptions use positive IDs and
+chat-participant exceptions use exact marked chat/channel IDs. Supported keys
+are status_timestamp, chat_invite, phone_call, phone_p2p, forwards,
+profile_photo, phone_number, added_by_phone, voice_messages, about, birthday,
+star_gifts_auto_save, no_paid_messages and saved_music. Use capabilities for
+the typed rule schema. A filtered or incomplete inventory is not a complete
+replacement vector; the native response must resolve every chat exception
+unambiguously before replacement. The existing peer grant must cover both
+added and removed exceptions. Global privacy and notification changes patch
+explicit fields and retain omitted values; category notifications use the same
+typed notification patch as dialogs. Account preference durations are native
+provider values: default_history_ttl_seconds applies to new chats, whereas
+account_ttl_days and authorization_ttl_days concern account/session retention.
+These setters do not reset individual sessions. Username availability may be
+invalid, occupied or purchase_available, not just a boolean. Editable and
+collectible usernames are distinct; activation/order uses an existing associated
+collectible or the exact active inventory, without any purchase. Close Friends
+replaces the full selected native contact flag set. Both privacy and Close
+Friends changes retain affected peer IDs for recovery. The provider decides
+entitlement, duration, and other native eligibility.
+
 Ordinary channel/supergroup join and basic-group/channel leave use the
 native selected-account membership API with readback and durable operation
 IDs. An already-achieved state is a verified no-op; a submitted join request
@@ -415,8 +451,20 @@ the returned native identity and initial linked peer. A pending peer-link
 request is distinct from confirmed membership/linkage. Provider pagination
 continues without a fixed total cap; missing/repeated continuation evidence is
 explicitly partial. Related identities and retained evidence respect configured
-grants. Community provider eligibility and authenticated-client qualification
-remain subject to native availability.
+grants. Community title/about and linked-peer administration settings retain
+other native rights. Participant read/list and admin changes reuse the native
+channel participant APIs for Community roles; Community join/leave is not
+equated with ordinary chat membership. Native ban/unban uses Community's own
+moderation method, checks associated creator/joined chats and verifies the
+resulting link/membership effects. Unban does not implicitly restore removed
+links or memberships. Bulk approval/decline operates on a verified initial
+pending snapshot, records each confirmed effect and leaves new arrivals
+untouched. A partial result retains the original operation ID and must not be
+blindly resubmitted. Bot and channel link changes verify reciprocal identities
+including displaced Communities. Community dialogs expose native pin and
+notifications; ordinary independent history/draft/archive/unread settings are
+not fabricated for Community. Provider eligibility and authenticated-client
+qualification remain subject to native availability.
 
 Channel direct messages use a distinct monoforum entity. Configure or inspect
 availability and price through the broadcast channel; verify its reciprocal
@@ -549,9 +597,8 @@ paid and uncertain outcomes remain distinct; no payment is performed.
 Neither the link nor its hash text is retained in scenario or operation
 evidence (the digest is retained).
 
-Specialized Community/monoforum membership, remaining topic/media and
-dialog features, chat settings/conversion, invite importer history/cleanup are
-still tracked in Issue #22.
+Remaining Community lifecycle and linked-chat actions, monoforum interactions,
+account/session security and other native capabilities are tracked in Issue #22.
 
 In the trusted local Terminal account editor, choose Full Management,
 Custom Access, Read Only, or restore the existing registered-peer mode.
