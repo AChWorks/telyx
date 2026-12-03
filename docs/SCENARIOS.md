@@ -28,6 +28,7 @@ Supported actions:
 | --- | --- |
 | account_identity | Verify the selected enrolled account (account scope). |
 | account_profile, account_profile_update | Read own native profile or patch explicit first_name/last_name/about fields (account scope). |
+| folder_list, folder_set, folder_delete, folder_order, folder_tags_set | Account scope; native filters and explicit field/peer-list patches, ID, order or tag state. |
 | contacts_list, contact_add, contact_remove | Account scope; contact snapshot, exact marked_id and explicit names for add/rename, or exact marked_id for remove. |
 | invite_inspect, invite_join | Account scope, private invite_hash; inspection or durable join with verified/pending/unknown outcome. |
 | invite_join_reference | Joining account scope, source_account/source_target and invite_ref from an earlier invite administration result; optional admin_id. Core resolves the private link automatically, preserving the same-network source/destination grants and durable outcome. |
@@ -37,7 +38,8 @@ Supported actions:
 | peer_associate | Account scope, exact marked_id; associate or reuse a stable local peer. |
 | checkpoint | No arguments. Verify the selected identity, establish observation and return the latest local event sequence as `result.cursor`. |
 | identity | Same identity verification as the direct core method. |
-| history | Optional `limit`, `before_id`, same as the direct core method. |
+| history | Optional limit, before_id, topic_id; same as direct Core method. |
+| dialog_read, dialog_configure, dialog_read_history, dialog_draft_set | Peer scope; scoped dialog read, native setting patch, read-through pointer or replacement text draft. |
 | membership_read | Read actual group/channel membership and role of the selected account. |
 | membership_join, membership_leave | Native ordinary membership change on a peer scope; runner derives its durable operation ID and preserves actual outcome. |
 | chat_create | Account scope, kind/title, optional about and explicit initial_member_ids; verified creation and marked_id for a later peer association. |
@@ -49,8 +51,8 @@ Supported actions:
 | participant_invite, participant_remove, participant_restrictions_set | Peer scope; exact participant_id, native invitation/removal or explicit rights/expiry patch. |
 | participant_read, participant_list | Peer scope, exact participant_id or native mode/query/offset/limit; actual participant role and rights. |
 | participant_admin_set | Peer scope, exact positive participant_id, is_admin, optional rights patch and rank; durable native admin role change. |
-| send | `text`, optional `reply_to`, `entities`; core returns the recorded send operation. |
-| forward_messages | Literal `source_target` in the destination account/network, ordered `message_ids`, optional `mode` (forward or copy); native acknowledgement and readback. |
+| send | text, optional reply_to, entities, topic_id; Core returns recorded send operation. |
+| forward_messages | Literal `source_target` in the destination account/network, ordered `message_ids`, optional mode (forward or copy), source_topic_id and destination topic_id; native acknowledgement and readback. |
 | edit_message | `message_id`, `text`, optional `entities`; exact outgoing message. |
 | delete_message | `message_id`, explicit `revoke`; exact outgoing message. |
 | send_media | `filename`, exactly one of `content_base64` or `artifact`, and optional caption/entities, document, voice/video, reply and streaming options; same as the [runtime media method](RUNTIME.md#media-and-deletion-observations). |
@@ -58,7 +60,7 @@ Supported actions:
 | fixture | Local, unscoped literal JSON `value`; returns it as result for reuse by later references. |
 | download_media | `message_id`; read the actual attachment and retain metadata, size and SHA-256 (not the attachment bytes). Compare the returned digest/size with an expected value using `assert`. |
 | download_artifact | `message_id`; verified stored reference usable by a later scoped send; keep bytes until recovery is complete. |
-| send_payload | Explicit typed contact/location, optional exact request-button reference and reply_to. |
+| send_payload | Explicit typed contact/location, optional exact request-button reference, reply_to and topic_id. |
 | click | `message_id`, `row`, `column`, exactly one `callback_key` or `button_key`; recorded action on the exact keyboard. |
 | wait_event | `after` (exclusive event sequence), nonempty exact-field `match` and/or typed `predicate`, finite nonnegative `timeout_seconds`. Returns the first matching recorded event. |
 | assert | `actual`, exactly one of `equals` or `predicate`. |

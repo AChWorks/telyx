@@ -180,6 +180,14 @@ class PeerHistory(PeerAssociation):
 class History(Scope):
     limit: int = Field(default=20, gt=0)
     before_id: int | None = Field(default=None, gt=0)
+    topic_id: int | None = Field(default=None,gt=0)
+
+    @model_serializer(mode="wrap")
+    def compatible_topic(self,handler):
+        result=handler(self)
+        if self.topic_id is None:
+            result.pop("topic_id",None)
+        return result
 
 
 class Events(Scope):
@@ -217,6 +225,97 @@ class WaitEvent(Scope, WaitArgs):
 
 class Operation(Scope, AccountOperation):
     pass
+
+
+class FolderOperation(AccountOperation):
+    folder_id: int = Field(gt=0)
+
+
+class FolderSet(FolderOperation):
+    title: str | None = Field(default=None,min_length=1)
+    title_entities: list[FormattingEntity] | None = None
+    pinned_peer_ids: list[int] | None = None
+    include_peer_ids: list[int] | None = None
+    exclude_peer_ids: list[int] | None = None
+    contacts: bool | None = None
+    non_contacts: bool | None = None
+    groups: bool | None = None
+    broadcasts: bool | None = None
+    bots: bool | None = None
+    exclude_muted: bool | None = None
+    exclude_read: bool | None = None
+    exclude_archived: bool | None = None
+    title_noanimate: bool | None = None
+    emoticon: str | None = None
+    color: int | None = None
+
+    @model_validator(mode="after")
+    def explicit_fields(self):
+        if all(getattr(self,key) is None for key in type(self).model_fields
+               if key not in FolderOperation.model_fields):
+            raise ValueError("provide at least one folder field")
+        for ids in (self.pinned_peer_ids,self.include_peer_ids,self.exclude_peer_ids):
+            if ids is not None and (0 in ids or len(set(ids))!=len(ids)):
+                raise ValueError("provide distinct nonzero marked peer IDs")
+        if self.title is not None:
+            validate_text_spans(self.title,self.title_entities)
+        return self
+
+
+class FolderOrder(AccountOperation):
+    folder_ids: list[int]
+
+    @field_validator("folder_ids")
+    @classmethod
+    def unique_ids(cls,value):
+        if any(i<0 for i in value) or len(set(value))!=len(value):
+            raise ValueError("provide distinct native folder IDs")
+        return value
+
+
+class FolderTags(AccountOperation):
+    enabled: bool
+
+
+class DialogConfigure(Operation):
+    field: Literal["archived","pinned","unread_mark","notifications"]
+    value: bool | dict[str,bool | str]
+
+    @model_validator(mode="after")
+    def native_patch(self):
+        if self.field!="notifications":
+            if type(self.value) is not bool:
+                raise ValueError("provide a boolean")
+        else:
+            if not isinstance(self.value,dict) or not self.value or set(self.value)-{
+                    "show_previews","silent","mute_until","stories_muted","stories_hide_sender"}:
+                raise ValueError("provide an explicit native notification patch")
+            for key,value in self.value.items():
+                if key=="mute_until":
+                    if not isinstance(value,str):
+                        raise ValueError("mute_until is off, forever or an aware timestamp")
+                    if value not in ("off","forever"):
+                        self.value[key]=utc_stamp(value)
+                elif type(value) is not bool:
+                    raise ValueError("notification flag requires a boolean")
+        return self
+
+
+class DialogReadHistory(Operation):
+    max_id: int | None = Field(default=None,gt=0,
+        description="Mark through this message ID; omitted uses the observed latest message, not future messages.")
+
+
+class DialogDraft(Operation):
+    text: str
+    entities: list[FormattingEntity] | None = None
+    reply_to: int | None = Field(default=None,gt=0)
+    no_webpage: bool = False
+
+    @model_validator(mode="after")
+    def text_ranges(self):
+        validate_text_spans(self.text,self.entities)
+        return self
 
 
 class ChatConfigure(Operation):
@@ -415,12 +514,30 @@ class ParticipantRestrictions(Operation):
 
 class Send(Operation, TextContent):
     reply_to: int | None = Field(default=None, gt=0)
+    topic_id: int | None = Field(default=None,gt=0)
+
+    @model_serializer(mode="wrap")
+    def compatible_topic(self,handler):
+        result=handler(self)
+        if self.topic_id is None:
+            result.pop("topic_id",None)
+        return result
 
 
 class ForwardMessages(Operation):
     source_target: str = Field(min_length=1)
     message_ids: list[int] = Field(min_length=1)
     mode: Literal["forward", "copy"] = "forward"
+    source_topic_id: int | None = Field(default=None,gt=0)
+    topic_id: int | None = Field(default=None,gt=0)
+
+    @model_serializer(mode="wrap")
+    def compatible_topics(self,handler):
+        result=handler(self)
+        for key in ("source_topic_id","topic_id"):
+            if result[key] is None:
+                result.pop(key)
+        return result
 
     @field_validator("message_ids")
     @classmethod
@@ -439,6 +556,14 @@ class SendPayload(Operation):
     payload: NativePayload
     button: PayloadButton | None = None
     reply_to: int | None = Field(default=None, gt=0)
+    topic_id: int | None = Field(default=None,gt=0)
+
+    @model_serializer(mode="wrap")
+    def compatible_topic(self,handler):
+        result=handler(self)
+        if self.topic_id is None:
+            result.pop("topic_id",None)
+        return result
 
 
 class DeleteMessage(Operation):
@@ -733,6 +858,11 @@ CORE_METHODS = {
     "capabilities": MethodContract(Capabilities, "Discover local runtime identity and supported method contracts; optional selected scope or schema, no Telegram call."),
     "account_identity": MethodContract(AccountScope, "Connect/reuse and verify the selected enrolled account without a bot target.", scenario=True),
     "chat_create": MethodContract(ChatCreate, "Create an explicitly selected basic group, supergroup, broadcast channel or forum with native acknowledgement, creator readback and durable identity. Use peer_associate on the returned marked ID.", "account_mutation", scenario=True, account_wide=True),
+    "folder_list": MethodContract(AccountScope, "List native custom/shared dialog filters, order, tag state and permitted peer references.", scenario=True, account_wide=True),
+    "folder_set": MethodContract(FolderSet, "Create or patch an exact native dialog filter ID; preserve omitted fields and verify provider readback.", "account_mutation", scenario=True, account_wide=True),
+    "folder_delete": MethodContract(FolderOperation, "Delete one explicit account-local dialog filter, not its chats or membership.", "account_mutation", scenario=True, account_wide=True),
+    "folder_order": MethodContract(FolderOrder, "Set explicit native folder order; provider determines eligible IDs.", "account_mutation", scenario=True, account_wide=True),
+    "folder_tags_set": MethodContract(FolderTags, "Enable or disable native folder tags; verify account state.", "account_mutation", scenario=True, account_wide=True),
     "account_profile": MethodContract(AccountScope, "Read the selected account's verified native profile and entitlement flags; no phone or credentials.", scenario=True, account_wide=True),
     "account_profile_update": MethodContract(ProfileUpdate, "Change explicitly supplied own name or bio fields; verify native readback and retain durable operation identity.", "account_mutation", scenario=True, account_wide=True),
     "contacts_list": MethodContract(AccountScope, "Read native contacts of the selected account, filtered by its effective grant; no phone or access hash.", scenario=True, account_wide=True),
@@ -759,6 +889,10 @@ CORE_METHODS = {
     "bot_delete": MethodContract(BotOperation, "Irreversibly delete only the explicitly authorized dedicated bot after exact target confirmation.", "bot_mutation", token_reference=True),
     "identity": MethodContract(Scope, "Connect/reuse the selected session and verify the actual user and configured bot/group/channel identity.", scenario=True),
     "membership_read": MethodContract(Scope, "Read actual selected-account membership and role in a configured group or channel; unknown is not absence.", scenario=True),
+    "dialog_read": MethodContract(Scope, "Read exact native dialog archive/pin/read/notification/draft state.", scenario=True, account_wide=True),
+    "dialog_configure": MethodContract(DialogConfigure, "Set archive, pin, manual unread mark or an explicit notification patch; verify readback.", "membership_mutation", scenario=True, account_wide=True),
+    "dialog_read_history": MethodContract(DialogReadHistory, "Mark history read through the selected or observed latest message (at most the observed top ID); verify native read pointer.", "membership_mutation", scenario=True, account_wide=True),
+    "dialog_draft_set": MethodContract(DialogDraft, "Replace a native text draft with explicit text, entities and optional same-peer reply; empty text without reply clears it.", "membership_mutation", scenario=True, account_wide=True),
     "chat_inspect": MethodContract(Scope, "Read verified native group/channel title, description, forum and creator state without exposing invite links or access hashes.", scenario=True, account_wide=True),
     "chat_configure": MethodContract(ChatConfigure, "Set explicit native group/channel settings (title, about, username, protection, join/history settings, slow mode, TTL, forum, signatures or default rights patch); verify readback.", "membership_mutation", scenario=True, account_wide=True),
     "topic_list": MethodContract(TopicList, "List exact native forum topics using provider pagination and optional search.", scenario=True, account_wide=True),
@@ -816,8 +950,8 @@ PARTICIPANT_MUTATIONS = frozenset(name for name in MEMBERSHIP_MUTATIONS
                                   if "participant_id" in CORE_METHODS[name].model.model_fields)
 PARTICIPANT_ACTIONS = PARTICIPANT_MUTATIONS | {"participant_read","participant_list","participant_request_list"}
 CHAT_MUTATIONS = frozenset({"chat_configure"}) | frozenset(
-    name for name in MEMBERSHIP_MUTATIONS if name.startswith(("invite_admin_","topic_")))
-CHAT_ACTIONS = CHAT_MUTATIONS | {"chat_inspect","invite_admin_list","invite_admin_link","topic_list","topic_read"}
+    name for name in MEMBERSHIP_MUTATIONS if name.startswith(("invite_admin_","topic_","dialog_")))
+CHAT_ACTIONS = CHAT_MUTATIONS | {"chat_inspect","invite_admin_list","invite_admin_link","topic_list","topic_read","dialog_read"}
 MUTATIONS = LIFECYCLE_MUTATIONS | MESSAGE_MUTATIONS | MEMBERSHIP_MUTATIONS | ACCOUNT_MUTATIONS
 
 REGISTRY_OPERATIONS = frozenset({"target_prepare", "target_update", "target_remove"})

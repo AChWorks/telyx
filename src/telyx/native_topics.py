@@ -254,3 +254,116 @@ async def delete_next(client,native):
         return await client(native)
     except Exception as exc:
         raise TelyxError("forum_topic_delete_incomplete",error_type=type(exc).__name__) from None
+
+
+def message_topic(message,marked_id):
+    """Return a native forum thread identity, given an already verified forum."""
+    if message.chat_id!=marked_id:
+        raise TelyxError("forum_message_peer_mismatch")
+    header=getattr(message,"reply_to",None)
+    if isinstance(header,types.MessageReplyHeader) and header.forum_topic:
+        if header.reply_to_peer_id is not None and peer_id(header.reply_to_peer_id)!=marked_id:
+            raise TelyxError("forum_message_thread_unconfirmed")
+        topic=header.reply_to_top_id or header.reply_to_msg_id
+        if type(topic) is not int or topic<=0:
+            raise TelyxError("forum_message_thread_unconfirmed")
+        return topic
+    if isinstance(message,types.MessageService) and isinstance(message.action,types.MessageActionTopicCreate):
+        return message.id
+    return 1
+
+
+async def topic_reply(client,entity,actor,topic_id,reply_to,check):
+    peer,input_peer=forum_context(entity,actor)
+    topic=await read_topic(client,entity,actor,topic_id,check)
+    if topic["state"]!="active":
+        raise TelyxError("forum_topic_deleted")
+    if reply_to is not None and not (reply_to==topic_id and topic_id!=1):
+        reply=await client.get_messages(entity,ids=reply_to)
+        check()
+        if (not isinstance(reply,types.Message) or reply.id!=reply_to
+                or message_topic(reply,peer.marked_id)!=topic_id):
+            raise TelyxError("forum_reply_message_mismatch")
+    if reply_to is None:
+        native=None if topic_id==1 else types.InputReplyToMessage(topic_id)
+    else:
+        native=types.InputReplyToMessage(reply_to,
+            top_msg_id=topic_id if topic_id!=1 and reply_to!=topic_id else None)
+    return peer,input_peer,native
+
+
+async def send_topic_message(client,entity,actor,req,check,authorize,progress,project,*,payload=False):
+    from .message_content import native_entities, verify_text, reply_context
+    from .native_payload import native_media, verify_payload
+    from .peers import sent_by_actor
+    peer,input_peer,reply=await topic_reply(client,entity,actor,req.topic_id,req.reply_to,check)
+    random_id=secrets.randbits(63) or 1
+    if payload:
+        request=functions.messages.SendMediaRequest(input_peer,native_media(req.payload),"",
+            random_id=random_id,reply_to=reply)
+    else:
+        request=functions.messages.SendMessageRequest(input_peer,req.text,
+            random_id=random_id,reply_to=reply,entities=native_entities(req.entities))
+    authorize()
+    response=await client(request)
+    try:
+        check()
+        if isinstance(response,types.UpdateShortSentMessage):
+            mid=response.id
+        elif isinstance(response,(types.Updates,types.UpdatesCombined)):
+            ids=[u.id for u in response.updates if isinstance(u,types.UpdateMessageID)
+                 and u.random_id==random_id]
+            if len(ids)!=1:
+                raise TelyxError("forum_send_acknowledgement_unconfirmed")
+            mid=ids[0]
+        else:
+            raise TelyxError("forum_send_acknowledgement_unconfirmed")
+        if type(mid) is not int or mid<=0:
+            raise TelyxError("forum_send_acknowledgement_unconfirmed")
+        progress({"stage":"forum_message_acknowledged","topic_id":req.topic_id,"message_id":mid})
+        message=await client.get_messages(entity,ids=mid)
+        check()
+        if (not isinstance(message,types.Message) or message.id!=mid
+                or message_topic(message,peer.marked_id)!=req.topic_id
+                or not sent_by_actor(message,actor,peer.marked_id)):
+            raise TelyxError("forum_send_message_mismatch")
+        verification={}
+        if payload:
+            if message.raw_text:
+                raise TelyxError("unconfirmed_native_payload")
+            verification=verify_payload(message.media,req.payload)
+            if req.button is not None:
+                verification["button_message_id"]=req.button.message_id
+        else:
+            verify_text(message,req,error_kind="forum_send_content_mismatch")
+        if req.reply_to is not None:
+            context=reply_context(message,peer.marked_id)
+            if (message.reply_to_msg_id!=req.reply_to or context is None or
+                    not context["same_chat"]):
+                raise TelyxError("forum_send_reply_mismatch")
+    except Exception as exc:
+        raise TelyxError("forum_send_readback_unconfirmed",error_type=type(exc).__name__,
+            reason=exc.details["kind"] if isinstance(exc,TelyxError) else "native_readback_failed") from None
+    return {**project(message),"topic_id":req.topic_id,**verification}
+
+
+async def history_topic(client,entity,actor,req,check,project):
+    peer,_=forum_context(entity,actor)
+    topic=await read_topic(client,entity,actor,req.topic_id,check)
+    if topic["state"]!="active":
+        raise TelyxError("forum_topic_deleted")
+    # Native thread pagination is delegated to the installed SDK; verify
+    # every message belongs to the exact selected thread.
+    result=await client.get_messages(entity,limit=req.limit,offset_id=req.before_id or 0,
+                                     reply_to=req.topic_id)
+    check()
+    rows=[]
+    for message in result:
+        if not isinstance(message,types.Message):
+            if isinstance(message,types.MessageService) and message_topic(message,peer.marked_id)!=req.topic_id:
+                raise TelyxError("forum_history_message_mismatch")
+            continue
+        if message.id<=0 or message_topic(message,peer.marked_id)!=req.topic_id:
+            raise TelyxError("forum_history_message_mismatch")
+        rows.append({**project(message),"topic_id":req.topic_id})
+    return rows

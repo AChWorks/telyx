@@ -14,6 +14,7 @@ from contextvars import ContextVar
 from .config import TelyxError
 from .models import CORE_METHODS, PARTICIPANT_MUTATIONS, CHAT_MUTATIONS, Scope
 from .store import binding_scope
+from .native_folders import PEER_LISTS
 
 caller = ContextVar("telyx_caller", default="delegated")
 
@@ -129,6 +130,13 @@ class EffectiveAuthority:
             selected=result.get("selected_admin_id",intent.get("admin_id"))
             if selected is not None:
                 self.check(req,method,marked_id=selected)
+        if action and action.startswith("folder_"):
+            for identifier in set(intent.get("affected_peer_ids",[]))|set(result.get("affected_peer_ids",[])):
+                self.check(req,method,marked_id=identifier)
+            for folder in result.get("folders",[]):
+                for field in PEER_LISTS:
+                    for identifier in folder.get(field,[]):
+                        self.check(req,method,marked_id=identifier)
         if action == "chat_create":
             for identifier in intent.get("initial_member_ids",[]):
                 self.check(req,method,marked_id=identifier)

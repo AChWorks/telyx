@@ -181,6 +181,15 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(account["user_id"],101)
         self.assertEqual(account["targets"]["room"],{"kind":"group","peer_id":-42})
 
+    def test_guided_topic_field_in_existing_send_form(self):
+        index=sorted(SCENARIO_ACTIONS).index("send")+1
+        op,out=self.operator(f"{index}\nforum-send\n1\nFixture\n3\n1\n42\n3\n")
+        op.scope=dict(SCOPE)
+        step=ScenarioMenu(op).step([])
+        self.assertEqual(step["args"],{"text":"Fixture","topic_id":42})
+        self.assertEqual(step["scope"],SCOPE)
+        self.assertIn("topic_id",out.getvalue())
+
     def test_guided_scenario_values_references_and_exact_recovery(self):
         op,_ = self.operator(f"{sorted(SCENARIO_ACTIONS).index('fixture')+1}\nfixture1\n2\n42\n")
         step = ScenarioMenu(op).step([])
@@ -374,7 +383,7 @@ class ConnectedWorkflowTests(unittest.IsolatedAsyncioTestCase):
         assert_index = str(sorted(SCENARIO_ACTIONS).index("assert")+1)
         # Complete a guided plan, with an actual typed reference to the
         # response of a previous native send. Fail only the step-state write.
-        inputs = ["4","3","Connected journey","1",send_index,"first","1","scenario text","3",
+        inputs = ["4","3","Connected journey","1",send_index,"first","1","scenario text","4",
                   "1",assert_index,"check","2","1","1","result","1","text","3",
                   "1","1","1","scenario text","2","4","","1","","0"]
         with patch.object(self.core.scenarios.store,"finish_step",side_effect=OSError(errno.EIO,"synthetic")):

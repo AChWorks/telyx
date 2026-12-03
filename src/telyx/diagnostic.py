@@ -58,7 +58,7 @@ def failure_log(event, error, *, method=None, correlation=None):
         for key in ("stage", "error_type", "provider_error", "provider_code",
                     "http_status", "retry_after", "errno", "errno_name",
                     "sqlite_errorcode", "sqlite_errorname", "origin", "transport_phase",
-                    "provider_request", "json_line", "json_column", "method", "response_problem"):
+                    "provider_request", "provider_identifier", "json_line", "json_column", "method", "response_problem"):
             if key in value:
                 fields[key] = value[key]
         for key in ("readback_error", "recovery_error", "cleanup_error"):

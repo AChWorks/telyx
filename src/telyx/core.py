@@ -22,6 +22,7 @@ from .config import (FileLease, TelyxError, load_accounts, load_backend_hooks,
                      load_config, state_directory, private_stat)
 from .models import REQUESTS, LIFECYCLE_MUTATIONS, MUTATIONS, ACCOUNT_MUTATIONS, MEMBERSHIP_MUTATIONS, PARTICIPANT_MUTATIONS, CHAT_MUTATIONS, Scope, AccountAccessChange, InviteAdminReference, normalize_invite, validation_issues
 from .bot_api import redact
+from .native_folders import visible_folders, PEER_LISTS
 from .diagnostic import exception_details, failure_log
 from .artifacts import ArtifactStore, ArtifactRef, disk_io
 from .native_payload import comparable_payload
@@ -77,11 +78,20 @@ def operation_intent(method, req):
             intent["message_id"] = req.message_id
         elif req.reply_to is not None:
             intent["reply_to"] = req.reply_to
+        if method=="send" and req.topic_id is not None:
+            intent["topic_id"]=req.topic_id
         return intent
     if method in ("membership_join", "membership_leave"):
         return {"action":method}
-    if method == "chat_configure":
+    if method in ("chat_configure","dialog_configure"):
         return {"action":method,"field":req.field,"value_sha256":digest(req.value)}
+    if method=="dialog_read_history":
+        return {"action":method,"max_id":req.max_id}
+    if method=="dialog_draft_set":
+        return {"action":method,"text_sha256":digest(req.text),
+                "entities_sha256":digest(req.entities) if req.entities is None else
+                    digest([entity.model_dump() for entity in req.entities]),
+                "reply_to":req.reply_to,"no_webpage":req.no_webpage}
     if method in CHAT_MUTATIONS:
         return {"action":method,"admin_id":getattr(req,"admin_id",None),
                 "invite_ref":getattr(req,"invite_ref",None),
@@ -95,10 +105,14 @@ def operation_intent(method, req):
                 "parameters_sha256":digest(req.model_dump(exclude={"operation_id"}))}
     if method == "forward_messages":
         return {"action":method, "source_target":req.source_target,
-                "message_ids":req.message_ids, "mode":req.mode}
+                "message_ids":req.message_ids, "mode":req.mode,
+                **{key:getattr(req,key) for key in ("source_topic_id","topic_id")
+                   if getattr(req,key) is not None}}
     if method == "send_payload":
         intent = {"action":method, "payload_kind":req.payload.kind,
                   "fields_sha256":digest(comparable_payload(req.payload))}
+        if req.topic_id is not None:
+            intent["topic_id"]=req.topic_id
         if req.button is not None:
             intent["button"] = req.button.model_dump()
         if req.reply_to is not None:
@@ -396,7 +410,7 @@ class Core:
                 session = self.select_account(req)
                 stage = "account_identity"
                 return {"ok": True, "result": await session.account_identity()}
-            if method in ("account_profile", "contacts_list", "invite_inspect", "peer_history",
+            if method in ("account_profile", "contacts_list", "folder_list", "invite_inspect", "peer_history",
                           "account_operation", "account_operation_list") or method in ACCOUNT_MUTATIONS:
                 session = self.select_account(req)
                 stage = method
@@ -420,7 +434,10 @@ class Core:
                             return False
                     return {"ok":True,"result":self.journal.list_operations(
                         scope, req, None, visible_record=visible)}
-                if method == "account_profile":
+                if method=="folder_list":
+                    result=await session.folder_list()
+                    visible_folders(result,lambda mid:self.authority.check(req,method,marked_id=mid))
+                elif method == "account_profile":
                     result = await session.account_profile()
                 elif method == "contacts_list":
                     result = await session.contacts_list()
@@ -558,7 +575,7 @@ class Core:
                 self.authority.check(req,method)
                 self.authority.check_related_evidence(req,method,method,result)
                 return {"ok":True,"result":result}
-            if method in ("chat_inspect","topic_read","topic_list"):
+            if method in ("chat_inspect","topic_read","topic_list","dialog_read"):
                 result=await getattr(session,method)(req)
                 self.guard_evidence(req)
                 self.authority.check(req,method)
@@ -585,7 +602,8 @@ class Core:
                 self.guard_evidence(req)
                 return {"ok": True, "result": asdict(result)}
             if method == "history":
-                messages = await session.history(req.target, req.limit, req.before_id)
+                messages = (await session.history_forum_topic(req) if req.topic_id is not None
+                            else await session.history(req.target,req.limit,req.before_id))
                 self.guard_evidence(req)
                 self.journal.remember_history(scope, messages)
                 return {"ok": True, "result": messages}
@@ -813,6 +831,8 @@ class Core:
                         self.authority.check(req,method,marked_id=req.admin_id)
                 if method=="chat_configure":
                     invoke = await session.prepare_chat_configure(req,authorize_chat)
+                elif method.startswith("dialog_"):
+                    invoke = await session.prepare_dialog(method,req,authorize_chat)
                 elif method.startswith("topic_"):
                     invoke = await session.prepare_topic(method,req,authorize_chat,
                         progress=lambda value:self.journal.progress(req.operation_id,value))
@@ -828,6 +848,13 @@ class Core:
                 invoke = await session.prepare_participant(method, req, check_subject_authority,
                     progress=lambda value:self.journal.progress(req.operation_id,value))
                 intent = operation_intent(method, req)
+            elif method in ("send","send_payload") and req.topic_id is not None:
+                def authorize_topic_send():
+                    guard(req)
+                    self.authority.check(req,method)
+                invoke=await session.prepare_topic_send(method,req,authorize_topic_send,
+                    progress=lambda value:self.journal.progress(req.operation_id,value))
+                intent=operation_intent(method,req)
             elif method in LIFECYCLE_MUTATIONS:
                 invoke, intent = await self.lifecycle.prepare(method, req, session)
             else:
@@ -872,6 +899,8 @@ class Core:
         guard(req)
         if account_only:
             check_account_authority(intent.get("marked_id"))
+            for mid in intent.get("affected_peer_ids",[]):
+                check_account_authority(mid)
         elif method in PARTICIPANT_MUTATIONS:
             check_subject_authority()
         created, record = self.journal.begin(req.operation_id, scope, fingerprint,
@@ -887,6 +916,7 @@ class Core:
                         if method in ("invite_join","invite_join_reference") else
                         ("contact",req.marked_id) if method in ("contact_add","contact_remove") else
                         "chat_create" if method=="chat_create" else
+                        "folders" if method.startswith("folder_") else
                         "profile" if account_only else
                         ("participant",identity_peer(identity),req.participant_id) if method in PARTICIPANT_MUTATIONS
                         else identity_peer(identity))
@@ -924,7 +954,8 @@ class Core:
             response["error"] = {"stage": "operation_effect", **exc.details}
         except Exception as exc:
             error = {"stage": "operation_effect", **provider_error(
-                exc, membership_effect=method in MEMBERSHIP_MUTATIONS or method in ("invite_join","invite_join_reference","chat_create"),
+                exc, membership_effect=method in MEMBERSHIP_MUTATIONS or method.startswith("folder_") or
+                method in ("invite_join","invite_join_reference","chat_create"),
                 profile_effect=method == "account_profile_update",
                 contact_effect=method in ("contact_add","contact_remove"))}
             # A rejected later BotFather/album group says nothing conclusive

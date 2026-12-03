@@ -371,7 +371,8 @@ service, Select active target and MCP Tunnel Management.
   the peer can be selected as a local association. **Inspect account
   operation** recovers the original account-scoped operation ID without
   requiring a target. Profile, contact, group/channel creation and
-  configuration, topic lifecycle, participant/admin management, invite
+  configuration, topic lifecycle and scoped text/payload/history/forward,
+  dialog/folder/notification/draft management, participant/admin management, invite
   administration, automatic multi-account reference joins and request
   decision contracts are available through CLI/API/MCP and the guided
   scenario builder. Explicit private invite link retrieval is a

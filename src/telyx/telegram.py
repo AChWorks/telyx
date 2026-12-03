@@ -27,7 +27,9 @@ from .native_membership import read_membership, read_invite, membership_request,
 from .native_account import read_profile, update_profile, read_contacts, contact_reference, change_contact
 from .native_participants import read_participant, list_participants, subject_reference, change_admin, change_participant
 from .native_chats import read_chat, change_chat, prepare_creation
-from .native_topics import list_topics, read_topic, change_topic
+from .native_topics import list_topics, read_topic, change_topic, send_topic_message, history_topic, message_topic
+from .native_dialogs import read_dialog, change_dialog
+from .native_folders import list_folders, change_folder, PEER_LISTS
 from .native_invites import pending_requests, decide_request, exported_invites, change_exported_invite
 from .message_content import (native_entities, projected_entities, redact_projected_links,
                               reply_context, verify_text, verify_content)
@@ -251,6 +253,8 @@ def serialize_message(message, network, user_id, chat_id, *, peer_kind=None):
     reply = reply_context(message, chat_id)
     if reply is not None:
         result["reply_context"] = reply
+        if reply.get("forum_topic") and reply.get("same_chat"):
+            result["topic_id"]=message_topic(message,chat_id)
     keyboard = keyboard_metadata(message.reply_markup)
     if keyboard is not None:
         result["keyboard"] = keyboard
@@ -299,13 +303,23 @@ def provider_error(exc, *, membership_effect=False, profile_effect=False, contac
                        errors.UserChannelsTooMuchError, errors.HideRequesterMissingError,
                        errors.ChannelForumMissingError, errors.PremiumAccountRequiredError,
                        errors.UsernameInvalidError, errors.UsernameOccupiedError,
-                       errors.ChatDiscussionUnallowedError, errors.TtlPeriodInvalidError)
+                       errors.ChatDiscussionUnallowedError, errors.TtlPeriodInvalidError,
+                       errors.PinnedDialogsTooMuchError, errors.FilterIdInvalidError,
+                       errors.FilterTitleEmptyError, errors.FilterIncludeEmptyError,
+                       errors.FilterNotSupportedError, errors.SettingsInvalidError)
     if profile_effect:
         definitive += (errors.FirstNameInvalidError, errors.AboutTooLongError)
     if contact_effect:
         definitive += (errors.UserIdInvalidError,errors.FirstNameInvalidError,errors.UserPrivacyRestrictedError)
-    error = {"kind": "provider_rejected" if isinstance(exc, definitive) else "outcome_unknown",
+    # New native error identifiers can precede generated SDK classes.
+    # Keep exact documented rejection identifiers, not arbitrary provider text.
+    topic_error=(getattr(exc,"message",None) if isinstance(exc,errors.RPCError)
+                 and getattr(exc,"code",None)==400 and
+                 getattr(exc,"message",None) in ("TOPIC_CLOSED","TOPIC_ID_INVALID") else None)
+    error = {"kind": "provider_rejected" if isinstance(exc, definitive) or topic_error else "outcome_unknown",
              "provider_error": type(exc).__name__, **exception_details(exc)}
+    if topic_error:
+        error["provider_identifier"]=topic_error
     if isinstance(exc, errors.RPCError):
         request = getattr(exc, "request", None)
         if request is not None:
@@ -647,6 +661,39 @@ class TelegramAccount:
             return await change_exported_invite(client,entity,actor,req,method,check,authorize,progress,subject)
         return invoke
 
+    async def history_forum_topic(self,req):
+        client,entity,actor,check=await self.participant_context(req.target)
+        marked=peer_id(entity)
+        kind=describe_peer(entity,actor_id=actor).kind
+        return await history_topic(client,entity,actor,req,check,
+            lambda m:serialize_message(m,self.account.network,actor,marked,peer_kind=kind))
+
+    async def prepare_topic_send(self,method,req,authorize,*,progress):
+        client,entity,actor,check=await self.participant_context(req.target)
+        marked=peer_id(entity)
+        kind=describe_peer(entity,actor_id=actor).kind
+        payload=method=="send_payload"
+        async def invoke():
+            if payload and req.button is not None:
+                source=await self.payload_button(client,entity,req)
+                check()
+                if message_topic(source,marked)!=req.topic_id:
+                    raise TelyxError("forum_payload_button_topic_mismatch")
+            return await send_topic_message(client,entity,actor,req,check,authorize,progress,
+                lambda m:serialize_message(m,self.account.network,actor,marked,peer_kind=kind),
+                payload=payload)
+        return invoke
+
+    async def dialog_read(self,req):
+        client,entity,actor,check=await self.participant_context(req.target)
+        return await read_dialog(client,entity,actor,check)
+
+    async def prepare_dialog(self,method,req,authorize):
+        client,entity,actor,check=await self.participant_context(req.target)
+        async def invoke():
+            return await change_dialog(client,entity,actor,req,method,check,authorize)
+        return invoke
+
     async def chat_inspect(self, req):
         client, entity, actor, check = await self.participant_context(req.target)
         return await read_chat(client,entity,actor,check)
@@ -702,6 +749,10 @@ class TelegramAccount:
                 raise TelyxError("account_identity_changed")
         return client, actor, check_context
 
+    async def folder_list(self):
+        client,actor,check=await self.account_context()
+        return await list_folders(client,actor,check)
+
     async def account_profile(self):
         client, actor, check = await self.account_context()
         return redact_json(await read_profile(client, actor, check))
@@ -718,6 +769,14 @@ class TelegramAccount:
 
     async def prepare_account(self, method, req, check_authority, *, progress=None):
         client, actor, check = await self.account_context()
+        if method.startswith("folder_"):
+            ids=sorted({mid for field in PEER_LISTS for mid in (getattr(req,field,None) or [])})
+            for mid in ids:
+                check_authority(mid)
+            async def invoke():
+                return await change_folder(client,actor,req,method,check,check_authority)
+            return invoke,{"action":method,"folder_id":getattr(req,"folder_id",None),
+                           "affected_peer_ids":ids}
         if method == "chat_create":
             create = await prepare_creation(client,actor,req,check,check_authority)
             async def invoke():
@@ -853,6 +912,11 @@ class TelegramAccount:
                 raise TelyxError("forward_context_changed")
 
         verify_context()
+        for entity,topic_id in ((source,req.source_topic_id),(destination,req.topic_id)):
+            if topic_id is not None:
+                topic=await read_topic(client,entity,actor,topic_id,verify_context)
+                if topic["state"]!="active":
+                    raise TelyxError("forum_topic_deleted")
         originals = await client.get_messages(source, ids=req.message_ids)
         if not isinstance(originals, (list, tuple)) or len(originals) != len(req.message_ids):
             raise TelyxError("forward_source_unavailable")
@@ -860,6 +924,8 @@ class TelegramAccount:
             if (not isinstance(original, types.Message) or original.id != mid
                     or original.chat_id != source_id):
                 raise TelyxError("forward_source_mismatch")
+            if req.source_topic_id is not None and message_topic(original,source_id)!=req.source_topic_id:
+                raise TelyxError("forward_source_topic_mismatch")
             if original.noforwards:
                 raise TelyxError("provider_content_protected")
         if getattr(source, "noforwards", False):
@@ -887,7 +953,8 @@ class TelegramAccount:
             verify_context()
             response = await client(functions.messages.ForwardMessagesRequest(
                 from_peer=from_peer, id=req.message_ids, to_peer=to_peer,
-                random_id=random_ids, drop_author=req.mode == "copy"))
+                random_id=random_ids, drop_author=req.mode == "copy",
+                top_msg_id=req.topic_id if req.topic_id not in (None,1) else None))
             if not isinstance(response, (types.Updates, types.UpdatesCombined)):
                 raise TelyxError("forward_acknowledgement_incomplete")
             acknowledged = {}
@@ -919,6 +986,8 @@ class TelegramAccount:
                         or message.chat_id != destination_id
                         or not sent_by_actor(message, actor, destination_id)):
                     raise TelyxError("forward_readback_mismatch", acknowledged_pairs=pairs)
+                if req.topic_id is not None and message_topic(message,destination_id)!=req.topic_id:
+                    raise TelyxError("forward_destination_topic_mismatch",acknowledged_pairs=pairs)
                 # The actual native payload is returned separately from the
                 # acknowledgement; never invent a forward header for a copy.
                 header = forward_metadata(message.fwd_from)
@@ -933,6 +1002,8 @@ class TelegramAccount:
                 # observed difference, not fabricated fidelity.
                 result = serialize_message(message, self.account.network, actor, destination_id,
                                            peer_kind=describe_peer(destination, actor_id=actor).kind)
+                if req.topic_id is not None:
+                    result["topic_id"]=req.topic_id
                 original_group = getattr(original, "grouped_id", None)
                 destination_group = getattr(message, "grouped_id", None)
                 if original_group is not None:
@@ -952,6 +1023,25 @@ class TelegramAccount:
                     "content_match_basis": "text_entities_media_metadata_not_media_bytes",
                     "grouping_matches": group_matches}
         return invoke
+
+    async def payload_button(self,client,bot,req):
+        chat_id=peer_id(bot)
+        source = await self.scoped_message(client, bot, req.button.message_id,
+                                          "callback_message_mismatch", outgoing=False)
+        rows = button_rows(source)
+        row, column = req.button.row, req.button.column
+        if row >= len(rows) or column >= len(rows[row]):
+            raise TelyxError("button_not_found")
+        button = rows[row][column]
+        expected = button_key(self.account.network, self.user_id, chat_id,
+                              source.id, row, column, button)
+        if expected != req.button.button_key:
+            raise TelyxError("button_identity_changed")
+        button_kind = (types.ButtonTypeRequestPhone if req.payload.kind == "contact"
+                else types.ButtonTypeRequestGeoLocation)
+        if not isinstance(source.reply_markup, types.ReplyKeyboardMarkup) or not isinstance(button.type, button_kind):
+            raise TelyxError("native_payload_button_mismatch")
+        return source
 
     async def prepare(self, action, req):
         client, bot = await self.resolve(req.target)
@@ -1028,21 +1118,7 @@ class TelegramAccount:
                 await self.scoped_message(client, bot, req.reply_to, "reply_message_mismatch")
                 options["reply_to"] = req.reply_to
             if req.button is not None:
-                source = await self.scoped_message(client, bot, req.button.message_id,
-                                                  "callback_message_mismatch", outgoing=False)
-                rows = button_rows(source)
-                row, column = req.button.row, req.button.column
-                if row >= len(rows) or column >= len(rows[row]):
-                    raise TelyxError("button_not_found")
-                button = rows[row][column]
-                expected = button_key(self.account.network, self.user_id, chat_id,
-                                      source.id, row, column, button)
-                if expected != req.button.button_key:
-                    raise TelyxError("button_identity_changed")
-                kind = (types.ButtonTypeRequestPhone if req.payload.kind == "contact"
-                        else types.ButtonTypeRequestGeoLocation)
-                if not isinstance(source.reply_markup, types.ReplyKeyboardMarkup) or not isinstance(button.type, kind):
-                    raise TelyxError("native_payload_button_mismatch")
+                await self.payload_button(client,bot,req)
             media = native_media(req.payload)
 
             async def invoke_payload():

@@ -726,6 +726,11 @@ class ScenarioRunner:
                         # before any earlier step causes an effect.
                         if step.action in ("peer_associate", "peer_resolve", "peer_history","contact_add","contact_remove") and type(step.args.get("marked_id")) is int:
                             self.core.authority.check(step.scope, step.action, marked_id=step.args["marked_id"])
+                        if step.action=="folder_set":
+                            for field in ("pinned_peer_ids","include_peer_ids","exclude_peer_ids"):
+                                for identifier in step.args.get(field,[]) if isinstance(step.args.get(field),list) else []:
+                                    if type(identifier) is int:
+                                        self.core.authority.check(step.scope,step.action,marked_id=identifier)
                         if step.action=="chat_create":
                             self.core.authority.check_peer_result(step.scope,step.action,None)
                             for identifier in step.args.get("initial_member_ids",[]) if isinstance(step.args.get("initial_member_ids",[]),list) else []:

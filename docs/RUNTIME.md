@@ -152,6 +152,11 @@ JSON request/result. CLI and API operations:
 | capabilities | optional scope object, method name, include_schema (default false), provider_types category; installed runtime, typed contracts and SDK discovery without a Telegram request |
 | account_profile | network/account; verified native own profile and Premium flag, without phone or credentials |
 | account_profile_update | network/account, operation_id and explicit first_name, last_name and/or about; omitted fields preserved |
+| folder_list | network/account; native custom/shared folder IDs, order, tags and permitted explicit peers |
+| folder_set | network/account, operation_id, positive folder_id, explicit title/title_entities, peer lists, filters, icon/color and title animation options; create or patch |
+| folder_delete | network/account, operation_id, folder_id; delete filter only, not chats |
+| folder_order | network/account, operation_id, ordered folder_ids, including provider default ID 0 when present |
+| folder_tags_set | network/account, operation_id, enabled |
 | contacts_list | network/account; verified contact snapshot with explicit completeness |
 | contact_add, contact_remove | network/account, operation_id, exact positive marked_id; add/rename requires first_name, optional last_name, without phone import |
 | invite_inspect, invite_join | network/account, invite_hash (private hash or Telegram invite link); join additionally requires operation_id |
@@ -165,7 +170,11 @@ JSON request/result. CLI and API operations:
 | target_prepare, target_update, target_remove | live dedicated target registration transactions with stable operation IDs; see [lifecycle](LIFECYCLE.md#ai-assisted-dedicated-target-provisioning) |
 | target_reconcile | original creation/rotation operation ID; verify retained credentials without repeating a provider mutation |
 | identity | none; connects/reuses the session and resolves the selected peer |
-| history | optional positive limit, before_id |
+| history | optional positive limit, before_id and topic_id (native forum thread) |
+| dialog_read | native scoped dialog state, notifications, read pointers and draft |
+| dialog_configure | operation_id, field (archived/pinned/unread_mark/notifications), boolean or explicit notification patch |
+| dialog_read_history | operation_id, optional max_id; mark through at most the observed latest message, verify read pointer |
+| dialog_draft_set | operation_id, text (empty clears), optional entities, same-peer reply_to, no_webpage; replace native text draft |
 | membership_read | read the selected account's actual group/channel membership and role; unknown is not absence |
 | membership_join, membership_leave | operation_id; ordinary verified channel/supergroup join or channel/group leave; durable result and actual readback |
 | chat_create | network/account, operation_id, kind (basic_group/supergroup/broadcast/forum), title; about for non-basic creation, explicit initial_member_ids for basic groups |
@@ -194,13 +203,13 @@ JSON request/result. CLI and API operations:
 | wait_event | after (exclusive cursor), match and/or predicate, finite nonnegative timeout_seconds |
 | diagnostics | none; read local session/cache, historical association, cursor and observation-failure evidence without connecting |
 | events | optional after (sequence cursor), positive limit |
-| send | caller-generated operation_id, text, optional reply_to and entities |
-| forward_messages | operation_id, source_target, ordered distinct message_ids, optional mode (forward or copy); exact native acknowledgement and destination readback |
+| send | caller-generated operation_id, text, optional reply_to, entities and topic_id |
+| forward_messages | operation_id, source_target, ordered distinct message_ids, optional mode (forward or copy), source_topic_id and destination topic_id; exact native acknowledgement and destination readback |
 | edit_message | operation_id, message_id, text, optional entities; exact outgoing message |
 | delete_message | operation_id, message_id, explicit revoke boolean; exact outgoing message |
 | send_media | operation_id, filename, exactly one of content_base64 or artifact; optional caption, entities, force_document, reply_to, voice_note, video_note, supports_streaming, mime_type, expected_kind |
 | send_album | operation_id, files (ordered media items with filename and content_base64 or artifact and optional caption/entities/expected_kind), optional force_document, reply_to, supports_streaming |
-| send_payload | operation_id, typed contact or location payload; optional exact request-button reference and reply_to |
+| send_payload | operation_id, typed contact or location payload; optional exact request-button reference, reply_to and topic_id |
 | download_media | message_id, optional include_content (default true); actual bytes or digest-only evidence |
 | download_artifact | message_id; native download to private content-addressed storage, metadata and artifact reference |
 | artifact_put | artifact reference, offset, content_base64 chunk; resume or replay exact bytes |
@@ -352,8 +361,42 @@ Only the native General topic supports hidden/unhidden. Topic deletion
 can require multiple provider batches; progress and final deleted state are
 recorded. Uncertain operations retain their original identity and are not
 blindly repeated. Topic count, pin entitlement and emoji availability are
-determined by Telegram, not fixed local quotas. Explicit topic message
-routing, additional topic features and live qualification remain tracked.
+determined by Telegram, not fixed local quotas. Existing send,
+send_payload, history and forward_messages accept optional topic_id;
+forward_messages also accepts source_topic_id. The Core verifies native
+topic identity before using it, uses the correct reply header (including
+the top message ID on nested replies), and verifies exact destination
+thread and message. General (ID 1) uses ordinary send semantics.
+Positive native thread observations are projected as topic_id; ordinary
+non-forum replies are not inferred as topics. Acknowledged message IDs
+survive uncertain readback. Omission preserves existing request and
+journal fingerprints. File/album topic routing, topic drafts/notification
+controls, other specialized topic actions and live proof remain tracked.
+
+Dialog and custom folder management use the same selected account and
+durable operation model. dialog_configure changes archive, pin, manual
+unread marker or explicit notification fields (show_previews, silent,
+stories_muted, stories_hide_sender, mute_until as off/forever/aware
+timestamp). Preserve observed other notification flags and sound
+settings; verify their native fingerprints. Archive is the native
+peer-folder 0/1 distinction, not a custom dialog filter. dialog_read_history
+updates the inbound read pointer through at most the observed latest
+message, not the outbound pointer or unrelated future messages.
+dialog_draft_set explicitly replaces the text draft, including any
+previous media/effect; empty text without reply clears it. Existing
+non-text draft presence is reported; no arbitrary native draft media
+editing is claimed. Other mutations do not retain unrelated draft text.
+
+Custom folder methods manage the provider's native filter IDs and
+order. folder_set creates or patches an explicit ID, preserving omitted
+fields and native shared-filter type. Peer list arguments
+(pinned_peer_ids/include_peer_ids/exclude_peer_ids) replace the specified
+list; omitted lists are untouched. Existing custom-access peer grants
+filter returned references and apply to explicitly selected or removed
+peers; a partial projection is indicated. Folder deletion removes
+configuration only; it does not delete chats or leave them. Provider
+entitlements and quota errors determine actual availability of folder
+tags, colors and filter settings; no guessed local count cap.
 
 Invite administration uses the selected chat and own or explicitly selected
 administrator. List, create, edit and revoke return metadata and SHA-256
@@ -378,8 +421,8 @@ paid and uncertain outcomes remain distinct; no payment is performed.
 Neither the link nor its hash text is retained in scenario or operation
 evidence (the digest is retained).
 
-Specialized Community/monoforum membership, topic message routing and
-remaining chat settings, conversion, invite importer history/cleanup are
+Specialized Community/monoforum membership, remaining topic/media and
+dialog features, chat settings/conversion, invite importer history/cleanup are
 still tracked in Issue #22.
 
 In the trusted local Terminal account editor, choose Full Management,
