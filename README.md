@@ -23,9 +23,15 @@ selected environment before updating; the installer pauses and restores its
 own configured tunnel services. Append `--no-menu` for headless use, or
 `--state PATH` / `--venv PATH` for an existing private setup.
 
-The default installed launcher is
-`${XDG_DATA_HOME:-$HOME/.local/share}/telyx/venv/bin/telyx`.
-Run it with `interactive` to reopen the menu. Interactive installation can
+Install or update as the intended installation owner. Type `telyx` to open
+the full-screen menu; explicit commands such as `telyx status` still work.
+The private environment and state selection are retained on subsequent
+updates. For use from both a root terminal and that owner, complete the
+[one-time shared launcher registration](docs/TERMINAL.md#shared-command-from-root-and-the-installation-owner).
+Root then runs the same private installation as its actual owner, not as root.
+Existing intentionally root-owned installations have an explicit
+[legacy upgrade path](docs/TERMINAL.md#existing-root-owned-installations).
+Interactive installation can
 optionally configure a persistent OpenAI Secure MCP Tunnel; manage it from
 **MCP Tunnel Management** without keeping a terminal open. Local/Agent use
 does not require this integration. See the [tunnel setup guide](docs/TERMINAL.md#optional-persistent-mcp-tunnel).

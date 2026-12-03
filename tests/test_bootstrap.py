@@ -126,6 +126,22 @@ class BootstrapTests(unittest.TestCase):
             self.assertEqual(json.loads(self.result.read_text())["args"],
                              ["--venv", "existing env", "--state", "state with spaces", "--no-menu"])
 
+    def test_new_revision_preserves_default_as_fallback_and_registration_selection(self):
+        self.git("checkout", "--quiet", "--detach", self.first)
+        scripts = self.repo / "scripts"
+        scripts.mkdir()
+        (scripts / "launcher.py").write_text("# registration capability")
+        self.git("add", "scripts/launcher.py")
+        self.git("commit", "--quiet", "-m", "native registration")
+        rev = self.git("rev-parse", "HEAD")
+        self.assertEqual(self.bootstrap("--revision", rev, "--no-menu").returncode, 0)
+        self.assertEqual(json.loads(self.result.read_text())["args"],
+                         ["--default-venv", str(self.root / "data with spaces/telyx/venv"), "--no-menu"])
+        self.assertEqual(self.bootstrap("--revision", rev, "--register-owner", "selected",
+                                        "--state", "/chosen", "--venv", "/env").returncode, 0)
+        self.assertEqual(json.loads(self.result.read_text())["args"],
+                         ["--venv", "/env", "--state", "/chosen", "--register-owner", "selected"])
+
     def test_fetch_failure_preserves_existing_environment(self):
         sentinel = self.root / "existing env"
         sentinel.mkdir()
