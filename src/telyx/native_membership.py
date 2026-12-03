@@ -195,8 +195,15 @@ async def relationship(client, entity, actor_id, subject_id, subject_input):
 
 
 async def read_membership(client, entity, actor_id):
-    """Inspect the selected user's own relationship to one exact peer."""
-    return (await relationship(client, entity, actor_id, actor_id, types.InputPeerSelf()))[0]
+    """Inspect ordinary chat membership, not Community linkage/membership."""
+    actor = _actor_id(actor_id)
+    peer = describe_peer(entity, actor_id=actor)
+    if peer.kind == "community":
+        # Community participant roles are available through relationship(),
+        # but the actor's joined-Community state is a different native
+        # inventory. The registered target uses community_membership().
+        return Membership(peer, actor, "unknown", None, "membership_semantics_unqualified")
+    return (await relationship(client, entity, actor, actor, types.InputPeerSelf()))[0]
 
 
 def membership_request(entity, actor_id, action):
