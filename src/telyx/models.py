@@ -1488,6 +1488,15 @@ class BotActorBusiness(BotActorRead):
 class BotActorUpdates(BotActorRead):
     limit: int | None = Field(default=None,ge=1,le=100,
         description="Native getUpdates page size; no queue acknowledgement or subscription change.")
+    wait_seconds: int = Field(default=0,ge=0,
+        description="Native getUpdates long-poll timeout, in seconds; transport timeout is additional.")
+
+    @model_serializer(mode="wrap")
+    def compatible_wait(self,handler):
+        result=handler(self)
+        if not self.wait_seconds:
+            result.pop("wait_seconds",None)
+        return result
 
 
 class BotActorUpdatesAck(BotOperation):

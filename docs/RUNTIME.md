@@ -1417,7 +1417,7 @@ or member rights, and explicitly select a Business connection when required.
 | --- | --- |
 | bot_actor_identity | verified getMe identity and observed feature flags |
 | bot_actor_chat_read / bot_actor_member_read | exact chat and member identity/rights |
-| bot_actor_updates_peek | one unconfirmed native update page; no offset, acknowledgement, subscription change or webhook deletion |
+| bot_actor_updates_peek | one unconfirmed native update page, optional long poll; no offset, acknowledgement, subscription change or webhook deletion |
 | bot_actor_updates_capture | deduplicated scoped Journal observations, stable update keys and event cursors; no native acknowledgement |
 | bot_actor_updates_ack | explicit acknowledgement of an exact captured, still-current and authorized native queue prefix |
 | bot_actor_send_payload | native contact/location, optional reply/keyboard/Business routing; payload digest and verification |
@@ -1448,7 +1448,12 @@ event with kind `bot_update`, native `update_kind`, nested `update`, and
 The update key binds the actual native object to its observation; duplicate
 capture reuses the event cursor. The projection is deliberately not a raw
 Bot API event dump; unmodeled updates are metadata-only, and specialized
-fields and file references are not fully represented. Inspect the projection
+file references are not fully represented. Supported projections include
+membership and reaction changes, join requests, boosts, shared peers,
+Web App and selected service messages, payment/checkout observations,
+and supported guest/widget/subscription updates. Private payloads use
+digests; observations do not execute payment, entitlement or widget
+effects. The returned metadata-only count is explicit. Inspect the projection
 before explicitly acknowledging it. Capture and ordinary peek do not alter
 the queue. Ack checks the still-current prefix under the actor lock, never
 skips uncaptured/unauthorized updates, and only then submits the native
@@ -1473,7 +1478,48 @@ results retain digests rather than repeat sensitive raw payloads; provider
 location-field differences are explicit. No financial effect or paid
 broadcast is implied by ordinary actor operations.
 
+### Continuous capture and authenticated webhook ingress
+
+The same capture/peek methods accept an optional nonnegative
+`wait_seconds` (native long-poll timeout). The transport timeout is
+additional. Waiting does not hold ordinary account/bot mutation locks;
+queue consumers are serialized within the Core and the identity and
+authority are checked again before persistence. The CLI can consume pages
+through those same methods:
+
+```sh
+telyx --state /path/to/state poll-updates --network test --account test-lab --target owned-bot --follow
+telyx --state /path/to/state poll-updates --network test --account test-lab --target owned-bot --follow --acknowledge
+```
+
+Without acknowledgement, capture-only returns after the first nonempty
+page (or one page without `--follow`). Explicit acknowledgement is for
+an operator who owns the queue: it consumes the captured projections,
+including metadata-only rows. The CLI emits each durable page and
+operation ID before acknowledgement, stops on partial authority,
+conflict or uncertain effect, and never changes webhook settings.
+The Core supplies `ack_operation_id` for an exact captured page, respecting
+the current retention epoch and any unresolved exact operation.
+`ack_recovery_required` means overlapping evidence needs reconciliation;
+no new automatic acknowledgement is dispatched. Retention preserves
+referenced events for unresolved effects.
+
+The Core also serves a dedicated private Unix socket `webhook.sock`, with
+only `POST /v1/webhook/{network}/{account}/{target}`. An exact configured
+bot's existing private webhook secret authenticates the
+`X-Telegram-Bot-Api-Secret-Token` header. The same verified actor, projection
+and journal are reused; HTTP success is sent only after durable commit,
+and retries deduplicate by native update key across capture transports.
+The ingress response contains no journal data. The ingress records
+authenticated transport, not independent proof that Telegram originated
+a locally submitted request. Wrong credentials fail closed.
+No public HTTPS listener, proxy, webhook URL registration, subscription
+change or queue takeover is automatic. Expose only this socket's intended
+route through an explicitly authorized HTTPS reverse proxy, never the
+Core management or operator sockets. Native public delivery requires
+separate deployment/qualification. See the existing webhook configuration
+contract and [Telegram Bot API](https://core.telegram.org/bots/api#getupdates).
+
 The native access setting is an explicit provider operation, not a change
 to application authority. Remaining actual Business, specialized bot content,
-full polling/webhook automation and client-specific acceptance are tracked
-in Issue #22.
+public webhook delivery and client-specific acceptance are tracked in Issue #22.

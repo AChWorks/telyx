@@ -4,6 +4,9 @@
 # Additional attribution terms: see NOTICE.
 
 """Explicit Bot API actor operations, never a user-session impersonation."""
+import asyncio
+from contextlib import nullcontext
+
 from .bot_api import redact_json
 from .config import TelyxError
 from .message_content import redact_projected_links
@@ -159,6 +162,19 @@ def message_projection(value):
         row["forward_origin"]=origin_projection(value["forward_origin"])
     if isinstance(value.get("poll"),dict):
         row["poll"]=poll_projection(value["poll"])
+    for key in ("media_group_id","guest_query_id"):
+        if isinstance(value.get(key),str):
+            row[key]=value[key]
+    for field,destination in (("via_bot","via_bot_id"),("guest_bot_caller_user","guest_bot_caller_id")):
+        if value.get(field) is not None:
+            row[destination]=user_id(value[field])
+    if value.get("guest_bot_caller_chat") is not None:
+        row["guest_bot_caller_chat_id"]=chat_projection(value["guest_bot_caller_chat"])["chat_id"]
+    row.update(native_fields(value,{"is_topic_message":bool,"has_protected_content":bool,
+        "is_automatic_forward":bool,"is_from_offline":bool}))
+    service=service_metadata(value)
+    if service:
+        row["service"]=service
     return row
 
 
@@ -294,6 +310,135 @@ def access_projection(value):
     return {"is_access_restricted":value["is_access_restricted"],"added_user_ids":sorted(ids)}
 
 
+def native_fields(value, fields, *, kind="bot_actor_update_unconfirmed"):
+    if not isinstance(value,dict):
+        raise TelyxError(kind)
+    result={}
+    for key,typ in fields.items():
+        if key in value:
+            if type(value[key]) is not typ:
+                raise TelyxError(kind,field=key)
+            result[key]=value[key]
+    return result
+
+
+def private_refs(value,fields):
+    # Native opaque payloads may contain credentials or private checkout,
+    # contact, widget or invitation data. Keep exact correlation, not raw data.
+    if not isinstance(value,dict):
+        raise TelyxError("bot_actor_update_unconfirmed")
+    return {key+"_sha256":digest(value[key]) for key in fields if key in value}
+
+
+def member_state(value):
+    if not isinstance(value,dict) or not isinstance(value.get("status"),str):
+        raise TelyxError("bot_actor_member_unconfirmed")
+    return {"user_id":user_id(value.get("user")),"status":value["status"],
+            "rights":{k:v for k,v in value.items() if type(v) is bool},
+            **native_fields(value,{"until_date":int,"custom_title":str})}
+
+
+def invite_metadata(value):
+    result=native_fields(value,{"name":str,"creates_join_request":bool,"is_primary":bool,
+        "is_revoked":bool,"expire_date":int,"member_limit":int,"pending_join_request_count":int,
+        "subscription_period":int,"subscription_price":int})
+    if "creator" in value:
+        result["creator_id"]=user_id(value["creator"])
+    result.update(private_refs(value,("invite_link",)))
+    return result
+
+
+def reaction_choice(value):
+    result=native_fields(value,{"type":str,"emoji":str,"custom_emoji_id":str})
+    if "type" not in result:
+        raise TelyxError("bot_actor_reaction_unconfirmed")
+    if result["type"] not in ("emoji","custom_emoji","paid"):
+        result["metadata_only"]=True
+    return result
+
+
+def reaction_list(values):
+    if not isinstance(values,list):
+        raise TelyxError("bot_actor_reaction_unconfirmed")
+    return [reaction_choice(item) for item in values]
+
+
+def boost_source(value):
+    row=native_fields(value,{"source":str,"giveaway_message_id":int,"prize_star_count":int,"is_unclaimed":bool})
+    if "user" in value:
+        row["user_id"]=user_id(value["user"])
+    return row
+
+
+def payment_metadata(value):
+    return {**native_fields(value,{"currency":str,"total_amount":int,"subscription_expiration_date":int,
+        "is_recurring":bool,"is_first_recurring":bool}),**private_refs(value,
+        ("invoice_payload","telegram_payment_charge_id","provider_payment_charge_id","shipping_option_id","order_info"))}
+
+
+def service_metadata(value):
+    # Explicit native service families, not a recursive raw-object dump.
+    rows={}
+    for key in ("new_chat_members","left_chat_member","managed_bot_created","users_shared","chat_shared",
+                "web_app_data","successful_payment","refunded_payment","message_auto_delete_timer_changed",
+                "write_access_allowed","forum_topic_created","forum_topic_edited","forum_topic_closed",
+                "forum_topic_reopened","general_forum_topic_hidden","general_forum_topic_unhidden",
+                "chat_owner_left","chat_owner_changed"):
+        if key not in value:
+            continue
+        item=value[key]
+        if key!="new_chat_members" and not isinstance(item,dict):
+            raise TelyxError("bot_actor_service_unconfirmed")
+        if key=="new_chat_members":
+            if not isinstance(item,list):
+                raise TelyxError("bot_actor_service_unconfirmed")
+            row={"user_ids":[user_id(user) for user in item]}
+        elif key=="left_chat_member":
+            row={"user_id":user_id(item)}
+        elif key=="managed_bot_created":
+            row={"bot_id":user_id(item.get("bot"))}
+        elif key=="users_shared":
+            if not isinstance(item,dict) or not isinstance(item.get("users"),list):
+                raise TelyxError("bot_actor_service_unconfirmed")
+            row={**native_fields(item,{"request_id":int}),"user_ids":[require_id(u.get("user_id") if isinstance(u,dict) else None) for u in item["users"]]}
+        elif key=="chat_shared":
+            row={**native_fields(item,{"request_id":int}),"chat_id":require_id(item.get("chat_id"),positive=False)}
+        elif key=="web_app_data":
+            row={**native_fields(item,{"button_text":str}),**private_refs(item,("data",))}
+        elif key in ("successful_payment","refunded_payment"):
+            row=payment_metadata(item)
+        elif key=="message_auto_delete_timer_changed":
+            row=native_fields(item,{"message_auto_delete_time":int})
+        elif key=="write_access_allowed":
+            row=native_fields(item,{"from_request":bool,"from_attachment_menu":bool,"web_app_name":str})
+        elif key in ("chat_owner_left","chat_owner_changed"):
+            row={"user_id":user_id(item["new_owner"])} if item.get("new_owner") is not None else {}
+        else:
+            row=native_fields(item,{"name":str,"icon_color":int,"icon_custom_emoji_id":str,"is_name_implicit":bool})
+        rows[key]=row
+    return rows
+
+
+def related_message_peers(message):
+    peers={message[key] for key in ("chat_id","sender_id","sender_chat_id","sender_business_bot_id",
+        "reply_chat_id","thread_peer_id","via_bot_id","guest_bot_caller_id","guest_bot_caller_chat_id")
+        if type(message.get(key)) is int}
+    origin=message.get("forward_origin",{})
+    peers.update(origin[key] for key in ("sender_id","sender_chat_id","source_chat_id") if type(origin.get(key)) is int)
+    for row in message.get("service",{}).values():
+        peers.update(row[k] for k in ("user_id","bot_id","chat_id") if type(row.get(k)) is int)
+        peers.update(row.get("user_ids",[]))
+    return peers
+
+
+def update_related_peers(row):
+    # Also reconstruct related identities from historical projections where
+    # a newer field-aware check can identify them without raw payload access.
+    related=set(row.get("related_peer_ids",[]))
+    related.update(related_message_peers(row.get("message",{})))
+    return sorted(related)
+
+
 def update_projection(update):
     if not isinstance(update,dict):
         raise TelyxError("bot_actor_update_unconfirmed")
@@ -335,21 +480,85 @@ def update_projection(update):
         row.update(business_projection(value,value.get("id")))
         related.update((row["owner_id"],row["user_chat_id"]))
     elif kind in ("my_chat_member","chat_member","chat_join_request","message_reaction","message_reaction_count",
-                  "deleted_business_messages"):
+                  "deleted_business_messages","chat_boost","removed_chat_boost","stopped_message_generation"):
         row.update(chat_projection(value.get("chat")))
         related.add(row["chat_id"])
+        row.update(native_fields(value,{"date":int}))
         if isinstance(value.get("from"),dict):
             row["sender_id"]=user_id(value["from"])
             related.add(row["sender_id"])
         if kind in ("my_chat_member","chat_member"):
-            member=value.get("new_chat_member")
-            if isinstance(member,dict):
-                row["participant_id"]=user_id(member.get("user"))
-                row["status"]=member.get("status")
-                related.add(row["participant_id"])
+            member=member_state(value.get("new_chat_member"))
+            row.update(participant_id=member["user_id"],status=member["status"],new_member=member)
+            related.add(row["participant_id"])
+            if "old_chat_member" in value:
+                previous=member_state(value["old_chat_member"])
+                if previous["user_id"]!=member["user_id"]:
+                    raise TelyxError("bot_actor_member_identity_mismatch")
+                row["old_member"]=previous
+            row.update(native_fields(value,{"via_join_request":bool,"via_chat_folder_invite_link":bool}))
+        if kind in ("my_chat_member","chat_member","chat_join_request") and "invite_link" in value:
+            row["invite"]=invite_metadata(value["invite_link"])
+            if "creator_id" in row["invite"]:
+                related.add(row["invite"]["creator_id"])
+        if kind=="chat_join_request":
+            row.update(native_fields(value,{"query_id":str,"user_chat_id":int}))
+            if "user_chat_id" in row:
+                related.add(require_id(row["user_chat_id"]))
+        if kind=="message_reaction":
+            row["message_id"]=require_id(value.get("message_id"))
+            row["old_reaction"]=reaction_list(value.get("old_reaction"))
+            row["new_reaction"]=reaction_list(value.get("new_reaction"))
+            if value.get("user") is not None:
+                row["sender_id"]=user_id(value["user"]);related.add(row["sender_id"])
+            if value.get("actor_chat") is not None:
+                row["actor_chat_id"]=chat_projection(value["actor_chat"])["chat_id"]
+                related.add(row["actor_chat_id"])
+        if kind=="message_reaction_count":
+            row["message_id"]=require_id(value.get("message_id"))
+            counts=value.get("reactions")
+            if not isinstance(counts,list):
+                raise TelyxError("bot_actor_reaction_unconfirmed")
+            row["reactions"]=[]
+            for item in counts:
+                if (not isinstance(item,dict) or type(item.get("total_count")) is not int
+                        or item["total_count"]<0):
+                    raise TelyxError("bot_actor_reaction_unconfirmed")
+                row["reactions"].append({"reaction":reaction_choice(item.get("type")),
+                                         "total_count":item["total_count"]})
         if kind=="deleted_business_messages":
             row["business_connection_id"]=value.get("business_connection_id")
             row["message_ids"]=[require_id(mid) for mid in value.get("message_ids",[])]
+        if kind in ("chat_boost","removed_chat_boost"):
+            boost=value.get("boost") if kind=="chat_boost" else value
+            row.update(native_fields(boost,{"boost_id":str,"add_date":int,"expiration_date":int,"remove_date":int}))
+            row["source"]=boost_source(boost.get("source"))
+            if "user_id" in row["source"]:
+                related.add(row["source"]["user_id"])
+        if kind=="stopped_message_generation":
+            row.update(native_fields(value,{"draft_id":int}))
+            if "draft_id" not in row:
+                raise TelyxError("bot_actor_update_unconfirmed")
+            if "message_thread_id" in value:
+                row["topic_id"]=require_id(value["message_thread_id"])
+    elif kind in ("shipping_query","pre_checkout_query","purchased_paid_media","widget_query","shared_widget_query"):
+        row["sender_id"]=user_id(value.get("from"))
+        related.add(row["sender_id"])
+        row.update(native_fields(value,{"id":str,"currency":str,"total_amount":int,"inline_message_id":str,
+                                        "chat_type":str,"widget_id":str}))
+        row.update(private_refs(value,("invoice_payload","shipping_address","order_info",
+                                      "shipping_option_id","paid_media_payload","data","chat_instance")))
+        if value.get("chat") is not None:
+            row.update(chat_projection(value["chat"]));related.add(row["chat_id"])
+        if "message_id" in value:
+            row["message_id"]=require_id(value["message_id"])
+        if kind in ("widget_query","shared_widget_query"):
+            row["query_type"]=native_fields(value.get("type"),{"type":str})
+            row.update(private_refs(value,("type",)))
+    elif kind=="subscription":
+        row["sender_id"]=user_id(value.get("user"));related.add(row["sender_id"])
+        row.update(native_fields(value,{"state":str}))
+        row.update(private_refs(value,("invoice_payload",)))
     elif kind=="poll":
         row["poll"]=poll_projection(value)
     elif kind=="poll_answer":
@@ -377,10 +586,7 @@ def update_projection(update):
         row["metadata_only"]=True
     else:
         row["metadata_only"]=True
-    message=row.get("message",{})
-    for key in ("sender_id","sender_chat_id","sender_business_bot_id","reply_chat_id"):
-        if message.get(key) is not None:
-            related.add(message[key])
+    related.update(related_message_peers(row.get("message",{})))
     row["related_peer_ids"]=sorted(related)
     return row
 
@@ -389,6 +595,14 @@ class BotActor:
     def __init__(self,lifecycle):
         self.lifecycle=lifecycle
         self.core=lifecycle.core
+        # Serialize getUpdates across aliases of the same actual network/bot
+        # selector, independently of ordinary bot operations.
+        self.poll_locks={}
+
+    def poll_lock(self,req):
+        from .lifecycle import username_key
+        key=(req.network,username_key(self.lifecycle.target(req).username))
+        return self.poll_locks.setdefault(key,asyncio.Lock())
 
     def authorize(self,req,method,*ids):
         self.core.guard_evidence(req)
@@ -407,14 +621,20 @@ class BotActor:
         self.authorize(req,method,value["owner_id"],value["user_chat_id"])
         return value
 
-    async def updates(self,req,method,api,*,limit=None):
-        # A short explicit observation: no offset, no subscription changes,
-        # no webhook removal, no implicit acknowledgement of other updates.
+    async def fetch_updates(self,req,api,*,limit=None,wait=0):
+        # No offset, subscription change or webhook removal.
         params={}
         selected=limit if limit is not None else getattr(req,"limit",None)
         if selected is not None:
             params["limit"]=selected
-        result=await api.call("getUpdates",**params)
+        if wait:
+            params["timeout"]=wait
+        return await api.call("getUpdates",**params)
+
+    async def updates(self,req,method,api,*,limit=None):
+        return await self.project_updates(req,method,api,await self.fetch_updates(req,api,limit=limit))
+
+    async def project_updates(self,req,method,api,result):
         if not isinstance(result,list):
             raise TelyxError("bot_actor_updates_unconfirmed")
         seen=set();rows=[];filtered=False;connections={}
@@ -452,11 +672,60 @@ class BotActor:
                 continue
             rows.append(row)
         return {"updates":rows,"peer_selection_partial":filtered,"acknowledged":False,
+                "metadata_only_count":sum(row.get("metadata_only",False) for row in rows),
                 "complete":False,"basis":"native_unconfirmed_update_page"}
+
+    async def read_updates(self,method,req,session):
+        account_lock,bot_lock=self.lifecycle.locks(req,session)
+        # All queue observations and acknowledgement calls take this lock
+        # first. A waiting read does not hold account/bot mutation locks.
+        async with self.poll_lock(req):
+            async with account_lock,bot_lock:
+                self.authorize(req,method)
+                token,api,bot=await self.lifecycle.existing(req,session)
+                scope=encode([req.network,req.account,req.target])
+                identity=self.core.journal.recorded_identity(scope,verified=True)
+                if not req.wait_seconds:
+                    native=await self.fetch_updates(req,api)
+                    return await self.capture_page(method,req,api,bot,token,scope,native)
+            native=await self.fetch_updates(req,api,wait=req.wait_seconds)
+            async with account_lock,bot_lock:
+                self.authorize(req,method)
+                current_token,current_api,current_bot=await self.lifecycle.existing(req,session)
+                if (current_token!=token or current_bot!=bot or
+                        self.core.journal.recorded_identity(scope,verified=True)!=identity):
+                    raise TelyxError("bot_actor_identity_changed")
+                return await self.capture_page(method,req,current_api,bot,token,scope,native)
+
+    async def capture_page(self,method,req,api,bot,token,scope,native,*,transport="polling"):
+        result=await self.project_updates(req,method,api,native)
+        rows=self.project(result["updates"],token)
+        for row in rows:
+            row["capture_transport"]=transport
+        for row in rows:
+            self.authorize(req,method,*row["related_peer_ids"])
+            if not row["related_peer_ids"]:
+                self.core.authority.check_peer_result(req,method,None)
+        if method=="bot_actor_updates_capture":
+            records=self.core.journal.capture_bot_updates(scope,rows)
+            result.update(updates=[{**record["update"],"event_seq":record["seq"]} for record in records],
+                          update_keys=[record["update_key"] for record in records],
+                          basis="durable_native_update_projection")
+            if transport=="polling" and result["update_keys"] and not result["peer_selection_partial"]:
+                result.update(self.core.journal.bot_ack_plan(scope,bot["bot_id"],result["update_keys"]))
+        result["metadata_only_count"]=sum(row.get("metadata_only",False) for row in result["updates"])
+        related=sorted({mid for row in result["updates"] for mid in update_related_peers(row)})
+        for row in result["updates"]:
+            if not update_related_peers(row):
+                self.core.authority.check_peer_result(req,method,None)
+        self.authorize(req,method,*related)
+        return self.project({**bot,**result,"affected_peer_ids":related},token)
 
     async def read(self,method,req,session):
         self.authorize(req,method,*self.input_ids(req))
         await session.connect()
+        if method in ("bot_actor_updates_peek","bot_actor_updates_capture"):
+            return await self.read_updates(method,req,session)
         account_lock,bot_lock=self.lifecycle.locks(req,session)
         async with account_lock,bot_lock:
             token,api,bot=await self.lifecycle.existing(req,session)
@@ -474,20 +743,6 @@ class BotActor:
                         "rights":{k:v for k,v in value.items() if type(v) is bool}}
             elif method=="bot_actor_business_read":
                 result=await self.business(req,method,api,req.business_connection_id)
-            elif method in ("bot_actor_updates_peek","bot_actor_updates_capture"):
-                result=await self.updates(req,method,api)
-                if method=="bot_actor_updates_capture":
-                    rows=self.project(result["updates"],token)
-                    for row in rows:
-                        self.authorize(req,method,*row["related_peer_ids"])
-                        if not row["related_peer_ids"]:
-                            self.core.authority.check_peer_result(req,method,None)
-                    scope=encode([req.network,req.account,req.target])
-                    records=self.core.journal.capture_bot_updates(scope,rows)
-                    result={**result,"updates":[{**record["update"],"event_seq":record["seq"]}
-                                               for record in records],
-                            "update_keys":[record["update_key"] for record in records],
-                            "basis":"durable_native_update_projection"}
             elif method=="managed_bot_access_read":
                 result=access_projection(await api.call("getManagedBotAccessSettings",user_id=req.managed_bot_id))
                 self.authorize(req,method,*result["added_user_ids"])
@@ -499,9 +754,6 @@ class BotActor:
                 related.update((result["owner_id"],result["user_chat_id"]))
             elif method=="managed_bot_access_read":
                 related.update(result["added_user_ids"])
-            elif method in ("bot_actor_updates_peek","bot_actor_updates_capture"):
-                for update in result["updates"]:
-                    related.update(update["related_peer_ids"])
             self.authorize(req,method,*related)
             return self.project({**bot,**result,"affected_peer_ids":sorted(related)},token)
 
@@ -512,7 +764,7 @@ class BotActor:
     async def observed(self,req,method,api,scope):
         if getattr(req,"update_key",None) is not None:
             record=self.core.journal.bot_update(scope,req.update_key)
-            return [record["update"]] if record is not None else []
+            return [{**record["update"],"related_peer_ids":update_related_peers(record["update"])}] if record is not None else []
         return (await self.updates(req,method,api))["updates"]
 
     def business_message_evidence(self,req,method,scope):
@@ -562,10 +814,18 @@ class BotActor:
             intent["content_size"]=req.media.content_ref.size
         if method=="bot_actor_updates_ack":
             intent["update_keys"]=list(req.update_keys)
+        for field in ("update_key","source_update_key"):
+            if getattr(req,field,None) is not None:
+                intent[field]=getattr(req,field)
 
         async def invoke():
             account_lock,bot_lock=self.lifecycle.locks(req,session)
-            async with account_lock,bot_lock:
+            observes_queue=method=="bot_actor_updates_ack" or (method in
+                ("bot_actor_answer_callback","bot_actor_inline_answer","bot_actor_inline_callback")
+                and getattr(req,"update_key",None) is None)
+            # Queue operations use the same order as read_updates, while
+            # retained-key callback/inline actions need no getUpdates lock.
+            async with (self.poll_lock(req) if observes_queue else nullcontext()),account_lock,bot_lock:
                 self.authorize(req,method,*self.input_ids(req))
                 token,api,actor=await self.lifecycle.existing(req,session)
                 if actor["bot_id"]!=expected:
@@ -612,9 +872,10 @@ class BotActor:
                     if any(record is None for record in records):
                         raise TelyxError("bot_actor_update_not_captured",effect_dispatched=False)
                     for record in records:
-                        if not record["related_peer_ids"]:
+                        related=update_related_peers(record["update"])
+                        if not related:
                             self.core.authority.check_peer_result(req,method,None)
-                        affected.update(record["related_peer_ids"])
+                        affected.update(related)
                     self.authorize(req,method,*affected)
                     batch=await self.updates(req,method,api,limit=len(req.update_keys))
                     current=batch["updates"]

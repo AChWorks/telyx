@@ -258,6 +258,57 @@ class RetentionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(store.paths(refs[0])[0].exists())
         self.assertFalse(store.paths(refs[1])[0].exists())
 
+    async def test_unknown_ack_observations_survive_epoch_rotation(self):
+        await self.core.sessions["alice"].identity("probe")
+        journal=self.core.journal
+        keys=["1"*64,"2"*64,"3"*64]
+        journal.capture_bot_updates(SCOPE_KEY,[
+            {"kind":"message","update_key":key,"update_id":i,"related_peer_ids":[]}
+            for i,key in enumerate(keys,1)])
+        bot_id=journal.recorded_identity(SCOPE_KEY,verified=True)["bot_id"]
+        operation=journal.bot_ack_plan(SCOPE_KEY,bot_id,keys[1:])["ack_operation_id"]
+        journal.begin(operation,SCOPE_KEY,"fingerprint",{"action":"bot_actor_updates_ack","update_keys":keys[1:]})
+        journal.progress(operation,{"stage":"bot_actor_queue_ack_intent","offset":4})
+        journal.finish(operation,{"ok":False,"outcome":"outcome_unknown"})
+        journal.begin("settled",SCOPE_KEY,"settled",{"action":"send"})
+        journal.finish("settled",{"ok":True,"outcome":"confirmed"})
+        with journal.db:
+            journal.db.execute("UPDATE operations SET updated_at=?", (OLD,))
+            journal.db.execute("UPDATE events SET observed_at=?", (OLD,))
+        await self.stop()
+        report=cleanup(self.state,stamp=STAMP,apply=True)
+        self.assertTrue(report["ok"],report)
+        self.assertEqual(report["result"]["events"],1)
+        await self.restart()
+        journal=self.core.journal
+        self.assertIsNone(journal.bot_update(SCOPE_KEY,keys[0]))
+        self.assertIsNotNone(journal.bot_update(SCOPE_KEY,keys[1]))
+        self.assertEqual(journal.bot_ack_plan(SCOPE_KEY,bot_id,keys[1:]),{"ack_operation_id":operation})
+        self.assertEqual(journal.bot_ack_plan(SCOPE_KEY,bot_id,keys[1:2]),{"ack_recovery_required":True})
+        fresh=journal.bot_ack_plan(SCOPE_KEY,bot_id,["4"*64])["ack_operation_id"]
+        self.assertTrue(fresh.startswith(report["result"]["new_id_prefix"]))
+        journal.require_new_id(fresh)
+
+    async def test_unresolved_rich_media_keeps_exact_artifact(self):
+        contents=(b"scheduled",b"quick reply",b"suggestion",b"unrelated")
+        refs=[ArtifactRef(sha256=hashlib.sha256(raw).hexdigest(),size=len(raw)) for raw in contents]
+        store=ArtifactStore(self.state,"a"*64)
+        for ref,raw in zip(refs,contents):
+            store.put(ref,0,raw)
+            stamp=(STAMP-timedelta(days=100)).timestamp()
+            os.utime(store.paths(ref)[0],(stamp,stamp))
+        await self.core.sessions["alice"].identity("probe")
+        for i,action in enumerate(("scheduled_create_media","quick_reply_append_media","suggested_post_propose_media_free")):
+            op="rich-"+str(i)
+            self.core.journal.begin(op,SCOPE_KEY,"fingerprint",{"action":action,
+                "content_sha256":refs[i].sha256,"content_size":refs[i].size})
+            self.core.journal.finish(op,{"ok":False,"outcome":"outcome_unknown"})
+        await self.stop()
+        result=cleanup(self.state,stamp=STAMP,apply=True)
+        self.assertTrue(result["ok"],result)
+        self.assertTrue(all(store.paths(ref)[0].exists() for ref in refs[:3]))
+        self.assertFalse(store.paths(refs[3])[0].exists())
+
     async def test_artifacts_disabled_policy_and_exact_age_boundary(self):
         content = b"synthetic artifact"
         ref = ArtifactRef(sha256=hashlib.sha256(content).hexdigest(), size=len(content))

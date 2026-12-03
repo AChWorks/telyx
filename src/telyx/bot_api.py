@@ -208,6 +208,10 @@ class BotAPI:
     async def call(self, method, **params):
         # The shared owner waits for mutation tasks on shutdown. No application
         # retries or redirects; http.client does not log token-bearing paths.
+        # A cancelled observation must not release the consumer lock while
+        # its native getUpdates HTTP request is still running in a thread.
+        if method=="getUpdates":
+            return await disk_io(self._request,method,params)
         return await asyncio.to_thread(self._request, method, params)
 
     async def call_file(self, method, field, filename, stream, size, **params):
@@ -217,7 +221,10 @@ class BotAPI:
                              MultipartFile(params, field, filename, stream, size))
 
     def _request(self, method, params, upload=None):
-        conn = http.client.HTTPSConnection("api.telegram.org", timeout=self.timeout)
+        # A provider long poll can legitimately occupy the socket for its
+        # full native wait. Preserve the caller's separate transport budget.
+        wait=params.get("timeout",0) if method=="getUpdates" else 0
+        conn = http.client.HTTPSConnection("api.telegram.org", timeout=self.timeout+wait)
         phase = "request"
         status = None
         try:

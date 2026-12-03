@@ -64,6 +64,10 @@ class Journal:
                 CREATE INDEX IF NOT EXISTS operations_scope_updated ON operations(scope, updated_at, id);
             """)
             self._migrate()
+            # Continuous capture must not scan all retained events per item.
+            self.db.execute("""CREATE INDEX IF NOT EXISTS events_bot_update_key
+                ON events(scope,identity,json_extract(payload,'$.update_key'))
+                WHERE json_extract(payload,'$.kind')='bot_update'""")
             self._initialize_retention()
             self._initialize_message_peers()
             with self.db:
@@ -471,6 +475,33 @@ class Journal:
         if row is None:
             return None
         return {"seq":row[0],**historical_message(json.loads(row[1]))}
+
+    def bot_ack_plan(self, scope, bot_id, keys):
+        """Choose a replay-safe automatic ack ID for the captured prefix."""
+        identity=encode(self.recorded_identity(scope,verified=True))
+        exact=None
+        for op_id,outcome,raw in self.db.execute("""
+            SELECT id,outcome,intent FROM operations
+            WHERE scope=? AND identity=?
+              AND json_extract(intent,'$.action')='bot_actor_updates_ack'
+              AND (outcome IN ('pending','confirmed') OR
+                   (outcome IN ('outcome_unknown','local_effect_unknown') AND
+                    json_extract(response,'$.error.effect_dispatched') IS NOT 0))
+              AND EXISTS (SELECT 1 FROM json_each(intent,'$.update_keys') a
+                          JOIN json_each(?) b ON a.value=b.value)
+            ORDER BY submitted_at DESC,id DESC
+        """,(scope,identity,encode(keys))):
+            prior=json.loads(raw).get("update_keys",[])
+            if outcome in ("pending","outcome_unknown","local_effect_unknown"):
+                if prior!=keys or exact is not None:
+                    return {"ack_recovery_required":True}
+                exact=op_id
+            elif outcome=="confirmed":
+                return {"ack_recovery_required":True}
+        if exact is not None:
+            return {"ack_operation_id":exact}
+        prefix=self.replay_policy()["new_id_prefix"]
+        return {"ack_operation_id":prefix+"bot-poll-"+digest([scope,bot_id,keys])}
 
     def bot_poll_context(self,scope,poll_id):
         identity=encode(self.recorded_identity(scope,verified=True))

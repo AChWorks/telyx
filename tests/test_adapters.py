@@ -628,6 +628,7 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                     self.assertFalse(socket_path.exists())
                     if command == ["serve"]:
                         self.assertFalse((state / "operator.sock").exists())
+                        self.assertFalse((state / "webhook.sock").exists())
                 finally:
                     if process.returncode is None:
                         process.kill()

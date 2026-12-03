@@ -347,6 +347,9 @@ class Lifecycle:
     def webhook_secret(self, req):
         if req.setting != "webhook" or not req.value.get("use_configured_secret"):
             return None
+        return self.configured_webhook_secret(req)
+
+    def configured_webhook_secret(self,req):
         target = self.target(req)
         if target.webhook_secret_file is None:
             raise TelyxError("private_webhook_secret_required")

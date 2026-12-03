@@ -30,6 +30,7 @@ from .models import DURABLE_OPERATIONS, CORE_METHODS
 API_SOCKET = "api.sock"
 OPERATOR_SOCKET = "operator.sock"
 MCP_SOCKET = "mcp.sock"
+WEBHOOK_SOCKET = "webhook.sock"
 
 
 class PrivateSocket:
@@ -148,12 +149,14 @@ async def run_private_http(app, path, *, lifespan="auto", on_shutdown=None, addi
 
 
 async def serve(state):
+    from .webhook_ingress import webhook_app
     core = Core(state)
     try:
         await run_private_http(api_app(core), core.state / API_SOCKET, lifespan="off",
                                on_shutdown=core.begin_shutdown,
                                additional=((api_app(core, operator=True),
-                                            core.state / OPERATOR_SOCKET, "off"),))
+                                            core.state / OPERATOR_SOCKET, "off"),
+                                           (webhook_app(core),core.state / WEBHOOK_SOCKET,"off")))
     finally:
         await core.close()
 

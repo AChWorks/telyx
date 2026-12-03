@@ -216,6 +216,14 @@ class EffectiveAuthority:
             for identifier in (set(intent.get("affected_peer_ids",[]))|set(result.get("affected_peer_ids",[]))|
                                set((progress or {}).get("affected_peer_ids",[]))):
                 self.check(req,method,marked_id=identifier)
+        if action in ("bot_actor_updates_capture","bot_actor_updates_peek"):
+            from .bot_actor import update_related_peers
+            for row in result.get("updates",[]):
+                related=update_related_peers(row)
+                if not related:
+                    self.check_peer_result(req,method,None)
+                for mid in related:
+                    self.check(req,method,marked_id=mid)
         if action and action.startswith(("bot_actor_","managed_bot_access_")):
             for mid in set(intent.get("affected_peer_ids",[]))|set(result.get("affected_peer_ids",[]))|set((progress or {}).get("affected_peer_ids",[])):
                 self.check(req,method,marked_id=mid)
@@ -331,7 +339,9 @@ class EffectiveAuthority:
             # account-wide actor contract and all actual related identities.
             if self.account(req).ai_access is None:
                 self.check(req,"bot_actor_updates_capture")
-            related=event.get("related_peer_ids",[])
+            from .bot_actor import update_related_peers
+            related=sorted(set(event.get("related_peer_ids",[]))|
+                           set(update_related_peers(event.get("update",{}))))
             if not related:
                 self.check_peer_result(req,method,None)
             for mid in related:

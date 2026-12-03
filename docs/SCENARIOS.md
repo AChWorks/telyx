@@ -598,7 +598,7 @@ Bot API message ID for later bot-side edits or deletion. User-session
 history and clicks have their own native IDs. Related identities, including
 the Business owner and access-setting recipients, remain subject to
 authority at execution and retained evidence readback. Update peek does not
-acknowledge or guarantee delivery of any queued event. To process a page,
+acknowledge or guarantee delivery of any queued event. Capture and peek accept optional native long-poll `wait_seconds` without holding ordinary actor mutation locks. To process a page,
 capture it and use a reference such as
 `{"$ref":"capture","path":["result","update_keys"]}` as the explicit
 acknowledgement argument only after consuming the selected observations.

@@ -3,6 +3,7 @@
 # Original project: https://github.com/AChWorks/telyx
 # Additional attribution terms: see NOTICE.
 
+import asyncio
 import copy
 import json
 import base64
@@ -27,6 +28,8 @@ class BotActorTests(LifecycleFixture):
         self.updates=[]
         self.offset_calls=[]
         self.ack_response_lost=False
+        self.poll_entered=asyncio.Event()
+        self.poll_release=None
         self.uploads=[]
         self.restricted=False
         self.added=[]
@@ -54,6 +57,9 @@ class BotActorTests(LifecycleFixture):
                             "rights":{"can_reply":True}}
                 if method=="getUpdates":
                     self.assertNotIn("allowed_updates",params)
+                    if params.get("timeout") and self.poll_release is not None:
+                        self.poll_entered.set()
+                        await self.poll_release.wait()
                     if "offset" in params:
                         self.offset_calls.append(params["offset"])
                         self.updates=[row for row in self.updates if row["update_id"]>=params["offset"]]
@@ -399,6 +405,152 @@ class BotActorTests(LifecycleFixture):
         self.assertEqual(self.offset_calls,[4])
         self.assertEqual(self.updates,[])
         self.assertEqual(len(await self.good("events",after=0)),4)
+
+    async def test_long_poll_releases_account_and_bot_locks_but_serializes_queue(self):
+        self.updates=[self.update_message(51)]
+        initial=await self.good("bot_actor_updates_capture")
+        key=initial["update_keys"][0]
+        self.poll_release=asyncio.Event()
+        waiting=asyncio.create_task(self.call("bot_actor_updates_capture",wait_seconds=7,limit=3))
+        ack=None
+        try:
+            await asyncio.wait_for(self.poll_entered.wait(),2)
+            ack=asyncio.create_task(self.call("bot_actor_updates_ack","concurrent-ack",update_keys=[key]))
+            await asyncio.sleep(0)
+            self.assertEqual(self.offset_calls,[])
+            # An unrelated actor effect using the same bot/account locks
+            # must complete even while the native getUpdates request waits.
+            sent=await asyncio.wait_for(self.good("bot_actor_send","during-wait",chat_id=101,text="fixture"),2)
+            self.assertGreater(sent["message_id"],0)
+            self.assertFalse(ack.done())
+        finally:
+            self.poll_release.set()
+        page=await waiting
+        self.assertTrue(page["ok"],page)
+        self.assertEqual(page["result"]["updates"][0]["event_seq"],initial["updates"][0]["event_seq"])
+        result=await ack
+        self.assertTrue(result["ok"],result)
+        self.assertEqual(self.offset_calls,[52])
+        self.assertIn(("getUpdates",{"limit":3,"timeout":7}),self.calls)
+        self.assertEqual(self.updates,[])
+
+    async def test_long_poll_rechecks_authority_before_journal_commit(self):
+        self.updates=[self.update_message(52)]
+        self.poll_release=asyncio.Event()
+        task=asyncio.create_task(self.call("bot_actor_updates_capture",wait_seconds=9))
+        try:
+            await asyncio.wait_for(self.poll_entered.wait(),2)
+            self.account.ai_access=AccountAccess(mode="custom_access",methods=["bot_actor_updates_peek"])
+        finally:
+            self.poll_release.set()
+        result=await task
+        self.assertFalse(result["ok"],result)
+        self.assertEqual(result["error"]["kind"],"authority_method_denied")
+        self.assertEqual(self.core.journal.db.execute("SELECT count(*) FROM events").fetchone()[0],0)
+        self.assertEqual(self.offset_calls,[])
+
+    async def test_specialized_update_projection_and_private_metadata(self):
+        from telyx.bot_actor import update_projection
+        from telyx.values import digest
+        chat={"id":-101,"type":"group"}
+        member={"user":{"id":205},"status":"member"}
+        message={"message_id":12,"chat":chat,"from":{"id":101},
+                 "users_shared":{"request_id":7,"users":[{"user_id":205},{"user_id":206}]},
+                 "forward_origin":{"type":"channel","chat":{"id":-202,"type":"channel"},"message_id":8,"date":1},
+                 "web_app_data":{"button_text":"Fixture","data":"private_app_data"}}
+        raw=[
+            {"message":message},
+            {"chat_member":{"chat":chat,"from":{"id":101},"date":2,"old_chat_member":member,
+                "new_chat_member":{**member,"status":"administrator","can_delete_messages":True}}},
+            {"chat_join_request":{"chat":chat,"from":{"id":205},"user_chat_id":205,"date":3,
+                "invite_link":{"invite_link":"https://t.me/+privatefixture","creator":{"id":101},"is_primary":False}}},
+            {"message_reaction":{"chat":chat,"message_id":12,"user":{"id":206},"date":4,
+                "old_reaction":[],"new_reaction":[{"type":"emoji","emoji":"heart"}]}},
+            {"message_reaction_count":{"chat":chat,"message_id":12,"date":5,
+                "reactions":[{"type":{"type":"custom_emoji","custom_emoji_id":"7"},"total_count":3}]}},
+            {"chat_boost":{"chat":chat,"boost":{"boost_id":"b","add_date":6,"expiration_date":8,
+                "source":{"source":"premium","user":{"id":207}}}}},
+            {"pre_checkout_query":{"id":"q","from":{"id":205},"currency":"XTR","total_amount":123,
+                "invoice_payload":"private_invoice","order_info":{"name":"private_name"}}},
+            {"shipping_query":{"id":"s","from":{"id":205},"invoice_payload":"private_invoice",
+                "shipping_address":{"street_line1":"private_street"}}},
+            {"purchased_paid_media":{"from":{"id":205},"paid_media_payload":"private_paid"}},
+            {"subscription":{"user":{"id":205},"state":"active","invoice_payload":"private_invoice"}},
+            {"widget_query":{"id":"w","from":{"id":205},"chat":chat,"message_id":12,
+                "type":{"type":"sent_transaction","wallet":{"address":"private_wallet"}},"data":"private_widget"}},
+            {"stopped_message_generation":{"chat":chat,"draft_id":0,"message_thread_id":6}},
+            {"future_kind":{"from":{"id":205},"secret":"private_unknown"}}
+        ]
+        self.updates=[{"update_id":i,**row} for i,row in enumerate(raw,1)]
+        result=await self.good("bot_actor_updates_capture")
+        self.assertEqual(result["metadata_only_count"],1)
+        rows=result["updates"]
+        self.assertEqual(rows[0]["related_peer_ids"],[-202,-101,101,205,206])
+        self.assertEqual(rows[0]["message"]["service"]["web_app_data"]["data_sha256"],digest("private_app_data"))
+        self.assertEqual(rows[1]["old_member"]["status"],"member")
+        self.assertTrue(rows[1]["new_member"]["rights"]["can_delete_messages"])
+        self.assertEqual(rows[2]["invite"]["invite_link_sha256"],digest("https://t.me/+privatefixture"))
+        self.assertEqual(rows[3]["related_peer_ids"],[-101,206])
+        self.assertEqual(rows[4]["reactions"][0]["total_count"],3)
+        self.assertEqual(rows[5]["source"]["user_id"],207)
+        self.assertEqual(rows[6]["total_amount"],123)
+        self.assertEqual(rows[9]["state"],"active")
+        self.assertEqual(rows[10]["query_type"]["type"],"sent_transaction")
+        self.assertEqual(rows[11]["draft_id"],0)
+        text=json.dumps(result)
+        for secret in ("private_app_data","privatefixture","private_invoice","private_name","private_street",
+                       "private_paid","private_wallet","private_widget","private_unknown"):
+            self.assertNotIn(secret,text)
+        self.assertEqual(await self.good("bot_actor_updates_capture"),result)
+        # Explicitly scoped identities are checked on current and retained
+        # evidence, including shared-user and forward-source identities.
+        self.account.ai_access=AccountAccess(mode="custom_access",
+            methods=["bot_actor_updates_capture","events"],peer_ids=[self.mid,-101,101,205])
+        filtered=await self.good("bot_actor_updates_capture")
+        self.assertTrue(filtered["peer_selection_partial"])
+        self.assertNotIn(1,[row["update_id"] for row in filtered["updates"]])
+        self.assertNotIn(4,[row["update_id"] for row in filtered["updates"]])
+        retained=await self.good("events",after=0)
+        self.assertNotIn(1,[row["update"]["update_id"] for row in retained])
+
+    async def test_private_webhook_auth_commit_retry_and_transport_dedup(self):
+        import httpx2 as httpx
+        from telyx.webhook_ingress import webhook_app
+        from telyx.local_api import api_app
+        secret_file=self.state/"probe.webhook-secret"
+        secret_file.write_text("fixture-private-webhook-secret")
+        secret_file.chmod(0o600)
+        self.account.targets["probe"].webhook_secret_file=str(secret_file)
+        route="/v1/webhook/main/alice/probe"
+        headers={"X-Telegram-Bot-Api-Secret-Token":"fixture-private-webhook-secret"}
+        update=self.update_message(81)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=webhook_app(self.core)),
+                                     base_url="http://localhost") as client:
+            self.assertEqual((await client.post(route,json=update)).status_code,401)
+            self.assertEqual((await client.post(route,json=update,headers={"X-Telegram-Bot-Api-Secret-Token":"wrong"})).status_code,401)
+            self.assertEqual((await client.post("/v1/webhook/test/alice/probe",json=update,headers=headers)).status_code,401)
+            self.assertEqual((await client.post(route,json=[],headers=headers)).status_code,400)
+            self.assertEqual(self.core.journal.db.execute("SELECT count(*) FROM events").fetchone()[0],0)
+            # Simulate local commit failure: no HTTP success may be sent.
+            from unittest.mock import patch
+            with patch.object(self.core.journal,"capture_bot_updates",side_effect=OSError("fixture")):
+                self.assertEqual((await client.post(route,json=update,headers=headers)).status_code,503)
+            self.assertEqual((await client.post(route,json=update,headers=headers)).json(),{"ok":True})
+            self.assertEqual((await client.post(route,json=update,headers=headers)).json(),{"ok":True})
+            self.assertEqual(self.core.journal.db.execute("SELECT count(*) FROM events").fetchone()[0],1)
+            # The same native object from polling reuses the committed event.
+            self.updates=[update]
+            result=await self.good("bot_actor_updates_capture")
+            self.assertEqual(result["updates"][0]["capture_transport"],"authenticated_webhook")
+            self.assertEqual(self.core.journal.db.execute("SELECT count(*) FROM events").fetchone()[0],1)
+            self.assertEqual(self.offset_calls,[])
+            secret_file.write_text("changed-private-secret")
+            self.assertEqual((await client.post(route,json=update,headers=headers)).status_code,401)
+            self.assertEqual((await client.post("/v1/status",json={},headers=headers)).status_code,404)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api_app(self.core)),
+                                     base_url="http://localhost") as client:
+            self.assertEqual((await client.post(route,json=update,headers=headers)).status_code,404)
+        self.assertNotIn("fixture-private-webhook-secret",str(self.core.journal.db.execute("SELECT payload FROM events").fetchall()))
 
     async def test_answer_retained_callback_after_ack_and_replay(self):
         sent=await self.good("bot_actor_send","keyboard-retained",chat_id=101,text="Click",

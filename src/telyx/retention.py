@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from .artifacts import ArtifactRef, ArtifactStore, NAME
 from .config import FileLease, RetentionConfig, TelyxError, load_config, private_stat
-from .models import DURABLE_OPERATIONS
+from .models import DURABLE_OPERATIONS, FILE_MUTATIONS
 from .peers import identity_peer
 from .scenario import operation_id
 from .store import encode, digest
@@ -81,6 +81,32 @@ def plan_journal(db, policy, stamp):
                 AND (k.first_kept IS NULL OR e.seq<k.first_kept)
             GROUP BY e.scope
         """, (event_cutoff, event_cutoff)).fetchall()
+    if floors:
+        # Preserve exact observations needed to reconcile unsettled effects.
+        protected={}
+        for scope,identity,raw in db.execute("""
+            SELECT scope,identity,intent FROM operations
+            WHERE outcome NOT IN ('confirmed','provider_rejected')
+        """):
+            intent=json.loads(raw) if raw else {}
+            keys=list(intent.get("update_keys",[]))
+            keys.extend(intent[k] for k in ("update_key","source_update_key") if intent.get(k))
+            for key in keys:
+                seq=db.execute("""
+                    SELECT MIN(seq) FROM events
+                    WHERE scope=? AND identity=? AND json_extract(payload,'$.kind')='bot_update'
+                      AND json_extract(payload,'$.update_key')=?
+                """,(scope,identity,key)).fetchone()[0]
+                if seq is not None:
+                    protected[scope]=min(seq,protected.get(scope,seq))
+        safe_floors=[]
+        for scope,seq in floors:
+            if scope in protected and seq>=protected[scope]:
+                seq=db.execute("SELECT MAX(seq) FROM events WHERE scope=? AND seq<?",
+                               (scope,protected[scope])).fetchone()[0]
+            if seq is not None:
+                safe_floors.append((scope,seq))
+        floors=safe_floors
     peer_cutoff = cutoff(stamp, policy.message_peers_days)
     peers = []
     if peer_cutoff is not None and not unresolved_runs:
@@ -97,7 +123,7 @@ def plan_journal(db, policy, stamp):
         intent = json.loads(raw_intent) if raw_intent else None
         if not intent:
             hold_artifacts = True
-        elif intent.get("action") in ("send_media", "send_album"):
+        elif intent.get("action") in FILE_MUTATIONS:
             for item in intent.get("files", [intent]):
                 sha, size = item.get("content_sha256"), item.get("content_size")
                 if not isinstance(sha, str) or type(size) is not int:
