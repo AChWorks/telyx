@@ -320,7 +320,7 @@ class EffectiveAuthority:
     def description(self, req):
         grant = self.account(req).ai_access
         return {"mode": "operator" if is_operator() else
-                        "legacy_registered_peers" if grant is None else grant.mode,
+                        "registered_peers" if grant is None else grant.mode,
                 "methods": None if grant is None or is_operator() else grant.methods,
                 "peer_ids": None if grant is None or is_operator() else grant.peer_ids,
                 "basis": "configured_application_authority_not_provider_permission"}

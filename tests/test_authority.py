@@ -109,38 +109,11 @@ class AuthorityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await core.dispatch("scenario_run",plan),result)
         self.assertEqual((await core.dispatch("scenario_status",{"run_id":"read"}))["error"]["kind"],"authority_method_denied")
 
-    async def test_full_and_legacy_accounts_keep_existing_access(self):
+    async def test_full_and_registered_peer_accounts_keep_scoped_access(self):
         self.start({"mode":"full_management"})
         self.assertTrue((await self.core.dispatch("send",send()))["ok"])
         self.assertTrue((await self.core.dispatch("send",send("two", network="test", account="bob")))["ok"])
         self.assertNotIn("ai_access",(await self.core.dispatch("status",{}))["accounts"]["bob"])
-
-    def test_legacy_provisioning_migrates_without_unrelated_access(self):
-        data = json.loads((self.state / "config.json").read_text())
-        account = data["accounts"]["alice"]
-        account["allow_provisioning"] = True
-        migrated = validate_registry(data)
-        grant = migrated.accounts["alice"].ai_access
-        self.assertEqual(grant.mode,"custom_access")
-        self.assertTrue({"target_prepare","target_remove","target_update","bot_create","send","scenario_run"}.issubset(grant.methods))
-        self.assertNotIn("account_extended_profile_read",grant.methods)
-        self.assertNotIn("peer_discover",grant.methods)
-        canonical = migrated.registry_data()
-        self.assertNotIn("allow_provisioning",canonical["accounts"]["alice"])
-        self.assertEqual(validate_registry(canonical),migrated)
-        self.assertIsNone(migrated.accounts["bob"].ai_access)
-        for mode in ("full_management","read_only"):
-            for old in (True,False,None):
-                account["allow_provisioning"] = old
-                account["ai_access"] = {"mode":mode}
-                self.assertEqual(validate_registry(data).accounts["alice"].ai_access.mode,mode)
-        account["allow_provisioning"] = True
-        custom = {"mode":"custom_access","methods":["target_list"],"peer_ids":[202]}
-        account["ai_access"] = custom
-        self.assertEqual(validate_registry(data).accounts["alice"].ai_access.model_dump(exclude_none=True),custom)
-        account["allow_provisioning"] = "true"
-        with self.assertRaisesRegex(TelyxError,"invalid_account_config"):
-            validate_registry(data)
 
     def test_invalid_grants_are_not_silently_accepted(self):
         data = json.loads((self.state / "config.json").read_text())

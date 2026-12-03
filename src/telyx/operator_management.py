@@ -171,7 +171,7 @@ class ManagementMenu:
         t.line(f"Account: {alias} ({account['network']})", "title")
         grant = account.get("ai_access")
         t.line("AI access: " + (grant["mode"].replace("_", " ").title() if grant
-                                 else "Existing registered peers (legacy)"))
+                                 else "Registered peers only"))
         action = t.choice(["Change API application", "Adopt replacement authorized session",
                            "Configure AI access"])
         if action == 2:
@@ -200,7 +200,7 @@ class ManagementMenu:
         choice = t.choice(["Full Management - all supported methods, including bot creation",
                            "Custom Access - choose methods and peers",
                            "Read Only - no delegated write or mutation",
-                           "Existing registered peers - remove account-wide grant"])
+                           "Registered peers only - remove account-wide grant"])
         if choice == 3:
             grant = None
         elif choice != 1:
@@ -246,7 +246,7 @@ class ManagementMenu:
         normalized = AccountAccess.model_validate(grant).model_dump(exclude_none=True) if grant is not None else None
         t.line(f"Account: {alias} / {account['network']}", "title")
         t.line("Requested: " + (normalized["mode"].replace("_", " ").title() if normalized else
-                                 "Existing registered peers (legacy)"))
+                                 "Registered peers only"))
         if grant and grant["mode"] == "custom_access":
             t.line("Methods: " + (", ".join(grant["methods"]) or "None"))
             t.line("Peers: " + ("All" if grant["peer_ids"] is None else

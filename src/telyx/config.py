@@ -122,7 +122,7 @@ class TargetConfig(StrictModel):
 class AccountAccess(StrictModel):
     """Opt-in application-level delegation on one enrolled account.
 
-    Omitted grants preserve the existing registered-peer authority.
+    Without an account-wide grant, access is scoped to registered peers.
     Custom null peer_ids is account-wide; an empty list permits no peers.
     """
     mode: Literal["full_management", "custom_access", "read_only"]
@@ -152,26 +152,6 @@ class AccountConfig(StrictModel):
     user_id: int | None = Field(default=None, gt=0)
     targets: dict[str, TargetConfig]
     ai_access: AccountAccess | None = None
-
-    @model_validator(mode="before")
-    @classmethod
-    def migrate_provisioning(cls, value):
-        # Read old registries without retaining a second authority switch.
-        # An explicit grant is authoritative; a legacy provisioning-only
-        # grant must not become unrestricted account management.
-        if not isinstance(value, dict) or "allow_provisioning" not in value:
-            return value
-        data = dict(value)
-        old = data.pop("allow_provisioning")
-        if old is not None and type(old) is not bool:
-            raise ValueError("invalid legacy provisioning grant")
-        if old is True and data.get("ai_access") is None:
-            from .models import CORE_METHODS, REGISTRY_OPERATIONS
-            methods = {name for name, spec in CORE_METHODS.items() if not spec.account_wide}
-            methods.update(REGISTRY_OPERATIONS)
-            methods.update(("status", "scenario_run", "scenario_status", "scenario_list", "backend_assert"))
-            data["ai_access"] = {"mode": "custom_access", "methods": sorted(methods)}
-        return data
 
 
 class BackendHookConfig(StrictModel):

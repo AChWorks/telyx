@@ -640,7 +640,7 @@ Remaining Community lifecycle and linked-chat actions, monoforum interactions,
 account/session security and other native capabilities are tracked in Issue #22.
 
 In the trusted local Terminal account editor, choose Full Management,
-Custom Access, Read Only, or restore the existing registered-peer mode.
+Custom Access, Read Only, or remove the account-wide grant (registered peers only).
 The local operator may change grants against a current registry snapshot
 without restarting a running Core; the operator-only compare-and-set route
 is not an advertised delegated method. New delegated admissions and
@@ -652,18 +652,6 @@ the exact operations (including target_prepare, target_update, bot_create,
 target_reconcile and target_remove); Read Only does not permit these writes.
 A custom fixed peer selection cannot authorize an as-yet unknown new peer.
 The private operator remains separate from delegated access.
-
-Existing registries may contain the former `allow_provisioning` field.
-On load, the explicit `ai_access` selection governs all operations. Legacy
-provisioning-only accounts become Custom Access with the former registered-peer
-methods and provisioning methods, not Full Management. Legacy accounts without
-a grant retain their existing registered-peer access. The next verified
-registry publication writes only `ai_access` and the existing account data;
-session, credentials and journal are unchanged. A pending local registry
-transaction with a superseded byte-level baseline remains subject to existing
-transaction reconciliation/conflict rules; do not replay an uncertain effect.
-Stop the old owner before upgrading and preserve a private recoverable
-configuration snapshot when needed.
 
 ## Scoped peers
 
