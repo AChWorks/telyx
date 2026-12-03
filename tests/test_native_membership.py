@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock
 from telethon import errors, functions, types, utils
 
 from telyx.config import TelyxError
-from telyx.models import CORE_METHODS, DURABLE_OPERATIONS, MESSAGE_MUTATIONS, MEMBERSHIP_MUTATIONS, ACCOUNT_MUTATIONS
+from telyx.models import CORE_METHODS, DURABLE_OPERATIONS, MESSAGE_MUTATIONS, MEMBERSHIP_MUTATIONS, ACCOUNT_MUTATIONS, BOT_ACTOR_MUTATIONS
 from telyx.native_membership import read_invite, read_membership
 from telyx.peers import describe_peer, iter_dialog_identities, peer_id
 from telyx.scenario import SCENARIO_ACTIONS
@@ -87,7 +87,7 @@ class PeerIdentityTests(unittest.TestCase):
 
     def test_private_native_helpers_do_not_expose_new_actions(self):
         self.assertEqual(SCENARIO_ACTIONS & DURABLE_OPERATIONS,
-                         SCENARIO_ACTIONS & (MESSAGE_MUTATIONS | MEMBERSHIP_MUTATIONS | ACCOUNT_MUTATIONS))
+                         SCENARIO_ACTIONS & (MESSAGE_MUTATIONS | MEMBERSHIP_MUTATIONS | ACCOUNT_MUTATIONS | BOT_ACTOR_MUTATIONS))
         for method in ("read_registered_membership","inspect_invite","iter_peer_identities"):
             self.assertNotIn(method,CORE_METHODS)
             self.assertNotIn(method,PUBLIC_METHODS)
