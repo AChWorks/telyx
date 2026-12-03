@@ -780,10 +780,9 @@ class ScenarioRunner:
                             self.core.authority.check(step.scope,step.action,marked_id=step.args["marked_id"])
                         if step.action=="community_participant_chats" and type(step.args.get("participant_id")) is int:
                             self.core.authority.check(step.scope,step.action,marked_id=step.args["participant_id"])
-                        if (step.action in ("monoforum_read","monoforum_history","monoforum_read_history") or step.action in INTERACTION_ACTIONS) and type(step.args.get("thread_peer_id")) is int:
-                            self.core.authority.check(step.scope,step.action,marked_id=step.args["thread_peer_id"])
-                        if step.action=="chat_send_as_set" and type(step.args.get("send_as_id")) is int:
-                            self.core.authority.check(step.scope,step.action,marked_id=step.args["send_as_id"])
+                        for field in ("thread_peer_id","source_thread_peer_id","send_as_id"):
+                            if type(step.args.get(field)) is int:
+                                self.core.authority.check(step.scope,step.action,marked_id=step.args[field])
                         if step.action=="chat_discussion_set" and type(step.args.get("group_id")) is int:
                             self.core.authority.check(step.scope,step.action,marked_id=step.args["group_id"])
                         if step.action.startswith("invite_admin_") and type(step.args.get("admin_id")) is int:

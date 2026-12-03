@@ -63,7 +63,8 @@ Supported actions:
 | chat_inspect, chat_configure, chat_reactions_set | Peer scope; native metadata, typed setting or explicit reaction policy patch; see [runtime fields](RUNTIME.md#configured-authority-development-candidate). |
 | chat_convert, chat_links, chat_discussion_set | Peer scope; native conversion/link inventory or exact discussion link change. Conversion returns destination_marked_id for a later peer association. |
 | chat_direct_messages_read, chat_direct_messages_set | Broadcast scope; verified availability, linked monoforum and configured Stars price; set requires enabled and price_stars; no payment. |
-| monoforum_list, monoforum_read, monoforum_history, monoforum_read_history | Monoforum scope; user-thread pagination, exact thread_peer_id, history or verified read pointer. |
+| monoforum_list, monoforum_read, monoforum_history, monoforum_read_history, monoforum_draft_set, monoforum_unread_set | Monoforum scope; user-thread pagination, exact thread_peer_id, verified history/read pointer, native draft and unread mark. |
+| Message routing and sender selection | Send/reply/media/album/payload, forward/copy and edit/delete can select a thread_peer_id instead of topic_id. Forward can select source_thread_peer_id. Explicit eligible send_as_id is supported on creation/forward methods, not edits or votes. |
 | community_list | Account scope; joined native Communities. |
 | community_inspect, community_create, community_collapsed_set, community_configure | Peer scope; exact Community metadata, creation, account-local collapse or typed title/about/linked-peer administration setting. |
 | community_link_requests, community_link_set, community_request_decide, community_participant_chats | Community scope; native link-request pages, exact related marked identity or selected participant. Distinguish pending approval from verified linkage. |

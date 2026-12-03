@@ -48,8 +48,7 @@ class ContentMenu:
         payload["entities"] = self.entities(payload["text"])
         if mode==2:
             self.op.verify_topic_message(payload["message_id"])
-        else:
-            payload.update(self.op.topic_arguments())
+        payload.update(self.op.topic_arguments())
         self.op.perform("edit_message" if mode == 2 else "send", payload)
 
     def payload(self, button=None):

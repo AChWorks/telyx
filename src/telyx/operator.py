@@ -396,15 +396,25 @@ class Operator:
         self.active_account=alias
         return {"network":account["network"],"account":alias}
 
+    def target_kind(self,scope):
+        try:
+            registry,_=self.read_registry()
+            return registry["accounts"][scope["account"]]["targets"][scope["target"]].get("kind","bot")
+        except (OSError,TelyxError,KeyError):
+            return None
+
     def topic_arguments(self, scope=None):
         scope=self.scope if scope is None else scope
         if self.topic_context is not None and scope==self.topic_context[0]:
-            return {"topic_id":self.topic_context[1]}
+            return dict(self.topic_context[1])
         return {}
 
     def select_topic(self):
         t=self.terminal
         scope=dict(self.scoped())
+        if self.target_kind(scope)=="monoforum":
+            self.select_user_thread(scope)
+            return
         mode=t.choice(["Entire chat","Select forum topic by ID","Browse forum topics"],
                       prompt="Chat context | "+"/".join(scope.values()))
         if mode==0:
@@ -446,8 +456,53 @@ class Operator:
         if not verified.get("ok") or verified.get("result",{}).get("state")!="active":
             self.report(verified if not verified.get("ok") else {"ok":False,"error":{"kind":"forum_topic_unavailable"}})
             return
-        self.topic_context=(scope,topic_id)
+        self.topic_context=(scope,{"topic_id":topic_id})
         t.line(f"Selected topic #{topic_id}","success")
+        t.pause()
+
+    def select_user_thread(self,scope):
+        t=self.terminal
+        mode=t.choice(["Entire chat","Select user thread by ID","Browse user threads"],
+                      prompt="Chat context | "+"/".join(scope.values()))
+        if mode==0:
+            self.topic_context=None
+            return
+        if mode==1:
+            uid=t.ask("User thread ID",lambda v:integer(v,1))
+        else:
+            offset=0
+            previous=[]
+            while True:
+                response=self.call("monoforum_list",{**scope,"offset":offset,"limit":20})
+                if not response.get("ok"):
+                    self.report(response,"User threads")
+                    return
+                page=response["result"]
+                actions=[(f"User #{row['marked_id']} | {row['unread_count']} unread",row["marked_id"]) for row in page["peers"]]
+                if page.get("next_offset") is not None:
+                    actions.append(("Next provider page","next"))
+                if previous:
+                    actions.append(("Previous provider page","previous"))
+                if not page.get("complete"):
+                    t.line("Provider results are incomplete or paged.","warning")
+                if not actions:
+                    t.line("No user threads on this page.","muted")
+                    t.pause()
+                    return
+                selected=actions[t.choice([label for label,_ in actions],prompt="Choose user thread")][1]
+                if selected=="next":
+                    previous.append(offset);offset=page["next_offset"]
+                elif selected=="previous":
+                    offset=previous.pop()
+                else:
+                    uid=selected
+                    break
+        verified=self.call("monoforum_read",{**scope,"thread_peer_id":uid})
+        if not verified.get("ok") or verified.get("result",{}).get("thread_peer_id")!=uid:
+            self.report(verified if not verified.get("ok") else {"ok":False,"error":{"kind":"monoforum_thread_identity_unconfirmed"}})
+            return
+        self.topic_context=(scope,{"thread_peer_id":uid})
+        t.line(f"Selected user thread #{uid}","success")
         t.pause()
 
     def verify_topic_message(self, message_id):
@@ -455,7 +510,7 @@ class Operator:
         if topic:
             result=self.call("message_interaction_read",{**self.scope,**topic,"message_id":message_id})
             if not result.get("ok"):
-                self.report(result,"Message in selected topic")
+                self.report(result,"Message in selected conversation")
                 raise Back()
 
 
@@ -1075,7 +1130,7 @@ class Operator:
             raise Back() from None
 
     def chat(self):
-        from .operator_tasks import TaskMenu,INTERACTIONS,DIALOG,TOPIC_DIALOG
+        from .operator_tasks import TaskMenu,INTERACTIONS,DIALOG,TOPIC_DIALOG,THREAD_DIALOG
         t=self.terminal
         self.scoped()
         menu=TaskMenu(self)
@@ -1088,9 +1143,10 @@ class Operator:
             scope=dict(self.scope)
             menu.heading("Interactive chat",scope)
             try:
+                selector="Select entire chat / user thread" if self.target_kind(scope)=="monoforum" else "Select entire chat / forum topic"
                 action=t.choice(["History & search","Send / reply / media","Forward / Copy",
                                  "Draft / read / notifications","Native interactions",
-                                 "Select entire chat / forum topic","Change active target",
+                                 selector,"Change active target",
                                  "Observation & operation evidence"],
                                 redraw=lambda:menu.heading("Interactive chat",scope))
             except Back:
@@ -1102,11 +1158,15 @@ class Operator:
                 elif action==1:
                     menu.group("Send / reply / media",scope,old_actions((("Send text / bot command",1),("Reply to message",9),
                         ("Edit outgoing message",10),("Delete outgoing message",11),("Send media file",6),
-                        ("Formatted text / reply / edit",12),("Native media / albums / notes",13),("Contact / location test data",14))))
+                        ("Formatted text / reply / edit",12),("Native media / albums / notes",13),("Contact / location test data",14)))+
+                        (("Send text with native options","send"),("Send attachment with native options","send_media"),
+                         ("Send album with native options","send_album")))
                 elif action==2:
                     menu.execute("forward_messages",scope,label="Native Forward / Copy")
                 elif action==3:
-                    menu.group("Draft / read / notifications",scope,TOPIC_DIALOG if self.topic_arguments(scope) else DIALOG)
+                    context=self.topic_arguments(scope)
+                    menu.group("Draft / read / notifications",scope,THREAD_DIALOG if "thread_peer_id" in context
+                               else TOPIC_DIALOG if "topic_id" in context else DIALOG)
                 elif action==4:
                     menu.group("Native interactions",scope,INTERACTIONS)
                 elif action==5:
@@ -1174,7 +1234,7 @@ class Operator:
                 self.perform("send", {**self.topic_arguments(scope),"reply_to": msg, "text": t.ask("Reply text")})
             elif action == 10:
                 self.verify_topic_message(msg)
-                self.perform("edit_message", {"message_id": msg, "text": t.ask("Replacement text")})
+                self.perform("edit_message", {**self.topic_arguments(scope),"message_id": msg, "text": t.ask("Replacement text")})
             else:
                 self.verify_topic_message(msg)
                 revoke = t.choice(["Delete for me", "Delete for everyone"], prompt=f"Delete outgoing message #{msg}") == 1
@@ -1182,7 +1242,7 @@ class Operator:
                 audience = "for everyone" if revoke else "for me"
                 if t.choice(["Confirm deletion", "Cancel"],
                             prompt=f"Delete message #{msg} {audience}? {selected}") == 0:
-                    self.perform("delete_message", {"message_id": msg, "revoke": revoke})
+                    self.perform("delete_message", {**self.topic_arguments(scope),"message_id": msg, "revoke": revoke})
         elif action in (12,13,14):
             from .operator_content import ContentMenu
             menu = ContentMenu(self)

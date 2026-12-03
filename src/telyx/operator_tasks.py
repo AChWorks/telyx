@@ -4,6 +4,7 @@
 # Additional attribution terms: see NOTICE.
 
 """Task-oriented native management over the existing typed Core contracts."""
+from pathlib import Path
 from pydantic import ValidationError
 
 from .config import TelyxError
@@ -87,6 +88,7 @@ TOPICS = (
     ("Edit / close / hide topic","topic_edit"),("Pin / unpin topic","topic_pin"),("Delete topic","topic_delete"),
     ("List direct-message threads","monoforum_list"),("Read user thread","monoforum_read"),
     ("Read user-thread history","monoforum_history"),("Mark user thread read","monoforum_read_history"),
+    ("Set / clear user-thread draft","monoforum_draft_set"),("Mark / unmark user thread unread","monoforum_unread_set"),
 )
 INTERACTIONS = (
     ("Read exact message state","message_interaction_read"),("Set / clear reactions","message_reactions_set"),
@@ -104,6 +106,12 @@ TOPIC_DIALOG = (
     ("Read topic state","topic_read"),("Change topic notifications","topic_notifications_set"),
     ("Set / clear topic draft","topic_draft_set"),("Mark topic history read","topic_read_history"),
 )
+
+THREAD_DIALOG = (
+    ("Read user thread","monoforum_read"),("Set / clear user-thread draft","monoforum_draft_set"),
+    ("Mark / unmark user thread unread","monoforum_unread_set"),("Mark user thread history read","monoforum_read_history"),
+)
+
 
 # Explicit effect descriptions for consequential operations; ordinary guided
 # mutations have one submit step, not a new delegated-API approval boundary.
@@ -137,7 +145,8 @@ class TaskMenu:
             self.t.line(self.scope_label(scope),"muted")
             context=self.op.topic_arguments(scope)
             if context:
-                self.t.line("Topic #"+str(context["topic_id"]),"muted")
+                key=next(iter(context))
+                self.t.line(("Topic #" if key=="topic_id" else "User thread #")+str(context[key]),"muted")
 
     def group(self,title,scope,entries):
         while True:
@@ -171,11 +180,17 @@ class TaskMenu:
         self.heading(label or method.replace("_"," ").capitalize(),scope)
         schema=model.model_json_schema()
         names=[key for key in schema["properties"] if key not in ("network","account","target","operation_id")]
-        if "target" in scope and "topic_id" not in names and op.topic_arguments(scope):
-            t.line("This operation applies to the entire selected peer, not just the active topic.","muted")
+        context=op.topic_arguments(scope) if "target" in scope else {}
+        if context and not set(context)&set(names):
+            t.line("This operation applies to the entire selected peer, not just the active conversation.","muted")
         seed=dict(initial or {})
-        if "topic_id" in names and "target" in scope and "topic_id" not in seed:
-            seed.update(op.topic_arguments(scope))
+        for key,value in context.items():
+            if key in names:
+                seed.setdefault(key,value)
+                # A selected topic and user thread are mutually exclusive.
+                other="thread_peer_id" if key=="topic_id" else "topic_id"
+                if other in names:
+                    names.remove(other)
         if "source_target" in names or "source_account" in names:
             op.snapshot()
             source_account=scope["account"]
@@ -187,7 +202,7 @@ class TaskMenu:
                 targets=list(op.registry["accounts"][source_account]["targets"])
                 seed["source_target"]=targets[t.choice(targets,prompt="Select source peer")]
         t.line(spec.description,"muted")
-        editor=GuidedValues(t,schema)
+        editor=GuidedValues(t,schema,artifact=lambda path:op.stage_local_file(Path(path)))
         args=editor.fields(names,set(schema.get("required",[])),initial=seed,title="Optional fields")
         # Validate the same request before execution without allocating an
         # operation ID or performing a provider call on invalid input.
@@ -200,7 +215,8 @@ class TaskMenu:
             consequence=CONSEQUENCES.get(method)
             if consequence:
                 t.line(consequence,"warning")
-            context=f" | Topic #{args['topic_id']}" if args.get("topic_id") is not None else ""
+            context=(f" | Topic #{args['topic_id']}" if args.get("topic_id") is not None else
+                     f" | User thread #{args['thread_peer_id']}" if args.get("thread_peer_id") is not None else "")
             if t.choice(["Apply","Cancel"],prompt=f"{label or method} | {self.scope_label(scope)}{context}")!=0:
                 return None
             result=op.perform(method,args,scope=scope)

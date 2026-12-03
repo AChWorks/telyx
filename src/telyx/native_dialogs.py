@@ -53,6 +53,9 @@ def draft_projection(draft,marked_id,actor):
                     (actor if isinstance(reply.reply_to_peer_id,types.InputPeerSelf)
                      else peer_id(reply.reply_to_peer_id))==marked_id)
                     if isinstance(reply,types.InputReplyToMessage) else None}
+    mono=getattr(reply,"monoforum_peer_id",None)
+    if mono is not None:
+        result["reply_thread_peer_id"]=actor if isinstance(mono,types.InputPeerSelf) else peer_id(mono)
     return result
 
 

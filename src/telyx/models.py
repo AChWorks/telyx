@@ -181,12 +181,20 @@ class History(Scope):
     limit: int = Field(default=20, gt=0)
     before_id: int | None = Field(default=None, gt=0)
     topic_id: int | None = Field(default=None,gt=0)
+    thread_peer_id: int | None = Field(default=None,gt=0)
+
+    @model_validator(mode="after")
+    def distinct_context(self):
+        if self.topic_id is not None and self.thread_peer_id is not None:
+            raise ValueError("select a forum topic or a monoforum user thread")
+        return self
 
     @model_serializer(mode="wrap")
     def compatible_topic(self,handler):
         result=handler(self)
-        if self.topic_id is None:
-            result.pop("topic_id",None)
+        for key in ("topic_id","thread_peer_id"):
+            if result.get(key) is None:
+                result.pop(key,None)
         return result
 
 
@@ -857,6 +865,15 @@ class TopicNotifications(TopicOperation):
         return self
 
 
+class MonoforumDraft(DialogDraft):
+    thread_peer_id: int = Field(gt=0)
+
+
+class MonoforumUnread(Operation):
+    thread_peer_id: int = Field(gt=0)
+    unread: bool
+
+
 class TopicDraft(DialogDraft):
     topic_id: int = Field(gt=0)
 
@@ -1011,29 +1028,61 @@ class ParticipantRestrictions(Operation):
         return self
 
 
-class Send(Operation, TextContent):
-    reply_to: int | None = Field(default=None, gt=0)
+class MessageRouteFields(StrictModel):
     topic_id: int | None = Field(default=None,gt=0)
+    thread_peer_id: int | None = Field(default=None,gt=0)
+
+    @model_validator(mode="after")
+    def distinct_context(self):
+        if self.topic_id is not None and self.thread_peer_id is not None:
+            raise ValueError("select a forum topic or a monoforum user thread")
+        return self
+
+
+class SendRouteFields(MessageRouteFields):
+    send_as_id: int | None = None
+
+    @field_validator("send_as_id")
+    @classmethod
+    def native_actor(cls,value):
+        if value is not None:
+            from .peers import peer_namespace
+            try:
+                peer_namespace(value)
+            except TelyxError:
+                raise ValueError("provide an exact marked native sender ID") from None
+        return value
+
+
+class Send(Operation, TextContent, SendRouteFields):
+    reply_to: int | None = Field(default=None, gt=0)
 
     @model_serializer(mode="wrap")
     def compatible_topic(self,handler):
         result=handler(self)
-        if self.topic_id is None:
-            result.pop("topic_id",None)
+        for key in ("topic_id","thread_peer_id","send_as_id"):
+            if result.get(key) is None:
+                result.pop(key,None)
         return result
 
 
-class ForwardMessages(Operation):
+class ForwardMessages(Operation, SendRouteFields):
     source_target: str = Field(min_length=1)
     message_ids: list[int] = Field(min_length=1)
     mode: Literal["forward", "copy"] = "forward"
     source_topic_id: int | None = Field(default=None,gt=0)
-    topic_id: int | None = Field(default=None,gt=0)
+    source_thread_peer_id: int | None = Field(default=None,gt=0)
+
+    @model_validator(mode="after")
+    def distinct_source(self):
+        if self.source_topic_id is not None and self.source_thread_peer_id is not None:
+            raise ValueError("select one source topic or user thread")
+        return self
 
     @model_serializer(mode="wrap")
     def compatible_topics(self,handler):
         result=handler(self)
-        for key in ("source_topic_id","topic_id"):
+        for key in ("source_topic_id","source_thread_peer_id","topic_id","thread_peer_id","send_as_id"):
             if result[key] is None:
                 result.pop(key)
         return result
@@ -1046,29 +1095,47 @@ class ForwardMessages(Operation):
         return value
 
 
-class EditMessage(Operation, TextContent):
+class EditMessage(Operation, TextContent, MessageRouteFields):
     message_id: int = Field(gt=0)
     _recorded_send: bool = PrivateAttr(default=False)
 
+    @model_serializer(mode="wrap")
+    def compatible_context(self,handler):
+        result=handler(self)
+        for key in ("topic_id","thread_peer_id"):
+            if result.get(key) is None:
+                result.pop(key,None)
+        return result
 
-class SendPayload(Operation):
+
+
+class SendPayload(Operation, SendRouteFields):
     payload: NativePayload
     button: PayloadButton | None = None
     reply_to: int | None = Field(default=None, gt=0)
-    topic_id: int | None = Field(default=None,gt=0)
 
     @model_serializer(mode="wrap")
     def compatible_topic(self,handler):
         result=handler(self)
-        if self.topic_id is None:
-            result.pop("topic_id",None)
+        for key in ("topic_id","thread_peer_id","send_as_id"):
+            if result.get(key) is None:
+                result.pop(key,None)
         return result
 
 
-class DeleteMessage(Operation):
+class DeleteMessage(Operation, MessageRouteFields):
     message_id: int = Field(gt=0)
     revoke: bool
     _recorded_send: bool = PrivateAttr(default=False)
+
+    @model_serializer(mode="wrap")
+    def compatible_context(self,handler):
+        result=handler(self)
+        for key in ("topic_id","thread_peer_id"):
+            if result.get(key) is None:
+                result.pop(key,None)
+        return result
+
 
 
 def decode_media_content(value):
@@ -1138,10 +1205,9 @@ class MediaItem(StrictModel):
         return result
 
 
-class SendMedia(Operation, MediaItem):
+class SendMedia(Operation, MediaItem, SendRouteFields):
     force_document: bool = False
     reply_to: int | None = Field(default=None, gt=0)
-    topic_id: int | None = Field(default=None,gt=0)
     voice_note: bool = False
     video_note: bool = False
     supports_streaming: bool | None = None
@@ -1159,7 +1225,7 @@ class SendMedia(Operation, MediaItem):
     @model_serializer(mode="wrap")
     def legacy_shape(self, handler):
         result = handler(self)
-        for key in ("entities", "expected_kind", "reply_to", "supports_streaming", "mime_type", "artifact", "content_base64", "topic_id"):
+        for key in ("entities", "expected_kind", "reply_to", "supports_streaming", "mime_type", "artifact", "content_base64", "topic_id", "thread_peer_id", "send_as_id"):
             if result.get(key) is None:
                 result.pop(key, None)
         for key in ("voice_note", "video_note"):
@@ -1168,18 +1234,18 @@ class SendMedia(Operation, MediaItem):
         return result
 
 
-class SendAlbum(Operation):
+class SendAlbum(Operation, SendRouteFields):
     files: list[MediaItem] = Field(min_length=2)
     force_document: bool = False
     reply_to: int | None = Field(default=None, gt=0)
     supports_streaming: bool | None = None
-    topic_id: int | None = Field(default=None,gt=0)
 
     @model_serializer(mode="wrap")
     def compatible_topic(self,handler):
         result=handler(self)
-        if self.topic_id is None:
-            result.pop("topic_id",None)
+        for key in ("topic_id","thread_peer_id","send_as_id"):
+            if result.get(key) is None:
+                result.pop(key,None)
         return result
 
 
@@ -1652,7 +1718,7 @@ class PollVote(PollOperation):
         return values
 
 
-class PollCreate(InteractionScope, Operation):
+class PollCreate(InteractionScope, Operation, SendRouteFields):
     question: TextContent
     answers: list[TextContent] = Field(min_length=2)
     public_voters: bool = False
@@ -1663,6 +1729,13 @@ class PollCreate(InteractionScope, Operation):
     revoting_disabled: bool = False
     shuffle_answers: bool = False
     hide_results_until_close: bool = False
+
+    @model_serializer(mode="wrap")
+    def compatible_sender(self,handler):
+        result=handler(self)
+        if result.get("send_as_id") is None:
+            result.pop("send_as_id",None)
+        return result
 
     @model_validator(mode="after")
     def validate_quiz(self):
@@ -1679,7 +1752,7 @@ class ScheduledOperation(InteractionScope, Operation):
     scheduled_id: int = Field(gt=0)
 
 
-class ScheduledCreate(InteractionScope, Operation, TextContent):
+class ScheduledContent(InteractionScope, Operation, TextContent):
     schedule_at: str = Field(description="Timezone-aware ISO 8601 timestamp, whole seconds.")
     repeat_period: int | None = Field(default=None, gt=0)
 
@@ -1696,7 +1769,16 @@ class ScheduledCreate(InteractionScope, Operation, TextContent):
         return datetime.fromisoformat(self.schedule_at)
 
 
-class ScheduledEdit(ScheduledCreate, ScheduledOperation):
+class ScheduledCreate(ScheduledContent, SendRouteFields):
+    @model_serializer(mode="wrap")
+    def compatible_sender(self,handler):
+        result=handler(self)
+        if result.get("send_as_id") is None:
+            result.pop("send_as_id",None)
+        return result
+
+
+class ScheduledEdit(ScheduledContent, ScheduledOperation):
     pass
 
 
@@ -1835,6 +1917,8 @@ CORE_METHODS = {
     "monoforum_list": MethodContract(MonoforumList, "List the selected monoforum's native user-thread dialogs with provider pagination.", scenario=True, account_wide=True),
     "monoforum_read": MethodContract(MonoforumRead, "Read an exact user-thread dialog in the selected monoforum.", scenario=True, account_wide=True),
     "monoforum_history": MethodContract(MonoforumHistory, "Read messages in one exact monoforum user-thread, using native saved-peer history.", scenario=True, account_wide=True),
+    "monoforum_draft_set": MethodContract(MonoforumDraft, "Set or clear a text/reply draft in one exact monoforum user thread.", "membership_mutation", scenario=True, account_wide=True),
+    "monoforum_unread_set": MethodContract(MonoforumUnread, "Mark an exact monoforum user thread unread or clear the mark.", "membership_mutation", scenario=True, account_wide=True),
     "monoforum_read_history": MethodContract(MonoforumReadHistory, "Advance the inbound read pointer for one selected monoforum user-thread through an observed message ID.", "membership_mutation", scenario=True, account_wide=True),
     "community_list": MethodContract(AccountScope, "Read the selected account's actual joined native Communities.", scenario=True, account_wide=True),
     "community_inspect": MethodContract(Scope, "Read exact Community metadata, linked peer visibility and selected-account joined state.", scenario=True, account_wide=True),

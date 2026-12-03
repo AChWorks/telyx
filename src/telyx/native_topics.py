@@ -384,16 +384,20 @@ async def topic_reply_header(client,entity,marked_id,topic_id,reply_to,check):
 async def send_topic_message(client,entity,actor,req,check,authorize,progress,project,*,payload=False):
     from .message_content import native_entities, verify_text, reply_context
     from .native_payload import native_media, verify_payload
-    from .peers import sent_by_actor
-    peer,input_peer,reply=await topic_reply(client,entity,actor,req.topic_id,req.reply_to,check)
+    from .native_routing import message_route
+    route=await message_route(client,entity,actor,req,check,authorize)
+    peer,input_peer,reply=route.peer,route.input_peer,route.reply
+    prefix="forum" if route.topic_id is not None else "monoforum" if route.thread_peer_id is not None else "native"
     random_id=secrets.randbits(63) or 1
     if payload:
         request=functions.messages.SendMediaRequest(input_peer,native_media(req.payload),"",
-            random_id=random_id,reply_to=reply)
+            random_id=random_id,reply_to=reply,send_as=route.send_as)
     else:
         request=functions.messages.SendMessageRequest(input_peer,req.text,
-            random_id=random_id,reply_to=reply,entities=native_entities(req.entities))
-    authorize()
+            random_id=random_id,reply_to=reply,entities=native_entities(req.entities),send_as=route.send_as)
+    route.authorize(authorize)
+    if route.fields():
+        progress({"stage":prefix+"_message_prepared",**route.fields()})
     response=await client(request)
     try:
         check()
@@ -403,19 +407,18 @@ async def send_topic_message(client,entity,actor,req,check,authorize,progress,pr
             ids=[u.id for u in response.updates if isinstance(u,types.UpdateMessageID)
                  and u.random_id==random_id]
             if len(ids)!=1:
-                raise TelyxError("forum_send_acknowledgement_unconfirmed")
+                raise TelyxError(prefix+"_send_acknowledgement_unconfirmed")
             mid=ids[0]
         else:
-            raise TelyxError("forum_send_acknowledgement_unconfirmed")
+            raise TelyxError(prefix+"_send_acknowledgement_unconfirmed")
         if type(mid) is not int or mid<=0:
-            raise TelyxError("forum_send_acknowledgement_unconfirmed")
-        progress({"stage":"forum_message_acknowledged","topic_id":req.topic_id,"message_id":mid})
+            raise TelyxError(prefix+"_send_acknowledgement_unconfirmed")
+        progress({"stage":prefix+"_message_acknowledged",**route.fields(),"message_id":mid})
         message=await client.get_messages(entity,ids=mid)
         check()
         if (not isinstance(message,types.Message) or message.id!=mid
-                or message_topic(message,peer.marked_id)!=req.topic_id
-                or not sent_by_actor(message,actor,peer.marked_id)):
-            raise TelyxError("forum_send_message_mismatch")
+                or not route.outgoing(message)):
+            raise TelyxError(prefix+"_send_message_mismatch")
         verification={}
         if payload:
             if message.raw_text:
@@ -424,16 +427,17 @@ async def send_topic_message(client,entity,actor,req,check,authorize,progress,pr
             if req.button is not None:
                 verification["button_message_id"]=req.button.message_id
         else:
-            verify_text(message,req,error_kind="forum_send_content_mismatch")
+            verify_text(message,req,error_kind=prefix+"_send_content_mismatch")
         if req.reply_to is not None:
             context=reply_context(message,peer.marked_id)
             if (message.reply_to_msg_id!=req.reply_to or context is None or
                     not context["same_chat"]):
-                raise TelyxError("forum_send_reply_mismatch")
+                raise TelyxError(prefix+"_send_reply_mismatch")
+        route.authorize(authorize)
     except Exception as exc:
-        raise TelyxError("forum_send_readback_unconfirmed",error_type=type(exc).__name__,
+        raise TelyxError(prefix+"_send_readback_unconfirmed",error_type=type(exc).__name__,
             reason=exc.details["kind"] if isinstance(exc,TelyxError) else "native_readback_failed") from None
-    return {**project(message),"topic_id":req.topic_id,**verification}
+    return {**project(message),**route.fields(),**verification}
 
 
 async def history_topic(client,entity,actor,req,check,project):

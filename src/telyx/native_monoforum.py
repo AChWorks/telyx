@@ -12,6 +12,8 @@ from .config import TelyxError
 from .native_chats import chat_context,full_chat,linked_channel_id
 from .native_participants import subject_reference
 from .peers import peer_id,describe_peer
+from .native_dialogs import draft_projection,draft_matches,read_dialog
+from .message_content import native_entities,redact_projected_links
 
 _PAGE_SIZE=100
 
@@ -78,7 +80,8 @@ async def change_direct_messages(client,entity,actor,req,check,authorize,progres
         authorize()
     except Exception as exc:
         raise TelyxError("direct_messages_readback_unconfirmed",error_type=type(exc).__name__,
-                         reason=exc.details["kind"] if isinstance(exc,TelyxError) else "native_readback_failed") from None
+                         reason=exc.details["kind"] if isinstance(exc,TelyxError) else "native_readback_failed",
+                         **({"native_reason":exc.details["reason"]} if isinstance(exc,TelyxError) and "reason" in exc.details else {})) from None
     return {"marked_id":peer.marked_id,**after,"transition":"requested_state_verified",
             "basis":"native_direct_messages"}
 
@@ -107,9 +110,17 @@ def thread_message(message,monoforum,thread):
             and peer_id(message.saved_peer_id)==thread)
 
 
-async def native_thread(client,entity,actor,thread_id,check):
-    peer,parent=monoforum_context(entity,actor)
-    subject=await subject_reference(client,thread_id,actor)
+async def native_thread(client,entity,actor,thread_id,check,*,route=None):
+    from .native_routing import monoforum_route
+    if route is None:
+        route=await monoforum_route(client,entity,actor,thread_id,check,lambda mid:None)
+    peer,parent,subject=route.peer,route.input_peer,route.subject
+    if subject is None:
+        row=await read_dialog(client,entity,actor,check,project=False)
+        return peer,parent,None,{"marked_id":thread_id,**{k:row[k] for k in
+            ("top_message_id","read_inbox_max_id","read_outbox_max_id","unread_count",
+             "unread_reactions_count","unread_mark","draft")},"has_draft":row["draft"] is not None,
+            "no_paid_messages_exception":None}
     check()
     response=await client(functions.messages.GetSavedDialogsByIDRequest([subject],parent_peer=parent))
     check()
@@ -120,17 +131,24 @@ async def native_thread(client,entity,actor,thread_id,check):
     row=project_thread(response.dialogs[0])
     if row["marked_id"]!=thread_id:
         raise TelyxError("monoforum_thread_identity_unconfirmed")
+    row["draft"]=draft_projection(response.dialogs[0].draft,peer.marked_id,actor)
     return peer,parent,subject,row
 
 
 async def read_thread(client,entity,actor,thread_id,check):
     peer,_,_,row=await native_thread(client,entity,actor,thread_id,check)
-    return {"monoforum":asdict(peer),"thread_peer_id":thread_id,"thread":row,
-            "basis":"native_monoforum_thread"}
+    return redact_json(redact_projected_links({"monoforum":asdict(peer),"thread_peer_id":thread_id,"thread":row,
+            "basis":"native_monoforum_thread"}))
 
 
 async def list_threads(client,entity,actor,req,check):
-    peer,parent=monoforum_context(entity,actor)
+    from .native_routing import monoforum_role
+    peer,parent,admin,_=await monoforum_role(client,entity,actor,check)
+    if not admin:
+        _,_,_,row=await native_thread(client,entity,actor,actor,check)
+        row.pop("draft",None)
+        return {"marked_id":peer.marked_id,"peers":[row] if req.offset==0 else [],
+                "complete":True,"next_offset":None,"reason":None,"basis":"native_own_monoforum_dialog"}
     rows=[]
     seen=set()
     cursor=(None,0,types.InputPeerEmpty())
@@ -189,8 +207,9 @@ async def history_thread(client,entity,actor,req,check,project):
                             "next_before_id":next_before_id,"basis":"native_monoforum_history"})
     while True:
         size=min(_PAGE_SIZE,req.limit-consumed)
-        response=await client(functions.messages.GetSavedHistoryRequest(
-            subject,cursor,None,0,size,0,0,0,parent_peer=parent))
+        request=(functions.messages.GetSavedHistoryRequest(subject,cursor,None,0,size,0,0,0,parent_peer=parent)
+                 if subject is not None else functions.messages.GetHistoryRequest(parent,cursor,None,0,size,0,0,0))
+        response=await client(request)
         check()
         if not isinstance(response,(types.messages.Messages,types.messages.MessagesSlice,types.messages.ChannelMessages)):
             return result(False,"monoforum_history_snapshot_unavailable")
@@ -223,7 +242,9 @@ async def read_thread_history(client,entity,actor,req,check,authorize):
         return result(before,"already_in_requested_state")
     check()
     authorize(req.thread_peer_id)
-    await client(functions.messages.ReadSavedHistoryRequest(parent,subject,maximum))
+    request=(functions.messages.ReadSavedHistoryRequest(parent,subject,maximum) if subject is not None
+             else functions.channels.ReadHistoryRequest(utils.get_input_channel(parent),maximum))
+    await client(request)
     try:
         _,_,_,after=await native_thread(client,entity,actor,req.thread_peer_id,check)
         if after["read_inbox_max_id"]<maximum:
@@ -233,3 +254,50 @@ async def read_thread_history(client,entity,actor,req,check,authorize):
         raise TelyxError("monoforum_readback_unconfirmed",error_type=type(exc).__name__,
                          reason=exc.details["kind"] if isinstance(exc,TelyxError) else "native_readback_failed") from None
     return result(after,"requested_state_verified")
+
+
+async def change_thread_state(client,entity,actor,req,method,check,authorize):
+    from .native_routing import message_route
+    route=await message_route(client,entity,actor,req,check,authorize)
+    _,_,_,before=await native_thread(client,entity,actor,req.thread_peer_id,check,route=route)
+    if method=="monoforum_unread_set":
+        selector=types.InputDialogPeer(route.subject if route.subject is not None else route.input_peer)
+        native=functions.messages.MarkDialogUnreadRequest(selector,unread=req.unread,
+            parent_peer=route.input_peer if route.subject is not None else None)
+        def matches(row):
+            return row["unread_mark"]==req.unread
+    else:
+        native=functions.messages.SaveDraftRequest(route.input_peer,req.text,no_webpage=req.no_webpage,
+                    entities=native_entities(req.entities),reply_to=route.reply)
+        def matches(row):
+            draft=row["draft"]
+            if draft is not None:
+                draft=dict(draft)
+                thread=draft.get("reply_thread_peer_id")
+                if thread is not None and thread!=req.thread_peer_id:
+                    return False
+                if thread==req.thread_peer_id and draft["reply_to"] is None:
+                    draft["has_reply"]=False
+            return draft_matches(draft,req)
+    def evidence(row,transition):
+        # For an unread toggle, do not disclose the unrelated current draft.
+        result=dict(row)
+        if method!="monoforum_draft_set":
+            result.pop("draft",None)
+        return redact_json(redact_projected_links({"marked_id":route.peer.marked_id,
+            "thread_peer_id":req.thread_peer_id,"thread":result,"transition":transition,
+            "basis":"native_monoforum_thread"}))
+    route.authorize(authorize)
+    if matches(before):
+        return evidence(before,"already_in_requested_state")
+    await client(native)
+    try:
+        check()
+        _,_,_,after=await native_thread(client,entity,actor,req.thread_peer_id,check,route=route)
+        if not matches(after):
+            raise TelyxError("monoforum_thread_effect_unconfirmed")
+        route.authorize(authorize)
+    except Exception as exc:
+        raise TelyxError("monoforum_thread_readback_unconfirmed",error_type=type(exc).__name__,
+                         reason=exc.details["kind"] if isinstance(exc,TelyxError) else "native_readback_failed") from None
+    return evidence(after,"requested_state_verified")

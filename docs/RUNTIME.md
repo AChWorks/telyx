@@ -219,6 +219,8 @@ JSON request/result. CLI and API operations:
 | monoforum_read | exact thread_peer_id (positive user ID); native dialog state |
 | monoforum_history | thread_peer_id, optional limit/before_id; exact saved-peer message history and continuation |
 | monoforum_read_history | operation_id, thread_peer_id, optional max_id; verify inbound read pointer |
+| monoforum_draft_set | operation_id, thread_peer_id, text, optional reply_to and entities; verify native draft, empty text clears it |
+| monoforum_unread_set | operation_id, thread_peer_id, unread; verify native unread mark |
 | community_list | account scope; actual joined Communities and completeness |
 | community_inspect | native Community metadata, role, linked peers and visibility |
 | community_create | operation_id, title, optional about/hidden; create Community around the selected chat, verify new peer |
@@ -509,14 +511,21 @@ Channel direct messages use a distinct monoforum entity. Configure or inspect
 availability and price through the broadcast channel; verify its reciprocal
 monoforum link. A disabled direct-message channel has no applicable price in
 the result. No Stars are spent by these configuration methods. For administrator
-user-thread reads, select the verified monoforum association and use
-monoforum_list/read/history/read_history. Native thread identity is the user's
-saved_peer_id, not a forum topic/message ID. Every history result must match
-both the monoforum and the exact selected user. The configured grant applies
-to the thread's user identity. Thread read-through is limited to the observed
-top message, not an arbitrary future ID. Administrator send/reply, draft,
-unread-mark/reaction actions, suggested posts and actual provider qualification
-remain separate work.
+user-thread operations, select the verified monoforum association and an
+exact thread_peer_id. Native thread identity is the user's saved_peer_id,
+not a forum topic/message ID. An ordinary participant has its own user thread
+and uses the normal dialog and history RPCs; administrator thread operations
+use the parent peer and the selected user. Both roles verify native readback
+and honor the configured grants. Native send/reply, media/album/payload,
+forward/copy (including source_thread_peer_id), edit/delete, draft, unread,
+history, interaction and scheduled creation share the verified route.
+Thread read-through is limited to the observed top message, not an arbitrary
+future ID. Use send_as_id on send, send_payload, send_media, send_album,
+forward_messages, poll_create or scheduled_create for an explicitly eligible
+native sender without changing the chat default. The exact sender and route
+are verified; omitted send_as_id does not change the existing default.
+Suggested posts, attachment/artifact and callback thread scoping and actual
+provider qualification remain tracked in Issue #22.
 
 Forum topic operations work with native group forums and supported private
 bot forums. Use topic_list and topic_read, then topic_create, topic_edit,
@@ -529,7 +538,7 @@ can require multiple provider batches; progress and final deleted state are
 recorded. Uncertain operations retain their original identity and are not
 blindly repeated. Topic count, pin entitlement and emoji availability are
 determined by Telegram, not fixed local quotas. Existing send,
-send_payload, send_media, send_album, history and forward_messages accept optional topic_id;
+send_payload, send_media, send_album, edit_message, delete_message, history and forward_messages accept optional topic_id;
 forward_messages also accepts source_topic_id. The Core verifies native
 topic identity before using it, uses the correct reply header (including
 the top message ID on nested replies), and verifies exact destination

@@ -84,8 +84,10 @@ def operation_intent(method, req):
             intent["message_id"] = req.message_id
         elif req.reply_to is not None:
             intent["reply_to"] = req.reply_to
-        if method=="send" and req.topic_id is not None:
-            intent["topic_id"]=req.topic_id
+        for key in ("topic_id","thread_peer_id","send_as_id"):
+            value=getattr(req,key,None)
+            if value is not None:
+                intent[key]=value
         return intent
     if method in ("membership_join", "membership_leave"):
         return {"action":method}
@@ -108,6 +110,9 @@ def operation_intent(method, req):
                 "parameters_sha256":digest(req.model_dump(exclude={"operation_id"}))}
     if method=="monoforum_read_history":
         return {"action":method,"thread_peer_id":req.thread_peer_id,"max_id":req.max_id}
+    if method.startswith("monoforum_"):
+        return {"action":method,"thread_peer_id":req.thread_peer_id,
+                "parameters_sha256":digest(req.model_dump(exclude={"operation_id"}))}
     if method in CHAT_MUTATIONS:
         return {"action":method,"admin_id":getattr(req,"admin_id",None),
                 "invite_ref":getattr(req,"invite_ref",None),
@@ -122,20 +127,22 @@ def operation_intent(method, req):
     if method == "forward_messages":
         return {"action":method, "source_target":req.source_target,
                 "message_ids":req.message_ids, "mode":req.mode,
-                **{key:getattr(req,key) for key in ("source_topic_id","topic_id")
+                **{key:getattr(req,key) for key in ("source_topic_id","source_thread_peer_id","topic_id","thread_peer_id","send_as_id")
                    if getattr(req,key) is not None}}
     if method == "send_payload":
         intent = {"action":method, "payload_kind":req.payload.kind,
                   "fields_sha256":digest(comparable_payload(req.payload))}
-        if req.topic_id is not None:
-            intent["topic_id"]=req.topic_id
+        for key in ("topic_id","thread_peer_id","send_as_id"):
+            if getattr(req,key,None) is not None:
+                intent[key]=getattr(req,key)
         if req.button is not None:
             intent["button"] = req.button.model_dump()
         if req.reply_to is not None:
             intent["reply_to"] = req.reply_to
         return intent
     if method == "delete_message":
-        return {"action": method, "message_id": req.message_id, "revoke": req.revoke}
+        return {"action": method, "message_id": req.message_id, "revoke": req.revoke,
+                **{k:getattr(req,k) for k in ("topic_id","thread_peer_id") if getattr(req,k,None) is not None}}
     if method in ("send_media", "send_album"):
         intent = {"action": method, "force_document": req.force_document}
         if method == "send_media":
@@ -146,7 +153,7 @@ def operation_intent(method, req):
                     intent[key] = redact(value)
         else:
             intent["files"] = [media_intent(item) for item in req.files]
-        for key in ("reply_to", "supports_streaming", "topic_id"):
+        for key in ("reply_to", "supports_streaming", "topic_id", "thread_peer_id", "send_as_id"):
             value = getattr(req, key)
             if value is not None:
                 intent[key] = value
@@ -420,8 +427,10 @@ class Core:
                         action["configured_authority"] = self.authority.permits(req.scope, action["method"])
                 return {"ok": True, "result": result}
             self.authority.check(req, method)
-            if method in INTERACTION_ACTIONS and getattr(req,"thread_peer_id",None) is not None:
-                self.authority.check(req,method,marked_id=req.thread_peer_id)
+            for field in ("thread_peer_id","source_thread_peer_id","send_as_id"):
+                mid=getattr(req,field,None)
+                if mid is not None:
+                    self.authority.check(req,method,marked_id=mid)
             if method == "forward_messages":
                 self.authority.check(req, method, target=req.source_target)
             if method in ("participant_read","community_participant_chats") or method in PARTICIPANT_MUTATIONS:
@@ -558,6 +567,10 @@ class Core:
                 else:
                     self.authority.check(req, method, marked_id=req.marked_id)
                     result = await session.read_peer_history(req.marked_id, req.limit, req.before_id)
+                    rows=result["messages"]
+                    result["messages"]=[row for row in rows if self.authority.event_visible(req,method,row)]
+                    if len(rows)!=len(result["messages"]):
+                        result["peer_selection_partial"]=True
                 self.guard_account(req)
                 self.authority.check(req, method)
                 self.authority.check_related_evidence(req, method, method, result)
@@ -771,9 +784,11 @@ class Core:
                     self.journal.remember_history(scope,result["messages"])
                 return {"ok":True,"result":result}
             if method == "history":
-                messages = (await session.history_forum_topic(req) if req.topic_id is not None
+                messages = (await session.history_monoforum_thread(req) if req.thread_peer_id is not None
+                            else await session.history_forum_topic(req) if req.topic_id is not None
                             else await session.history(req.target,req.limit,req.before_id))
                 self.guard_evidence(req)
+                messages=[row for row in messages if self.authority.event_visible(req,method,row)]
                 self.journal.remember_history(scope, messages)
                 return {"ok": True, "result": messages}
             if method == "download_media":
@@ -819,9 +834,8 @@ class Core:
                     if not self.authority.intent_visible(req,intent,method):
                         return False
                     try:
-                        if intent.get("action") in PARTICIPANT_MUTATIONS | CHAT_MUTATIONS | INTERACTION_MUTATIONS:
-                            self.authority.check_related_evidence(req,method,intent["action"],
-                                response.get("result"),intent,response.get("progress"))
+                        self.authority.check_related_evidence(req,method,intent["action"],
+                            response.get("result"),intent,response.get("progress"))
                         return True
                     except TelyxError:
                         return False
@@ -897,7 +911,9 @@ class Core:
                                                   record.get("result"), intent,record.get("progress"))
             return self.settle_operation_record(op_id, record)
         self.guard_evidence(req)
-        if intent.get("action") in PARTICIPANT_MUTATIONS | CHAT_MUTATIONS | INTERACTION_MUTATIONS:
+        if intent.get("action") in PARTICIPANT_MUTATIONS | CHAT_MUTATIONS | INTERACTION_MUTATIONS or any(
+                k in value for k in ("thread_peer_id","source_thread_peer_id","send_as_id")
+                for value in (intent,record.get("result") or {},record.get("progress") or {})):
             self.authority.check_related_evidence(req,access_method,intent["action"],
                                                   record.get("result"),intent,record.get("progress"))
         if intent.get("action") == "forward_messages":
@@ -1066,7 +1082,7 @@ class Core:
                 if method.startswith(("chat_","community_","monoforum_")):
                     if method=="community_create":
                         authorize_chat()
-                    if method=="monoforum_read_history":
+                    if method.startswith("monoforum_"):
                         authorize_chat(req.thread_peer_id)
                     if method=="community_participant_ban_set":
                         authorize_chat(req.participant_id)
@@ -1091,13 +1107,40 @@ class Core:
                 invoke = await session.prepare_participant(method, req, check_subject_authority,
                     progress=lambda value:self.journal.progress(req.operation_id,value))
                 intent = operation_intent(method, req)
-            elif method in ("send","send_payload","send_media","send_album") and req.topic_id is not None:
-                def authorize_topic_send():
+            elif method in ("send","send_payload","send_media","send_album","edit_message","delete_message") and (
+                    any(getattr(req,k,None) is not None for k in ("topic_id","thread_peer_id","send_as_id"))
+                    or self.accounts[req.account].targets[req.target].kind=="monoforum"):
+                def authorize_topic_send(mid=None):
                     guard(req)
                     self.authority.check(req,method)
-                invoke=await session.prepare_topic_send(method,req,authorize_topic_send,
+                    if mid is not None:
+                        self.authority.check(req,method,marked_id=mid)
+                if method in ("edit_message","delete_message"):
+                    await session.identity(req.target)
+                    guard(req)
+                    req._recorded_send=self.journal.has_confirmed_send(scope,req.message_id)
+                    prepare=session.prepare_context_edit_delete
+                else:
+                    prepare=session.prepare_topic_send
+                invoke=await prepare(method,req,authorize_topic_send,
                     progress=lambda value:self.journal.progress(req.operation_id,value))
                 intent=operation_intent(method,req)
+            elif method=="forward_messages" and (any(getattr(req,k,None) is not None
+                    for k in ("thread_peer_id","source_thread_peer_id","send_as_id"))
+                    or any(self.accounts[req.account].targets[t].kind=="monoforum"
+                           for t in (req.target,req.source_target))):
+                def authorize_forward(mid=None):
+                    guard(req)
+                    self.guard_evidence(source_scope)
+                    self.authority.check(req,method)
+                    self.authority.check(source_scope,method)
+                    if mid is not None:
+                        self.authority.check(req,method,marked_id=mid)
+                invoke=await session.prepare_context_forward(req,authorize_forward,
+                    progress=lambda value:self.journal.progress(req.operation_id,value))
+                intent=operation_intent(method,req)
+                self.guard_evidence(source_scope)
+                intent["source_identity"]=self.journal.recorded_identity(source_key,verified=True)
             elif method in LIFECYCLE_MUTATIONS:
                 invoke, intent = await self.lifecycle.prepare(method, req, session)
             else:
@@ -1131,6 +1174,10 @@ class Core:
         if not self.accepting:
             raise TelyxError("core_stopping")
         self.authority.check(req, method)
+        for field in ("thread_peer_id","source_thread_peer_id","send_as_id"):
+            mid=getattr(req,field,None)
+            if mid is not None:
+                self.authority.check(req,method,marked_id=mid)
         if source_scope is not None:
             self.authority.check(source_scope, source_method)
         guard(req)

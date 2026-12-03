@@ -230,7 +230,7 @@ class PeerMenu:
                             ("Read / join / leave membership",lambda:self.membership(account)),
                             ("Read dialog state","dialog_read"),("Read verified peer identity","identity")))
                     elif choice==10:
-                        menu.group("Topics & threads",scope,TOPICS+(("Select active forum topic",op.select_topic),))
+                        menu.group("Topics & threads",scope,TOPICS+(("Select active topic / user thread",op.select_topic),))
                     else:
                         title,entries={7:("Chat settings & conversion",CHAT_SETTINGS),8:("Participants & admins",PARTICIPANTS),
                             9:("Invitations & requests",INVITATIONS)}[choice]

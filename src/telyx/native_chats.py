@@ -42,14 +42,17 @@ async def full_chat(client, entity, actor, check, *, allow_monoforum=False):
     native = response.full_chat
     expected = types.ChannelFull if channel is not None else types.ChatFull
     if not isinstance(native, expected) or native.id != entity.id:
-        raise TelyxError("chat_readback_identity_mismatch")
+        raise TelyxError("chat_readback_identity_mismatch",reason="full_chat_identity",
+                         native_type=type(native).__name__,expected_marked_id=peer.marked_id)
     matches = [item for item in response.chats if peer_id(item) == peer.marked_id]
     if len(matches) != 1:
-        raise TelyxError("chat_readback_identity_mismatch")
+        raise TelyxError("chat_readback_identity_mismatch",reason="peer_vector_identity",
+                         matched_count=len(matches),native_types=[type(item).__name__ for item in matches])
     actual = matches[0]
     current, _, _ = chat_context(actual, actor, allow_monoforum=allow_monoforum)
     if current.kind != peer.kind and not (peer.kind=="supergroup" and current.kind=="gigagroup"):
-        raise TelyxError("chat_readback_identity_mismatch")
+        raise TelyxError("chat_readback_identity_mismatch",reason="peer_kind_changed",
+                         expected_kind=peer.kind,observed_kind=current.kind)
     return current,actual,native
 
 

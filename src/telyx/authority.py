@@ -217,10 +217,9 @@ class EffectiveAuthority:
             observed=result.get("marked_id",(progress or {}).get("marked_id"))
             if observed is not None:
                 self.check(req,method,marked_id=observed)
-        if action in ("monoforum_read","monoforum_history","monoforum_read_history") or action in INTERACTION_ACTIONS:
-            thread=result.get("thread_peer_id",intent.get("thread_peer_id"))
-            if thread is not None:
-                self.check(req,method,marked_id=thread)
+        for field in ("thread_peer_id","source_thread_peer_id","send_as_id"):
+            for mid in {v.get(field) for v in (result,intent,progress or {})}-{None}:
+                self.check(req,method,marked_id=mid)
         if action in ("chat_send_as_read","chat_send_as_set"):
             mid=result.get("send_as_id",result.get("stored_default_send_as_id",intent.get("send_as_id")))
             if mid is not None:
@@ -252,6 +251,9 @@ class EffectiveAuthority:
                 self.check(req,method,marked_id=member["participant_id"])
         if action in ("contact_add","contact_remove","block_set") and type(intent.get("marked_id")) is int:
             self.check(req,method,marked_id=intent["marked_id"])
+        for message in result.get("messages",[]):
+            if isinstance(message,dict):
+                self.check_event(req,method,message)
         for marked_id in ([result["marked_id"]] if type(result.get("marked_id")) is int else []):
             self.check(req, method, marked_id=marked_id)
         for peer in result.get("peers", []):
@@ -308,8 +310,7 @@ class EffectiveAuthority:
         try:
             if intent.get("action") == "forward_messages":
                 self.check(req, method, target=intent["source_target"])
-            elif intent.get("action") in PARTICIPANT_MUTATIONS | CHAT_MUTATIONS | INTERACTION_MUTATIONS:
-                self.check_related_evidence(req,method,intent["action"],None,intent)
+            self.check_related_evidence(req,method,intent.get("action"),None,intent)
             return True
         except TelyxError:
             return False

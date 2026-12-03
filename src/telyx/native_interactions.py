@@ -77,10 +77,9 @@ async def interaction_context(client, entity, actor, req, check):
     if req.thread_peer_id is not None:
         if peer.kind != "monoforum":
             raise TelyxError("monoforum_required")
-        # For the non-admin's own thread the ordinary peer RPC is used.
-        if req.thread_peer_id != actor:
-            subject = await subject_reference(client, req.thread_peer_id, actor)
-            check()
+        from .native_routing import monoforum_route
+        route=await monoforum_route(client,entity,actor,req.thread_peer_id,check,lambda mid:None)
+        peer,subject=route.peer,route.subject
     elif peer.kind == "monoforum":
         # A monoforum message must identify its user-thread for authority
         # and replay; the selected account's own thread is also explicit.
@@ -406,8 +405,10 @@ async def interaction_preflight(client, entity, peer, input_peer, subject, req, 
         await interaction_plan(client, entity, peer, input_peer, req, method, check)
 
 
-async def create_poll(client, entity, peer, input_peer, subject, req, check, authorize, progress, project):
-    reply = await scope_reply(client, entity, peer, subject, req, check)
+async def create_poll(client, entity, peer, input_peer, subject, actor, req, check, authorize, progress, project):
+    from .native_routing import message_route
+    route=await message_route(client,entity,actor,req,check,authorize)
+    reply=route.reply
     # The server allocates the poll ID. Answer bytes are opaque identifiers;
     # quiz indices belong to InputMediaPoll, not these opaque identifiers.
     options = [types.PollAnswer(types.TextWithEntities(item.text, native_entities(item.entities) or []),
@@ -417,9 +418,11 @@ async def create_poll(client, entity, peer, input_peer, subject, req, check, aut
     poll = types.Poll(0, types.TextWithEntities(req.question.text, native_entities(req.question.entities) or []),
                       options, 0, **{name:getattr(req,name) for name in flags})
     request = functions.messages.SendMediaRequest(input_peer,types.InputMediaPoll(poll,correct_answers=req.correct_answers),
-        "",reply_to=reply,random_id=secrets.randbits(63) or 1)
+        "",reply_to=reply,send_as=route.send_as,random_id=secrets.randbits(63) or 1)
     check()
-    authorize()
+    route.authorize(authorize)
+    if route.fields():
+        progress({"stage":"poll_prepared",**route.fields()})
     response = await client(request)
     try:
         check()
@@ -433,7 +436,8 @@ async def create_poll(client, entity, peer, input_peer, subject, req, check, aut
         progress({"stage":"poll_acknowledged","message_id":mid,**selected_fields(req)})
         message=await exact_message(client,entity,peer,req,check,message_id=mid)
         state=poll_state(message)
-        if not message.out or state is None or not state["poll_id"]:
+        if (not message.out or (route.send_as_id is not None or route.thread_peer_id is not None) and not route.outgoing(message)
+                or state is None or not state["poll_id"]):
             raise TelyxError("poll_identity_unconfirmed")
         actual=message.media.poll
         def text_value(item):
@@ -448,8 +452,8 @@ async def create_poll(client, entity, peer, input_peer, subject, req, check, aut
         expected={option_ref(options[i].option) for i in (req.correct_answers or [])}
         if visible and visible!=expected:
             raise TelyxError("poll_correct_answers_mismatch")
-        authorize()
-        return {**project(message),**selected_fields(req),"poll":redact_json(redact_projected_links(state)),
+        route.authorize(authorize)
+        return {**project(message),**route.fields(),"poll":redact_json(redact_projected_links(state)),
                 "correct_answers_verified": visible==expected if req.quiz and visible else None,
                 "basis":"native_poll_readback"}
     except Exception as exc:
@@ -458,11 +462,14 @@ async def create_poll(client, entity, peer, input_peer, subject, req, check, aut
 
 
 async def change_schedule(client, entity, peer, input_peer, subject, actor, req, method, check, authorize, progress, project):
+    route=None
     if method == "scheduled_create":
-        reply = await scope_reply(client, entity, peer, subject, req, check)
+        from .native_routing import message_route
+        route=await message_route(client,entity,actor,req,check,authorize)
+        reply=route.reply
         request = functions.messages.SendMessageRequest(input_peer, req.text, reply_to=reply,
             entities=native_entities(req.entities), schedule_date=req.schedule_date,
-            schedule_repeat_period=req.repeat_period, random_id=secrets.randbits(63) or 1)
+            schedule_repeat_period=req.repeat_period, send_as=route.send_as, random_id=secrets.randbits(63) or 1)
         before = None
     else:
         before = await scheduled_one(client, peer, input_peer, req, check, project, req.scheduled_id)
@@ -482,6 +489,10 @@ async def change_schedule(client, entity, peer, input_peer, subject, actor, req,
     # queue-only operation must not deliberately invoke that different effect.
     schedule_date_check(req, method)
     check()
+    if route is not None:
+        route.authorize(authorize)
+        if route.fields():
+            progress({"stage":"scheduled_prepared",**route.fields()})
     authorize()
     response = await client(request)
     try:
@@ -500,11 +511,11 @@ async def change_schedule(client, entity, peer, input_peer, subject, actor, req,
                 raise TelyxError("scheduled_acknowledgement_mismatch")
             progress({"stage": "scheduled_acknowledged", "scheduled_id": mid, **selected_fields(req)})
             after = await scheduled_one(client, peer, input_peer, req, check, project, mid)
-            if after is None or not after.out:
+            if after is None or not after.out or (route is not None and (route.send_as_id is not None or route.thread_peer_id is not None) and not route.outgoing(after)):
                 raise TelyxError("scheduled_readback_unconfirmed")
             verify_schedule(after, req)
             authorize()
-            return {**schedule_projection(after, req, project), "transition": "requested_state_verified"}
+            return {**schedule_projection(after, req, project), **(route.fields() if route is not None else {}), "transition": "requested_state_verified"}
         matching = [u for u in updates if isinstance(u, types.UpdateDeleteScheduledMessages)
                     and peer_id(u.peer) == peer.marked_id and req.scheduled_id in u.messages]
         if len(matching) != 1:
@@ -547,7 +558,7 @@ async def change_schedule(client, entity, peer, input_peer, subject, actor, req,
 
 
 async def send_as_snapshot(client,entity,actor,check):
-    peer,actual,full=await full_chat(client,entity,actor,check)
+    peer,actual,full=await full_chat(client,entity,actor,check,allow_monoforum=True)
     if not isinstance(full,types.ChannelFull):
         raise TelyxError("native_send_as_unavailable")
     input_peer=utils.get_input_peer(actual)

@@ -26,7 +26,7 @@ class MonoforumManagementTests(unittest.IsolatedAsyncioTestCase):
         self.core.accounts["alice"].ai_access=AccountAccess(mode="full_management")
         channel=copy.deepcopy(CHANNEL)
         mono=types.Channel(901,"Direct messages",PHOTO,STAMP,megagroup=True,
-                           monoforum=True,access_hash=22,linked_monoforum_id=channel.id)
+                           monoforum=True,creator=True,access_hash=22,linked_monoforum_id=channel.id)
         mmid=peer_id(mono)
         users=[copy.deepcopy(HUMAN)]+[
             types.User(500+i,first_name="Fixture",access_hash=900+i) for i in range(count-1)]

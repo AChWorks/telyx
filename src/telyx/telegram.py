@@ -11,6 +11,7 @@ import base64
 import hashlib
 from contextlib import AsyncExitStack
 from functools import partial
+from types import SimpleNamespace
 
 from telethon import events, errors, functions, types, utils
 from telethon.tl.custom.file import File
@@ -41,7 +42,8 @@ from .native_updates import normalize as normalize_update,SUPPORTED_UPDATES
 from .native_interactions import (owned_bots, interaction_context, exact_message, interaction_state,
                                   search_messages, scheduled_read, change_interaction, change_schedule,
                                   create_poll, interaction_preflight, read_send_as, change_send_as, send_as_snapshot)
-from .native_monoforum import change_direct_messages, read_direct_messages, list_threads, read_thread, history_thread, read_thread_history
+from .native_monoforum import change_direct_messages, read_direct_messages, list_threads, read_thread, history_thread, read_thread_history, change_thread_state
+from .native_routing import message_route, monoforum_route
 from .native_folders import list_folders, change_folder, PEER_LISTS
 from .native_shared_folders import read_shared_folder, change_shared_folder, SHARED_READS, SHARED_MUTATIONS, digest_slug
 from .native_blocklist import blocked_snapshot, read_block, change_block
@@ -154,9 +156,9 @@ def media_summary(media):
     return redact_json(_media_metadata(media))
 
 
-def verified_media_message(message, item, req, user_id, bot_id, error_kind):
+def verified_media_message(message, item, req, user_id, bot_id, error_kind, *, route=None):
     if (not isinstance(message, types.Message) or message.chat_id != bot_id
-            or message.id <= 0 or not sent_by_actor(message,user_id,bot_id)):
+            or message.id <= 0 or not (route.outgoing(message) if route is not None else sent_by_actor(message,user_id,bot_id))):
         raise TelyxError(error_kind)
     verify_content(message, item.caption, item.entities, error_kind=error_kind)
     media = message.media
@@ -748,6 +750,9 @@ class TelegramAccount:
             return await change_exported_invite(client,entity,actor,req,method,check,authorize,progress,subject)
         return invoke
 
+    async def history_monoforum_thread(self,req):
+        return (await self.monoforum_read("monoforum_history",req))["messages"]
+
     async def history_forum_topic(self,req):
         client,entity,actor,check=await self.participant_context(req.target)
         marked=peer_id(entity)
@@ -756,7 +761,10 @@ class TelegramAccount:
             lambda m:serialize_message(m,self.account.network,actor,marked,peer_kind=kind))
 
     async def send_topic_media(self,client,entity,actor,req,method,check,authorize,progress):
-        peer,input_peer,reply=await topic_reply(client,entity,actor,req.topic_id,req.reply_to,check)
+        route=await message_route(client,entity,actor,req,check,authorize)
+        peer,input_peer,reply=route.peer,route.input_peer,route.reply
+        prefix="forum" if route.topic_id is not None else "monoforum" if route.thread_peer_id is not None else "native"
+        progress({"stage":prefix+"_media_prepared",**route.fields()})
         single=method=="send_media"
         items=[req] if single else req.files
         messages=[]
@@ -770,7 +778,7 @@ class TelegramAccount:
                 native_items=[]
                 for item in batch:
                     check()
-                    authorize()
+                    route.authorize(authorize)
                     options={"force_document":req.force_document,
                              "supports_streaming":bool(req.supports_streaming)}
                     if single:
@@ -787,7 +795,7 @@ class TelegramAccount:
                     check()
                     if len(batch)>1 and isinstance(media,(types.InputMediaUploadedPhoto,
                                                           types.InputMediaUploadedDocument)):
-                        authorize()
+                        route.authorize(authorize)
                         uploaded=await client(functions.messages.UploadMediaRequest(input_peer,media))
                         check()
                         if isinstance(uploaded,types.MessageMediaPhoto) and isinstance(uploaded.photo,types.Photo):
@@ -795,65 +803,66 @@ class TelegramAccount:
                         elif isinstance(uploaded,types.MessageMediaDocument) and isinstance(uploaded.document,types.Document):
                             media=utils.get_input_media(uploaded.document,supports_streaming=bool(req.supports_streaming))
                         else:
-                            raise TelyxError("forum_media_upload_unconfirmed")
+                            raise TelyxError(prefix+"_media_upload_unconfirmed")
                     if media is None:
-                        raise TelyxError("forum_media_upload_unconfirmed")
+                        raise TelyxError(prefix+"_media_upload_unconfirmed")
                     native_items.append(types.InputSingleMedia(media,item.caption,
                                         entities=native_entities(item.entities)))
                 check()
-                authorize()
+                route.authorize(authorize)
                 if len(batch)==1:
                     item=native_items[0]
                     native=functions.messages.SendMediaRequest(input_peer,item.media,item.message,
-                        random_id=item.random_id,entities=item.entities,reply_to=reply)
+                        random_id=item.random_id,entities=item.entities,reply_to=reply,send_as=route.send_as)
                 else:
-                    native=functions.messages.SendMultiMediaRequest(input_peer,native_items,reply_to=reply)
+                    native=functions.messages.SendMultiMediaRequest(input_peer,native_items,reply_to=reply,send_as=route.send_as)
                 response=await client(native)
             except Exception as exc:
                 if messages:
-                    raise TelyxError("forum_album_incomplete",error_type=type(exc).__name__) from None
+                    raise TelyxError(prefix+"_album_incomplete",error_type=type(exc).__name__) from None
                 raise
             try:
                 check()
                 random_ids=[item.random_id for item in native_items]
                 if len(set(random_ids))!=len(random_ids):
-                    raise TelyxError("forum_media_acknowledgement_unconfirmed")
+                    raise TelyxError(prefix+"_media_acknowledgement_unconfirmed")
                 if len(batch)==1 and isinstance(response,types.UpdateShortSentMessage):
                     mids=[response.id]
                 elif isinstance(response,(types.Updates,types.UpdatesCombined)):
                     pairs=[(u.random_id,u.id) for u in response.updates
                            if isinstance(u,types.UpdateMessageID) and u.random_id in random_ids]
                     if len(pairs)!=len(random_ids) or len(dict(pairs))!=len(random_ids):
-                        raise TelyxError("forum_media_acknowledgement_unconfirmed")
+                        raise TelyxError(prefix+"_media_acknowledgement_unconfirmed")
                     mids=[dict(pairs)[rid] for rid in random_ids]
                 else:
-                    raise TelyxError("forum_media_acknowledgement_unconfirmed")
+                    raise TelyxError(prefix+"_media_acknowledgement_unconfirmed")
                 if (any(type(mid) is not int or mid<=0 or mid in acknowledged for mid in mids)
                         or len(set(mids))!=len(mids)):
-                    raise TelyxError("forum_media_acknowledgement_unconfirmed")
+                    raise TelyxError(prefix+"_media_acknowledgement_unconfirmed")
                 acknowledged.extend(mids)
-                progress({"stage":"forum_media_acknowledged","topic_id":req.topic_id,
+                progress({"stage":prefix+"_media_acknowledged",**route.fields(),
                           "message_ids":list(acknowledged)})
                 # Request exact IDs and verify content, actual peer, sender,
                 # destination topic and reply on every member of the batch.
                 result=await client.get_messages(entity,ids=mids)
                 check()
                 if not isinstance(result,(list,tuple)) or len(result)!=len(batch):
-                    raise TelyxError("forum_media_readback_unconfirmed")
+                    raise TelyxError(prefix+"_media_readback_unconfirmed")
                 for mid,message,item in zip(mids,result,batch):
-                    verified_media_message(message,item,req,actor,peer.marked_id,"forum_media_message_mismatch")
-                    if message.id!=mid or message_topic(message,peer.marked_id)!=req.topic_id:
-                        raise TelyxError("forum_media_message_mismatch")
+                    verified_media_message(message,item,req,actor,peer.marked_id,prefix+"_media_message_mismatch",route=route)
+                    if message.id!=mid or not route.belongs(message):
+                        raise TelyxError(prefix+"_media_message_mismatch")
                 if len(batch)>1 and (not result[0].grouped_id or
                         any(m.grouped_id!=result[0].grouped_id for m in result)):
-                    raise TelyxError("forum_album_group_unconfirmed")
+                    raise TelyxError(prefix+"_album_group_unconfirmed")
+                route.authorize(authorize)
                 messages.extend(result)
             except Exception as exc:
-                raise TelyxError("forum_media_readback_unconfirmed",error_type=type(exc).__name__,
+                raise TelyxError(prefix+"_media_readback_unconfirmed",error_type=type(exc).__name__,
                     reason=exc.details["kind"] if isinstance(exc,TelyxError) else "native_readback_failed") from None
         projected=[{**serialize_message(m,self.account.network,actor,peer.marked_id,peer_kind=peer.kind),
-                    "topic_id":req.topic_id} for m in messages]
-        return projected[0] if single else {"messages":projected,"groups":media_groups(messages),"topic_id":req.topic_id}
+                    **route.fields()} for m in messages]
+        return projected[0] if single else {"messages":projected,"groups":media_groups(messages),**route.fields()}
 
     async def prepare_topic_send(self,method,req,authorize,*,progress):
         client,entity,actor,check=await self.participant_context(req.target)
@@ -866,11 +875,55 @@ class TelegramAccount:
             if payload and req.button is not None:
                 source=await self.payload_button(client,entity,req)
                 check()
-                if message_topic(source,marked)!=req.topic_id:
-                    raise TelyxError("forum_payload_button_topic_mismatch")
+                route=await message_route(client,entity,actor,req,check,authorize)
+                if not route.belongs(source):
+                    raise TelyxError("forum_payload_button_topic_mismatch" if req.topic_id is not None else "payload_button_context_mismatch")
             return await send_topic_message(client,entity,actor,req,check,authorize,progress,
                 lambda m:serialize_message(m,self.account.network,actor,marked,peer_kind=kind),
                 payload=payload)
+        return invoke
+
+    async def prepare_context_edit_delete(self,method,req,authorize,*,progress):
+        client,entity,actor,check=await self.participant_context(req.target)
+        route=await message_route(client,entity,actor,req,check,authorize,for_read=True)
+        marked=route.peer.marked_id
+        async def selected():
+            message=await client.get_messages(entity,ids=req.message_id)
+            check()
+            if (not isinstance(message,types.Message) or message.id!=req.message_id
+                    or not route.belongs(message) or not message.out
+                    or not (owned_outgoing(message,actor,marked,req._recorded_send) or req._recorded_send)):
+                raise TelyxError("outgoing_message_mismatch")
+            return message
+        await selected()
+        if method=="delete_message" and route.peer.namespace=="channel" and not req.revoke:
+            raise TelyxError("provider_requires_revoke")
+        async def invoke():
+            await selected()
+            route.authorize(authorize)
+            progress({"stage":"message_context_prepared",**route.fields(),"message_id":req.message_id})
+            if method=="edit_message":
+                options={"parse_mode":None}
+                if req.entities is not None:
+                    options["formatting_entities"]=native_entities(req.entities)
+                message=await client.edit_message(entity,req.message_id,req.text,**options)
+                check()
+                if (not isinstance(message,types.Message) or message.id!=req.message_id
+                        or not route.belongs(message) or not message.out):
+                    raise TelyxError("unconfirmed_edit_result")
+                verify_text(message,req,error_kind="unconfirmed_edit_result")
+                route.authorize(authorize)
+                return {**serialize_message(message,self.account.network,actor,marked,peer_kind=route.peer.kind),**route.fields()}
+            affected=await client.delete_messages(entity,[req.message_id],revoke=req.revoke)
+            if not (isinstance(affected,(list,tuple)) and len(affected)==1
+                    and isinstance(affected[0],types.messages.AffectedMessages)):
+                raise TelyxError("unconfirmed_delete_result")
+            remaining=await client.get_messages(entity,ids=req.message_id)
+            check()
+            if remaining is not None:
+                raise TelyxError("unconfirmed_delete_result")
+            route.authorize(authorize)
+            return {"message_id":req.message_id,"revoke":req.revoke,"absence_confirmed":True,**route.fields()}
         return invoke
 
     async def dialog_read(self,req):
@@ -967,7 +1020,7 @@ class TelegramAccount:
                 return await change_schedule(client,entity,peer,input_peer,subject,actor,req,method,
                                              check,authorize,progress,project)
             if method=="poll_create":
-                return await create_poll(client,entity,peer,input_peer,subject,req,check,authorize,progress,project)
+                return await create_poll(client,entity,peer,input_peer,subject,actor,req,check,authorize,progress,project)
             return await change_interaction(client,entity,peer,input_peer,req,method,check,authorize)
         return invoke
 
@@ -997,6 +1050,8 @@ class TelegramAccount:
                 return await change_direct_messages(client,entity,actor,req,check,authorize,progress)
             if method=="monoforum_read_history":
                 return await read_thread_history(client,entity,actor,req,check,authorize)
+            if method in ("monoforum_draft_set","monoforum_unread_set"):
+                return await change_thread_state(client,entity,actor,req,method,check,authorize)
             if method=="community_create":
                 return await create_community(client,entity,actor,req,check,authorize,progress)
             if method.startswith("community_"):
@@ -1231,7 +1286,11 @@ class TelegramAccount:
             result["content_base64"] = base64.b64encode(content).decode("ascii")
         return result
 
-    async def prepare_forward(self, client, destination, req):
+    async def prepare_context_forward(self,req,authorize,*,progress):
+        client,destination=await self.resolve(req.target)
+        return await self.prepare_forward(client,destination,req,authorize=authorize,progress=progress)
+
+    async def prepare_forward(self, client, destination, req, *, authorize=None, progress=None):
         actor, destination_id = self.user_id, peer_id(destination)
         source_client, source = await self.resolve(req.source_target)
         source_id = peer_id(source)
@@ -1243,6 +1302,15 @@ class TelegramAccount:
                 raise TelyxError("forward_context_changed")
 
         verify_context()
+        source_route=destination_route=None
+        context_fields={}
+        if authorize is not None:
+            source_route=await message_route(client,source,actor,SimpleNamespace(
+                topic_id=req.source_topic_id,thread_peer_id=req.source_thread_peer_id),verify_context,authorize,for_forward=True)
+            destination_route=await message_route(client,destination,actor,req,verify_context,authorize,for_forward=True)
+            context_fields=destination_route.fields()
+            if source_route.thread_peer_id is not None:
+                context_fields["source_thread_peer_id"]=source_route.thread_peer_id
         for entity,topic_id in ((source,req.source_topic_id),(destination,req.topic_id)):
             if topic_id is not None:
                 topic=await read_topic(client,entity,actor,topic_id,verify_context)
@@ -1257,6 +1325,8 @@ class TelegramAccount:
                 raise TelyxError("forward_source_mismatch")
             if req.source_topic_id is not None and message_topic(original,source_id)!=req.source_topic_id:
                 raise TelyxError("forward_source_topic_mismatch")
+            if source_route is not None and not source_route.belongs(original):
+                raise TelyxError("forward_source_context_mismatch")
             if original.noforwards:
                 raise TelyxError("provider_content_protected")
         if getattr(source, "noforwards", False):
@@ -1282,10 +1352,18 @@ class TelegramAccount:
 
         async def invoke():
             verify_context()
+            options={}
+            if destination_route is not None:
+                source_route.authorize(authorize)
+                destination_route.authorize(authorize)
+                options={"send_as":destination_route.send_as}
+                if destination_route.thread_peer_id is not None:
+                    options["reply_to"]=destination_route.reply
+                progress({"stage":"forward_context_prepared",**context_fields})
             response = await client(functions.messages.ForwardMessagesRequest(
                 from_peer=from_peer, id=req.message_ids, to_peer=to_peer,
                 random_id=random_ids, drop_author=req.mode == "copy",
-                top_msg_id=req.topic_id if req.topic_id not in (None,1) else None))
+                top_msg_id=req.topic_id if req.topic_id not in (None,1) else None,**options))
             if not isinstance(response, (types.Updates, types.UpdatesCombined)):
                 raise TelyxError("forward_acknowledgement_incomplete")
             acknowledged = {}
@@ -1315,7 +1393,8 @@ class TelegramAccount:
                 if (not isinstance(message, types.Message)
                         or message.id != pair["destination_message_id"]
                         or message.chat_id != destination_id
-                        or not sent_by_actor(message, actor, destination_id)):
+                        or not (destination_route.outgoing(message) if destination_route is not None
+                                else sent_by_actor(message,actor,destination_id))):
                     raise TelyxError("forward_readback_mismatch", acknowledged_pairs=pairs)
                 if req.topic_id is not None and message_topic(message,destination_id)!=req.topic_id:
                     raise TelyxError("forward_destination_topic_mismatch",acknowledged_pairs=pairs)
@@ -1348,8 +1427,11 @@ class TelegramAccount:
             # partition of source message IDs, not numeric group IDs.
             group_matches = (sorted(sorted(group) for group in source_groups.values()) ==
                              sorted(sorted(group) for group in destination_groups.values()))
+            if destination_route is not None:
+                source_route.authorize(authorize)
+                destination_route.authorize(authorize)
             return {"mode": req.mode, "source_peer_id": source_id,
-                    "destination_peer_id": destination_id, "messages": projected,
+                    "destination_peer_id": destination_id, "messages": projected,**context_fields,
                     "acknowledgement": "native_random_id", "readback": "verified",
                     "content_match_basis": "text_entities_media_metadata_not_media_bytes",
                     "grouping_matches": group_matches}

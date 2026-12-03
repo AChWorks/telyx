@@ -422,9 +422,11 @@ service, Select active target and MCP Tunnel Management.
   scenario plans still take real file inputs.
 - **Interactive chat** groups history/search, send/reply/media, forward/copy,
   draft/read/notifications and native interactions. The verified active forum
-  topic is retained for the exact selected peer and passed to supported
-  operations; switching peers clears it. Peer-wide operations are identified
-  separately. Monoforum thread reads still use explicit thread IDs.
+  topic or monoforum user thread is retained for the exact selected peer and
+  passed to supported operations; switching peers clears it. Peer-wide
+  operations are identified separately. Draft/read controls match the
+  conversation kind. Native-options send forms allow selection of an eligible
+  Send As identity for the operation without changing the stored default.
   Chat history displays message IDs, text, media summaries and keyboard
   labels. Select a current observed inline callback or ordinary reply-keyboard
   button, or explicitly enter contact/location test data for a supported
