@@ -38,11 +38,15 @@ done
 # complete ID for this remote entry point, not a moving branch or tag.
 [[ "$revision" =~ ^[0-9a-fA-F]{40}$ ]] || fail "Select the complete upstream commit ID with --revision."
 revision="${revision,,}"
+if (( EUID == 0 )); then
+    export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+    unset PYTHONPATH PYTHONHOME
+fi
 command -v git >/dev/null || fail "Install Git using your distribution, then rerun."
 # Administrative registration executes only the pinned, root-owned source,
 # not a checkout under another user's temporary-directory override.
 scratch="${TMPDIR:-/tmp}"
-if (( EUID == 0 )) && [[ -n "$register_owner" ]]; then scratch=/tmp; fi
+if (( EUID == 0 )); then scratch=/tmp; fi
 source_dir=$(mktemp -d "$scratch/telyx-source.XXXXXXXX") || fail "Could not create a temporary source directory."
 trap 'rm -rf -- "$source_dir"' EXIT
 trap 'exit 130' INT

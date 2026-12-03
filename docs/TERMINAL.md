@@ -51,8 +51,11 @@ runtime data; selected Telyx-managed tunnel services are paused and restored
 as described below.
 
 It detects a usable Python 3.11+ and reuses a compatible existing virtual
-environment. If one does not exist, it creates a project-local environment
-(default .venv). On Debian/Ubuntu, when no suitable installed interpreter
+environment. Before creating a new environment, the installer checks the known
+persistent and applicable checkout-local defaults. It reuses an unambiguous
+existing Telyx installation. A fresh checkout install uses `.venv`; a fresh
+release install uses the persistent environment. If more than one applicable
+legacy installation exists, select the intended `--venv` explicitly. On Debian/Ubuntu, when no suitable installed interpreter
 with venv/ensurepip exists, it offers the missing packages from the existing
 APT index and asks before any privileged install. It does not run an OS
 upgrade, routine package-index refresh, or automatic global Python update.
@@ -85,16 +88,25 @@ telyx --state /private/telyx enroll
 
 The owner launcher is installed in `~/.local/bin/telyx` and records the
 selected environment, state, and user service directories (no secrets).
-It is not an alias and does not require activation. Most Linux login shells
-include this directory when it exists; if yours does not, add
-`$HOME/.local/bin` to your normal login PATH once or use the shared
-system launcher below. The existing virtual-environment console command
+It is not an alias and uses the selected environment's Python, even when
+installation was invoked from another activated environment or the selected
+path contains spaces. Most Linux login shells include this directory when it
+exists. If PATH does not resolve to the selected launcher (including when a
+foreign or unrelated system command takes precedence), the installer reports
+that conflict and prints the actual owner command. Use that command or correct
+your login PATH once; the installer never edits shell profiles. The existing virtual-environment console command
 remains available for explicitly configured automation.
 
 An existing registration is reused, including custom paths, even when the
-update is launched from a different checkout. For an older installation
-without registration, specify its existing `--venv` and `--state` if they
-were customized. Use `--no-launcher` with explicitly separate paths for
+update is launched from a different checkout. For a legacy unregistered install,
+the known defaults are the persistent XDG/home locations and the applicable
+Telyx checkout's `.venv` (including a bootstrap invoked from that checkout).
+A unique installed runtime is preferred over an unrelated development venv.
+When multiple applicable installations or default state directories exist,
+select `--venv` or `--state` explicitly before updating. Arbitrary old custom
+paths cannot be inferred; pass those existing paths explicitly. A damaged
+shared registration is not treated as absence: recover it, use an intact
+owner registration, or specify both intended paths. Use `--no-launcher` with explicitly separate paths for
 a development or secondary environment; that does not change the selected
 native command. The installer never replaces an unrelated command, follows
 a launcher symlink, or silently changes a registered selection.
@@ -131,14 +143,40 @@ non-root user cannot launch this installation. For root invocation use the
 protected system command, never add an owner's writable bin directory to
 root's PATH.
 
-To repair a missing/damaged registration, rerun the verified installer with
-the same intended paths. If an unrelated command or different selection is
-reported, leave it untouched until the administrator and owner explicitly
-reconcile the old selection; remove only a verified Telyx launcher (not the
-runtime, state or service files) if deliberately changing the selection.
+To restore a missing registration, rerun the verified installer with the
+same intended paths. For damaged metadata, restore the correct registration
+or explicitly remove only the verified damaged Telyx launcher before
+re-registering. If an unrelated command or different selection is reported,
+leave it untouched until the administrator and owner explicitly reconcile
+PATH precedence or the old selection. Do not remove the runtime, state or
+service files.
 Re-register from the trusted release if a later release changes the shared
 launcher itself. Routine package updates as the selected owner retain the
 same system command, state and user service identity.
+
+### Existing root-owned installations
+
+An intentional pre-existing root-owned v0.1.1 runtime is not forced to
+change ownership. For that installation only, an administrator can upgrade
+it from a trusted root-owned checkout or pinned release by explicitly
+selecting the existing environment and intended private state:
+
+```sh
+bash install.sh --no-menu --venv /existing/root-owned/venv --state /existing/root-owned/state
+```
+
+Use the actual paths, not these examples. The same arguments work with
+the release installer. The runtime must already exist and its reachable
+application code and directory ancestry must remain protected from non-root
+writes. No root virtual environment is created by this upgrade path, and
+no state or session ownership is transferred. The owner launcher is
+root-only in effect; use the printed command if it is not on PATH. If there
+is no conflicting shared command, an administrator may register this
+existing root-owned installation with `--register-owner root --venv PATH
+--state PATH` to use the protected system command. This does not grant
+non-root access to root-owned state. A registered non-root installation
+remains the shared command's selected owner until deliberately reconciled;
+do not replace it to update an unrelated root installation.
 
 ## Release installer asset
 

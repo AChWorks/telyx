@@ -29,6 +29,8 @@ The private environment and state selection are retained on subsequent
 updates. For use from both a root terminal and that owner, complete the
 [one-time shared launcher registration](docs/TERMINAL.md#shared-command-from-root-and-the-installation-owner).
 Root then runs the same private installation as its actual owner, not as root.
+Existing intentionally root-owned installations have an explicit
+[legacy upgrade path](docs/TERMINAL.md#existing-root-owned-installations).
 Interactive installation can
 optionally configure a persistent OpenAI Secure MCP Tunnel; manage it from
 **MCP Tunnel Management** without keeping a terminal open. Local/Agent use

@@ -11,6 +11,8 @@ import json
 import os
 from pathlib import Path
 import pwd
+import shlex
+import shutil
 import stat
 import sys
 import tempfile
@@ -20,6 +22,14 @@ import tempfile
 REGISTRATION = None
 MARKER = "# Telyx native launcher registration v1\n"
 SYSTEM = Path("/usr/local/bin/telyx")
+
+
+class LauncherCollision(ValueError):
+    """An unrelated command or an unsafe launcher location."""
+
+
+class DamagedRegistration(ValueError):
+    """A recognizable Telyx registration that cannot be trusted."""
 
 
 def error(message):
@@ -33,10 +43,24 @@ def owned_directory(path, uid, private=False):
         error(f"Incorrect ownership or permissions: {path}")
 
 
-def protected_parent(path):
-    # Never create a privileged executable through a user-controlled path.
+def protected_parent(path, *, allow_sticky=False):
+    # System launchers require fully protected parents. An existing root
+    # runtime may also be inside a root-owned sticky temporary directory.
     for parent in reversed(path.parents):
+        if allow_sticky:
+            info = parent.lstat()
+            if stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and info.st_mode & stat.S_ISVTX:
+                continue
         owned_directory(parent, 0)
+
+
+def ensure_root_local_directory(path):
+    # Create only missing components under protected root-owned ancestors.
+    if not path.exists():
+        ensure_root_local_directory(path.parent)
+        path.mkdir(mode=0o700, exist_ok=True)
+    protected_parent(path)
+    owned_directory(path, 0)
 
 
 def local_path(account):
@@ -78,27 +102,51 @@ def resolve_path(value, default, account):
 
 
 def read_registration(path, uid):
-    """Read inert selection data only; do not evaluate launcher code."""
+    """Read inert registration data, never execute the command."""
     if not path.exists() and not path.is_symlink():
         return None
     info = path.lstat()
     if not stat.S_ISREG(info.st_mode) or info.st_uid != uid or info.st_mode & 0o022:
-        error(f"Launcher collision or unsafe ownership: {path}. Move or repair it explicitly.")
-    # All callers reading user-owned registration run as that user.
-    with path.open(encoding="utf-8") as stream:
-        if not stream.readline().startswith("#!") or stream.readline() != MARKER:
-            error(f"Unrelated executable at {path}; it was not overwritten.")
+        raise LauncherCollision(f"Launcher collision or unsafe ownership: {path}. Move or repair it explicitly.")
+    with path.open(encoding="utf-8", errors="replace") as stream:
+        shebang = stream.readline()
+        if stream.readline() != MARKER:
+            raise LauncherCollision(f"Unrelated executable at {path}; it was not overwritten.")
         line = stream.readline()
-    if not line.startswith("REGISTRATION = "):
-        error(f"Damaged Telyx registration at {path}. Restore or explicitly remove it.")
-    try:
-        record = ast.literal_eval(line[len("REGISTRATION = "):])
-        account_for(record)
-    except (ValueError, SyntaxError, KeyError, TypeError):
-        error(f"Damaged or obsolete Telyx registration at {path}. Restore or explicitly remove it.")
+        try:
+            if shebang == "#!/bin/sh\n":
+                if not line.startswith("'''exec' ") or stream.readline() != "' '''\n":
+                    raise ValueError("invalid launcher prologue")
+                line = stream.readline()
+            elif not shebang.startswith("#!"):
+                raise ValueError("invalid shebang")
+            if not line.startswith("REGISTRATION = "):
+                raise ValueError("missing selection")
+            record = ast.literal_eval(line[len("REGISTRATION = "):])
+            account_for(record)
+            # A truncated dispatcher is damaged even if its selection survived.
+            body = stream.read()
+            if ('\nif __name__ == "__main__":\n' not in body
+                    or "\n            dispatch(REGISTRATION, sys.argv[1:])\n" not in body):
+                raise ValueError("incomplete dispatcher")
+            compile(body, str(path), "exec")
+        except (ValueError, SyntaxError, KeyError, TypeError):
+            raise DamagedRegistration(
+                f"Damaged or obsolete Telyx registration at {path}. Restore or explicitly remove it."
+            ) from None
     if record["uid"] != uid and uid != 0:
-        error(f"Unexpected installation owner in {path}.")
+        raise DamagedRegistration(f"Unexpected installation owner in {path}.")
     return record
+
+
+def shared_registration():
+    if not SYSTEM.exists() and not SYSTEM.is_symlink():
+        return None
+    try:
+        protected_parent(SYSTEM)
+    except (OSError, ValueError) as exc:
+        raise LauncherCollision(f"Unsafe shared launcher location: {SYSTEM}. {exc}") from None
+    return read_registration(SYSTEM, 0)
 
 
 def owner_environment(account):
@@ -139,6 +187,44 @@ def apply_service_environment(record):
         os.environ.pop("DBUS_SESSION_BUS_ADDRESS", None)
 
 
+def validate_root_tree(root):
+    """Validate only code reachable from the explicitly selected root runtime."""
+    protected_parent(root, allow_sticky=True)
+    owned_directory(root, 0)
+    pending, seen = [root], set()
+    while pending:
+        directory = pending.pop()
+        info = directory.stat()
+        identity = (info.st_dev, info.st_ino)
+        if identity in seen:
+            continue
+        seen.add(identity)
+        for path in directory.iterdir():
+            info = path.lstat()
+            if info.st_uid != 0 or (not path.is_symlink() and info.st_mode & 0o022):
+                error(f"Root-owned installation contains an untrusted path: {path}")
+            if path.is_symlink():
+                target = path.resolve(strict=True)
+                protected_parent(target, allow_sticky=True)
+                target_info = target.stat()
+                if target_info.st_uid != 0 or target_info.st_mode & 0o022:
+                    error(f"Root-owned installation contains an untrusted link: {path}")
+                if target.is_dir():
+                    pending.append(target)
+            elif path.is_dir():
+                pending.append(path)
+
+
+def validate_root_location(path):
+    # Check existing components even when an explicitly chosen private
+    # state or service directory has not yet been initialized.
+    existing = path
+    while not existing.exists():
+        existing = existing.parent
+    protected_parent(existing, allow_sticky=True)
+    owned_directory(existing, 0)
+
+
 def validate_runtime(record):
     account = account_for(record)
     venv, state = Path(record["venv"]), Path(record["state"])
@@ -147,6 +233,12 @@ def validate_runtime(record):
     if not venv.is_dir():
         error(f"Registered environment is missing: {venv}. Rerun the installer as {account.pw_name}.")
     owned_directory(venv, account.pw_uid)
+    if account.pw_uid == 0:
+        # Only intentional continuity of an already existing root runtime.
+        # Never load code writable by a non-root user in this path.
+        validate_root_tree(venv)
+        for key in ("state", "config", "runtime"):
+            validate_root_location(Path(record[key]))
     if state.exists() or state.is_symlink():
         owned_directory(state, account.pw_uid, private=True)
     executable = venv / "bin/telyx"
@@ -184,6 +276,8 @@ def dispatch(record, args):
 
 def write_launcher(path, record, uid, interpreter):
     if uid == 0:
+        if path == local_path(pwd.getpwuid(0)):
+            ensure_root_local_directory(path.parent)
         protected_parent(path)
     else:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -193,10 +287,21 @@ def write_launcher(path, record, uid, interpreter):
         error(f"Different installation already registered at {path}. "
               "Use the existing paths or explicitly remove its launcher before selecting another.")
     source = Path(__file__).read_text(encoding="utf-8")
-    body = (f"#!{interpreter} -I\n" + MARKER
-            + f"REGISTRATION = {record!r}\n"
+    if uid == 0:
+        header = f"#!{interpreter} -I\n" + MARKER
+    else:
+        # The selected Python path may contain whitespace and shell characters.
+        # The POSIX shell/Python prologue encodes the path without evaluating it.
+        encoded = "".join(f"\\0{byte:03o}" for byte in os.fsencode(interpreter))
+        guard = ('if [ "$(/usr/bin/id -u)" != "$1" ]; then '
+                 'echo "Telyx owner launcher: from root use the protected system command." >&2; '
+                 'exit 1; fi; shift; exec "$@"')
+        header = ("#!/bin/sh\n" + MARKER + "'''exec' /bin/sh -c "
+                  + shlex.quote(guard) + f" telyx-owner {uid} "
+                  + "\"$(printf '%b' '" + encoded + "')\" -I \"$0\" \"$@\"\n' '''\n")
+    body = (header + f"REGISTRATION = {record!r}\n"
             + source.split("\n", 1)[1].replace("REGISTRATION = None\n", "", 1))
-    if old == record and path.read_text(encoding="utf-8") == body:
+    if old == record and path.read_text(encoding="utf-8") == body and os.access(path, os.X_OK):
         return
     fd, temporary = tempfile.mkstemp(prefix=".telyx-launcher-", dir=path.parent)
     try:
@@ -212,31 +317,60 @@ def write_launcher(path, record, uid, interpreter):
         Path(temporary).unlink(missing_ok=True)
 
 
+def existing_default(paths, fallback, option, *, venv=False):
+    """Reconcile only known applicable legacy paths, not arbitrary homes."""
+    paths = list(dict.fromkeys(paths))
+    existing = [p for p in paths if p.exists() or p.is_symlink()]
+    if venv:
+        # A Telyx runtime is stronger evidence than an otherwise unrelated
+        # development environment. Interrupted Telyx installs count too.
+        installed = [p for p in existing if (p / "bin/telyx").exists()
+                     or (p / "bin/telyx").is_symlink()
+                     or (p / ".telyx-install-fingerprint").exists()]
+        existing = installed or existing
+    if len(existing) > 1:
+        error("Multiple applicable existing Telyx paths: "
+              + ", ".join(map(str, existing)) + f". Select the intended {option} explicitly.")
+    return existing[0] if existing else fallback
+
+
 def selected_paths(account, venv, state, *, use_xdg=False, default_venv=None,
-                   private_install=False):
+                   checkout_venv=None, private_install=False):
     local = None if private_install else read_registration(local_path(account), account.pw_uid)
     shared = None
-    if not private_install and (SYSTEM.exists() or SYSTEM.is_symlink()):
+    if not private_install:
         try:
-            protected_parent(SYSTEM)
-            candidate = read_registration(SYSTEM, 0)
+            candidate = shared_registration()
             if candidate and candidate["uid"] == account.pw_uid:
                 shared = candidate
-        except (OSError, ValueError, SyntaxError, KeyError, TypeError):
+        except LauncherCollision:
             # An unrelated global command does not prevent a private install.
-            # System registration itself will report the collision.
             pass
+        except DamagedRegistration as exc:
+            # Never infer a new primary selection from broken metadata.
+            if local is None and not (venv and state):
+                raise
+            print(f"Telyx launcher: {exc} Using the explicit/local selection only.", file=sys.stderr)
     if local and shared and local != shared:
         error("Local and shared launcher selections conflict. Repair registration before updating.")
     old = local or shared
-    defaults = default_paths(account)
+    canonical_venv, canonical_state = default_paths(account)
+    persistent, default_state = canonical_venv, canonical_state
     if use_xdg:
-        defaults = (Path(os.environ.get("XDG_DATA_HOME", defaults[0].parents[1])) / "telyx/venv",
-                    Path(os.environ.get("XDG_STATE_HOME", defaults[1].parent)) / "telyx")
-    if default_venv:
-        defaults = Path(default_venv), defaults[1]
+        persistent = Path(os.environ.get("XDG_DATA_HOME", canonical_venv.parents[1])) / "telyx/venv"
+        default_state = Path(os.environ.get("XDG_STATE_HOME", canonical_state.parent)) / "telyx"
+    fallback = Path(default_venv) if default_venv else persistent
     if old:
         defaults = Path(old["venv"]), Path(old["state"])
+    else:
+        known = [persistent, canonical_venv, fallback]
+        if checkout_venv:
+            known.append(Path(checkout_venv))
+        defaults = (
+            fallback if venv else existing_default(known, fallback, "--venv", venv=True),
+            default_state if state else existing_default(
+                [default_state, canonical_state], default_state, "--state"),
+        )
     raw = (resolve_path(venv, defaults[0], account),
            resolve_path(state, defaults[1], account))
     for path in raw:
@@ -255,12 +389,37 @@ def selected_paths(account, venv, state, *, use_xdg=False, default_venv=None,
     return record
 
 
+def command_diagnostic(record, resolved):
+    """Verify PATH's selected command rather than merely its pathname."""
+    local = local_path(account_for(record))
+    if not resolved:
+        return f"telyx is not on PATH. The owner launcher is {local}."
+    path = Path(resolved).absolute()
+    try:
+        if path == local:
+            actual = read_registration(local, record["uid"])
+        elif path == SYSTEM:
+            actual = shared_registration()
+        else:
+            return f"PATH resolves telyx to a different command: {path}."
+    except (LauncherCollision, DamagedRegistration, OSError) as exc:
+        return str(exc)
+    if actual is None:
+        return f"Resolved Telyx launcher is missing: {path}."
+    if actual != record:
+        return f"PATH resolves telyx to another installation at {path} (owner: {actual['user']})."
+    if not os.access(path, os.X_OK):
+        return f"Resolved Telyx launcher is not executable: {path}."
+    return None
+
+
 def register_system(account, venv, state):
     if os.getuid() != 0:
         error("System registration requires an administrator. Install as the owner first.")
-    if account.pw_uid == 0:
-        error("Register the non-root owner of the shared installation, not root.")
-    # Resolve and validate owner-writable files only in an unprivileged child.
+    if account.pw_uid == 0 and not (venv and state):
+        error("For a pre-existing root-owned installation, explicitly select --venv and --state.")
+    # Resolve non-root owner-writable files only after dropping privileges
+    # in the child. An explicitly selected root runtime is validated as such.
     read_fd, write_fd = os.pipe()
     pid = os.fork()
     if pid == 0:
@@ -270,10 +429,10 @@ def register_system(account, venv, state):
             record = selected_paths(account, venv, state)
             validate_runtime(record)
             registered = read_registration(local_path(account), account.pw_uid)
-            if not registered and SYSTEM.exists():
+            if not registered:
                 try:
-                    registered = read_registration(SYSTEM, 0)
-                except (OSError, ValueError, KeyError, TypeError):
+                    registered = shared_registration()
+                except LauncherCollision:
                     pass
             if not state and not Path(record["state"]).exists() and registered != record:
                 # Legacy installs have no persisted state selection. Require an
@@ -313,6 +472,7 @@ def installer():
     parser.add_argument("--venv")
     parser.add_argument("--state")
     parser.add_argument("--default-venv")
+    parser.add_argument("--checkout-venv")
     parser.add_argument("--no-launcher", action="store_true")
     args = parser.parse_args()
     account = pwd.getpwnam(args.owner) if args.owner else pwd.getpwuid(os.getuid())
@@ -322,16 +482,30 @@ def installer():
     if account.pw_uid != os.getuid():
         error("Run installation as the selected owner, not as another account.")
     record = selected_paths(account, args.venv, args.state, use_xdg=True,
-                            default_venv=args.default_venv, private_install=args.no_launcher)
+                            default_venv=args.default_venv, checkout_venv=args.checkout_venv,
+                            private_install=args.no_launcher)
+    if account.pw_uid == 0:
+        if not (args.venv and args.state):
+            error("To upgrade an existing root-owned installation, explicitly select --venv and --state. "
+                  "Use --register-owner USER for a shared non-root installation.")
+        # Do not create a fresh root-owned runtime.
+        validate_runtime(record)
     if args.action == "paths":
         # A NUL-delimited result preserves spaces and other shell characters.
         sys.stdout.buffer.write(b"".join(os.fsencode(record[k]) + b"\0"
                                          for k in ("venv", "state", "config", "runtime")))
         return
     validate_runtime(record)
-    interpreter = str(Path(sys.executable).absolute())
+    interpreter = (str(Path(sys.executable).absolute()) if account.pw_uid == 0
+                   else str(Path(record["venv"]) / "bin/python"))
     write_launcher(local_path(account), record, account.pw_uid, interpreter)
-    print(f"Native launcher: {local_path(account)}")
+    native = local_path(account)
+    print(f"Native launcher: {native}")
+    diagnostic = command_diagnostic(record, shutil.which("telyx"))
+    if diagnostic:
+        print(f"Telyx launcher: {diagnostic} Use the owner launcher directly or correct PATH precedence.",
+              file=sys.stderr)
+    print("Start the menu: " + (shlex.quote(str(native)) if diagnostic else "telyx"))
 
 
 if __name__ == "__main__":

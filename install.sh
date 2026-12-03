@@ -52,10 +52,9 @@ find_python() {
     done < <(compgen -c python3. | sort -Vu)
     return 1
 }
-# Registration is an administrative operation, separate from executing the
-# selected user's installer/package. Never run an existing user venv as root.
-if [[ -n "$register_owner" ]]; then
-    (( EUID == 0 )) || fail "Run system registration from a trusted checkout/release as an administrator."
+# Root registration and explicit legacy-root upgrades only use a trusted
+# system interpreter. The normal owner install may use any supported Python.
+trusted_system_python() {
     system_python=""
     for candidate in /usr/bin/python3 /usr/local/bin/python3 /usr/bin/python3.[0-9]* /usr/local/bin/python3.[0-9]*; do
         [[ -x "$candidate" ]] || continue
@@ -76,14 +75,50 @@ if [[ -n "$register_owner" ]]; then
             system_python="$candidate"; break
         fi
     done
-    [[ -n "$system_python" ]] || fail "System registration requires a trusted system Python 3.11+."
+
+    [[ -n "$system_python" ]] || return 1
+    printf '%s\n' "$system_python"
+}
+if (( EUID == 0 )); then
+    # Never select an interpreter or subprocess from an activated user venv.
+    export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+    unset PYTHONPATH PYTHONHOME
+    if [[ -z "$register_owner" && ( -z "$env_dir" || -z "$state" ) ]]; then
+        fail "For an existing root-owned installation, explicitly select --venv and --state. For a shared non-root installation use --register-owner USER. No root runtime was created."
+    fi
+    selection_python=$(trusted_system_python) || fail "Administrative operations require a trusted system Python 3.11+."
+    # The operator executes a trusted release or checkout; verify its source
+    # paths before loading the helper or installing application code as root.
+    "$selection_python" -I - "$root" <<'PY_TRUST' || fail "Use a trusted root-owned release or checkout for administrative operations."
+import os, stat, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+def check(path, *, ancestor=False):
+    info = path.lstat()
+    if info.st_uid != 0 or stat.S_ISLNK(info.st_mode):
+        raise SystemExit(f"Untrusted root source path: {path}")
+    if info.st_mode & 0o022 and not (ancestor and stat.S_ISDIR(info.st_mode) and info.st_mode & stat.S_ISVTX):
+        raise SystemExit(f"Writable root source path: {path}")
+for parent in reversed(root.parents):
+    check(parent, ancestor=True)
+check(root)
+for item in (root / "install.sh", root / "scripts", root / "scripts/launcher.py"):
+    check(item)
+# Registration-only does not require the package sources.
+if (root / "src").exists():
+    for name in ("pyproject.toml", "README.md", "LICENSE", "NOTICE", "MANIFEST.in", "src"):
+        check(root / name)
+    for directory, dirs, files in os.walk(root / "src", followlinks=False):
+        for name in dirs + files:
+            check(Path(directory) / name)
+PY_TRUST
+fi
+if [[ -n "$register_owner" ]]; then
+    (( EUID == 0 )) || fail "Run system registration from a trusted checkout/release as an administrator."
     registration=(register-system --owner "$register_owner")
     [[ -z "$env_dir" ]] || registration+=(--venv "$env_dir")
     [[ -z "$state" ]] || registration+=(--state "$state")
-    exec "$system_python" -I "$root/scripts/launcher.py" "${registration[@]}"
-fi
-if (( EUID == 0 )); then
-    fail "Install or update as the intended installation owner. To register an existing non-root installation for root and its owner, use --register-owner USER. No root runtime or state was created."
+    exec "$selection_python" -I "$root/scripts/launcher.py" "${registration[@]}"
 fi
 
 printf '\nTelyx | Installation and update\nhttps://github.com/AChWorks/telyx\n\n'
@@ -128,11 +163,20 @@ provision_python() {
 
 # Resolve the selection before modifying any runtime, including legacy custom
 # paths explicitly provided by the owner. The registered paths win as defaults.
-if ! selection_python=$(find_python no); then
-    provision_python
-    selection_python="$python"
+if (( EUID != 0 )); then
+    if ! selection_python=$(find_python no); then
+        provision_python
+        selection_python="$python"
+    fi
 fi
 selection_args=(paths --default-venv "$default_venv")
+# A bootstrap's temporary checkout does not conceal an applicable caller
+# checkout. Only recognize a caller directory that is actually Telyx source.
+if [[ "$caller" != "$root" && -f "$caller/pyproject.toml" &&
+      -f "$caller/src/telyx/cli.py" && -f "$caller/install.sh" ]] &&
+   grep -Eq '^[[:space:]]*name[[:space:]]*=[[:space:]]*"telyx"' "$caller/pyproject.toml"; then
+    selection_args+=(--checkout-venv "$caller/.venv")
+fi
 $register_local || selection_args+=(--no-launcher)
 [[ -z "$env_dir" ]] || selection_args+=(--venv "$env_dir")
 [[ -z "$state" ]] || selection_args+=(--state "$state")
@@ -153,7 +197,7 @@ if [[ -e "$env_dir" || -L "$env_dir" ]]; then
     [[ -d "$env_dir" && ! -L "$env_dir" && -f "$env_dir/pyvenv.cfg" ]] || fail "The selected path is not a normal virtual environment. It was left untouched. Choose another path with --venv."
     python="$env_dir/bin/python"
     usable_python "$python" || fail "Existing environment is incompatible or damaged (Python 3.11+ required). It was preserved; choose another path with --venv."
-    "$python" -c 'import sys; assert sys.prefix != sys.base_prefix' || fail "Existing environment does not isolate Python packages."
+    "$python" -I -c 'import sys; assert sys.prefix != sys.base_prefix' || fail "Existing environment does not isolate Python packages."
     info "Reusing existing virtual environment."
 else
     if ! python=$(find_python); then
@@ -163,12 +207,12 @@ else
     "$python" -m venv "$env_dir" || fail "Virtual environment creation failed. Check disk space and Python venv support."
     python="$env_dir/bin/python"
 fi
-if ! "$python" -m pip --version >/dev/null 2>&1; then
+if ! "$python" -I -m pip --version >/dev/null 2>&1; then
     warn "pip is missing in the project environment; bootstrapping it with ensurepip."
-    "$python" -m ensurepip || fail "Could not initialize pip in .venv. Existing environment was not removed."
+    "$python" -I -m ensurepip || fail "Could not initialize pip in .venv. Existing environment was not removed."
 fi
 # Include all package inputs, not Git commit identity or unrelated docs/tests.
-fingerprint=$("$python" - <<'PY'
+fingerprint=$("$python" -I - <<'PY'
 import hashlib
 from pathlib import Path
 paths = [Path(p) for p in ("pyproject.toml", "README.md", "LICENSE", "NOTICE", "MANIFEST.in")]
@@ -180,8 +224,8 @@ print(h.hexdigest())
 PY
 )
 package_ready() {
-    "$python" -m pip check >/dev/null 2>&1 &&
-    "$python" - <<'PYTHON'
+    "$python" -I -m pip check >/dev/null 2>&1 &&
+    "$python" -I - <<'PYTHON'
 from importlib.util import find_spec
 from pathlib import Path
 spec = find_spec("telyx")
@@ -197,7 +241,7 @@ PYTHON
 stamp="$env_dir/.telyx-install-fingerprint"
 args=()
 if [[ -n "$state" ]]; then args+=(--state "$state"); fi
-selected_state=$("$python" - "${state:-}" <<'PY_STATE'
+selected_state=$("$python" -I - "${state:-}" <<'PY_STATE'
 import os, sys
 from pathlib import Path
 print(Path(sys.argv[1] or (Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "telyx")).expanduser().resolve())
@@ -211,7 +255,7 @@ fi
 if [[ -e "$selected_state/tunnel/settings.json" || -L "$selected_state/tunnel/settings.json" ]]; then managed=true; fi
 if [[ -f "$stamp" && "$(cat "$stamp")" == "$fingerprint" ]] &&
    package_ready &&
-   "$python" -m telyx.cli --help >/dev/null 2>&1; then
+   "$python" -I -m telyx.cli --help >/dev/null 2>&1; then
     info "Telyx and its dependencies are already ready. Nothing to install."
 else
     printf 'Installing/updating Telyx from this checkout (reuse satisfied dependencies)...\n'
@@ -221,11 +265,11 @@ else
     fi
     # No --upgrade or force-reinstall for dependencies. pip's resolver installs
     # only packages needed to satisfy this source's declared requirements.
-    "$python" -m pip install --disable-pip-version-check --upgrade-strategy only-if-needed . ||
+    "$python" -I -m pip install --disable-pip-version-check --upgrade-strategy only-if-needed . ||
         fail "Package installation failed. Review the pip output above; existing account state was not modified."
-    "$python" -m pip check || fail "Installed package requirements are inconsistent. Resolve the dependency errors above."
+    "$python" -I -m pip check || fail "Installed package requirements are inconsistent. Resolve the dependency errors above."
     package_ready || fail "Installed package does not match this checkout. Check the virtual environment."
-    "$python" -m telyx.cli --help >/dev/null || fail "Installed Telyx could not start."
+    "$python" -I -m telyx.cli --help >/dev/null || fail "Installed Telyx could not start."
     printf '%s\n' "$fingerprint" > "$stamp"
     ready_message=true
 fi
@@ -243,18 +287,11 @@ fi
 if $register_local; then
     "$selection_python" -I "$root/scripts/launcher.py" register-local --venv "$env_dir" --state "$state" ||
         fail "Package is installed, but native launcher registration failed. Resolve the reported collision and rerun."
-    native_path=$("$selection_python" -I -c 'import pwd,os; print(pwd.getpwuid(os.getuid()).pw_dir + "/.local/bin/telyx")')
-    resolved_command=$(command -v telyx 2>/dev/null || true)
-    if [[ "$resolved_command" != "$native_path" && "$resolved_command" != /usr/local/bin/telyx ]]; then
-        warn "The native launcher is $native_path. Open a fresh login shell; if another command shadows it or your distribution omits ~/.local/bin from PATH, see docs/TERMINAL.md."
-    fi
 fi
 if $ready_message; then info "Telyx is ready."; fi
 if $menu && [[ -t 0 && -t 1 ]]; then
-    exec "$python" -m telyx.cli "${args[@]}" interactive --offer-tunnel
+    exec "$python" -I -m telyx.cli "${args[@]}" interactive --offer-tunnel
 fi
-if $register_local; then
-    printf 'Start the menu: telyx\n'
-else
+if ! $register_local; then
     printf 'Start the menu: %q --state %q\n' "$env_dir/bin/telyx" "$state"
 fi
