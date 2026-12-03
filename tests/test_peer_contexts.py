@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock
 
 from telethon import types
 
-from telyx.config import Config
+from telyx.config import Config, TelyxError
 from telyx.core import Core
 from telyx.peers import peer_id
 from telyx.telegram import TelegramAccount, serialize_message
@@ -183,3 +183,47 @@ class ContextTests(unittest.IsolatedAsyncioTestCase):
         data = Config.model_validate_json((self.state/"config.json").read_text()).model_dump(exclude_none=True)
         self.assertEqual(data["accounts"]["alice"]["targets"]["probe"],{"username":"synthetic_bot"})
         self.assertEqual(data["accounts"]["alice"]["targets"]["group"],{"kind":"group","peer_id":peer_id(GROUP)})
+
+    async def test_registered_identity_and_provider_readback(self):
+        self.client.return_value=types.channels.ChannelParticipant(types.ChannelParticipant(101,None),[],[])
+        result=await self.session.read_registered_membership("channel")
+        self.assertEqual((result.state,result.is_member,result.peer.marked_id),
+                         ("member",True,peer_id(CHANNEL)))
+        self.assertEqual((await self.call("channel","identity"))["result"],
+                         {"user_id":101,"peer_id":peer_id(CHANNEL),"peer_namespace":"channel"})
+        self.assertEqual((await self.call("channel","read_registered_membership"))["error"]["kind"],"unknown_method")
+        self.client.reset_mock()
+        self.session.targets.pop("channel")
+        self.client.get_entity.side_effect=None
+        self.client.get_entity.return_value=GROUP
+        with self.assertRaisesRegex(TelyxError,"peer_identity_mismatch"):
+            await self.session.read_registered_membership("channel")
+        self.client.assert_not_awaited()
+
+
+    async def test_selected_account_discovery_stops_on_client_replacement(self):
+        async def dialogs(**kwargs):
+            yield SimpleNamespace(entity=BOT,id=peer_id(BOT))
+            self.session.client=AsyncMock()
+            yield SimpleNamespace(entity=GROUP,id=peer_id(GROUP))
+        self.client.iter_dialogs=dialogs
+        iterator=self.session.iter_peer_identities(limit=2)
+        self.assertEqual((await anext(iterator)).kind,"bot")
+        with self.assertRaisesRegex(TelyxError,"account_identity_changed"):
+            await anext(iterator)
+
+    async def test_membership_readback_stops_on_changed_context(self):
+        async def provider(request):
+            self.session.targets.pop("channel")
+            return types.channels.ChannelParticipant(types.ChannelParticipant(101,None),[],[])
+        self.client.side_effect=provider
+        with self.assertRaisesRegex(TelyxError,"membership_context_changed"):
+            await self.session.read_registered_membership("channel")
+
+    async def test_invite_readback_stops_on_changed_actor(self):
+        async def provider(request):
+            self.session.user_id=999
+            return types.ChatInviteAlready(GROUP)
+        self.client.side_effect=provider
+        with self.assertRaisesRegex(TelyxError,"account_identity_changed"):
+            await self.session.inspect_invite("synthetic-invite")

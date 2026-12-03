@@ -16,7 +16,7 @@ from pydantic import ConfigDict, Field, JsonValue, TypeAdapter, ValidationError,
 from .config import StrictModel, TelyxError
 from .diagnostic import exception_details, failure_log
 from .bot_api import contains_token, redact_json
-from .models import Scope, REQUESTS, CORE_METHODS, MESSAGE_MUTATIONS, WaitArgs, MediaItem, decode_media_content, validation_issues
+from .models import Scope, REQUESTS, CORE_METHODS, DURABLE_OPERATIONS, WaitArgs, MediaItem, decode_media_content, validation_issues
 from .store import digest, encode, now
 from .backend import BackendAssertion, assert_backend, hook_for
 from .predicates import Assertion
@@ -323,7 +323,7 @@ def validate_resolved_arguments(step, run_id, args):
         wait_args(args)
     elif step.action in CORE_METHODS:
         payload = {**step.scope.model_dump(), **args}
-        if step.action in MESSAGE_MUTATIONS:
+        if step.action in DURABLE_OPERATIONS:
             payload["operation_id"] = operation_id(run_id, step.id)
         REQUESTS[step.action].model_validate(payload)
 
@@ -389,7 +389,7 @@ def validate_literals(step, run_id):
                 raise TelyxError("invalid_request")
         if is_reference_free(step.args):
             payload = {**step.scope.model_dump(), **step.args}
-            if step.action in MESSAGE_MUTATIONS:
+            if step.action in DURABLE_OPERATIONS:
                 payload["operation_id"] = operation_id(run_id, step.id)
             model.model_validate(payload)
             return
@@ -581,7 +581,7 @@ class ScenarioRunner:
                 item = {"id": step_id, "action": action,
                         "scope": scope.model_dump() if scope else None,
                         "started_at": stamp, "response": None}
-                if action in MESSAGE_MUTATIONS:
+                if action in DURABLE_OPERATIONS:
                     item["operation_id"] = operation_id(run_id, step_id)
                 steps.append(item)
             else:
@@ -757,7 +757,7 @@ class ScenarioRunner:
             # Durable assertion evidence needs the hash and byte count, not
             # another copy of the attachment in the scenario journal.
             payload["include_content"] = False
-        if step.action in MESSAGE_MUTATIONS:
+        if step.action in DURABLE_OPERATIONS:
             payload["operation_id"] = operation_id(run_id, step.id)
         return await self.core.dispatch(step.action, payload, scenario_run_id=run_id)
 

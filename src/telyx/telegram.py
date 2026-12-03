@@ -21,7 +21,9 @@ from .diagnostic import exception_details, failure_log
 from .bot_api import redact, redact_json
 from .store import encode, now
 from .native_payload import native_media, payload_metadata, verify_payload
-from .peers import peer_id, peer_fields, peer_namespace, matches_context, sent_by_actor, owned_outgoing
+from .peers import (peer_id, peer_fields, peer_namespace, matches_context,
+                    sent_by_actor, owned_outgoing, iter_dialog_identities)
+from .native_membership import read_membership, read_invite
 from .message_content import (native_entities, projected_entities, redact_projected_links,
                               reply_context, verify_text, verify_content)
 
@@ -483,6 +485,35 @@ class TelegramAccount:
     async def identity(self, target):
         _, bot = await self.resolve(target)
         return {"user_id": self.user_id, **peer_fields(peer_id(bot))}
+
+    async def iter_peer_identities(self, *, limit=None, folder=None):
+        # Internal native iterator, not a machine or terminal grant.
+        await self.connect()
+        client, actor = self.client, self.user_id
+        async for identity in iter_dialog_identities(client, actor, limit=limit, folder=folder):
+            if self.client is not client or self.user_id != actor:
+                raise TelyxError("account_identity_changed")
+            yield identity
+
+    async def read_registered_membership(self, target):
+        # Internal readback, not a public action. Use the same verified
+        # session owner and registered peer binding as existing workflows.
+        client, entity = await self.resolve(target)
+        actor = self.user_id
+        result = await read_membership(client, entity, actor)
+        if self.client is not client or self.user_id != actor or self.targets.get(target) is not entity:
+            raise TelyxError("membership_context_changed")
+        return result
+
+    async def inspect_invite(self, invite_hash):
+        # Internal readback. Future public callers must establish their
+        # own scoped authority before passing a private invite reference.
+        await self.connect()
+        client, actor = self.client, self.user_id
+        result = await read_invite(client, invite_hash, actor)
+        if self.client is not client or self.user_id != actor:
+            raise TelyxError("account_identity_changed")
+        return result
 
     async def history(self, target, limit, before_id):
         client, bot = await self.resolve(target)

@@ -9,10 +9,10 @@ kind: Product
 metadata:
   name: telyx
   title: Telyx
-  description: Telegram development, testing and automation toolkit for humans, software and AI agents.
+  description: Telegram management, testing and automation toolkit for humans, software and AI agents.
 spec:
-  type: telegram-development-toolkit
-  lifecycle: planned
+  type: telegram-management-toolkit
+  lifecycle: active
   system: telyx
   ownership: AChWorks
   documentation:
