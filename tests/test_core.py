@@ -471,8 +471,7 @@ class KeyboardTests(unittest.IsolatedAsyncioTestCase):
                           Path("unused.session"), None, {"probe": TargetConfig(username="probe_bot")})
         session = TelegramAccount(account, MagicMock(), MagicMock(), MagicMock(), MagicMock())
         session.user_id = 101
-        bot = MagicMock(spec=types.User)
-        bot.id = 202
+        bot = types.User(id=202, bot=True, username="probe_bot", access_hash=123)
         message = MagicMock(spec=types.Message)
         message.id, message.chat_id, message.sender_id, message.out = 12, 202, 202, False
         message.reply_markup = types.ReplyInlineMarkup(rows=[
