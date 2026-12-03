@@ -345,7 +345,7 @@ class EffectiveAuthority:
         # Thread and explicit participant subresources use the same marked
         # peer grant as monoforum_history/participant_read. Ordinary sender
         # metadata remains evidence of the selected chat as before.
-        for field in ("thread_peer_id","participant_id","source_marked_id","destination_marked_id"):
+        for field in ("thread_peer_id","participant_id","source_marked_id","destination_marked_id","community_marked_id"):
             mid=event.get(field)
             if type(mid) is int:
                 self.check(req,method,marked_id=mid)

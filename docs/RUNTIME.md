@@ -212,6 +212,12 @@ JSON request/result. CLI and API operations:
 | chat_create | network/account, operation_id, kind (basic_group/supergroup/broadcast/forum), title; about for non-basic creation, explicit initial_member_ids for basic groups |
 | chat_inspect | exact native group/channel metadata and creator/forum evidence |
 | chat_configure | operation_id, field, typed value; see native chat settings below |
+| chat_usernames_read / chat_username_check | Editable/collectible native channel/supergroup username inventory; check exact requested name without assigning it |
+| chat_username_toggle / chat_username_order | operation_id, username and active boolean or exact active username order; verify native inventory while preserving omitted aliases |
+| chat_photo_read / chat_photo_history | Current native photo/video ID, or ordinary group/channel photo service messages with limit and before_id |
+| chat_photo_upload | operation_id, filename, content_base64 or same-peer scoped artifact, kind (photo/video), optional video_start_ts for video |
+| chat_photo_select | operation_id, exact same-chat historical photo service message_id; reselect that native photo, not an arbitrary file reference |
+| chat_photo_clear | operation_id, optional exact current photo_id compare-and-clear; does not delete historical photo messages |
 | chat_reactions_set | operation_id, optional policy (none/all/some), reactions_limit and paid_enabled; patch explicit fields |
 | chat_convert | operation_id, kind (supergroup/gigagroup); one-way native conversion with exact destination identity |
 | chat_links | native marked peer references for discussion, migration, Community and monoforum relations |
@@ -235,6 +241,7 @@ JSON request/result. CLI and API operations:
 | community_link_set | operation_id, marked_id, state (visible/hidden/deleted); native link effect or pending approval |
 | community_request_decide | operation_id, marked_id, approve; verify exact pending request decision |
 | community_participant_chats | participant_id (marked peer ID); native created/joined chats for that participant |
+| Community photos | The same chat_photo_read/upload/clear contracts use the exact Community snapshot; ordinary message-history selection is not a Community operation |
 | topic_list | optional query, offset and limit; native topic pagination |
 | topic_read | exact topic_id; active/deleted state and available account-specific read pointers, notifications and draft scoped to the selected peer |
 | topic_create | operation_id, title, optional icon_color/icon_emoji_id; verified native topic ID |
@@ -289,6 +296,17 @@ JSON request/result. CLI and API operations:
 | click | operation_id, message_id, row, column, exactly one current callback_key or button_key, optional topic_id or thread_peer_id |
 | operation | operation_id; inspect a previous result without sending |
 
+Editable username changes continue through `chat_configure(field="username")`
+and compare the editable alias rather than the first active collectible alias.
+Account/chat username operations share the verified inventory and preserve
+omitted aliases. Photo uploads share scoped artifact and native file handling.
+Verify the exact returned photo against the full current chat/Community
+snapshot; retain the acknowledged ID and source digest for recovery.
+Clearing the current photo does not delete historical service messages.
+Historical selection uses a native same-chat service message, not an arbitrary
+file reference. Community current-photo operations use its distinct snapshot;
+the ordinary history path does not apply to a Community.
+
 Previously resolved configured targets receive peer observations. Call identity
 to establish observation; history and mutations also connect/resolve as needed.
 The same Event Journal stores normal message/edit/correlated deletion evidence,
@@ -305,7 +323,7 @@ numbers, authorization hashes, invitation secrets or raw service payloads.
 Account observations use the selected enrolled actor, never another target.
 The same cursor, retention, predicate, timeout and durable scenario machinery
 serves both streams. Existing peer grants apply to explicit participant/thread
-and migration identities in returned events and retained scenario evidence.
+and migration/Community identities in returned events and retained scenario evidence.
 Event pages continue across filtered entries; a provider cursor is metadata,
 not the local sequence or a completeness claim.
 Callback correlation keys

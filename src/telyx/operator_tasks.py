@@ -83,6 +83,11 @@ BUSINESS = (
 CHAT_SETTINGS = (
     ("Inspect chat","chat_inspect"),("Change chat setting","chat_configure"),("Configure available reactions","chat_reactions_set"),
     ("Convert chat","chat_convert"),("Read linked chats","chat_links"),("Set / clear discussion link","chat_discussion_set"),
+    ("Read chat usernames","chat_usernames_read"),("Check username","chat_username_check"),
+    ("Activate / deactivate collectible username","chat_username_toggle"),("Reorder usernames","chat_username_order"),
+    ("Read current chat photo","chat_photo_read"),("Read photo history","chat_photo_history"),
+    ("Upload chat photo / video","chat_photo_upload"),("Select historical chat photo","chat_photo_select"),
+    ("Clear current chat photo","chat_photo_clear"),
     ("Read channel direct-message settings","chat_direct_messages_read"),("Configure channel direct messages","chat_direct_messages_set"),
 )
 PARTICIPANTS = (
@@ -101,6 +106,8 @@ INVITATIONS = (
 COMMUNITY = (
     ("Inspect Community","community_inspect"),("Create Community","community_create"),
     ("Change Community setting","community_configure"),("Expand / collapse Community","community_collapsed_set"),
+    ("Read current Community photo","chat_photo_read"),("Upload Community photo / video","chat_photo_upload"),
+    ("Clear current Community photo","chat_photo_clear"),
     ("Read link requests","community_link_requests"),("Set linked peer state","community_link_set"),
     ("Approve / decline link request","community_request_decide"),("Decide all pending requests","community_requests_decide"),
     ("Read participant joined chats","community_participant_chats"),("Ban / unban Community participant","community_participant_ban_set"),

@@ -258,6 +258,23 @@ class RetentionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(store.paths(refs[0])[0].exists())
         self.assertFalse(store.paths(refs[1])[0].exists())
 
+    async def test_unresolved_chat_photo_preserves_staged_content(self):
+        refs=[ArtifactRef(sha256=hashlib.sha256(raw).hexdigest(),size=len(raw)) for raw in (b"photo",b"other")]
+        store=ArtifactStore(self.state,"a"*64)
+        for ref,raw in zip(refs,(b"photo",b"other")):
+            store.put(ref,0,raw)
+            stamp=(STAMP-timedelta(days=100)).timestamp()
+            os.utime(store.paths(ref)[0],(stamp,stamp))
+        await self.core.sessions["alice"].identity("probe")
+        self.core.journal.begin("chat-photo",SCOPE_KEY,"fingerprint",
+            {"action":"chat_photo_upload","content_sha256":refs[0].sha256,"content_size":refs[0].size})
+        self.core.journal.finish("chat-photo",{"ok":False,"outcome":"outcome_unknown"})
+        await self.stop()
+        result=cleanup(self.state,stamp=STAMP,apply=True)
+        self.assertTrue(result["ok"],result)
+        self.assertTrue(store.paths(refs[0])[0].exists())
+        self.assertFalse(store.paths(refs[1])[0].exists())
+
     async def test_unresolved_album_and_replacement_keep_every_referenced_artifact(self):
         contents=(b"album one",b"album two",b"edit",b"unrelated")
         refs=[ArtifactRef(sha256=hashlib.sha256(raw).hexdigest(),size=len(raw)) for raw in contents]

@@ -13,7 +13,8 @@ from telethon.tl.types import communities
 from .bot_api import redact_json
 from .config import TelyxError
 from .peers import describe_peer,peer_id
-from .native_chats import full_chat
+from .native_chats import full_chat,exact_chat_record
+from .diagnostic import native_readback_error
 from .native_membership import Membership
 from .native_folders import resolve_inputs
 from .native_participants import read_participant,subject_reference,rights_projection,banned_fields
@@ -40,10 +41,14 @@ async def community_snapshot(client,entity,actor,check):
     check()
     if not isinstance(response,types.messages.ChatFull) or not isinstance(response.full_chat,types.CommunityFull):
         raise TelyxError("community_snapshot_unavailable")
-    matches=[row for row in response.chats if isinstance(row,types.Community) and row.id==entity.id]
-    if len(matches)!=1 or response.full_chat.id!=entity.id:
+    if response.full_chat.id!=entity.id:
         raise TelyxError("community_identity_mismatch")
-    actual=matches[0]
+    try:
+        actual=exact_chat_record(response.chats,identity.marked_id)
+    except TelyxError as exc:
+        raise TelyxError("community_identity_mismatch",reason=exc.details["reason"]) from None
+    if not isinstance(actual,types.Community):
+        raise TelyxError("community_identity_mismatch")
     current,_=community_context(actual,actor)
     if current.marked_id!=identity.marked_id:
         raise TelyxError("community_identity_mismatch")
@@ -232,8 +237,7 @@ async def create_community(client,entity,actor,req,check,authorize,progress):
                             "affected_peer_ids":affected,
                             "transition":"created_and_verified","basis":"native_community_snapshot"})
     except Exception as exc:
-        raise TelyxError("community_creation_readback_unconfirmed",error_type=type(exc).__name__,
-                         reason=exc.details["kind"] if isinstance(exc,TelyxError) else "native_readback_failed") from None
+        raise native_readback_error("community_creation_readback_unconfirmed",exc) from None
 
 
 async def configure_community(client,entity,actor,req,check,authorize):
@@ -271,8 +275,7 @@ async def configure_community(client,entity,actor,req,check,authorize):
             raise TelyxError("community_configuration_unconfirmed")
         authorize()
     except Exception as exc:
-        raise TelyxError("community_configuration_readback_unconfirmed",error_type=type(exc).__name__,
-                         reason=exc.details["kind"] if isinstance(exc,TelyxError) else "native_readback_failed") from None
+        raise native_readback_error("community_configuration_readback_unconfirmed",exc) from None
     return redact_json({"marked_id":identity.marked_id,**after,"transition":"requested_state_verified"})
 
 
@@ -346,8 +349,7 @@ async def ban_community_participant(client,entity,actor,req,check,authorize,prog
             authorize(mid)
         progress({**evidence,"stage":"community_ban_verified"})
     except Exception as exc:
-        raise TelyxError("community_ban_readback_unconfirmed",error_type=type(exc).__name__,
-                         reason=exc.details["kind"] if isinstance(exc,TelyxError) else "native_readback_failed") from None
+        raise native_readback_error("community_ban_readback_unconfirmed",exc) from None
     return {"marked_id":identity.marked_id,"participant_id":req.participant_id,
             "banned":req.banned,"detached_creator_chat_ids":sorted(created),
             "removed_from_chat_ids":sorted(joined-created),"affected_peer_ids":sorted(affected),
@@ -441,8 +443,7 @@ async def change_community(client,entity,actor,req,method,check,authorize,progre
             if bool(observed.collapsed_in_dialogs)!=req.collapsed:
                 raise TelyxError("community_effect_unconfirmed")
         except Exception as exc:
-            raise TelyxError("community_readback_unconfirmed",error_type=type(exc).__name__,
-                             reason=exc.details["kind"] if isinstance(exc,TelyxError) else "native_readback_failed") from None
+            raise native_readback_error("community_readback_unconfirmed",exc) from None
         return {**result,"collapsed":req.collapsed,"transition":"requested_state_verified"}
 
     mid=req.marked_id
@@ -537,5 +538,4 @@ async def change_community(client,entity,actor,req,method,check,authorize,progre
                         "affected_peer_ids":sorted(affected),"transition":"pending_approval_verified"}
         raise TelyxError("community_link_effect_unconfirmed")
     except Exception as exc:
-        raise TelyxError("community_link_readback_unconfirmed",error_type=type(exc).__name__,
-                         reason=exc.details["kind"] if isinstance(exc,TelyxError) else "native_readback_failed") from None
+        raise native_readback_error("community_link_readback_unconfirmed",exc) from None

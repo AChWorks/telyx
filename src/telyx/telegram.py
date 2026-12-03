@@ -34,6 +34,8 @@ from .native_chats import (read_chat, change_chat, prepare_creation, change_reac
                            convert_chat, read_chat_links, change_discussion)
 from .native_topics import (list_topics, read_topic, change_topic, send_topic_message,
                             history_topic, message_topic, topic_reply)
+from .native_chat_media import read_chat_photo,change_chat_photo
+from .native_chats import read_chat_usernames,check_chat_username,change_chat_username
 from .native_communities import (list_communities,read_community,link_requests as community_requests,
                                  participant_chats as community_participant_chats,create_community,change_community,
                                  community_membership)
@@ -880,6 +882,22 @@ class TelegramAccount:
             return await change_dialog(client,entity,actor,req,method,check,authorize,progress)
         return invoke
 
+    async def chat_usernames_read(self,req):
+        client,entity,actor,check=await self.participant_context(req.target)
+        return redact_json(await read_chat_usernames(client,entity,actor,check))
+
+    async def chat_username_check(self,req):
+        client,entity,actor,check=await self.participant_context(req.target)
+        return redact_json(await check_chat_username(client,entity,actor,req,check))
+
+    async def chat_photo_read(self,req):
+        client,entity,actor,check=await self.participant_context(req.target)
+        return await read_chat_photo(client,entity,actor,req,"chat_photo_read",check)
+
+    async def chat_photo_history(self,req):
+        client,entity,actor,check=await self.participant_context(req.target)
+        return await read_chat_photo(client,entity,actor,req,"chat_photo_history",check)
+
     async def chat_inspect(self, req):
         client, entity, actor, check = await self.participant_context(req.target)
         return await read_chat(client,entity,actor,check)
@@ -1016,6 +1034,11 @@ class TelegramAccount:
     async def prepare_chat_management(self,method,req,authorize,*,progress):
         client,entity,actor,check=await self.participant_context(req.target)
         async def invoke():
+            if method.startswith("chat_photo_"):
+                return await change_chat_photo(client,entity,actor,req,method,check,authorize,progress)
+            if method in ("chat_username_toggle","chat_username_order"):
+                return redact_json(await change_chat_username(client,entity,actor,req,
+                    method.removeprefix("chat_username_"),check,authorize))
             if method=="chat_configure":
                 return await change_chat(client,entity,actor,req,check,authorize)
             if method=="chat_reactions_set":

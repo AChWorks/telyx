@@ -5,6 +5,7 @@
 
 """Native group/channel creation and individually verified settings."""
 from dataclasses import asdict
+from types import SimpleNamespace
 
 from telethon import errors, functions, types, utils
 
@@ -13,6 +14,7 @@ from .config import TelyxError
 from .native_membership import channel_reference, read_membership, basic_snapshot
 from .native_participants import subject_reference, banned_fields
 from .peers import describe_peer, peer_id
+from .native_usernames import username_inventory,check_name,change_name
 
 CHAT_KINDS = frozenset({"basic_group","supergroup","broadcast","gigagroup"})
 
@@ -103,8 +105,34 @@ def project_reactions(native):
             "paid_enabled":bool(native.paid_reactions_available) if isinstance(native,types.ChannelFull) else None}
 
 
-async def read_chat(client, entity, actor, check, *, project=True):
-    current,actual,native=await full_chat(client,entity,actor,check)
+async def read_chat_usernames(client,entity,actor,check,*,include_chat=False):
+    peer,actual,native=await full_chat(client,entity,actor,check)
+    if not isinstance(actual,types.Channel):
+        raise TelyxError("chat_usernames_unavailable",peer_kind=peer.kind)
+    return {**(project_chat(peer,actual,native) if include_chat else {}),
+            "marked_id":peer.marked_id,**username_inventory(actual),"basis":"native_chat_usernames"}
+
+
+async def check_chat_username(client,entity,actor,req,check):
+    peer,_,channel=chat_context(entity,actor)
+    if channel is None:
+        raise TelyxError("chat_usernames_unavailable",peer_kind=peer.kind)
+    return {"marked_id":peer.marked_id,**await check_name(client,req,check,
+                functions.channels.CheckUsernameRequest(channel,req.username))}
+
+
+async def change_chat_username(client,entity,actor,req,action,check,authorize,*,include_chat=False):
+    peer,_,channel=chat_context(entity,actor)
+    if channel is None:
+        raise TelyxError("chat_usernames_unavailable",peer_kind=peer.kind)
+    def verify_ack(ack):
+        if ack is not True:
+            raise TelyxError("username_ack_unconfirmed")
+    return await change_name(client,req,action,check,authorize,
+        lambda:read_chat_usernames(client,entity,actor,check,include_chat=include_chat),functions.channels,(channel,),verify_ack)
+
+
+def project_chat(current,actual,native):
     value = {"peer":asdict(current), "marked_id":current.marked_id,
              "title":actual.title, "about":native.about,
              "creator":bool(actual.creator),
@@ -130,18 +158,27 @@ async def read_chat(client, entity, actor, check, *, project=True):
                      slowmode_seconds=native.slowmode_seconds or 0,
                      forum_tabs=bool(actual.forum_tabs),
                      signatures={"enabled":bool(actual.signatures),"profiles":bool(actual.signature_profiles)})
+    return value
+
+
+async def read_chat(client,entity,actor,check,*,project=True):
+    value=project_chat(*await full_chat(client,entity,actor,check))
     return redact_json(value) if project else value
 
 
 async def change_chat(client, entity, actor, req, check, authorize):
     """One native setter per durable operation; no silent partial patch."""
     peer, input_peer, channel = chat_context(entity,actor)
-    before = await read_chat(client,entity,actor,check,project=False)
-    authorize()
     field,value=req.field,req.value
+    if field=="username":
+        if channel is None:
+            raise TelyxError("chat_setting_not_supported_for_peer",field=field)
+        return redact_json(await change_chat_username(client,entity,actor,SimpleNamespace(username=value),
+                                          "set",check,authorize,include_chat=True))
+    before=await read_chat(client,entity,actor,check,project=False)
+    authorize()
     expected=value
     channel_methods={
-        "username":functions.channels.UpdateUsernameRequest,
         "join_to_send":functions.channels.ToggleJoinToSendRequest,
         "join_request":functions.channels.ToggleJoinRequestRequest,
         "hidden_prehistory":functions.channels.TogglePreHistoryHiddenRequest,
@@ -191,8 +228,6 @@ async def change_chat(client, entity, actor, req, check, authorize):
         native=functions.channels.ToggleForumRequest(channel,expected["enabled"],expected["tabs"])
     else:
         native=channel_methods[field](channel,value)
-        if field=="username":
-            observed=observed or ""
     if observed==expected:
         return redact_json({**before,"transition":"already_in_requested_state"})
     try:
@@ -206,11 +241,7 @@ async def change_chat(client, entity, actor, req, check, authorize):
     except Exception as exc:
         raise TelyxError("chat_readback_unavailable",error_type=type(exc).__name__) from None
     actual=after.get(field)
-    if field=="username":
-        actual=actual or ""
-        expected=expected.casefold()
-        actual=actual.casefold()
-    elif field=="forum":
+    if field=="forum":
         actual={"enabled":after["forum"],"tabs":after["forum_tabs"]}
     if actual!=expected:
         raise TelyxError("chat_effect_unconfirmed",field=field)

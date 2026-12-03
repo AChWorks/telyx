@@ -11,6 +11,7 @@ from .diagnostic import native_readback_error
 from .peers import peer_id
 from .native_account import self_snapshot
 from .values import digest
+from .native_file_content import upload_native_file
 
 MEDIA_READS = {"account_autosave_read", "account_autodownload_read", "account_ringtones_list", "account_profile_photos_list"}
 MEDIA_MUTATIONS = {"account_autosave_set", "account_autodownload_set", "account_profile_photo_upload",
@@ -148,22 +149,10 @@ async def read_photos(client, actor, req, check):
             "basis":"native_own_profile_photos"}
 
 
-async def upload_account_file(client, req, check, authorize):
-    check()
-    authorize(None)
-    async with req.open_content() as stream:
-        uploaded = await client.upload_file(stream, file_name=req.filename, file_size=req.content_ref.size)
-    check()
-    authorize(None)
-    if not isinstance(uploaded, (types.InputFile, types.InputFileBig)):
-        raise TelyxError("account_file_upload_unconfirmed")
-    return uploaded
-
-
 async def change_profile_photo(client, actor, req, method, check, authorize, progress):
     if method == "account_profile_photo_upload":
         before, _ = await profile_photo_state(client, actor, check)
-        uploaded = await upload_account_file(client,req,check,authorize)
+        uploaded = await upload_native_file(client,req,check,lambda:authorize(None),error_kind="account_file_upload_unconfirmed")
         options = {"video":uploaded,"video_start_ts":req.video_start_ts} if req.kind=="video" else {"file":uploaded}
         request = functions.photos.UploadProfilePhotoRequest(fallback=req.fallback, **options)
     else:
@@ -264,7 +253,7 @@ async def change_ringtone(client, req, method, check, authorize, progress):
             raise native_readback_error("ringtone_remove_readback_unconfirmed",exc) from None
         return {"document_id":req.document_id,"transition":"requested_state_verified",
                 "basis":"native_saved_ringtones"}
-    uploaded = await upload_account_file(client,req,check,authorize)
+    uploaded = await upload_native_file(client,req,check,lambda:authorize(None),error_kind="account_file_upload_unconfirmed")
     doc = await client(functions.account.UploadRingtoneRequest(uploaded,req.filename,req.mime_type))
     try:
         check()

@@ -190,6 +190,28 @@ class NativeUpdateTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("private rejection",str(event))
 
 
+    async def test_community_and_photo_service_metadata_scope(self):
+        await self.establish("supergroup")
+        peer=types.PeerChannel(SUPERGROUP.id)
+        community=peer_id(types.PeerChannel(820))
+        photo=types.Photo(55,91,b"private-reference",NOW,[],1)
+        for i,action in enumerate((types.MessageActionChangeCommunity(820),
+                types.MessageActionChatJoinedViaCommunity(820),
+                types.MessageActionChangeCommunity(),
+                types.MessageActionChatEditPhoto(photo),
+                types.MessageActionChatDeletePhoto()),1):
+            await self.emit(types.UpdateNewChannelMessage(
+                types.MessageService(id=i,peer_id=peer,date=NOW,action=action),i,1))
+        rows=await self.peer_events("supergroup")
+        self.assertEqual([r["community_marked_id"] for r in rows[:3]],[community,community,None])
+        self.assertEqual(rows[3]["photo_id"],55)
+        self.assertIsNone(rows[4]["photo_id"])
+        self.assertTrue(all(r["readback_required"] for r in rows))
+        self.assertNotIn("private-reference",str(rows))
+        self.grant("custom_access",methods=["events"],peer_ids=[SID])
+        filtered=await self.peer_events("supergroup")
+        self.assertEqual([r["message_id"] for r in filtered],[3,4,5])
+
     async def test_explicit_recovery_is_queued_not_complete_and_preserves_cursor(self):
         await self.establish("channel")
         await self.emit(types.UpdateChannelTooLong(CHANNEL.id,pts=20))

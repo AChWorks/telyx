@@ -75,6 +75,18 @@ def verify_file_content(message,item,options,error_kind):
         raise TelyxError(error_kind, expected_kind=redact(expected), observed_kind=kind)
 
 
+async def upload_native_file(client,req,check,authorize,*,error_kind="native_file_upload_unconfirmed"):
+    check()
+    authorize()
+    async with req.open_content() as stream:
+        uploaded=await client.upload_file(stream,file_name=req.filename,file_size=req.content_ref.size)
+    check()
+    authorize()
+    if not isinstance(uploaded,(types.InputFile,types.InputFileBig)):
+        raise TelyxError(error_kind)
+    return uploaded
+
+
 async def prepare_file(client,item,options,check,authorize,*,album=False):
     """Use the installed SDK upload/attribute path without sending a message."""
     check()

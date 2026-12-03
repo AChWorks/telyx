@@ -125,7 +125,8 @@ def operation_intent(method, req):
         return {"action":method,"thread_peer_id":req.thread_peer_id,
                 "parameters_sha256":digest(req.model_dump(exclude={"operation_id"}))}
     if method in CHAT_MUTATIONS:
-        return {"action":method,"admin_id":getattr(req,"admin_id",None),
+        return {"action":method,**(media_intent(req) if method in PEER_FILE_MUTATIONS else {}),
+                "admin_id":getattr(req,"admin_id",None),
                 "invite_ref":getattr(req,"invite_ref",None),
                 "topic_id":getattr(req,"topic_id",None),
                 "parameters_sha256":digest(req.model_dump(exclude={"operation_id"}))}
@@ -804,7 +805,8 @@ class Core:
                             row["requester_outside_grant"]=True
                 self.authority.check_related_evidence(req,method,method,result)
                 return {"ok":True,"result":result}
-            if method in ("chat_inspect","chat_links","chat_direct_messages_read","topic_read","topic_list","dialog_read"):
+            if method in ("chat_inspect","chat_links","chat_direct_messages_read","topic_read","topic_list","dialog_read",
+                          "chat_usernames_read","chat_username_check","chat_photo_read","chat_photo_history"):
                 result=await getattr(session,method)(req)
                 self.guard_evidence(req)
                 self.authority.check(req,method)
@@ -1113,6 +1115,8 @@ class Core:
                 req.attach_store(selected)
                 source_namespace=self.artifact_namespace(source_scope,source_key)
             if method in PEER_FILE_MUTATIONS:
+                if method=="chat_photo_upload" and self.accounts[req.account].targets[req.target].kind=="monoforum":
+                    raise TelyxError("chat_management_semantics_unavailable",peer_kind="monoforum")
                 items=req.files if method=="send_album" else [req]
                 if any(item.artifact is not None for item in items):
                     artifact_req=await self.artifact_scope(session,req,method)
@@ -1123,7 +1127,7 @@ class Core:
                         # Existing whole-forum staging is a legitimate source
                         # for sends into any of its topics. Never search a
                         # different topic or an unscoped monoforum namespace.
-                        if (item.artifact is not None and artifact_req.topic_id is not None
+                        if (item.artifact is not None and getattr(artifact_req,"topic_id",None) is not None
                                 and store.info(item.artifact)["status"]=="missing"):
                             selected=self.artifacts(artifact_req.model_copy(update={"topic_id":None}),scope)
                         item.attach_store(selected)

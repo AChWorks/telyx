@@ -323,6 +323,21 @@ def normalize(update,actor):
                 fields["participant_ids"]=[user(identifier) for identifier in action.users]
             elif isinstance(action,types.MessageActionChatDeleteUser):
                 fields["participant_id"]=user(action.user_id)
+            elif isinstance(action,(types.MessageActionChangeCommunity,types.MessageActionChatJoinedViaCommunity)):
+                raw=action.community_id
+                if raw is None and isinstance(action,types.MessageActionChangeCommunity):
+                    fields["community_marked_id"]=None
+                elif type(raw) is int and raw>0:
+                    fields["community_marked_id"]=channel(raw)
+                fields["readback_required"]=True
+            elif isinstance(action,types.MessageActionChatEditPhoto):
+                if isinstance(action.photo,types.Photo):
+                    fields["photo_id"]=action.photo.id
+                    fields["has_video"]=bool(action.photo.video_sizes)
+                fields["readback_required"]=True
+            elif isinstance(action,types.MessageActionChatDeletePhoto):
+                fields["photo_id"]=None
+                fields["readback_required"]=True
             elif isinstance(action,types.MessageActionChatMigrateTo):
                 fields["destination_marked_id"]=channel(action.channel_id)
             elif isinstance(action,types.MessageActionChannelMigrateFrom):

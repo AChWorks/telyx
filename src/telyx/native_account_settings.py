@@ -21,6 +21,7 @@ from .peers import peer_id
 from .native_entitlements import ENTITLEMENT_READS, read_entitlement
 from .native_business_links import LINK_READS, LINK_MUTATIONS, read_links, change_link
 from .native_account_media import MEDIA_READS, MEDIA_MUTATIONS, read_media_setting, change_media_setting
+from .native_usernames import username_inventory,check_name,change_name
 
 
 PRIVACY_KEYS={name:getattr(types,"InputPrivacyKey"+suffix) for name,suffix in (
@@ -338,22 +339,7 @@ async def change_preference(client,req,check,authorize):
 
 def username_projection(user,actor):
     verify_self(user,actor)
-    if user.usernames is None:
-        rows=[{"username":user.username,"active":True,"editable":True}] if user.username else []
-    else:
-        rows=[]
-        for entry in user.usernames:
-            if not isinstance(entry,types.Username) or not entry.username:
-                raise TelyxError("username_snapshot_unavailable")
-            rows.append({"username":entry.username,"active":bool(entry.active),"editable":bool(entry.editable)})
-        if user.username and not any(row["username"].casefold()==user.username.casefold() for row in rows):
-            raise TelyxError("username_snapshot_inconsistent")
-    if len({row["username"].casefold() for row in rows})!=len(rows) or sum(row["editable"] for row in rows)>1:
-        raise TelyxError("username_snapshot_inconsistent")
-    active=[row["username"] for row in rows if row["active"]]
-    return {"user_id":actor,"editable_username":next((row["username"] for row in rows if row["editable"]),None),
-            "primary_username":active[0] if active else None,"active_usernames":active,
-            "usernames":rows,"basis":"native_self_usernames"}
+    return {"user_id":actor,**username_inventory(user),"basis":"native_self_usernames"}
 
 
 async def read_usernames(client,actor,check):
@@ -365,71 +351,13 @@ async def read_usernames(client,actor,check):
 
 
 async def check_username(client,req,check):
-    try:
-        available=await client(functions.account.CheckUsernameRequest(req.username))
-    except (errors.UsernameInvalidError,errors.UsernameOccupiedError,errors.UsernamePurchaseAvailableError) as exc:
-        check()
-        state={errors.UsernameInvalidError:"invalid",errors.UsernameOccupiedError:"occupied",
-               errors.UsernamePurchaseAvailableError:"purchase_available"}[type(exc)]
-        return {"username":req.username,"available":False,"state":state,"basis":"native_username_check"}
-    check()
-    if type(available) is not bool:
-        raise TelyxError("username_check_unavailable")
-    return {"username":req.username,"available":available,
-            "state":"available" if available else "unavailable","basis":"native_username_check"}
-
-
-def collectible_state(snapshot):
-    return {row["username"].casefold():row["active"] for row in snapshot["usernames"] if not row["editable"]}
+    return await check_name(client,req,check,functions.account.CheckUsernameRequest(req.username))
 
 
 async def change_username(client,actor,req,method,check,authorize):
-    before=await read_usernames(client,actor,check)
-    names={row["username"].casefold():row for row in before["usernames"]}
-    collect=collectible_state(before)
-    if method=="account_username_set":
-        requested=req.username.casefold()
-        def matches(observed):
-            return ((observed["editable_username"] or "").casefold()==requested
-                    and collectible_state(observed)==collect)
-        native=functions.account.UpdateUsernameRequest(req.username)
-    elif method=="account_username_toggle":
-        key=req.username.casefold()
-        if key not in collect:
-            raise TelyxError("collectible_username_not_associated")
-        expected={**collect,key:req.active}
-        def matches(observed):
-            return (collectible_state(observed)==expected and
-                    observed["editable_username"]==before["editable_username"])
-        native=functions.account.ToggleUsernameRequest(names[key]["username"],req.active)
-    else:
-        desired=[name.casefold() for name in req.order]
-        if set(desired)!={name.casefold() for name in before["active_usernames"]}:
-            raise TelyxError("username_order_requires_active_inventory")
-        def matches(observed):
-            return ([name.casefold() for name in observed["active_usernames"]]==desired and
-                    collectible_state(observed)==collect and
-                    observed["editable_username"]==before["editable_username"])
-        native=functions.account.ReorderUsernamesRequest([names[key]["username"] for key in desired])
-    authorize(None)
-    if matches(before):
-        return {**before,"transition":"already_in_requested_state"}
-    check()
-    try:
-        ack=await client(native)
-    except errors.UsernameNotModifiedError:
-        ack=None
-    try:
-        check()
-        if method=="account_username_set" and ack is not None:
-            verify_self(ack,actor)
-        after=await read_usernames(client,actor,check)
-        if not matches(after):
-            raise TelyxError("username_effect_unconfirmed")
-        authorize(None)
-    except Exception as exc:
-        raise uncertain("username_readback_unconfirmed",exc) from None
-    return {**after,"transition":"requested_state_verified"}
+    return await change_name(client,req,method.removeprefix("account_username_"),check,authorize,
+        lambda:read_usernames(client,actor,check),functions.account,
+        verify_ack=(lambda ack:verify_self(ack,actor)) if method=="account_username_set" else None)
 
 
 async def read_close_friends(client,actor,check):

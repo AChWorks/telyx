@@ -777,6 +777,40 @@ class ChatConfigure(Operation):
         return self
 
 
+class ChatUsernameCheck(Scope):
+    username: str = Field(min_length=1)
+    _name=field_validator("username")(UsernameCheck.valid_name)
+
+
+class ChatUsernameToggle(ChatUsernameCheck,Operation):
+    active: bool
+
+
+class ChatUsernameOrder(Operation):
+    order: list[str]
+    _order=field_validator("order")(UsernameOrder.valid_order)
+
+
+class ChatPhotoHistory(Scope):
+    limit: int = Field(default=50,gt=0)
+    before_id: int | None = Field(default=None,gt=0)
+
+
+class ChatPhotoSelect(Operation):
+    message_id: int = Field(gt=0,description="Exact same-chat photo service message.")
+
+
+class ChatPhotoClear(Operation):
+    photo_id: int | None = Field(default=None,description="Optional compare-and-clear of the selected current native photo.")
+
+    @field_validator("photo_id")
+    @classmethod
+    def valid_photo_id(cls,value):
+        if value==0:
+            raise ValueError("invalid native photo ID")
+        return value
+
+
 class ChatReactionChoice(StrictModel):
     kind: Literal["emoji","custom_emoji"]
     emoji: str | None = Field(default=None,min_length=1)
@@ -1327,6 +1361,17 @@ class FileContent(StrictModel):
             if result.get(key) is None:
                 result.pop(key, None)
         return result
+
+
+class ChatPhotoUpload(Operation,FileContent):
+    kind: Literal["photo","video"] = "photo"
+    video_start_ts: float | None = Field(default=None,ge=0,allow_inf_nan=False)
+
+    @model_validator(mode="after")
+    def video_options(self):
+        if self.kind!="video" and self.video_start_ts is not None:
+            raise ValueError("video start applies only to chat profile video")
+        return self
 
 
 class MediaItem(FileContent):
@@ -2700,6 +2745,15 @@ CORE_METHODS = {
     "dialog_read_history": MethodContract(DialogReadHistory, "Mark history read through the selected or observed latest message (at most the observed top ID); verify native read pointer.", "membership_mutation", scenario=True, account_wide=True),
     "dialog_alerts_read": MethodContract(DialogAlertsRead, "Mark all currently native unread mentions, reactions or poll votes in the selected ordinary dialog as read; verify its native counter.", "membership_mutation", scenario=True, account_wide=True),
     "dialog_draft_set": MethodContract(DialogDraft, "Replace a native text draft with explicit text, entities and optional same-peer reply; empty text without reply clears it.", "membership_mutation", scenario=True, account_wide=True),
+    "chat_usernames_read": MethodContract(Scope, "Read the editable and collectible native channel/supergroup username inventory.", scenario=True, account_wide=True),
+    "chat_username_check": MethodContract(ChatUsernameCheck, "Check native username availability for this exact channel/supergroup without assigning it.", scenario=True, account_wide=True),
+    "chat_username_toggle": MethodContract(ChatUsernameToggle, "Activate/deactivate one associated collectible username; verify inventory.", "membership_mutation", scenario=True, account_wide=True),
+    "chat_username_order": MethodContract(ChatUsernameOrder, "Reorder the selected chat's active native username inventory.", "membership_mutation", scenario=True, account_wide=True),
+    "chat_photo_read": MethodContract(Scope, "Read the exact current native group/channel/Community photo identity.", scenario=True, account_wide=True),
+    "chat_photo_history": MethodContract(ChatPhotoHistory, "Read same-chat photo service history with native message continuation.", scenario=True, account_wide=True),
+    "chat_photo_upload": MethodContract(ChatPhotoUpload, "Upload photo/video from scoped bytes and verify the current native chat photo identity.", "membership_mutation", scenario=True, account_wide=True),
+    "chat_photo_select": MethodContract(ChatPhotoSelect, "Select a historical same-chat photo by exact service message and verify the native current identity.", "membership_mutation", scenario=True, account_wide=True),
+    "chat_photo_clear": MethodContract(ChatPhotoClear, "Clear the current chat photo, optionally comparing the exact selected native photo ID.", "membership_mutation", scenario=True, account_wide=True),
     "chat_inspect": MethodContract(Scope, "Read verified native group/channel title, description, forum and creator state without exposing invite links or access hashes.", scenario=True, account_wide=True),
     "chat_configure": MethodContract(ChatConfigure, "Set explicit native group/channel settings (title, about, username, protection, join/history settings, slow mode, TTL, forum, signatures, default rights, anti-spam, translation and boost settings); verify readback.", "membership_mutation", scenario=True, account_wide=True),
     "chat_reactions_set": MethodContract(ChatReactionsSet, "Patch native available reaction policy, unique reaction limit and paid-reaction availability; preserve omitted fields, no purchase.", "membership_mutation", scenario=True, account_wide=True),
@@ -2799,12 +2853,12 @@ PARTICIPANT_MUTATIONS = frozenset(name for name in MEMBERSHIP_MUTATIONS
 PARTICIPANT_ACTIONS = PARTICIPANT_MUTATIONS | {"participant_read","participant_list","participant_request_list"}
 CHAT_MUTATIONS = frozenset(
     name for name in MEMBERSHIP_MUTATIONS if name.startswith(("chat_","community_","monoforum_","invite_admin_","topic_","dialog_")))
-CHAT_ACTIONS = CHAT_MUTATIONS | {"chat_inspect","chat_links","chat_direct_messages_read","monoforum_list","monoforum_read","monoforum_history","community_inspect","community_link_requests","community_participant_chats","invite_admin_list","invite_admin_link","invite_admin_owners","invite_admin_importers","topic_list","topic_read","dialog_read"}
+CHAT_ACTIONS = CHAT_MUTATIONS | {"chat_usernames_read","chat_username_check","chat_photo_read","chat_photo_history","chat_inspect","chat_links","chat_direct_messages_read","monoforum_list","monoforum_read","monoforum_history","community_inspect","community_link_requests","community_participant_chats","invite_admin_list","invite_admin_link","invite_admin_owners","invite_admin_importers","topic_list","topic_read","dialog_read"}
 INTERACTION_READS = frozenset({"inline_query_read","message_search","message_interaction_read","scheduled_list","chat_send_as_read","suggested_post_read"})
 INTERACTION_MUTATIONS = frozenset({"inline_result_send","suggested_post_propose_free","suggested_post_propose_media_free","suggested_post_propose_payload_free","suggested_post_decide_free","quick_reply_send","chat_send_as_set","message_reactions_set","message_pin_set","poll_create","poll_vote","poll_close",
                                   "scheduled_create","scheduled_create_media","scheduled_create_payload","scheduled_edit","scheduled_edit_media","scheduled_edit_payload","scheduled_cancel","scheduled_send"})
 INTERACTION_ACTIONS = INTERACTION_READS | INTERACTION_MUTATIONS
-PEER_FILE_MUTATIONS = frozenset({"send_media","send_album","scheduled_create_media",
+PEER_FILE_MUTATIONS = frozenset({"chat_photo_upload","send_media","send_album","scheduled_create_media",
                                 "scheduled_edit_media","suggested_post_propose_media_free"})
 ACCOUNT_FILE_MUTATIONS = frozenset({"quick_reply_append_media","quick_reply_edit_media",
                                     "account_profile_photo_upload","account_ringtone_upload"})
