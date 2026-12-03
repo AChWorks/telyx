@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections import Counter
 import stat
 from importlib.metadata import version
 import json
@@ -26,6 +27,7 @@ from .artifacts import BUFFER, hash_stream
 from .bot_api import redact_json
 from .config import TelyxError, configure, private_stat, state_directory
 from .local_api import request
+from .operator_credentials import CredentialFiles, hidden_value, secret_entry
 from .recovery import Recovery
 from .terminal import Back, EndInput, Terminal
 from .tunnel import connection_rejection
@@ -37,6 +39,8 @@ ERRORS = {
     "registry_changed": "Another process changed the registry. Reopen this screen and review the latest settings.",
     "private_state_missing": "The required private file or directory is missing. Check its path.",
     "private_state_permissions": "A private path is not owned by this user, is a symlink, has the wrong type, or grants other users access. Check ownership and permissions (0700 directories, 0600 files).",
+    "credential_registration_unconfirmed": "The credential was stored, but its registry update could not be confirmed. Inspect the current target before retrying.",
+    "credential_storage_failed": "Could not save the private credential. Check available disk space and owner-only state permissions. Existing credentials were not overwritten.",
     "invalid_private_json": "The selected private JSON file is invalid. Correct the file and try again.",
     "invalid_account_config": "The registry or API credential file does not match the configuration format. Check the account, network, session and API file.",
     "session_file_extension": "Select an existing Telethon SQLite file ending in .session.",
@@ -59,7 +63,7 @@ ERRORS = {
     "invalid_request": "The supplied fields are invalid. Review the field details and correct the input.",
     "assertion_failed": "The observed value did not match the expected value.",
     "journal_write_failed": "The operation may have completed, but its journal could not be finalized. Reconcile the original ID; do not repeat the action.",
-    "private_token_file_required": "Configure a private token file for this dedicated bot before using lifecycle actions.",
+    "private_token_file_required": "Use Private bot token reference in Bot targets & lifecycle to enter a token or prepare automatic token storage.",
     "private_token_unavailable": "The configured bot token file is unavailable. Check the private path.",
     "provider_rejected": "Telegram rejected this request. Review the provider error and any retry-after value.",
     "core_stopping": "The core is shutting down. Reconnect after it is ready.",
@@ -168,6 +172,9 @@ def describe(result):
     for key in ("stage", "provider_error", "provider_code", "retry_after", "type", "step_index", "retained_session"):
         if key in error:
             lines.append(f"{key.replace('_', ' ').capitalize()}: {error[key]}")
+    if error.get("retained_credential_path"):
+        lines.append("The new private credential or destination was retained. Check the current registry; the advanced file option can reuse: " +
+                     error["retained_credential_path"])
     if error.get("issues"):
         lines.append("Invalid fields: " + json.dumps(error["issues"], ensure_ascii=False))
     if result.get("outcome") in ("pending", "outcome_unknown"):
@@ -505,6 +512,23 @@ class Operator:
         else:
             self.notice = ("Registry saved. Existing session and evidence files were preserved.", "success")
 
+    def edit_credential_registry(self, mutate, *, baseline, retained_path=None):
+        try:
+            self.edit_registry(mutate, baseline=baseline)
+        except TelyxError as exc:
+            if retained_path is None:
+                raise
+            # A registry commit or service restoration may already have
+            # occurred. Do not delete a credential that might now be used.
+            details = dict(exc.details)
+            kind = details.pop("kind")
+            raise TelyxError(kind, **details, retained_credential_path=retained_path) from None
+        except (OSError, ValueError, KeyboardInterrupt) as exc:
+            if retained_path is None:
+                raise
+            raise TelyxError("credential_registration_unconfirmed",
+                             type=type(exc).__name__, retained_credential_path=retained_path) from None
+
     def private_path(self, value, *, existing=True):
         path = (self.state / Path(value).expanduser()).absolute()
         if existing:
@@ -529,33 +553,73 @@ class Operator:
         return self.terminal.ask(prompt, validate)
 
     def api_path(self, value):
-        from .config import APIConfig, read_private_json
+        from .config import load_api_config
         path = self.private_path(value)
         try:
-            APIConfig.model_validate(read_private_json(Path(path)))
+            load_api_config(Path(path))
         except (TelyxError, ValueError):
             raise ValueError("The private API file must contain a positive api_id and nonempty api_hash.") from None
         return path
 
     def choose_api_file(self, accounts):
-        # Reuse valid operator-owned application references, never copy or
-        # display the API credentials. Always allow a different application.
-        existing = {}
+        t = self.terminal
+        files = CredentialFiles(self.state)
+        try:
+            managed, invalid = files.applications()
+        except (TelyxError, OSError):
+            # A damaged managed store must not hide usable existing external
+            # application references or prevent an explicit advanced import.
+            managed, invalid = {}, 0
+            t.line("Saved application storage is unavailable. Check private state permissions; existing API files can still be selected.", "warning")
+        existing = {path: [] for path in managed}
         for alias, account in accounts.items():
             try:
                 path = self.api_path(account["api_file"])
             except ValueError:
                 continue
             existing.setdefault(path, []).append(alias)
+        if invalid:
+            t.line(f"{invalid} incomplete or invalid saved API application(s); existing files were kept.", "warning")
+        actions = [("new", "Add new API application")]
         if existing:
+            actions.append(("reuse", "Reuse existing API application"))
+        actions.append(("import", "Import existing API JSON file (advanced)"))
+        action = actions[t.choice([label for _, label in actions], prompt="Telegram API Application")][0]
+        if action == "new":
+            t.line("Get your application's API ID and API Hash from my.telegram.org.", "muted")
+            name = t.ask("Application name", nonempty)
+            api_id = t.ask("API ID", lambda value: integer(value, 1))
+            api_hash = hidden_value(t, "API Hash (hidden)", bool, "Enter a nonempty API Hash.")
+            path = files.create_application(name, api_id, api_hash)
+            t.line("API application saved securely. Reuse it for another account.", "success")
+            return path
+        if action == "reuse":
             paths = list(existing)
-            choice = self.terminal.choice(
-                ["Reuse API application for " + ", ".join(existing[path])
-                 for path in paths] + ["Use another private API JSON file"],
-                prompt="Choose Telegram API application")
-            if choice < len(paths):
-                return paths[choice]
-        return self.terminal.ask("Path to private API JSON (api_id, api_hash)", self.api_path)
+            labels = []
+            counts = Counter(managed.values())
+            for path in paths:
+                accounts_label = ", ".join(existing[path])
+                if path in managed:
+                    label = managed[path]
+                    # Disambiguate independently saved apps with equal names
+                    # and API IDs without revealing their credential values.
+                    if counts[label] > 1:
+                        label += f" [{Path(path).parent.name}]"
+                    if accounts_label:
+                        label += f" — accounts: {accounts_label}"
+                else:
+                    label = "API application for " + accounts_label
+                labels.append(label)
+            return paths[t.choice(labels, prompt="Choose saved API application")]
+        return t.ask("Path to private API JSON (api_id, api_hash)", self.api_path)
+
+    def credential_path(self, field, *, allow_destination=False):
+        def validate(raw):
+            candidate = (self.state / Path(raw).expanduser()).absolute()
+            return self.private_path(raw, existing=(
+                not allow_destination or candidate.exists() or candidate.is_symlink()))
+        return self.terminal.ask("Private bot token file or destination" if field == "token_file"
+                                 else "Private webhook secret file", validate)
 
     def session_path(self, value):
         path = self.private_path(value)
@@ -578,9 +642,9 @@ class Operator:
     def adopt(self):
         self.header("Adopt enrolled account")
         t = self.terminal
-        t.line("Use an already authorized Telethon user session and private API JSON file.")
+        t.line("Use an already authorized Telethon user session and select its Telegram API application.")
         t.line("No login code, session export or credential copying is required.", "muted")
-        t.line("Use your own API credentials from my.telegram.org; keep the API JSON private (0600).", "muted")
+        t.line("Add or reuse your API application; existing private files can also be imported.", "muted")
         baseline = self.read_registry()
         alias = self.alias_input("Account alias", baseline[0]["accounts"])
         network = ("main", "test")[t.choice(["Main Network", "Test Network"])]
@@ -670,18 +734,25 @@ class Operator:
         account = accounts[alias]
         name = self.alias_input("Target alias", account["targets"])
         username = t.ask("Telegram bot username", nonempty)
-        token = t.ask("Private token file path for lifecycle (blank for unmanaged target)",
-                      lambda s: self.private_path(s, existing=False) if s else "",
-                      allow_empty=True, cancel=False)
+        action = t.choice(["No token (unmanaged target)", "Enter existing Bot Token (hidden)",
+                           "Prepare token storage for a new dedicated bot",
+                           "Use existing private file or destination (advanced)"],
+                          prompt="Bot token setup")
+        files = CredentialFiles(self.state)
         entry = {"username": username}
-        if token:
-            entry["token_file"] = token
+        if action == 1:
+            entry["token_file"] = files.secret_path("token_file", secret_entry(t, "token_file"))
+        elif action == 2:
+            entry["token_file"] = files.secret_path("token_file")
+        elif action == 3:
+            entry["token_file"] = self.credential_path("token_file", allow_destination=True)
         def mutate(data):
             targets = data["accounts"][alias]["targets"]
             if name in targets:
                 raise TelyxError("target_alias_exists")
             targets[name] = entry
-        self.edit_registry(mutate, baseline=baseline)
+        self.edit_credential_registry(mutate, baseline=baseline,
+                                      retained_path=entry.get("token_file") if action in (1, 2) else None)
 
     def accounts(self):
         while True:

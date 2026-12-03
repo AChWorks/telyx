@@ -23,6 +23,7 @@ from .artifacts import BUFFER, disk_io
 # Known credential fields use the same structural check as private token
 # adoption. Telegram, not a guessed ID/secret length, verifies authorization.
 TOKEN_PATTERN = re.compile(r"[0-9]+:[A-Za-z0-9_-]+")
+WEBHOOK_SECRET_PATTERN = re.compile(r"[A-Za-z0-9_-]+")
 # Unstructured text has no authoritative token grammar: retain the existing
 # heuristic for long token-like strings, plus explicit credential contexts.
 # Do not interpret ordinary times, ratios or colon-delimited values as tokens.

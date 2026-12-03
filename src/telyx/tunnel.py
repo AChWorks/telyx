@@ -31,7 +31,8 @@ from zipfile import BadZipFile, ZipFile
 
 import httpx2 as httpx
 
-from .config import FileLease, TelyxError, private_stat, read_private_json
+from .config import (FileLease, TelyxError, atomic_write, private_directory,
+                     private_stat, read_private_json)
 from .diagnostic import exception_details
 from .local_api import request as core_request
 from .recovery import sync_directory
@@ -50,27 +51,6 @@ def exists(path):
 def connection_rejection(status):
     code = status.get("health", {}).get("control_plane", {}).get("poll_observations", {}).get("http_status")
     return code if code in (401, 403, 404) else None
-
-
-def private_directory(path):
-    path.mkdir(parents=True, exist_ok=True, mode=0o700)
-    private_stat(path, directory=True)
-    return path
-
-
-def atomic_write(path, content, mode=0o600):
-    if exists(path):
-        private_stat(path)
-    fd, tmp = tempfile.mkstemp(prefix=".telyx-", dir=path.parent)
-    try:
-        with os.fdopen(fd, "wb") as stream:
-            stream.write(content)
-            stream.flush()
-            os.fsync(stream.fileno())
-            os.fchmod(stream.fileno(), mode)
-        os.replace(tmp, path)
-    finally:
-        Path(tmp).unlink(missing_ok=True)
 
 
 def native_env():
