@@ -41,7 +41,8 @@ SUPPORTED_UPDATES=(
     types.UpdateReadChannelOutbox,types.UpdateReadHistoryInbox,types.UpdateReadHistoryOutbox,
     types.UpdateReadMonoForumInbox,types.UpdateReadMonoForumOutbox,types.UpdateUser,
     types.UpdateUserName,types.UpdateUserPhone,types.UpdateUserStatus,
-    types.UpdateUserTyping,
+    types.UpdateUserTyping,types.UpdateAutoSaveSettings,types.UpdateSavedRingtones,
+    types.UpdateRecentEmojiStatuses,types.UpdateStarsBalance,types.UpdateUserEmojiStatus,
 )
 
 def native_stamp(value):
@@ -123,7 +124,20 @@ def normalize(update,actor):
         if marked is not None:
             value["marked_id"]=marked
         return marked,redact_json(value)
-    if isinstance(update,(types.UpdateQuickReplies,types.UpdateNewQuickReply,types.UpdateDeleteQuickReply,
+    if isinstance(update,types.UpdateStarsBalance):
+        from .native_entitlements import amount
+        yield row(None,"account_stars_changed",balance=amount(update.balance),readback_required=True)
+    elif isinstance(update,(types.UpdateAutoSaveSettings,types.UpdateSavedRingtones,types.UpdateRecentEmojiStatuses)):
+        kind={types.UpdateAutoSaveSettings:"account_autosave_changed",
+              types.UpdateSavedRingtones:"account_ringtones_changed",
+              types.UpdateRecentEmojiStatuses:"account_emoji_statuses_changed"}[type(update)]
+        yield row(None,kind,readback_required=True)
+    elif isinstance(update,types.UpdateUserEmojiStatus):
+        marked=user(update.user_id)
+        yield row(None if marked==actor else marked,
+                  "account_profile_changed" if marked==actor else "peer_profile_changed",
+                  emoji_status_type=type(update.emoji_status).__name__,readback_required=True)
+    elif isinstance(update,(types.UpdateQuickReplies,types.UpdateNewQuickReply,types.UpdateDeleteQuickReply,
                           types.UpdateQuickReplyMessage,types.UpdateDeleteQuickReplyMessages)):
         fields={"readback_required":True}
         if isinstance(update,types.UpdateQuickReplies):

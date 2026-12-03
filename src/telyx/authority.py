@@ -146,6 +146,26 @@ class EffectiveAuthority:
                     result["personal_channel_outside_grant"]=True
         return result
 
+    def project_account_rows(self,req,method,result):
+        key={"account_stars_transactions":"transactions","account_stars_subscriptions":"subscriptions",
+             "account_autosave_read":"exceptions"}[method]
+        rows=result[key]
+        visible=[]
+        for row in rows:
+            try:
+                for field in ("marked_id","affiliate_marked_id"):
+                    if field in row:
+                        self.check(req,method,marked_id=row[field])
+            except TelyxError as exc:
+                if exc.details["kind"]!="authority_peer_denied":
+                    raise
+            else:
+                visible.append(row)
+        if len(visible)!=len(rows):
+            result["peer_selection_partial"]=True
+        result[key]=visible
+        return result
+
     def check_related_evidence(self, req, method, action, result, intent=None, progress=None):
         spec = CORE_METHODS.get(action)
         if spec is not None and spec.account_wide and self.account(req).ai_access is None:
@@ -202,6 +222,16 @@ class EffectiveAuthority:
         if action=="account_authorizations_list" and result.get("kind")=="web":
             for row in result.get("authorizations",[]):
                 self.check(req,method,marked_id=row["marked_id"])
+        if action in ("account_stars_transactions","account_stars_subscriptions","account_autosave_read"):
+            key={"account_stars_transactions":"transactions","account_stars_subscriptions":"subscriptions",
+                 "account_autosave_read":"exceptions"}[action]
+            for row in result.get(key,[]):
+                for field in ("marked_id","affiliate_marked_id"):
+                    if field in row:
+                        self.check(req,method,marked_id=row[field])
+        if action=="account_autosave_set":
+            for mid in intent.get("affected_peer_ids",[]):
+                self.check(req,method,marked_id=mid)
         if action in ("account_privacy_read","account_privacy_set"):
             for rule in result.get("rules",[]):
                 for identifier in rule.get("peer_ids",[]):

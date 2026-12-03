@@ -170,7 +170,15 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                                    "telyx_quick_reply_delete", "telyx_quick_reply_send",
                                   "telyx_business_intro_set", "telyx_business_greeting_set", "telyx_business_away_set",
                                   "telyx_account_emoji_status_list", "telyx_account_emoji_status_set",
-                                  "telyx_account_personal_channels_list", "telyx_account_personal_channel_set"})
+                                  "telyx_account_personal_channels_list", "telyx_account_personal_channel_set",
+                                  "telyx_account_entitlements_read", "telyx_account_premium_options",
+                                  "telyx_account_stars_balance", "telyx_account_stars_transactions",
+                                  "telyx_account_stars_subscriptions", "telyx_account_stars_topup_options",
+                                  "telyx_account_premium_gift_options", "telyx_account_star_gifts_catalog",
+                                  "telyx_account_autosave_read", "telyx_account_autosave_set", "telyx_account_ringtones_list",
+                                  "telyx_business_chat_links_list", "telyx_business_chat_link_read",
+                                  "telyx_business_chat_link_create", "telyx_business_chat_link_edit", "telyx_business_chat_link_delete",
+                                  "telyx_dialog_alerts_read", "telyx_topic_alerts_read", "telyx_monoforum_reactions_read"})
                 models = {**REQUESTS, "scenario_run": ScenarioRun, "scenario_status": ScenarioStatus, "scenario_list": ScenarioList, "scenario_cancel": ScenarioStatus, "scenario_matrix_run": ScenarioMatrix}
                 for tool in tools.tools:
                     method = tool.name.removeprefix("telyx_")

@@ -12,7 +12,7 @@ from .config import TelyxError
 from .native_chats import chat_context,full_chat,linked_channel_id
 from .native_participants import subject_reference
 from .peers import peer_id,describe_peer
-from .native_dialogs import draft_projection,draft_matches,read_dialog
+from .native_dialogs import draft_projection,draft_matches,read_dialog,clear_alerts
 from .message_content import native_entities,redact_projected_links
 
 _PAGE_SIZE=100
@@ -229,6 +229,19 @@ async def history_thread(client,entity,actor,req,check,project):
         cursor=min(m.id for m in response.messages)
         if consumed>=req.limit:
             return result(False,next_before_id=cursor)
+
+
+async def read_thread_reactions(client,entity,actor,req,check,authorize):
+    peer,parent,subject,before=await native_thread(client,entity,actor,req.thread_peer_id,check)
+    def verify():
+        authorize(req.thread_peer_id)
+    async def observe():
+        _,_,_,row=await native_thread(client,entity,actor,req.thread_peer_id,check)
+        return row
+    verify()
+    result=await clear_alerts(client,parent,"reactions",before,observe,check,verify,saved_peer_id=subject)
+    return {"marked_id":peer.marked_id,"thread_peer_id":req.thread_peer_id,
+            "basis":"native_monoforum_thread",**result}
 
 
 async def read_thread_history(client,entity,actor,req,check,authorize):

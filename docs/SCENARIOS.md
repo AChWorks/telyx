@@ -56,6 +56,11 @@ Supported actions:
 | checkpoint | No arguments. Verify the selected identity, establish observation and return the latest local event sequence as `result.cursor`. |
 | identity | Same identity verification as the direct core method. |
 | history | Optional limit, before_id, topic_id; same as direct Core method. |
+| account_entitlements_read, account_premium_options, account_stars_balance, account_stars_transactions, account_stars_subscriptions | Account scope; native flags, options, exact balance and scoped paged metadata, no purchase. |
+| account_stars_topup_options, account_premium_gift_options, account_star_gifts_catalog | Account scope; native option and gift catalogs, no financial effect. |
+| account_autosave_read, account_autosave_set, account_ringtones_list | Account scope; defaults and peer exceptions, exact category/peer patch, native sound inventory. |
+| business_chat_links_list, business_chat_link_create, business_chat_link_edit, business_chat_link_delete | Account scope; own inventory and durable native link lifecycle by link_ref; actual URL retrieval remains direct-only. |
+| dialog_alerts_read, topic_alerts_read, monoforum_reactions_read | Exact peer, forum topic or user thread; verify selected unread counter after native continuation. Ordinary peers/topics select mentions, reactions or poll_votes. |
 | dialog_read, dialog_configure, dialog_read_history, dialog_draft_set | Peer scope; scoped dialog read, native setting patch, read-through pointer or replacement text draft. |
 | membership_read | Read actual group/channel membership and role of the selected account. |
 | membership_join, membership_leave | Native ordinary membership change on a peer scope; runner derives its durable operation ID and preserves actual outcome. |

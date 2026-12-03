@@ -94,6 +94,16 @@ async def change_topic_account_state(client,entity,actor,req,method,check,author
     observed_peer,topic=await native_topic(client,entity,actor,req.topic_id,check)
     if observed_peer.marked_id!=peer.marked_id or isinstance(topic,types.ForumTopicDeleted):
         raise TelyxError("forum_topic_deleted")
+    if method=="topic_alerts_read":
+        from .native_dialogs import clear_alerts
+        before=topic_account_state(topic,peer,actor,method="topic_read_history")
+        async def observe():
+            after_peer,after_topic=await native_topic(client,entity,actor,req.topic_id,check)
+            return topic_account_state(after_topic,after_peer,actor,method="topic_read_history")
+        return redact_json({"peer":asdict(peer),"topic_id":req.topic_id,"state":"active",
+                            "basis":"native_forum_topic",
+                            **await clear_alerts(client,input_peer,req.kind,before,observe,check,authorize,
+                                                 topic_id=req.topic_id)})
     before=topic_account_state(topic,peer,actor,method=method)
     authorize()
     if method=="topic_notifications_set":
@@ -198,7 +208,7 @@ async def change_topic(client,entity,actor,req,method,check,authorize,progress):
     peer,input_peer=forum_context(entity,actor)
     check()
     authorize()
-    if method in ("topic_notifications_set","topic_draft_set","topic_read_history"):
+    if method in ("topic_notifications_set","topic_draft_set","topic_read_history","topic_alerts_read"):
         return await change_topic_account_state(client,entity,actor,req,method,check,authorize)
     if method=="topic_create":
         random_id=secrets.randbits(63)

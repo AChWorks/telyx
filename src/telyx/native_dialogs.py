@@ -139,12 +139,56 @@ async def read_dialog(client,entity,actor,check,*,project=True,include_native=Fa
            "read_inbox_max_id":dialog.read_inbox_max_id,"read_outbox_max_id":dialog.read_outbox_max_id,
            "unread_count":dialog.unread_count,"unread_mentions_count":dialog.unread_mentions_count,
            "unread_reactions_count":dialog.unread_reactions_count,
+           "unread_poll_votes_count":dialog.unread_poll_votes_count,
            "pinned":bool(dialog.pinned),"unread_mark":bool(dialog.unread_mark),
            "archived":dialog.folder_id==1,"folder_id":dialog.folder_id or 0,
            **notification_projection(notify),
            "draft":draft_projection(dialog.draft,peer.marked_id,actor),"basis":"native_peer_dialog"}
     result=redact_json(redact_projected_links(value)) if project else value
     return (result,notify) if include_native else result
+
+
+ALERT_COUNTERS={"mentions":"unread_mentions_count","reactions":"unread_reactions_count",
+                "poll_votes":"unread_poll_votes_count"}
+ALERT_REQUESTS={"mentions":functions.messages.ReadMentionsRequest,
+                "reactions":functions.messages.ReadReactionsRequest,
+                "poll_votes":functions.messages.ReadPollVotesRequest}
+
+
+async def clear_alerts(client,input_peer,kind,before,observe,check,authorize,*,topic_id=None,saved_peer_id=None):
+    counter=ALERT_COUNTERS[kind]
+    if before[counter]==0:
+        return {"kind":kind,counter:0,"transition":"already_in_requested_state"}
+    offset=None
+    pages=0
+    try:
+        while True:
+            check()
+            authorize()
+            selectors={"top_msg_id":topic_id}
+            if saved_peer_id is not None:
+                selectors["saved_peer_id"]=saved_peer_id
+            ack=await client(ALERT_REQUESTS[kind](input_peer,**selectors))
+            check()
+            if not isinstance(ack,types.messages.AffectedHistory) or ack.offset<0:
+                raise TelyxError("alert_read_ack_unconfirmed")
+            pages+=1
+            if ack.offset==0:
+                break
+            if offset is not None and ack.offset>=offset:
+                raise TelyxError("alert_read_continuation_unconfirmed")
+            offset=ack.offset
+        after=await observe()
+        authorize()
+        if after[counter]!=0:
+            raise TelyxError("alert_read_effect_unconfirmed")
+    except Exception as exc:
+        if pages==0:
+            raise
+        raise TelyxError("alert_readback_unconfirmed",error_type=type(exc).__name__,
+                         reason=exc.details["kind"] if isinstance(exc,TelyxError) else "native_readback_failed",
+                         acknowledged_pages=pages) from None
+    return {"kind":kind,counter:0,"acknowledged_pages":pages,"transition":"requested_state_verified"}
 
 
 async def change_dialog(client,entity,actor,req,method,check,authorize):
@@ -166,6 +210,13 @@ async def change_dialog(client,entity,actor,req,method,check,authorize):
         dialog_peer=types.InputDialogPeer(input_peer)
         notify_peer=types.InputNotifyPeer(input_peer)
 
+    if method=="dialog_alerts_read":
+        if peer.kind=="monoforum":
+            raise TelyxError("dialog_alerts_require_ordinary_peer")
+        async def observe():
+            return await read_dialog(client,entity,actor,check,project=False)
+        return redact_json({"peer":asdict(peer),"basis":"native_peer_dialog",
+                            **await clear_alerts(client,input_peer,req.kind,before,observe,check,authorize)})
     if method=="dialog_configure":
         field,value=req.field,req.value
         if field=="archived":

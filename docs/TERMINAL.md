@@ -373,8 +373,11 @@ service, Select active target and MCP Tunnel Management.
   requiring a target. The **Accounts & sessions** task groups expose profile/preferences,
   privacy/security/session authorizations, contacts, Close Friends, blocklists,
   folders/shared invitations, Business configuration, connected bot/peer
-  state and rich contact/location Quick Replies using
-  the same typed Core contracts. They work without a target when account-scoped.
+  state, owned Business chat links and rich contact/location Quick Replies,
+  native autosave settings, saved notification sounds, entitlement and Stars
+  inspection using the same typed Core contracts. Paid operations are not
+  triggered by inspection. Dialog, topic and user-thread read/notification
+  groups expose their exact native unread alert actions. They work without a target when account-scoped.
   **Peers & membership** additionally exposes native creation, chat settings,
   participants, invite administration, forum topics, monoforum reads and
   Community management. Select a newly created verified peer to associate it

@@ -42,7 +42,7 @@ from .native_updates import normalize as normalize_update,SUPPORTED_UPDATES
 from .native_interactions import (owned_bots, interaction_context, exact_message, interaction_state,
                                   search_messages, scheduled_read, change_interaction, change_schedule,
                                   create_poll, interaction_preflight, read_send_as, change_send_as, send_as_snapshot)
-from .native_monoforum import change_direct_messages, read_direct_messages, list_threads, read_thread, history_thread, read_thread_history, change_thread_state
+from .native_monoforum import change_direct_messages, read_direct_messages, list_threads, read_thread, history_thread, read_thread_history, read_thread_reactions, change_thread_state
 from .native_routing import message_route, monoforum_route
 from .native_suggested import suggested_metadata, free_proposal, suggestion_route, read_proposal, prepare_decision
 from .native_folders import list_folders, change_folder, PEER_LISTS
@@ -1065,6 +1065,8 @@ class TelegramAccount:
                 return await change_discussion(client,entity,actor,req,check,authorize,progress)
             if method=="chat_direct_messages_set":
                 return await change_direct_messages(client,entity,actor,req,check,authorize,progress)
+            if method=="monoforum_reactions_read":
+                return await read_thread_reactions(client,entity,actor,req,check,authorize)
             if method=="monoforum_read_history":
                 return await read_thread_history(client,entity,actor,req,check,authorize)
             if method in ("monoforum_draft_set","monoforum_unread_set"):

@@ -104,6 +104,13 @@ class MonoforumManagementTests(unittest.IsolatedAsyncioTestCase):
                 if len(mids)<2 and mids:
                     return types.messages.MessagesSlice(2,msgs,[],[],[])
                 return types.messages.Messages(msgs,[],[],[])
+            if isinstance(req,functions.messages.ReadReactionsRequest):
+                self.assertEqual(peer_id(req.peer),mmid)
+                self.assertIsNone(req.top_msg_id)
+                uid=peer_id(req.saved_peer_id)
+                writes.append(req)
+                dialogs[uid].unread_reactions_count=0
+                return types.messages.AffectedHistory(2,1,0)
             if isinstance(req,functions.messages.ReadSavedHistoryRequest):
                 writes.append(req)
                 if mode=="lost":
@@ -188,6 +195,17 @@ class MonoforumManagementTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(r["ok"],r)
         self.assertEqual(r["result"]["read_through"],dialogs[HUMAN.id].top_message)
         self.assertEqual(await self.call(alias,"monoforum_read_history",**args),r)
+        self.assertEqual(len(writes),1)
+
+    async def test_thread_reactions_use_exact_native_saved_peer_and_replay(self):
+        alias,mid,_,_,users,dialogs,writes,_,enable=await self.fixture()
+        enable()
+        args={"operation_id":"clear-reactions","thread_peer_id":HUMAN.id}
+        r=await self.call(alias,"monoforum_reactions_read",**args)
+        self.assertTrue(r["ok"],r)
+        self.assertEqual(r["result"]["unread_reactions_count"],0)
+        self.assertEqual(dialogs[users[1].id].unread_reactions_count,1)
+        self.assertEqual(await self.call(alias,"monoforum_reactions_read",**args),r)
         self.assertEqual(len(writes),1)
 
     async def test_cross_thread_and_missing_paging_anchor_are_not_success(self):

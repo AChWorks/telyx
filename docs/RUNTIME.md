@@ -1320,6 +1320,12 @@ not a safe invitation to repeat an effect with a new operation ID.
 | scheduled_list, scheduled_create, scheduled_edit, scheduled_cancel, scheduled_send | Separate scheduled_id namespace; ISO timestamp with timezone, optional repeat period, queue readback; delivery verifies native queue-to-ordinary ID mapping and exact outgoing message readback; optional from_scheduled flag is reported, not required |
 | chat_send_as_read, chat_send_as_set | Native eligible identities and stored default; explicit marked peer ID, existing related-peer authority, provider entitlement and stored default readback |
 | account_owned_bots_list | Native owned bot inventory, not bot tokens or Managed Bots lifecycle |
+| account_entitlements_read, account_premium_options | Verified own Premium status, observed native config flags/limits/features and subscription options; no purchases or eligibility inferred from missing fields |
+| account_stars_balance, account_stars_transactions, account_stars_subscriptions | Exact Stars/nanos, directional native pages, receipt digest references, subscription status and continuation; absent vectors are not treated as complete |
+| account_stars_topup_options, account_premium_gift_options, account_star_gifts_catalog | Native catalog and prices (currency minor units or Stars); no purchase, redemption or transfer |
+| account_autosave_read, account_autosave_set, account_ringtones_list | Native autosave defaults and exact peer exceptions; patch one scope with readback, and list sound metadata without file references |
+| business_chat_links_list, business_chat_link_read, business_chat_link_create, business_chat_link_edit, business_chat_link_delete | Own link metadata, exact digest references and verified native lifecycle. Shareable URL retrieval is direct-only; listing does not resolve links or increment views |
+| dialog_alerts_read, topic_alerts_read, monoforum_reactions_read | Mark selected native alert counters read, follow provider continuation and verify exact scoped counter; monoforum uses native user-thread routing for reactions |
 | account_extended_profile_read, account_birthday_set | Own birthday, Premium flag, emoji status and personal-channel metadata; set/clear birthday |
 | business_profile_read, business_hours_set, business_location_set | Verified own Business profile, greeting/away/intro metadata; set/clear native weekly hours or location |
 | account_emoji_status_list, account_emoji_status_set | Native default/recent/collectible inventories; set an explicit document or collectible ID with optional UTC expiry, or clear; verify own profile |
@@ -1337,6 +1343,16 @@ not a safe invitation to repeat an effect with a new operation ID.
 | quick_reply_append_payload | Create or append a native contact/location template using the same shortcut selector and payload contract as native chat sends; verified payload metadata, no raw contact/location values |
 | quick_reply_delete_messages, quick_reply_delete | Delete selected templates or exact shortcut and verify absence |
 | quick_reply_send | Selected shortcut/all or explicit template IDs in a private user chat; correlate random IDs to ordinary delivered IDs; verify text/entities and supported media identity |
+
+Stars and Premium inspection does not perform financial effects. Existing
+peer grants apply to transaction counterparties, affiliates, subscriptions
+and autosave exceptions, including retained scenario evidence. Native
+autosave, saved-ringtone, emoji-status and Stars balance notifications are
+journal observations requiring readback, not proof of a requested mutation.
+Provider entitlement and acceptance are independent from local contract
+availability. Business link changes use the existing durable operation
+journal; uncertain effects must be reconciled through inventory and the
+original operation record.
 
 Scheduled operations address the queue, not the normal chat message store.
 Telegram may send immediately when a schedule is less than ten seconds away;

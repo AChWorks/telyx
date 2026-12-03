@@ -503,6 +503,65 @@ class AccountNotificationSet(AccountNotificationRead,AccountOperation):
         return self
 
 
+class StarsTransactions(AccountScope):
+    offset: str = ""
+    limit: int = Field(default=50, gt=0)
+    direction: Literal["all","inbound","outbound"] = "all"
+    ascending: bool = False
+
+
+class StarsSubscriptions(AccountScope):
+    offset: str = ""
+    missing_balance: bool = False
+
+
+class AutoSavePatch(StrictModel):
+    photos: bool | None = None
+    videos: bool | None = None
+    video_max_size: int | None = Field(default=None, ge=0)
+
+    @model_validator(mode="after")
+    def changed_fields(self):
+        if all(getattr(self,name) is None for name in ("photos","videos","video_max_size")):
+            raise ValueError("provide at least one native autosave setting")
+        return self
+
+
+class AccountAutoSaveSet(AccountOperation):
+    category: Literal["users","chats","broadcasts"] | None = None
+    marked_id: int | None = None
+    value: AutoSavePatch
+
+    @model_validator(mode="after")
+    def exact_selector(self):
+        if (self.category is None)==(self.marked_id is None) or self.marked_id==0:
+            raise ValueError("provide one category or exact marked peer ID")
+        return self
+
+
+class BusinessChatLinkReference(AccountScope):
+    link_ref: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class BusinessChatLinkCreate(AccountOperation):
+    title: str = ""
+    text: str
+    entities: list[FormattingEntity] | None = None
+
+    @model_validator(mode="after")
+    def text_ranges(self):
+        validate_text_spans(self.text,self.entities)
+        return self
+
+
+class BusinessChatLinkEdit(BusinessChatLinkCreate,BusinessChatLinkReference):
+    pass
+
+
+class BusinessChatLinkDelete(BusinessChatLinkReference,AccountOperation):
+    pass
+
+
 class AccountPreferenceRead(AccountScope):
     field: Literal["contact_signup_silent","default_history_ttl_seconds",
                    "account_ttl_days","authorization_ttl_days"]
@@ -615,6 +674,14 @@ class DialogConfigure(Operation):
 class DialogReadHistory(Operation):
     max_id: int | None = Field(default=None,gt=0,
         description="Mark through this message ID; omitted uses the observed latest message, not future messages.")
+
+
+class DialogAlertsRead(Operation):
+    kind: Literal["mentions","reactions","poll_votes"]
+
+
+class TopicAlertsRead(DialogAlertsRead):
+    topic_id: int = Field(gt=0)
 
 
 class DialogDraft(Operation):
@@ -739,6 +806,10 @@ class MonoforumRead(Scope):
 class MonoforumHistory(MonoforumRead):
     limit: int = Field(default=20,gt=0)
     before_id: int | None = Field(default=None,gt=0)
+
+
+class MonoforumReactionsRead(Operation):
+    thread_peer_id: int = Field(gt=0)
 
 
 class MonoforumReadHistory(Operation):
@@ -2183,6 +2254,22 @@ class MethodContract:
 # reconciliation and scenario eligibility consume the same explicit contract.
 CORE_METHODS = {
     "capabilities": MethodContract(Capabilities, "Discover local runtime identity and supported method contracts; optional selected scope or schema, no Telegram call."),
+    "account_entitlements_read": MethodContract(AccountScope, "Read verified own Premium flag and native purchase eligibility, feature order and applicable free/Premium limits.", scenario=True, account_wide=True),
+    "account_premium_options": MethodContract(AccountScope, "Read actual native Premium subscription options without opening checkout or exposing payment URLs.", scenario=True, account_wide=True),
+    "account_stars_balance": MethodContract(AccountScope, "Read own native Stars balance, preserving fractional nanos.", scenario=True, account_wide=True),
+    "account_stars_transactions": MethodContract(StarsTransactions, "Read a native Stars transaction page with exact integer amounts, status, receipt references and continuation. No purchase or refund.", scenario=True, account_wide=True),
+    "account_stars_subscriptions": MethodContract(StarsSubscriptions, "Read active/expired/cancelled Stars subscription inventory and native missing-balance indication with continuation.", scenario=True, account_wide=True),
+    "account_stars_topup_options": MethodContract(AccountScope, "Read native Stars top-up options and currency minor-unit amounts, without purchasing.", scenario=True, account_wide=True),
+    "account_premium_gift_options": MethodContract(AccountScope, "Read native Premium gift-code options, without purchasing or redeeming.", scenario=True, account_wide=True),
+    "account_star_gifts_catalog": MethodContract(AccountScope, "Read native Star gift catalog, price, availability and entitlement metadata without buying.", scenario=True, account_wide=True),
+    "account_autosave_read": MethodContract(AccountScope, "Read native media autosave defaults and permitted peer exceptions.", scenario=True, account_wide=True),
+    "account_autosave_set": MethodContract(AccountAutoSaveSet, "Patch native autosave settings for one category or exact peer, preserving omitted settings; verify readback.", "account_mutation", scenario=True, account_wide=True),
+    "account_ringtones_list": MethodContract(AccountScope, "List saved native notification sound IDs and metadata without file references.", scenario=True, account_wide=True),
+    "business_chat_links_list": MethodContract(AccountScope, "List owned Business chat links by stable reference, prepared message, entities and view count; do not resolve links.", scenario=True, account_wide=True),
+    "business_chat_link_read": MethodContract(BusinessChatLinkReference, "Retrieve the shareable link of one exact owned Business chat link without incrementing views; direct only.", account_wide=True),
+    "business_chat_link_create": MethodContract(BusinessChatLinkCreate, "Create a native Business chat link with prepared text, formatting and title; verify new provider identity.", "account_mutation", scenario=True, account_wide=True),
+    "business_chat_link_edit": MethodContract(BusinessChatLinkEdit, "Replace prepared text, formatting and title of one exact owned Business chat link; verify readback.", "account_mutation", scenario=True, account_wide=True),
+    "business_chat_link_delete": MethodContract(BusinessChatLinkDelete, "Delete one exact owned Business chat link, without changing chats or sending messages.", "account_mutation", scenario=True, account_wide=True),
     "business_profile_read": MethodContract(AccountScope, "Read actual own Business hours, location, intro and automated message configuration plus current Premium entitlement.", scenario=True, account_wide=True),
     "business_hours_set": MethodContract(BusinessHoursSet, "Replace or clear native Business hours with normalized weekly intervals and provider readback.", "account_mutation", scenario=True, account_wide=True),
     "business_location_set": MethodContract(BusinessLocationSet, "Replace or clear Business public location with optional exact coordinates; verify native profile.", "account_mutation", scenario=True, account_wide=True),
@@ -2325,6 +2412,7 @@ CORE_METHODS = {
     "dialog_read": MethodContract(Scope, "Read exact native dialog archive/pin/read/notification/draft state.", scenario=True, account_wide=True),
     "dialog_configure": MethodContract(DialogConfigure, "Set archive, pin, manual unread mark or an explicit notification patch; verify readback.", "membership_mutation", scenario=True, account_wide=True),
     "dialog_read_history": MethodContract(DialogReadHistory, "Mark history read through the selected or observed latest message (at most the observed top ID); verify native read pointer.", "membership_mutation", scenario=True, account_wide=True),
+    "dialog_alerts_read": MethodContract(DialogAlertsRead, "Mark all currently native unread mentions, reactions or poll votes in the selected ordinary dialog as read; verify its native counter.", "membership_mutation", scenario=True, account_wide=True),
     "dialog_draft_set": MethodContract(DialogDraft, "Replace a native text draft with explicit text, entities and optional same-peer reply; empty text without reply clears it.", "membership_mutation", scenario=True, account_wide=True),
     "chat_inspect": MethodContract(Scope, "Read verified native group/channel title, description, forum and creator state without exposing invite links or access hashes.", scenario=True, account_wide=True),
     "chat_configure": MethodContract(ChatConfigure, "Set explicit native group/channel settings (title, about, username, protection, join/history settings, slow mode, TTL, forum, signatures, default rights, anti-spam, translation and boost settings); verify readback.", "membership_mutation", scenario=True, account_wide=True),
@@ -2339,6 +2427,7 @@ CORE_METHODS = {
     "monoforum_history": MethodContract(MonoforumHistory, "Read messages in one exact monoforum user-thread, using native saved-peer history.", scenario=True, account_wide=True),
     "monoforum_draft_set": MethodContract(MonoforumDraft, "Set or clear a text/reply draft in one exact monoforum user thread.", "membership_mutation", scenario=True, account_wide=True),
     "monoforum_unread_set": MethodContract(MonoforumUnread, "Mark an exact monoforum user thread unread or clear the mark.", "membership_mutation", scenario=True, account_wide=True),
+    "monoforum_reactions_read": MethodContract(MonoforumReactionsRead, "Mark native unread reactions read for one exact monoforum user thread; verify its counter.", "membership_mutation", scenario=True, account_wide=True),
     "monoforum_read_history": MethodContract(MonoforumReadHistory, "Advance the inbound read pointer for one selected monoforum user-thread through an observed message ID.", "membership_mutation", scenario=True, account_wide=True),
     "community_list": MethodContract(AccountScope, "Read the selected account's actual joined native Communities.", scenario=True, account_wide=True),
     "community_inspect": MethodContract(Scope, "Read exact Community metadata, linked peer visibility and selected-account joined state.", scenario=True, account_wide=True),
@@ -2355,6 +2444,7 @@ CORE_METHODS = {
     "topic_read": MethodContract(TopicRead, "Read one native topic, including account-local notifications, draft and read pointers or explicit deleted state.", scenario=True, account_wide=True),
     "topic_notifications_set": MethodContract(TopicNotifications, "Patch account-local native notifications for one forum topic and verify readback.", "membership_mutation", scenario=True, account_wide=True),
     "topic_draft_set": MethodContract(TopicDraft, "Replace the text draft in one exact native forum topic; empty text without reply clears it.", "membership_mutation", scenario=True, account_wide=True),
+    "topic_alerts_read": MethodContract(TopicAlertsRead, "Mark unread mentions, reactions or poll votes for one exact forum topic as read; verify its native counter.", "membership_mutation", scenario=True, account_wide=True),
     "topic_read_history": MethodContract(TopicReadHistory, "Mark one forum topic read through a selected or observed latest message and verify its read pointer.", "membership_mutation", scenario=True, account_wide=True),
     "topic_create": MethodContract(TopicCreate, "Create a forum topic and correlate its native random ID and verified topic identity.", "membership_mutation", scenario=True, account_wide=True),
     "topic_edit": MethodContract(TopicEdit, "Patch exact native topic title, icon, closed or hidden state; verify readback.", "membership_mutation", scenario=True, account_wide=True),

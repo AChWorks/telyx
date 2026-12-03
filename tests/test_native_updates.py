@@ -148,6 +148,23 @@ class NativeUpdateTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(r["ok"],r)
         self.assertEqual(r["result"],rows[1])
 
+    async def test_entitlement_and_media_update_signals_keep_account_and_peer_scope(self):
+        await self.establish("human")
+        await self.account("account_checkpoint")
+        for u in (types.UpdateAutoSaveSettings(),types.UpdateSavedRingtones(),
+                  types.UpdateRecentEmojiStatuses(),types.UpdateStarsBalance(types.StarsAmount(7,250000000)),
+                  types.UpdateUserEmojiStatus(101,types.EmojiStatusEmpty()),
+                  types.UpdateUserEmojiStatus(HUMAN.id,types.EmojiStatusEmpty())):
+            await self.emit(u)
+        rows=(await self.account("account_events"))["result"]
+        self.assertEqual([r["kind"] for r in rows],["account_autosave_changed","account_ringtones_changed",
+                         "account_emoji_statuses_changed","account_stars_changed","account_profile_changed"])
+        self.assertEqual(rows[3]["balance"],{"stars":7,"nanos":250000000})
+        self.assertTrue(all(r["readback_required"] for r in rows))
+        peer=await self.peer_events("human")
+        self.assertEqual(len(peer),1)
+        self.assertEqual(peer[0]["kind"],"peer_profile_changed")
+
     async def test_service_messages_are_distinct_and_not_duplicate_or_secret_raw_payload(self):
         await self.establish("group")
         peer=types.PeerChat(GROUP.id)

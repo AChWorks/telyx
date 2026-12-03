@@ -25,6 +25,12 @@ PROFILE = (
     ("Order usernames","account_username_order"),
     ("Read notification defaults","account_notification_read"),("Change notification defaults","account_notification_set"),
     ("Read account preference","account_preference_read"),("Change account preference","account_preference_set"),
+    ("Read media autosave defaults and exceptions","account_autosave_read"),("Change media autosave","account_autosave_set"),
+    ("List saved notification sounds","account_ringtones_list"),
+    ("Read entitlement and native limits","account_entitlements_read"),("Read Premium options","account_premium_options"),
+    ("Read Stars balance","account_stars_balance"),("Read Stars transactions","account_stars_transactions"),
+    ("Read Stars subscriptions","account_stars_subscriptions"),("Read Stars top-up options","account_stars_topup_options"),
+    ("Read Premium gift options","account_premium_gift_options"),("Read Star gifts catalog","account_star_gifts_catalog"),
 )
 CONTACTS = (
     ("List contacts","contacts_list"),("Add contact by ID","contact_add"),("Remove contact","contact_remove"),
@@ -61,6 +67,9 @@ BUSINESS = (
     ("Append contact / location template","quick_reply_append_payload"),("Edit template text","quick_reply_edit"),
     ("Rename shortcut","quick_reply_rename"),("Order shortcuts","quick_reply_order"),
     ("Delete selected templates","quick_reply_delete_messages"),("Delete shortcut","quick_reply_delete"),
+    ("List Business chat links","business_chat_links_list"),("Retrieve owned Business chat link","business_chat_link_read"),
+    ("Create Business chat link","business_chat_link_create"),("Edit Business chat link","business_chat_link_edit"),
+    ("Delete Business chat link","business_chat_link_delete"),
 )
 CHAT_SETTINGS = (
     ("Inspect chat","chat_inspect"),("Change chat setting","chat_configure"),("Configure available reactions","chat_reactions_set"),
@@ -108,15 +117,18 @@ INTERACTIONS = (
 DIALOG = (
     ("Read dialog state","dialog_read"),("Archive / pin / unread / notifications","dialog_configure"),
     ("Set / clear draft","dialog_draft_set"),("Mark history read","dialog_read_history"),
+    ("Mark unread mentions / reactions / poll votes read","dialog_alerts_read"),
 )
 TOPIC_DIALOG = (
     ("Read topic state","topic_read"),("Change topic notifications","topic_notifications_set"),
     ("Set / clear topic draft","topic_draft_set"),("Mark topic history read","topic_read_history"),
+    ("Mark topic mentions / reactions / poll votes read","topic_alerts_read"),
 )
 
 THREAD_DIALOG = (
     ("Read user thread","monoforum_read"),("Set / clear user-thread draft","monoforum_draft_set"),
     ("Mark / unmark user thread unread","monoforum_unread_set"),("Mark user thread history read","monoforum_read_history"),
+    ("Mark thread reactions read","monoforum_reactions_read"),
 )
 
 

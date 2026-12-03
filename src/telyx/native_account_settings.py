@@ -16,6 +16,9 @@ from .native_business import BUSINESS_READS,BUSINESS_MUTATIONS,read_business,cha
 from .native_authorizations import read_authorizations,read_security,change_authorization
 from .native_dialogs import notification_patch,notification_projection
 from .peers import peer_id
+from .native_entitlements import ENTITLEMENT_READS, read_entitlement
+from .native_business_links import LINK_READS, LINK_MUTATIONS, read_links, change_link
+from .native_account_media import MEDIA_READS, MEDIA_MUTATIONS, read_media_setting, change_autosave
 
 
 PRIVACY_KEYS={name:getattr(types,"InputPrivacyKey"+suffix) for name,suffix in (
@@ -412,10 +415,10 @@ async def change_close_friends(client,actor,req,check,authorize,progress):
 
 
 SETTINGS_READS={"account_authorizations_list","account_security_read","account_privacy_read","account_global_privacy_read","account_notification_read",
-                "account_preference_read","account_usernames_read","account_username_check","close_friends_read"} | BUSINESS_READS
+                "account_preference_read","account_usernames_read","account_username_check","close_friends_read"} | BUSINESS_READS | ENTITLEMENT_READS | LINK_READS | MEDIA_READS
 SETTINGS_MUTATIONS={"account_authorization_set","account_authorization_revoke","account_privacy_set","account_global_privacy_set","account_notification_set",
                     "account_preference_set","account_username_set","account_username_toggle",
-                    "account_username_order","close_friends_set"} | BUSINESS_MUTATIONS
+                    "account_username_order","close_friends_set"} | BUSINESS_MUTATIONS | LINK_MUTATIONS | MEDIA_MUTATIONS
 
 
 def setting_peer_ids(method,req):
@@ -423,10 +426,18 @@ def setting_peer_ids(method,req):
         return sorted(rule_ids(rule.model_dump() for rule in req.rules))
     if method=="close_friends_set":
         return list(req.peer_ids)
+    if method=="account_autosave_set":
+        return [] if req.marked_id is None else [req.marked_id]
     return business_related_ids(method,req)
 
 
 async def read_account_setting(client,actor,req,method,check):
+    if method in ENTITLEMENT_READS:
+        return await read_entitlement(client,actor,req,method,check)
+    if method in LINK_READS:
+        return await read_links(client,req,method,check)
+    if method in MEDIA_READS:
+        return await read_media_setting(client,req,method,check)
     if method in BUSINESS_READS:
         return await read_business(client,actor,req,method,check)
     if method=="account_authorizations_list":
@@ -453,6 +464,10 @@ async def read_account_setting(client,actor,req,method,check):
 
 
 async def change_account_setting(client,actor,req,method,check,authorize,progress):
+    if method in LINK_MUTATIONS:
+        return await change_link(client,req,method,check,authorize,progress)
+    if method in MEDIA_MUTATIONS:
+        return await change_autosave(client,req,check,authorize)
     if method in BUSINESS_MUTATIONS:
         return await change_business(client,actor,req,method,check,authorize,progress)
     if method in ("account_authorization_set","account_authorization_revoke"):

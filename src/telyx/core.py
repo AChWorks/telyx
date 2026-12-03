@@ -95,6 +95,9 @@ def operation_intent(method, req):
         return {"action":method}
     if method in ("chat_configure","dialog_configure"):
         return {"action":method,"field":req.field,"value_sha256":digest(req.value)}
+    if method in ("dialog_alerts_read","topic_alerts_read"):
+        return {"action":method,"kind":req.kind,
+                **({"topic_id":req.topic_id} if method=="topic_alerts_read" else {})}
     if method=="dialog_read_history":
         return {"action":method,"max_id":req.max_id}
     if method=="dialog_draft_set":
@@ -565,6 +568,8 @@ class Core:
                         if len(visible)!=len(result["authorizations"]):
                             result["peer_selection_partial"]=True
                         result["authorizations"]=visible
+                    if method in ("account_stars_transactions","account_stars_subscriptions","account_autosave_read"):
+                        result=self.authority.project_account_rows(req,method,result)
                     if method=="account_privacy_read":
                         for rule in result["rules"]:
                             if "peer_ids" in rule:
