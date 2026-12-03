@@ -14,7 +14,9 @@ from .config import TelyxError
 from .native_account import verify_self,contact_snapshot,contact_reference,contact_projection
 from .native_business import BUSINESS_READS,BUSINESS_MUTATIONS,read_business,change_business,business_related_ids
 from .native_authorizations import read_authorizations,read_security,change_authorization
-from .native_notifications import notification_patch,notification_projection,notification_exceptions,NOTIFY_CATEGORIES
+from .native_notifications import (notification_patch,notification_projection,notification_exceptions,
+                                   notification_ack_evidence,NOTIFY_CATEGORIES)
+from .diagnostic import native_readback_error
 from .peers import peer_id
 from .native_entitlements import ENTITLEMENT_READS, read_entitlement
 from .native_business_links import LINK_READS, LINK_MUTATIONS, read_links, change_link
@@ -221,7 +223,7 @@ async def read_account_notification(client,req,check):
     return {"category":req.category,**notification_projection(native),"basis":"native_account_notification"},native
 
 
-async def change_account_notification(client,req,check,authorize):
+async def change_account_notification(client,req,check,authorize,progress):
     before,native=await read_account_notification(client,req,check)
     settings,matches=notification_patch(before,native,req.value)
     authorize(None)
@@ -233,12 +235,13 @@ async def change_account_notification(client,req,check,authorize):
         check()
         if ack is not True:
             raise TelyxError("notification_ack_unconfirmed")
+        progress(notification_ack_evidence(before,req.value))
         after,_=await read_account_notification(client,req,check)
         if not matches(after):
             raise TelyxError("account_notification_effect_unconfirmed")
         authorize(None)
     except Exception as exc:
-        raise uncertain("account_notification_readback_unconfirmed",exc) from None
+        raise native_readback_error("account_notification_readback_unconfirmed",exc) from None
     return {**after,"transition":"requested_state_verified"}
 
 
@@ -265,7 +268,7 @@ async def read_status(client,actor,check):
     return value
 
 
-async def change_status(client,actor,req,check,authorize):
+async def change_status(client,actor,req,check,authorize,progress):
     before=await read_status(client,actor,check)
     desired="offline" if req.offline else "online"
     authorize(None)
@@ -279,12 +282,14 @@ async def change_status(client,actor,req,check,authorize):
         check()
         if ack is not True:
             raise TelyxError("account_status_ack_unconfirmed")
+        progress({"stage":"native_presence_ack","requested_status":desired,
+                  "prior_status":before["status"]})
         after=await read_status(client,actor,check)
         if after["status"]!=desired:
             raise TelyxError("account_status_effect_unconfirmed")
         authorize(None)
     except Exception as exc:
-        raise uncertain("account_status_readback_unconfirmed",exc) from None
+        raise native_readback_error("account_status_readback_unconfirmed",exc) from None
     return {**after,"transition":"requested_state_verified"}
 
 
@@ -528,9 +533,9 @@ async def change_account_setting(client,actor,req,method,check,authorize,progres
     if method=="account_global_privacy_set":
         return await change_global_privacy(client,req,check,authorize)
     if method=="account_notification_set":
-        return await change_account_notification(client,req,check,authorize)
+        return await change_account_notification(client,req,check,authorize,progress)
     if method=="account_status_set":
-        return await change_status(client,actor,req,check,authorize)
+        return await change_status(client,actor,req,check,authorize,progress)
     if method=="account_preference_set":
         return await change_preference(client,req,check,authorize)
     if method.startswith("account_username_"):

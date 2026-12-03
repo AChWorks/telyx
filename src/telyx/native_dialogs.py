@@ -13,7 +13,8 @@ from .config import TelyxError
 from .message_content import native_entities, projected_entities, redact_projected_links
 from .native_membership import channel_reference
 from .peers import describe_peer, peer_id
-from .native_notifications import notification_projection, notification_patch
+from .native_notifications import notification_projection, notification_patch, notification_ack_evidence
+from .diagnostic import native_readback_error
 
 
 def dialog_context(entity,actor):
@@ -145,7 +146,7 @@ async def clear_alerts(client,input_peer,kind,before,observe,check,authorize,*,t
     return {"kind":kind,counter:0,"acknowledged_pages":pages,"transition":"requested_state_verified"}
 
 
-async def change_dialog(client,entity,actor,req,method,check,authorize):
+async def change_dialog(client,entity,actor,req,method,check,authorize,progress):
     peer,input_peer=dialog_context(entity,actor)
     before,notify=await read_dialog(client,entity,actor,check,project=False,include_native=True)
     authorize()
@@ -226,12 +227,13 @@ async def change_dialog(client,entity,actor,req,method,check,authorize):
     ack=await client(native)
     try:
         check()
-        if method=="dialog_configure" and field=="notifications" and ack is not True:
-            raise TelyxError("notification_ack_unconfirmed")
+        if method=="dialog_configure" and field=="notifications":
+            if ack is not True:
+                raise TelyxError("notification_ack_unconfirmed")
+            progress(notification_ack_evidence(before,req.value))
         after=await read_dialog(client,entity,actor,check,project=False)
         if not matches(after):
             raise TelyxError("dialog_effect_unconfirmed")
     except Exception as exc:
-        raise TelyxError("dialog_readback_unconfirmed",error_type=type(exc).__name__,
-                         reason=exc.details["kind"] if isinstance(exc,TelyxError) else "native_readback_failed") from None
+        raise native_readback_error("dialog_readback_unconfirmed",exc) from None
     return evidence(after,"requested_state_verified")

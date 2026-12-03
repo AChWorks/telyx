@@ -14,7 +14,8 @@ from .config import TelyxError
 from .native_chats import chat_context
 from .peers import peer_id, describe_peer
 from .native_dialogs import draft_projection,draft_matches
-from .native_notifications import notification_projection,notification_patch
+from .native_notifications import notification_projection,notification_patch,notification_ack_evidence
+from .diagnostic import native_readback_error
 from .message_content import native_entities,redact_projected_links
 
 # Native paging window, not a limit on total discoverable topics.
@@ -89,7 +90,7 @@ async def read_topic(client,entity,actor,topic_id,check,*,account_state=False):
     return result
 
 
-async def change_topic_account_state(client,entity,actor,req,method,check,authorize):
+async def change_topic_account_state(client,entity,actor,req,method,check,authorize,progress):
     peer,input_peer=forum_context(entity,actor)
     observed_peer,topic=await native_topic(client,entity,actor,req.topic_id,check)
     if observed_peer.marked_id!=peer.marked_id or isinstance(topic,types.ForumTopicDeleted):
@@ -141,15 +142,16 @@ async def change_topic_account_state(client,entity,actor,req,method,check,author
     ack=await client(native)
     try:
         check()
-        if method=="topic_notifications_set" and ack is not True:
-            raise TelyxError("notification_ack_unconfirmed")
+        if method=="topic_notifications_set":
+            if ack is not True:
+                raise TelyxError("notification_ack_unconfirmed")
+            progress(notification_ack_evidence(before,req.notifications))
         after_peer,after_topic=await native_topic(client,entity,actor,req.topic_id,check)
         after=topic_account_state(after_topic,after_peer,actor,method=method)
         if not matches(after):
             raise TelyxError("forum_topic_effect_unconfirmed")
     except Exception as exc:
-        raise TelyxError("forum_topic_readback_unconfirmed",error_type=type(exc).__name__,
-                         reason=exc.details["kind"] if isinstance(exc,TelyxError) else "native_readback_failed") from None
+        raise native_readback_error("forum_topic_readback_unconfirmed",exc) from None
     return evidence(after,"requested_state_verified")
 
 
@@ -211,7 +213,7 @@ async def change_topic(client,entity,actor,req,method,check,authorize,progress):
     check()
     authorize()
     if method in ("topic_notifications_set","topic_draft_set","topic_read_history","topic_alerts_read"):
-        return await change_topic_account_state(client,entity,actor,req,method,check,authorize)
+        return await change_topic_account_state(client,entity,actor,req,method,check,authorize,progress)
     if method=="topic_create":
         random_id=secrets.randbits(63)
         native=functions.messages.CreateForumTopicRequest(
@@ -340,8 +342,7 @@ async def change_topic(client,entity,actor,req,method,check,authorize,progress):
         if any(after.get(k)!=v for k,v in expected.items()):
             raise TelyxError("forum_topic_effect_unconfirmed")
     except Exception as exc:
-        raise TelyxError("forum_topic_readback_unconfirmed",error_type=type(exc).__name__,
-                         reason=exc.details["kind"] if isinstance(exc,TelyxError) else "native_readback_failed") from None
+        raise native_readback_error("forum_topic_readback_unconfirmed",exc) from None
     return redact_json({**after,"transition":"requested_state_verified"})
 
 

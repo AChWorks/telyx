@@ -869,10 +869,10 @@ class TelegramAccount:
         client,entity,actor,check=await self.participant_context(req.target)
         return await read_dialog(client,entity,actor,check)
 
-    async def prepare_dialog(self,method,req,authorize):
+    async def prepare_dialog(self,method,req,authorize,*,progress):
         client,entity,actor,check=await self.participant_context(req.target)
         async def invoke():
-            return await change_dialog(client,entity,actor,req,method,check,authorize)
+            return await change_dialog(client,entity,actor,req,method,check,authorize,progress)
         return invoke
 
     async def chat_inspect(self, req):

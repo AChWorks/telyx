@@ -1218,7 +1218,8 @@ class Core:
                     invoke = await session.prepare_chat_management(method,req,authorize_chat,
                         progress=lambda value:self.journal.progress(req.operation_id,value))
                 elif method.startswith("dialog_"):
-                    invoke = await session.prepare_dialog(method,req,authorize_chat)
+                    invoke = await session.prepare_dialog(method,req,authorize_chat,
+                        progress=lambda value:self.journal.progress(req.operation_id,value))
                 elif method.startswith("topic_"):
                     invoke = await session.prepare_topic(method,req,authorize_chat,
                         progress=lambda value:self.journal.progress(req.operation_id,value))

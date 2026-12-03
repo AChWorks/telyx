@@ -4,12 +4,13 @@
 # Additional attribution terms: see NOTICE.
 
 """Native account media preferences and saved notification sound inventory."""
-from telethon import errors, functions, types, utils
+from telethon import functions, types, utils
 
 from .config import TelyxError
-from .diagnostic import exception_details
+from .diagnostic import native_readback_error
 from .peers import peer_id
 from .native_account import self_snapshot
+from .values import digest
 
 MEDIA_READS = {"account_autosave_read", "account_autodownload_read", "account_ringtones_list", "account_profile_photos_list"}
 MEDIA_MUTATIONS = {"account_autosave_set", "account_autodownload_set", "account_profile_photo_upload",
@@ -184,7 +185,7 @@ async def change_profile_photo(client, actor, req, method, check, authorize, pro
                     raise TelyxError("profile_photo_effect_unconfirmed")
                 authorize(None)
             except Exception as exc:
-                raise media_readback_error("profile_photo_delete_readback_unconfirmed",exc) from None
+                raise native_readback_error("profile_photo_delete_readback_unconfirmed",exc) from None
             return {**after,"photo_id":req.photo_id,"transition":"requested_state_verified",
                     "basis":"native_own_profile_photos"}
         if photo is None:
@@ -212,7 +213,7 @@ async def change_profile_photo(client, actor, req, method, check, authorize, pro
             raise TelyxError("profile_photo_effect_unconfirmed")
         authorize(None)
     except Exception as exc:
-        raise media_readback_error("profile_photo_readback_unconfirmed",exc) from None
+        raise native_readback_error("profile_photo_readback_unconfirmed",exc) from None
     return {**after, **row, "fallback":req.fallback,"transition":"requested_state_verified",
             "basis":"native_own_profile_photos"}
 
@@ -240,20 +241,6 @@ async def ringtone_snapshot(client, check):
     return result
 
 
-def media_readback_error(kind, exc):
-    details = exception_details(exc)
-    if isinstance(exc,errors.RPCError):
-        details["provider_error"] = type(exc).__name__
-        if type(exc.code) is int:
-            details["provider_code"] = exc.code
-        if type(getattr(exc,"seconds",None)) is int:
-            details["retry_after"] = exc.seconds
-        if getattr(exc,"request",None) is not None:
-            details["provider_request"] = type(exc.request).__name__
-    return TelyxError(kind, **details,
-                      reason=exc.details["kind"] if isinstance(exc,TelyxError) else "native_readback_failed")
-
-
 async def change_ringtone(client, req, method, check, authorize, progress):
     before = await ringtone_snapshot(client,check)
     authorize(None)
@@ -274,7 +261,7 @@ async def change_ringtone(client, req, method, check, authorize, progress):
                 raise TelyxError("ringtone_effect_unconfirmed")
             authorize(None)
         except Exception as exc:
-            raise media_readback_error("ringtone_remove_readback_unconfirmed",exc) from None
+            raise native_readback_error("ringtone_remove_readback_unconfirmed",exc) from None
         return {"document_id":req.document_id,"transition":"requested_state_verified",
                 "basis":"native_saved_ringtones"}
     uploaded = await upload_account_file(client,req,check,authorize)
@@ -302,7 +289,7 @@ async def change_ringtone(client, req, method, check, authorize, progress):
     except Exception as exc:
         # Upload and save are separate provider effects. A rejected/unknown
         # second stage must not erase the accepted upload or enable replay.
-        raise media_readback_error("ringtone_save_unconfirmed",exc) from None
+        raise native_readback_error("ringtone_save_unconfirmed",exc) from None
     return {**ringtone_metadata(after[identifier]),"uploaded_document_id":original,
             "converted":converted,"transition":"requested_state_verified",
             "basis":"native_saved_ringtones"}
@@ -324,7 +311,7 @@ async def change_media_setting(client,actor,req,method,check,authorize,progress)
     if method == "account_autosave_set":
         return await change_autosave(client,req,check,authorize)
     if method == "account_autodownload_set":
-        return await change_autodownload(client,req,check,authorize)
+        return await change_autodownload(client,req,check,authorize,progress)
     if method.startswith("account_profile_photo_"):
         return await change_profile_photo(client,actor,req,method,check,authorize,progress)
     return await change_ringtone(client,req,method,check,authorize,progress)
@@ -406,7 +393,7 @@ async def autodownload_snapshot(client,check):
             "basis":"native_autodownload_presets"}
 
 
-async def change_autodownload(client,req,check,authorize):
+async def change_autodownload(client,req,check,authorize,progress):
     before=await autodownload_snapshot(client,check)
     prior=before["presets"][req.preset]
     desired={**prior,**req.value}
@@ -421,11 +408,17 @@ async def change_autodownload(client,req,check,authorize):
         check()
         if ack is not True:
             raise TelyxError("autodownload_ack_unconfirmed")
-        after=await autodownload_snapshot(client,check)
         expected={**before["presets"],req.preset:desired}
+        # A rate-limited or disconnected getter does not erase the accepted
+        # native write acknowledgement. Keep safe exact recovery evidence.
+        progress({"stage":"native_autodownload_ack","preset":req.preset,
+                  "prior":prior,"requested":desired,
+                  "prior_presets_sha256":digest(before["presets"]),
+                  "requested_presets_sha256":digest(expected)})
+        after=await autodownload_snapshot(client,check)
         if after["presets"]!=expected:
             raise TelyxError("autodownload_effect_unconfirmed")
         authorize(None)
     except Exception as exc:
-        raise media_readback_error("autodownload_readback_unconfirmed",exc) from None
+        raise native_readback_error("autodownload_readback_unconfirmed",exc) from None
     return {"preset":req.preset,**desired,"basis":after["basis"],"transition":"requested_state_verified"}

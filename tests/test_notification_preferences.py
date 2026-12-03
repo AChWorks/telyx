@@ -9,9 +9,10 @@ import json
 import unittest
 from datetime import datetime,timezone
 
-from telethon import functions,types
+from telethon import errors,functions,types
 from telyx.config import AccountAccess
 from telyx.peers import peer_id
+from telyx.values import digest
 import test_peer_contexts as context
 
 ACCOUNT={"network":"main","account":"alice"}
@@ -72,10 +73,15 @@ class NotificationPreferenceTests(unittest.IsolatedAsyncioTestCase):
                                                  state["notify"][(GROUP,2)])]
                 if state["fault"]=="duplicate":
                     rows.append(types.UpdateNotifySettings(rows[0].peer,types.PeerNotifySettings(silent=True)))
+                elif state["fault"]=="private_topic":
+                    rows.append(types.UpdateNotifySettings(types.NotifyForumTopic(types.PeerUser(context.BOT.id),4),
+                                                         state["notify"][HUMAN]))
                 elif state["fault"]=="partial":
                     rows.append(types.UpdateAutoSaveSettings())
                 return types.Updates(rows,[],[],STAMP,0)
             if isinstance(req,functions.account.GetAutoDownloadSettingsRequest):
+                if state["fault"]=="readback_flood" and writes:
+                    raise errors.FloodWaitError(req,capture=3)
                 return types.account.AutoDownloadSettings(**copy.deepcopy(state["presets"]))
             if isinstance(req,functions.users.GetUsersRequest):
                 return [types.User(404 if state["fault"]=="wrong_actor" else 101,is_self=True,
@@ -88,6 +94,8 @@ class NotificationPreferenceTests(unittest.IsolatedAsyncioTestCase):
                 for name in ("show_previews","silent","mute_until","stories_muted","stories_hide_sender"):
                     setattr(row,name,getattr(req.settings,name))
                 row.other_sound=req.settings.sound
+                if state["fault"]=="default_normalized" and isinstance(req.peer,types.InputNotifyForumTopic):
+                    row.other_sound=None
                 row.stories_other_sound=req.settings.stories_sound
                 if state["fanout"]:
                     row.ios_sound=row.android_sound=req.settings.sound
@@ -148,6 +156,7 @@ class NotificationPreferenceTests(unittest.IsolatedAsyncioTestCase):
                           value={"sound":"none"})
         self.assertEqual(r["outcome"],"outcome_unknown",r)
         self.assertEqual(r["error"]["reason"],"notification_ack_unconfirmed")
+        self.assertIsNone(r.get("progress"))
         self.assertEqual(len(writes),2)
 
     async def test_exceptions_authority_partial_and_conflicting_native_rows(self):
@@ -171,6 +180,54 @@ class NotificationPreferenceTests(unittest.IsolatedAsyncioTestCase):
         r=await self.call("account_notification_exceptions")
         self.assertEqual(r["error"]["kind"],"notification_exception_identity_unconfirmed")
         self.assertEqual(writes,[])
+
+    async def test_private_bot_topic_notification_exception(self):
+        state,writes,_=self.fixture()
+        state["fault"]="private_topic"
+        r=await self.call("account_notification_exceptions")
+        self.assertTrue(r["ok"],r)
+        self.assertTrue(r["result"]["complete"])
+        row=r["result"]["exceptions"][-1]
+        self.assertEqual((row["marked_id"],row["topic_id"]),(context.BOT.id,4))
+        self.assertEqual(writes,[])
+
+    async def test_topic_default_normalization_retains_ack_without_false_success(self):
+        state,writes,_=self.fixture()
+        state["notify"][(GROUP,2)].other_sound=None
+        state["fault"]="default_normalized"
+        args={"target":"supergroup","topic_id":2,"operation_id":"default-normalized",
+              "notifications":{"sound":"default"}}
+        r=await self.call("topic_notifications_set",**args)
+        self.assertEqual(r["outcome"],"outcome_unknown",r)
+        self.assertEqual(r["error"]["reason"],"forum_topic_effect_unconfirmed")
+        self.assertEqual(r["progress"]["stage"],"native_notification_ack")
+        self.assertEqual(r["progress"]["requested"],{"sound":"default"})
+        self.assertNotIn("private-platform-data",json.dumps(r))
+        self.assertEqual(await self.call("topic_notifications_set",**args),r)
+        self.assertEqual(len(writes),1)
+
+    async def test_autodownload_ack_survives_rate_limited_readback(self):
+        state,writes,_=self.fixture()
+        before=(await self.call("account_autodownload_read"))["result"]["presets"]
+        state["fault"]="readback_flood"
+        args={"operation_id":"flood","preset":"medium","value":{"photo_size_max":201}}
+        r=await self.call("account_autodownload_set",**args)
+        self.assertEqual(r["outcome"],"outcome_unknown",r)
+        self.assertEqual(r["error"]["provider_error"],"FloodWaitError")
+        self.assertEqual(r["error"]["retry_after"],3)
+        self.assertEqual(r["error"]["provider_request"],"GetAutoDownloadSettingsRequest")
+        progress=r["progress"]
+        self.assertEqual(progress["stage"],"native_autodownload_ack")
+        self.assertEqual(progress["prior"],before["medium"])
+        self.assertEqual(progress["requested"]["photo_size_max"],201)
+        self.assertEqual(progress["prior_presets_sha256"],digest(before))
+        self.assertEqual(progress["requested_presets_sha256"],
+                         digest({**before,"medium":{**before["medium"],"photo_size_max":201}}))
+        self.assertEqual(await self.call("account_autodownload_set",**args),r)
+        self.assertEqual(len(writes),1)
+        state["fault"]=None
+        after=(await self.call("account_autodownload_read"))["result"]["presets"]
+        self.assertEqual(digest(after),progress["requested_presets_sha256"])
 
     async def test_retained_exception_evidence_respects_changed_peer_grant(self):
         state,writes,calls=self.fixture()
@@ -220,6 +277,7 @@ class NotificationPreferenceTests(unittest.IsolatedAsyncioTestCase):
         args={"operation_id":"unchanged","offline":False}
         r=await self.call("account_status_set",**args)
         self.assertEqual(r["outcome"],"outcome_unknown",r)
+        self.assertEqual(r["progress"],{"stage":"native_presence_ack","requested_status":"online","prior_status":"offline"})
         self.assertEqual(await self.call("account_status_set",**args),r)
         state["fault"]="wrong_actor"
         r=await self.call("account_status_read")

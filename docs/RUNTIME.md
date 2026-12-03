@@ -409,6 +409,14 @@ Patch one low/medium/high preset and verify the selected preset and preservation
 of the others. Own presence is transient: read the provider status/timestamp,
 request online or offline, and verify the native representation. It is not
 the Core connection state or a guarantee about future client activity.
+For notification, presence and autodownload mutations, an accepted native
+acknowledgement is retained in journal progress even if the subsequent
+readback fails. Inspect the same operation and compare the current state with
+the retained request, prior state or sound/preset fingerprints. A provider
+rate-limit error includes its retry delay where available; retry the readback
+after that delay, not the original write. An explicit default sound and an
+inherited sound are not assumed equivalent, even if the provider normalizes
+the requested value. A mismatch remains an unconfirmed effect.
 Account preference durations are native
 provider values: default_history_ttl_seconds applies to new chats, whereas
 account_ttl_days and authorization_ttl_days concern account/session retention.

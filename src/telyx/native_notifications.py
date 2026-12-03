@@ -102,6 +102,14 @@ def notification_patch(before,notify,options):
     return settings,matches
 
 
+def notification_ack_evidence(before,options):
+    # Persist typed selections and safe fingerprints, never local sound
+    # payloads. Acknowledgement is not proof of the post-effect state.
+    return {"stage":"native_notification_ack","requested":dict(options),
+            "prior_flags":before["notifications"],
+            "prior_sound_fingerprints":before["notification_sound_fingerprints"]}
+
+
 async def notification_exceptions(client,req,check):
     selector=NOTIFY_CATEGORIES[req.category]() if req.category is not None else None
     response=await client(functions.account.GetNotifyExceptionsRequest(
@@ -124,7 +132,7 @@ async def notification_exceptions(client,req,check):
         if isinstance(native,types.NotifyForumTopic):
             marked_id=peer_id(native.peer)
             topic_id=native.top_msg_id
-            if not isinstance(native.peer,types.PeerChannel) or type(topic_id) is not int or topic_id<=0:
+            if not isinstance(native.peer,(types.PeerChannel,types.PeerUser)) or type(topic_id) is not int or topic_id<=0:
                 raise TelyxError("notification_exception_identity_unconfirmed")
         elif isinstance(native,types.NotifyPeer):
             marked_id=peer_id(native.peer)
