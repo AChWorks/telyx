@@ -152,6 +152,13 @@ JSON request/result. CLI and API operations:
 | capabilities | optional scope object, method name, include_schema (default false), provider_types category; installed runtime, typed contracts and SDK discovery without a Telegram request |
 | account_profile | network/account; verified native own profile and Premium flag, without phone or credentials |
 | account_profile_update | network/account, operation_id and explicit first_name, last_name and/or about; omitted fields preserved |
+| profile_color_catalog, profile_background_emojis | network/account; catalog adds kind (message/profile); provider palette IDs, optional light/dark colors, hidden status, boost metadata and suggested custom emoji IDs |
+| account_profile_appearance_read, chat_profile_appearance_read | exact own account or registered channel/supergroup; native message/profile palette, emoji status and main tab |
+| account_profile_color_set, chat_profile_color_set | operation_id, kind (message/profile), explicit value (color_id/background_emoji_id, or null for default); verified replacement, not a partial patch |
+| account_profile_tab_set, chat_profile_tab_set | operation_id, native tab (posts/gifts/media/files/music/voice/links/gifs); verified selected main tab, provider decides eligibility |
+| account_profile_music_list | network/account, optional offset/limit; ordered own profile audio document IDs and metadata, native continuation |
+| account_profile_music_source | network/account, source (marked_id, message_id, optional saved_peer_id for exact saved/thread context); source audio identity and metadata, not file credentials |
+| account_profile_music_set | network/account, operation_id, document_id, present; optional source for a song not yet saved, after_document_id for ordering; omit anchor to put first; remove selects only document ID |
 | account_authorizations_list | network/account, kind (session/web/passkey); native inventory, scoped authorization_ref, no raw selectors, IP addresses or credential data |
 | account_authorization_set | network/account, operation_id, session authorization_ref and explicit confirmed=true / encrypted_requests_disabled / call_requests_disabled patch; native readback |
 | account_authorization_revoke | network/account, operation_id, kind, exact authorization_ref; revoke one other session, web login or passkey and verify absence |
@@ -293,7 +300,7 @@ JSON request/result. CLI and API operations:
 | forward_messages | operation_id, source_target, ordered distinct message_ids, optional mode (forward or copy), source_topic_id and destination topic_id; exact native acknowledgement and destination readback |
 | edit_message | operation_id, message_id, text, optional entities; exact outgoing message |
 | delete_message | operation_id, message_id, explicit revoke boolean; exact outgoing message |
-| send_media | operation_id, filename, exactly one of content_base64 or artifact; optional caption, entities, force_document, reply_to, voice_note, video_note, supports_streaming, mime_type, expected_kind, topic_id |
+| send_media | operation_id, filename, exactly one of content_base64 or artifact; optional caption, entities, force_document, reply_to, voice_note, video_note, supports_streaming, mime_type, expected_kind, audio_metadata, topic_id |
 | send_album | operation_id, files (ordered media items with filename and content_base64 or artifact and optional caption/entities/expected_kind), optional force_document, reply_to, supports_streaming, topic_id |
 | send_payload | operation_id, typed contact, location, venue, live_location or dice payload; optional reply_to and topic_id; exact request-button reference for contact/static location |
 | live_location_edit / live_location_stop | exact outgoing message and existing peer/topic/thread route, explicit coordinates for edit, verified native readback |
@@ -420,6 +427,47 @@ the native text and explicit formatting; scoped related identity and
 same-operation replay checks apply. A native acknowledgement without matching
 readback remains outcome_unknown.
 
+
+### Native profile appearance and music
+
+The [accent color catalog](https://core.telegram.org/api/colors) supplies
+palette IDs, not RGB values for use as IDs. Missing light/dark palette
+vectors remain absent (including provider-defined default palettes); no
+invented colors, fixed boost table or Premium purchase. A color setter
+replaces only the selected message/profile palette and background emoji.
+Null selects the provider default. Collectible profile status and a
+custom profile pattern are mutually exclusive in Telegram: replacing a
+collectible status with a custom profile color can remove that status.
+The result reports the previous status and actual readback when it
+changes. Existing emoji-status methods handle collectible selection.
+Read the current appearance before selecting a replacement. All palette
+and tab eligibility remains with Telegram. A missing main_tab is not an
+explicitly selected tab; the native setter accepts a concrete tab only.
+
+[Profile music](https://core.telegram.org/api/profile#music) is an ordered
+list of native audio documents, not voice messages, local filenames or
+arbitrary upload URLs. Inspect an exact existing authorized source
+message to obtain its document_id. Add that document using the same
+source selection, or move/remove an already saved song by document ID.
+The source peer and, when applicable, Saved Messages/Monoforum context
+must match and satisfy the existing peer grant. Native InputDocument
+credentials are resolved inside the enrolled session, never returned.
+An explicit after_document_id must already be in the profile inventory;
+omitting it places the song first. The operation verifies the complete
+requested order, preserves unrelated songs and never deletes the original
+message. Provider acknowledgements alone do not establish effect.
+An incomplete or moving native inventory is not used as proof of order.
+Profile visibility continues to follow the existing saved_music native
+privacy rules. A source song can be made available to people who can view
+that profile; select only content intended for that purpose.
+
+For single native media files, including scheduled and Quick Reply media,
+optional audio_metadata supplies known duration (integer seconds) and
+optional title/performer as DocumentAttributeAudio. It works without an
+optional media metadata parser and does not change previous requests
+when omitted. The supplied fields and actual audio/voice kind are
+verified against provider readback; a mismatch is not a confirmed send.
+It is not a transcoder or automatic audio metadata detector.
 
 ### Saved Messages organization
 

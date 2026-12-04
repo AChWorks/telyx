@@ -1445,7 +1445,7 @@ class FileContent(StrictModel):
     @model_serializer(mode="wrap")
     def content_shape(self, handler):
         result = handler(self)
-        for key in ("entities", "expected_kind", "artifact", "content_base64"):
+        for key in ("entities", "expected_kind", "artifact", "content_base64", "audio_metadata"):
             if result.get(key) is None:
                 result.pop(key, None)
         return result
@@ -1473,17 +1473,27 @@ class MediaItem(FileContent):
         return self
 
 
+class AudioMetadata(StrictModel):
+    duration: int = Field(ge=0,le=2**31-1)
+    title: str | None = None
+    performer: str | None = None
+
+
 class NativeFileContent(MediaItem):
     force_document: bool = False
     voice_note: bool = False
     video_note: bool = False
     supports_streaming: bool | None = None
     mime_type: str | None = None
+    audio_metadata: AudioMetadata | None = None
 
     @model_validator(mode="after")
     def media_mode(self):
         if self.voice_note and self.video_note:
             raise ValueError("voice note and video note are distinct modes")
+        if self.audio_metadata is not None and (self.video_note or
+                self.expected_kind not in (None,"voice" if self.voice_note else "audio")):
+            raise ValueError("audio metadata requires an audio or voice message")
         if (self.voice_note and self.expected_kind not in (None, "voice")
                 or self.video_note and self.expected_kind not in (None, "video_note")):
             raise ValueError("media kind contradicts the requested mode")
@@ -1496,7 +1506,7 @@ class SendMedia(Operation, NativeFileContent, SendRouteFields, SingleDeliveryOpt
     @model_serializer(mode="wrap")
     def legacy_shape(self, handler):
         result = handler(self)
-        for key in ("entities", "expected_kind", "reply_to", "supports_streaming", "mime_type", "artifact", "content_base64", "topic_id", "thread_peer_id", "send_as_id"):
+        for key in ("entities", "expected_kind", "reply_to", "supports_streaming", "mime_type", "artifact", "content_base64", "audio_metadata", "topic_id", "thread_peer_id", "send_as_id"):
             if result.get(key) is None:
                 result.pop(key, None)
         for key in ("voice_note", "video_note"):
@@ -3293,6 +3303,78 @@ class MessageSearch(InteractionScope):
     before_id: int | None = Field(default=None, gt=0)
 
 
+ProfileColorKind = Literal["message","profile"]
+ProfileTab = Literal["posts","gifts","media","files","music","voice","links","gifs"]
+
+
+class ProfileColorCatalog(AccountScope):
+    kind: ProfileColorKind
+
+
+class ProfileColorValue(StrictModel):
+    color_id: int | None = Field(default=None,ge=0,le=2**31-1)
+    background_emoji_id: int | None = Field(default=None,gt=0,le=2**63-1)
+
+
+class ProfileColorChange(StrictModel):
+    kind: ProfileColorKind
+    value: ProfileColorValue | None = Field(description="Replace selected palette and pattern; null restores provider default. A custom profile palette may replace a collectible emoji status.")
+
+
+class AccountProfileColorSet(AccountOperation,ProfileColorChange):
+    pass
+
+
+class ChatProfileColorSet(Operation,ProfileColorChange):
+    pass
+
+
+class AccountProfileTabSet(AccountOperation):
+    tab: ProfileTab
+
+
+class ChatProfileTabSet(Operation):
+    tab: ProfileTab
+
+
+class ProfileMusicList(AccountScope):
+    offset: int = Field(default=0,ge=0,le=2**31-1)
+    limit: int = Field(default=50,gt=0)
+
+
+class ProfileMusicSource(StrictModel):
+    marked_id: int
+    message_id: int = Field(gt=0,le=2**31-1)
+    saved_peer_id: int | None = None
+
+    _peer=field_validator("marked_id")(valid_marked_peer)
+
+    @field_validator("saved_peer_id")
+    @classmethod
+    def native_saved_peer(cls,value):
+        return None if value is None else valid_marked_peer(value)
+
+
+class ProfileMusicSourceRead(AccountScope):
+    source: ProfileMusicSource
+
+
+class ProfileMusicSet(AccountOperation):
+    document_id: int = Field(ge=-(2**63),le=2**63-1)
+    present: bool
+    source: ProfileMusicSource | None = None
+    after_document_id: int | None = Field(default=None,ge=-(2**63),le=2**63-1,
+        description="When saving/moving, place after this currently saved song; omitted places first.")
+
+    @model_validator(mode="after")
+    def native_intent(self):
+        if not self.document_id or self.after_document_id==0 or self.after_document_id==self.document_id:
+            raise ValueError("provide distinct nonzero native document IDs")
+        if not self.present and (self.source is not None or self.after_document_id is not None):
+            raise ValueError("a removal selects only its saved document ID")
+        return self
+
+
 class SavedDialogsList(AccountScope):
     offset: int = Field(default=0,ge=0)
     limit: int = Field(default=50,gt=0)
@@ -3716,6 +3798,14 @@ CORE_METHODS = {
     "account_global_privacy_set": MethodContract(GlobalPrivacySet, "Patch explicitly supplied global privacy settings, preserving omitted fields; no Stars purchase.", "account_mutation", scenario=True, account_wide=True),
     "account_notification_read": MethodContract(AccountNotificationRead, "Read native account notification defaults for private chats, groups or broadcasts.", scenario=True, account_wide=True),
     "account_notification_set": MethodContract(AccountNotificationSet, "Patch native category notification flags and message/story sound choices; verify readback.", "account_mutation", scenario=True, account_wide=True),
+    "profile_color_catalog": MethodContract(ProfileColorCatalog, "Read the native message/profile palette catalog, light/dark colors, hidden entries and group/channel boost metadata.", scenario=True, account_wide=True),
+    "profile_background_emojis": MethodContract(AccountScope, "Read native suggested background custom emoji document IDs.", scenario=True, account_wide=True),
+    "account_profile_appearance_read": MethodContract(AccountScope, "Read own message/profile palette, emoji status and selected main profile tab.", scenario=True, account_wide=True),
+    "account_profile_color_set": MethodContract(AccountProfileColorSet, "Replace or reset one exact own palette and pattern; verify readback. A custom profile palette may replace a collectible emoji status.", "account_mutation", scenario=True, account_wide=True),
+    "account_profile_tab_set": MethodContract(AccountProfileTabSet, "Set one native main profile tab and verify actual full profile.", "account_mutation", scenario=True, account_wide=True),
+    "account_profile_music_list": MethodContract(ProfileMusicList, "Read the ordered own profile music inventory with provider pagination and safe audio metadata.", scenario=True, account_wide=True),
+    "account_profile_music_source": MethodContract(ProfileMusicSourceRead, "Read the exact authorized source message's audio document ID and metadata for profile music selection; no raw file reference.", scenario=True, account_wide=True),
+    "account_profile_music_set": MethodContract(ProfileMusicSet, "Add, move or remove an exact profile song using an authorized source message or current profile inventory; verify native order.", "account_mutation", scenario=True, account_wide=True),
     "saved_dialogs_list": MethodContract(SavedDialogsList, "List native Saved Messages subdialogs (or pinned only), using provider pagination and scoped peer visibility.", scenario=True, account_wide=True),
     "saved_dialog_read": MethodContract(SavedDialogRead, "Read the exact Saved Messages source bucket, distinct from its original dialog and Monoforum.", scenario=True, account_wide=True),
     "saved_history": MethodContract(SavedHistory, "Read exact saved messages for one source bucket with native continuation.", scenario=True, account_wide=True),
@@ -3841,6 +3931,9 @@ CORE_METHODS = {
     "dialog_read_history": MethodContract(DialogReadHistory, "Mark history read through the selected or observed latest message (at most the observed top ID); verify native read pointer.", "membership_mutation", scenario=True, account_wide=True),
     "dialog_alerts_read": MethodContract(DialogAlertsRead, "Mark all currently native unread mentions, reactions or poll votes in the selected ordinary dialog as read; verify its native counter.", "membership_mutation", scenario=True, account_wide=True),
     "dialog_draft_set": MethodContract(DialogDraft, "Replace a native text draft with explicit text, entities and optional same-peer reply; empty text without reply clears it.", "membership_mutation", scenario=True, account_wide=True),
+    "chat_profile_appearance_read": MethodContract(Scope, "Read exact native channel/supergroup profile appearance and main tab.", scenario=True, account_wide=True),
+    "chat_profile_color_set": MethodContract(ChatProfileColorSet, "Replace or reset the selected native channel/supergroup palette and pattern; verify provider readback and collectible status effect.", "membership_mutation", scenario=True, account_wide=True),
+    "chat_profile_tab_set": MethodContract(ChatProfileTabSet, "Select the main profile tab of the exact channel; verify native full chat readback.", "membership_mutation", scenario=True, account_wide=True),
     "chat_usernames_read": MethodContract(Scope, "Read the editable and collectible native channel/supergroup username inventory.", scenario=True, account_wide=True),
     "chat_username_check": MethodContract(ChatUsernameCheck, "Check native username availability for this exact channel/supergroup without assigning it.", scenario=True, account_wide=True),
     "chat_username_toggle": MethodContract(ChatUsernameToggle, "Activate/deactivate one associated collectible username; verify inventory.", "membership_mutation", scenario=True, account_wide=True),
@@ -3949,7 +4042,7 @@ PARTICIPANT_MUTATIONS = frozenset(name for name in MEMBERSHIP_MUTATIONS
 PARTICIPANT_ACTIONS = PARTICIPANT_MUTATIONS | {"participant_read","participant_list","participant_request_list"}
 CHAT_MUTATIONS = frozenset(
     name for name in MEMBERSHIP_MUTATIONS if name.startswith(("chat_","community_","monoforum_","invite_admin_","topic_","dialog_")))
-CHAT_ACTIONS = CHAT_MUTATIONS | {"chat_usernames_read","chat_username_check","chat_photo_read","chat_photo_history","chat_inspect","chat_links","chat_direct_messages_read","monoforum_list","monoforum_read","monoforum_history","community_inspect","community_link_requests","community_participant_chats","invite_admin_list","invite_admin_link","invite_admin_owners","invite_admin_importers","topic_list","topic_read","dialog_read"}
+CHAT_ACTIONS = CHAT_MUTATIONS | {"chat_profile_appearance_read","chat_usernames_read","chat_username_check","chat_photo_read","chat_photo_history","chat_inspect","chat_links","chat_direct_messages_read","monoforum_list","monoforum_read","monoforum_history","community_inspect","community_link_requests","community_participant_chats","invite_admin_list","invite_admin_link","invite_admin_owners","invite_admin_importers","topic_list","topic_read","dialog_read"}
 INTERACTION_READS = frozenset({"message_read_receipts","inline_query_read","message_search","message_interaction_read","scheduled_list","chat_send_as_read","suggested_post_read"})
 INTERACTION_MUTATIONS = frozenset({"message_moderate_delete","live_location_edit","live_location_stop","bot_start","bot_share_peers","inline_result_send","suggested_post_propose_free","suggested_post_propose_media_free","suggested_post_propose_payload_free","suggested_post_decide_free","quick_reply_send","chat_send_as_set","message_reactions_set","message_pin_set","poll_create","poll_vote","poll_close",
                                   "scheduled_create","scheduled_create_media","scheduled_create_payload","scheduled_edit","scheduled_edit_media","scheduled_edit_payload","scheduled_cancel","scheduled_send"})

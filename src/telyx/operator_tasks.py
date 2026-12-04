@@ -15,6 +15,10 @@ from .terminal import Back
 
 
 PROFILE = (
+    ("Read profile appearance","account_profile_appearance_read"),("Read palette options","profile_color_catalog"),
+    ("Read background emoji options","profile_background_emojis"),("Set / reset profile or message palette","account_profile_color_set"),
+    ("Set main profile tab","account_profile_tab_set"),("List profile music","account_profile_music_list"),
+    ("Inspect source audio message","account_profile_music_source"),("Add / move / remove profile song","account_profile_music_set"),
     ("Read profile","account_profile"),("Edit name / bio","account_profile_update"),
     ("List profile photos / videos","account_profile_photos_list"),
     ("Upload profile photo / video","account_profile_photo_upload"),
@@ -95,6 +99,8 @@ BUSINESS = (
 CHAT_SETTINGS = (
     ("Inspect chat","chat_inspect"),("Change chat setting","chat_configure"),("Configure available reactions","chat_reactions_set"),
     ("Convert chat","chat_convert"),("Read linked chats","chat_links"),("Set / clear discussion link","chat_discussion_set"),
+    ("Read chat appearance","chat_profile_appearance_read"),("Set / reset chat palette","chat_profile_color_set"),
+    ("Set main profile tab","chat_profile_tab_set"),
     ("Read chat usernames","chat_usernames_read"),("Check username","chat_username_check"),
     ("Activate / deactivate collectible username","chat_username_toggle"),("Reorder usernames","chat_username_order"),
     ("Read current chat photo","chat_photo_read"),("Read photo history","chat_photo_history"),
@@ -258,6 +264,9 @@ CONSEQUENCES = {
     "top_peer_reset":"Reset the selected peer rating in the exact native category.",
     "contact_note_set":"Replace or clear the selected contact private note.",
     "account_authorization_revoke":"Revoke the selected remote authorization.",
+    "account_profile_color_set":"Replace the selected palette and pattern; a custom profile palette can replace a collectible emoji status.",
+    "chat_profile_color_set":"Replace the selected chat palette and pattern; a custom profile palette can replace a collectible emoji status.",
+    "account_profile_music_set":"Save, reorder or remove a song on the profile; original messages remain. Profile viewers may see saved songs according to privacy settings.",
     "account_profile_photo_delete":"Permanently delete the selected own profile photo or video.",
     "account_profile_photo_upload":"Set the selected file as the current or fallback own profile photo.",
     "account_ringtone_remove":"Remove the selected saved notification sound.",

@@ -21,13 +21,14 @@ from .diagnostic import exception_details, failure_log
 from .bot_api import redact, redact_json
 from .store import encode, now
 from .native_payload import native_media, verify_payload
-from .native_file_content import media_metadata as _media_metadata, media_summary, verify_file_content, prepare_file
+from .native_file_content import media_metadata as _media_metadata, media_summary, verify_file_content, prepare_file, native_audio_attributes
 from .peers import (peer_id, peer_fields, peer_namespace, matches_context,
                     sent_by_actor, owned_outgoing, iter_dialog_identities, describe_peer, ResolvedNativePeer)
 from .native_membership import read_membership, read_invite, membership_request, change_membership, join_invite
 from .native_account import read_profile, update_profile, read_contacts, contact_reference, change_contact
 from .native_business import deliver_shortcut,quick_reply_selection
 from .native_saved import SAVED_READS,read_saved
+from .native_profile import CHAT_PROFILE_MUTATIONS,chat_appearance,change_chat_profile
 from .native_account_settings import (read_account_setting, change_account_setting,
                                       SETTINGS_MUTATIONS, setting_peer_ids)
 from .native_participants import read_participant, list_participants, subject_reference, change_admin, change_participant
@@ -273,7 +274,7 @@ def serialize_message(message, network, user_id, chat_id, *, peer_kind=None):
     return projected
 
 
-def provider_error(exc, *, membership_effect=False, profile_effect=False, contact_effect=False, authorization_effect=False, interaction_effect=False):
+def provider_error(exc, *, membership_effect=False, profile_effect=False, contact_effect=False, authorization_effect=False, interaction_effect=False, appearance_effect=False):
     # Explicit provider rejection is distinct from timeout/unknown delivery.
     # A callback timeout is NOT proof that the bot did nothing.
     definitive = (
@@ -325,6 +326,9 @@ def provider_error(exc, *, membership_effect=False, profile_effect=False, contac
         definitive += (errors.FirstNameInvalidError, errors.AboutTooLongError,
                        errors.UsernameInvalidError,errors.UsernameOccupiedError,
                        errors.UsernamePurchaseAvailableError)
+    if appearance_effect:
+        definitive += (errors.PremiumAccountRequiredError,errors.DocumentInvalidError,errors.FileReferenceExpiredError,
+                       errors.ChannelInvalidError,errors.ChatAdminRequiredError)
     if authorization_effect:
         definitive += (errors.HashInvalidError,errors.FreshResetAuthorisationForbiddenError)
     if contact_effect:
@@ -334,10 +338,12 @@ def provider_error(exc, *, membership_effect=False, profile_effect=False, contac
     topic_error=(getattr(exc,"message",None) if isinstance(exc,errors.RPCError)
                  and getattr(exc,"code",None)==400 and
                  getattr(exc,"message",None) in ("TOPIC_CLOSED","TOPIC_ID_INVALID") else None)
-    error = {"kind": "provider_rejected" if isinstance(exc, definitive) or topic_error else "outcome_unknown",
+    appearance_error=(getattr(exc,"message",None) if appearance_effect and isinstance(exc,errors.RPCError)
+                      and getattr(exc,"code",None)==400 and getattr(exc,"message",None) in ("COLOR_INVALID","BOOSTS_REQUIRED") else None)
+    error = {"kind": "provider_rejected" if isinstance(exc, definitive) or topic_error or appearance_error else "outcome_unknown",
              "provider_error": type(exc).__name__, **exception_details(exc)}
-    if topic_error:
-        error["provider_identifier"]=topic_error
+    if topic_error or appearance_error:
+        error["provider_identifier"]=topic_error or appearance_error
     if isinstance(exc, errors.RPCError):
         request = getattr(exc, "request", None)
         if request is not None:
@@ -935,6 +941,10 @@ class TelegramAccount:
             return await change_dialog(client,entity,actor,req,method,check,authorize,progress)
         return invoke
 
+    async def chat_profile_appearance_read(self,req):
+        client,entity,actor,check=await self.participant_context(req.target)
+        return await chat_appearance(client,entity,actor,check)
+
     async def chat_usernames_read(self,req):
         client,entity,actor,check=await self.participant_context(req.target)
         return redact_json(await read_chat_usernames(client,entity,actor,check))
@@ -1110,6 +1120,8 @@ class TelegramAccount:
     async def prepare_chat_management(self,method,req,authorize,*,progress):
         client,entity,actor,check=await self.participant_context(req.target)
         async def invoke():
+            if method in CHAT_PROFILE_MUTATIONS:
+                return await change_chat_profile(client,entity,actor,req,method,check,authorize,progress)
             if method.startswith("chat_photo_"):
                 return await change_chat_photo(client,entity,actor,req,method,check,authorize,progress)
             if method in ("chat_username_toggle","chat_username_order"):
@@ -1696,6 +1708,7 @@ class TelegramAccount:
             if req.supports_streaming is not None:
                 options["supports_streaming"] = req.supports_streaming
             if action == "send_media":
+                options.update(native_audio_attributes(req,req))
                 for name in ("voice_note", "video_note", "mime_type"):
                     value = getattr(req, name)
                     if value is not None and value is not False:

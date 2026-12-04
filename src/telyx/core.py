@@ -73,6 +73,8 @@ def media_intent(item):
         result["entities_sha256"] = digest([entity.model_dump() for entity in item.entities])
     if getattr(item,"expected_kind",None) is not None:
         result["expected_kind"] = redact(item.expected_kind)
+    if getattr(item,"audio_metadata",None) is not None:
+        result["audio_metadata_sha256"] = digest(item.audio_metadata.model_dump())
     return result
 
 
@@ -588,6 +590,10 @@ class Core:
                 elif method in SETTINGS_READS:
                     if method=="business_peer_read":
                         self.authority.check(req,method,marked_id=req.peer_id)
+                    if method=="account_profile_music_source":
+                        from .native_profile import source_ids
+                        for mid in source_ids(req.source):
+                            self.authority.check(req,method,marked_id=mid)
                     if method=="contact_note_read":
                         self.authority.check(req,method,marked_id=req.marked_id)
                     if method.startswith("saved_") and getattr(req,"saved_peer_id",None) is not None:
@@ -819,7 +825,7 @@ class Core:
                 self.authority.check_related_evidence(req,method,method,result)
                 return {"ok":True,"result":result}
             if method in ("chat_inspect","chat_links","chat_direct_messages_read","topic_read","topic_list","dialog_read",
-                          "chat_usernames_read","chat_username_check","chat_photo_read","chat_photo_history"):
+                          "chat_profile_appearance_read","chat_usernames_read","chat_username_check","chat_photo_read","chat_photo_history"):
                 result=await getattr(session,method)(req)
                 self.guard_evidence(req)
                 self.authority.check(req,method)
@@ -1462,6 +1468,7 @@ class Core:
                 exc, membership_effect=method in MEMBERSHIP_MUTATIONS or method.startswith("folder_") or
                 method in ("invite_join","invite_join_reference","chat_create"),
                 profile_effect=method == "account_profile_update" or method.startswith("account_username_"),
+                appearance_effect=method in ("account_profile_color_set","chat_profile_color_set","account_profile_tab_set","chat_profile_tab_set","account_profile_music_set"),
                 contact_effect=method in ("contact_add","contact_remove","block_set","contact_note_set"),
                 authorization_effect=method in ("account_authorization_set","account_authorization_revoke"),
                 interaction_effect=method in INTERACTION_MUTATIONS or method.startswith("quick_reply_") or method in ("account_default_reaction_set","saved_message_tags_set","saved_tag_title_set"))}

@@ -80,6 +80,15 @@ def verify_file_content(message,item,options,error_kind):
         expected = "voice"
     elif getattr(options, "video_note", False):
         expected = "video_note"
+    metadata=getattr(item,"audio_metadata",None)
+    if metadata is not None:
+        expected="voice" if getattr(options,"voice_note",False) else "audio"
+        attributes=[attr for attr in media.document.attributes
+                    if isinstance(attr,types.DocumentAttributeAudio)] if document else []
+        if (len(attributes)!=1 or attributes[0].duration!=metadata.duration
+                or any(getattr(metadata,key) is not None and getattr(attributes[0],key)!=getattr(metadata,key)
+                       for key in ("title","performer"))):
+            raise TelyxError(error_kind,reason="native_audio_metadata_mismatch")
     if expected is not None and kind != expected:
         raise TelyxError(error_kind, expected_kind=redact(expected), observed_kind=kind)
 
@@ -96,12 +105,20 @@ async def upload_native_file(client,req,check,authorize,*,error_kind="native_fil
     return uploaded
 
 
+def native_audio_attributes(item,options):
+    metadata=getattr(item,"audio_metadata",None)
+    if metadata is None:
+        return {}
+    return {"attributes":[types.DocumentAttributeAudio(metadata.duration,
+        voice=bool(getattr(options,"voice_note",False)),title=metadata.title,performer=metadata.performer)]}
+
+
 async def prepare_file(client,item,options,check,authorize,*,album=False):
     """Use the installed SDK upload/attribute path without sending a message."""
     check()
     authorize()
     kwargs={"force_document":options.force_document,
-            "supports_streaming":bool(options.supports_streaming)}
+            "supports_streaming":bool(options.supports_streaming),**native_audio_attributes(item,options)}
     if not album and hasattr(options,"voice_note"):
         kwargs.update(voice_note=options.voice_note,video_note=options.video_note,
                       mime_type=options.mime_type,nosound_video=True if options.video_note else None)
