@@ -3,6 +3,7 @@
 # Original project: https://github.com/AChWorks/telyx
 # Additional attribution terms: see NOTICE.
 
+import asyncio
 import json
 import sqlite3
 import tempfile
@@ -88,6 +89,36 @@ class ContextTests(unittest.IsolatedAsyncioTestCase):
 
     async def call(self, target, method, **args):
         return await self.core.dispatch(method,{**SCOPE,"target":target,**args})
+
+    async def test_membership_revocation_during_provider_preflight(self):
+        full, read_only = {"mode":"full_management"}, {"mode":"read_only"}
+        async def grant(expected, value):
+            response=await self.core.dispatch("operator_access_set",{
+                "network":"main","account":"alice","expected":expected,"grant":value},
+                trusted_caller="operator")
+            self.assertTrue(response["ok"],response)
+        await grant(None,full)
+        entered,release=asyncio.Event(),asyncio.Event()
+        async def native(request):
+            if isinstance(request,functions.channels.GetParticipantRequest):
+                entered.set()
+                await release.wait()
+                raise errors.UserNotParticipantError(request)
+            self.fail("Unexpected native effect after grant revocation")
+        self.client.side_effect=native
+        task=asyncio.create_task(self.call("channel","membership_join",operation_id="revoked-join"))
+        try:
+            await asyncio.wait_for(entered.wait(),2)
+            await grant(full,read_only)
+        finally:
+            release.set()
+        result=await task
+        self.assertFalse(result["ok"],result)
+        self.assertEqual(result["error"]["kind"],"authority_method_denied")
+        self.assertEqual(self.client.await_count,1)
+        await grant(read_only,full)
+        self.assertEqual(await self.call("channel","membership_join",operation_id="revoked-join"),result)
+        self.assertEqual(self.client.await_count,1)
 
     async def test_explicit_peer_identity_history_and_lifecycle_isolation(self):
         for alias, entity, namespace in (("group",GROUP,"chat"),("channel",CHANNEL,"channel"),

@@ -619,6 +619,15 @@ has administrative OS access; these application grants do not sandbox that
 process. Protect the owner and its sockets, and expose only the intended
 delegated transport to external clients.
 
+A grant change takes effect for pending read results and undispatched
+effects, including operations waiting for a resource lock or preparing
+provider content. Multi-step BotFather conversations recheck the grant
+before sending their next request. An effect already submitted to Telegram
+cannot be revoked locally: retain its acknowledgement/readback and durable
+operation identity. A stopped partial conversation or a reserved operation
+without a confirmed effect follows the existing uncertain-outcome contract;
+restoring access does not implicitly repeat that operation.
+
 `peer_discover` enumerates verified native identities and handles mixed
 Dialog/Community pages. It filters selected peer IDs, returns `complete`
 explicitly and reports verified partial results when no valid native

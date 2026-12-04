@@ -136,9 +136,10 @@ CONFIRM_DELETE = "Yes, I am totally sure."
 
 
 class BotFather:
-    def __init__(self, client, entity, conversation, progress):
+    def __init__(self, client, entity, conversation, progress, authorize):
         self.client, self.entity, self.conversation = client, entity, conversation
         self.progress = progress
+        self.authorize = authorize
 
     @staticmethod
     def unexpected(kind, message):
@@ -173,6 +174,7 @@ class BotFather:
     async def exchange(self, stage, text, *, prompt=None):
         if prompt is not None:
             await self.require_current(prompt)
+        self.authorize()
         self.progress(stage)
         sent = await self.conversation.send_message(text, parse_mode=None)
         if (sent.chat_id != self.entity.id or not sent.out or sent.raw_text != text
@@ -262,6 +264,7 @@ class BotFather:
                 raise self.unexpected("unsupported_bot_delete_confirmation", confirm)
             peer = await self.client.get_input_entity(self.entity)
             await self.require_current(confirm)
+            self.authorize()
             self.progress("delete_confirmation_intent")
             answer = await self.client(functions.messages.GetBotCallbackAnswerRequest(
                 peer=peer, msg_id=confirm.id, data=buttons[0].type.data))
@@ -364,15 +367,19 @@ class Lifecycle:
     async def inspect(self, req, session):
         await session.connect()
         account_lock, bot_lock = self.locks(req, session)
+        authorize = self.core.route_authorizer(req, "bot_inspect")
         async with account_lock, bot_lock:
-            self.core.check_session_file(req.account)
+            authorize()
             token, api, bot = await self.existing(req, session)
+            authorize()
             keys = (req.setting,) if req.setting is not None else LEGACY_SETTINGS
             settings = {}
             for key in keys:
+                authorize()
                 observed = await self.read_setting(api, key, setting_params(req, key, session.user_id),
                                                    req=req, bot=bot)
                 settings[key] = public_setting(key, observed)
+            authorize()
             result = {**bot, "settings": settings, "language_code": req.language_code}
             if req.setting is not None:
                 result["selector"] = setting_params(req, req.setting, session.user_id)
@@ -600,21 +607,25 @@ class Lifecycle:
         def progress(value):
             self.core.journal.progress(req.operation_id, value)
 
+        authorize = self.core.route_authorizer(req, method)
         async def invoke():
             account_lock, bot_lock = self.locks(req, session)
             async with account_lock, bot_lock:
-                self.core.guard_evidence(req)
+                authorize()
                 await session.connect()
+                authorize()
                 if method == "bot_create":
                     self.check_create(req, target, path)
                     old, api, bot = None, None, None
                 else:
                     old, api, bot = await self.existing(req, session)
+                authorize()
                 if method == "bot_configure":
                     if self.webhook_secret(req) != webhook_secret:
                         raise TelyxError("private_webhook_secret_changed")
                     return await self.configure(req, api, bot, session.user_id, progress,
-                                                (*known_tokens, old), webhook_secret=webhook_secret, upload=upload)
+                                                (*known_tokens, old), authorize=authorize,
+                                                webhook_secret=webhook_secret, upload=upload)
                 if method in ("bot_create", "bot_rotate") and not absent(stage):
                     raise TelyxError("staged_token_requires_reconciliation")
                 child_id=None
@@ -633,7 +644,7 @@ class Lifecycle:
                     bf = await resolve_botfather(client, req.network)
                     username = target.username.lstrip("@")
                     async with client.conversation(bf, timeout=req.timeout_seconds, exclusive=True) as conv:
-                        father = BotFather(client, bf, conv, progress)
+                        father = BotFather(client, bf, conv, progress, authorize)
                         if method == "bot_delete":
                             await father.delete(username)
                             await self.rejected_token(api, (401, 404))
@@ -679,7 +690,7 @@ class Lifecycle:
                            if manager_id is not None else {})}
         return invoke, intent
 
-    async def configure(self, req, api, bot, user_id, progress, known_tokens, *, webhook_secret=None, upload=None):
+    async def configure(self, req, api, bot, user_id, progress, known_tokens, *, authorize, webhook_secret=None, upload=None):
         params = setting_params(req, req.setting, user_id)
         value = req.model_dump()["value"]
         arguments = setter_params(req, user_id)
@@ -708,6 +719,7 @@ class Lifecycle:
 
         try:
             if upload is None:
+                authorize()
                 progress("configuration_intent")
                 result = await api.call(setter, **arguments)
             else:
@@ -721,6 +733,7 @@ class Lifecycle:
                     else:
                         file_field = "profile"
                         filename = "profile.jpg" if value["type"] == "static" else "profile.mp4"
+                    authorize()
                     progress("configuration_intent")
                     result = await api.call_file(setter, file_field, filename, stream, ref.size, **arguments)
         except TelyxError as exc:

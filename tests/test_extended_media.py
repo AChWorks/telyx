@@ -4,10 +4,11 @@
 # Additional attribution terms: see NOTICE.
 
 import tempfile
+from contextlib import asynccontextmanager
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 from telethon import types, errors
 from telyx.config import TelyxError
@@ -65,6 +66,34 @@ class ExtendedMediaNativeTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(TelyxError,"unconfirmed_media_send_result"):
                 await (await self.session.prepare("send_media",req))()
 
+    async def test_media_and_album_authority_rechecked_after_opening_content(self):
+        from telyx.models import FileContent
+        for action,req in (
+            ("send_media", SendMedia.model_validate(media_args())),
+            ("send_album", SendAlbum.model_validate({
+                **SCOPE,"operation_id":"album","files":album_items(),"force_document":True})),
+        ):
+            allowed=True
+            streams=[]
+            original=FileContent.open_content
+            @asynccontextmanager
+            async def content(item):
+                nonlocal allowed
+                async with original(item) as stream:
+                    streams.append(stream)
+                    allowed=False
+                    yield stream
+            def authorize():
+                if not allowed:
+                    raise TelyxError("authority_method_denied")
+            with self.subTest(action=action), patch.object(FileContent,"open_content",content):
+                invoke=await self.session.prepare(action,req,authorize=authorize)
+                with self.assertRaisesRegex(TelyxError,"authority_method_denied"):
+                    await invoke()
+                self.client.send_file.assert_not_awaited()
+                self.assertTrue(streams)
+                self.assertTrue(all(stream.closed for stream in streams))
+
     async def test_album_native_order_format_and_partial_confirmation(self):
         req = SendAlbum.model_validate({**SCOPE,"operation_id":"album","files":album_items(),
                                        "force_document":True})
@@ -94,9 +123,9 @@ class ExtendedMediaNativeTests(unittest.IsolatedAsyncioTestCase):
 
 
 class AlbumSession(FakeSession):
-    async def prepare(self,action,req):
+    async def prepare(self,action,req,*,authorize=lambda: None):
         if action != "send_album":
-            return await super().prepare(action,req)
+            return await super().prepare(action,req,authorize=authorize)
         await self.identity(req.target)
         async def invoke():
             self.sent.append(req.operation_id)

@@ -71,7 +71,7 @@ class FakeSession:
         await self.identity(target)
         return [{"text": target, "limit": limit, "before_id": before_id}]
 
-    async def prepare(self, action, req):
+    async def prepare(self, action, req, *, authorize=lambda: None):
         await self.identity(req.target)
         async def invoke():
             self.sent.append(req.operation_id)

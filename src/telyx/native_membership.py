@@ -228,7 +228,7 @@ def membership_request(entity, actor_id, action):
     return method(channel)
 
 
-async def change_membership(client, entity, actor_id, action, request, check_context):
+async def change_membership(client, entity, actor_id, action, request, check_context, *, authorize=lambda: None):
     """Native mutation plus exact readback, under caller's durable intent.
 
     Pending approval confirms only a submitted request. An unavailable
@@ -238,6 +238,7 @@ async def change_membership(client, entity, actor_id, action, request, check_con
     check_context()
     before = await read_membership(client, entity, actor_id)
     check_context()
+    authorize()
     if before.is_member is desired:
         return {**asdict(before), "transition": "already_in_requested_state"}
     try:

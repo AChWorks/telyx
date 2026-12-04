@@ -15,6 +15,9 @@ remote entry point; no global Python package install is performed. The remote
 bootstrap downloads an exact Git commit into a temporary source directory,
 checks the fetched commit identity, calls the existing checkout installer,
 and removes only that temporary source on normal exit or handled interruption.
+The bootstrap discards inherited Git repository/index/object-store selectors
+so that a caller's existing checkout is not changed; ordinary Git network
+configuration remains available.
 The persistent environment defaults to `${XDG_DATA_HOME:-$HOME/.local/share}/telyx/venv`;
 `--venv` can reuse another compatible environment. The initial default private state
 remains `${XDG_STATE_HOME:-$HOME/.local/state}/telyx`; an explicit `--state`

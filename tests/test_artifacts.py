@@ -29,9 +29,9 @@ REFERENCE = {"sha256": hashlib.sha256(DATA).hexdigest(), "size":len(DATA)}
 
 
 class ArtifactSession(FakeSession):
-    async def prepare(self, action, req):
+    async def prepare(self, action, req, *, authorize=lambda: None):
         if action != "send_media":
-            return await super().prepare(action, req)
+            return await super().prepare(action, req, authorize=authorize)
         await self.identity(req.target)
         async def invoke():
             async with req.open_content() as stream:

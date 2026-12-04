@@ -62,7 +62,7 @@ class JourneySession(FakeSession):
         self.user_id = 101 if account.network == "main" else 102
         self.bot_id = 202 if account.network == "main" else 203
 
-    async def prepare(self, action, req):
+    async def prepare(self, action, req, *, authorize=lambda: None):
         await self.identity(req.target)
 
         async def invoke():

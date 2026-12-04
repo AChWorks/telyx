@@ -950,7 +950,7 @@ class Core:
                 return {"ok":True,"result":result}
             if method == "membership_read":
                 result = await session.read_registered_membership(req.target)
-                self.guard_evidence(req)
+                self.route_authorizer(req,method)()
                 return {"ok": True, "result": asdict(result)}
             if method=="inline_query_read":
                 source=Scope(network=req.network,account=req.account,target=req.source_target)
@@ -999,7 +999,7 @@ class Core:
                 messages = (await session.history_monoforum_thread(req) if req.thread_peer_id is not None
                             else await session.history_forum_topic(req) if req.topic_id is not None
                             else await session.history(req.target,req.limit,req.before_id))
-                self.guard_evidence(req)
+                self.route_authorizer(req,method)()
                 messages=[row for row in messages if self.authority.event_visible(req,method,row)]
                 self.journal.remember_history(scope, messages)
                 return {"ok": True, "result": messages}
@@ -1012,7 +1012,7 @@ class Core:
                 else:
                     result = await session.download_media(req.target, req.message_id, req.include_content,
                         **({"live_photo_component":req.live_photo_component} if req.live_photo_component is not None else {}))
-                self.guard_evidence(req)
+                self.route_authorizer(req,method)()
                 self.authority.check_related_evidence(req,method,method,result)
                 # Record only the verified message association, never file bytes.
                 self.journal.remember_history(scope, [result])
@@ -1089,7 +1089,9 @@ class Core:
             if method in BOT_ACTOR_METHODS-BOT_ACTOR_MUTATIONS:
                 return {"ok":True,"result":await self.bot_actor.read(method,req,session)}
             if method == "bot_inspect":
-                return {"ok": True, "result": await self.lifecycle.inspect(req, session)}
+                result=await self.lifecycle.inspect(req, session)
+                self.route_authorizer(req,method)()
+                return {"ok": True, "result": result}
             if method in MUTATIONS:
                 stage = "operation_prepare_or_replay"
                 return await self.mutate(method, req, session, scope, scenario_run_id=scenario_run_id)
@@ -1524,6 +1526,7 @@ class Core:
                             action,current=await session.prepare_context_click(req,authorize_click,progress=progress_click)
                             if current!=fields:
                                 raise TelyxError("button_identity_changed")
+                            authorize_click()
                             return await action()
             elif method in ("send","send_payload","send_media","send_album","edit_message","delete_message") and (
                     any(getattr(req,k,None) is not None for k in ("topic_id","thread_peer_id","send_as_id",
@@ -1570,7 +1573,7 @@ class Core:
                     await session.identity(req.target)
                     self.guard_evidence(req)
                     req._recorded_send = self.journal.has_confirmed_send(scope,req.message_id)
-                invoke = await session.prepare(method, req)
+                invoke = await session.prepare(method, req, authorize=self.route_authorizer(req,method))
                 intent = operation_intent(method, req)
                 if source_scope is not None:
                     self.guard_evidence(source_scope)
@@ -1582,8 +1585,9 @@ class Core:
                     # the stateful provider dialog. Recheck its button after waiting.
                     async def invoke():
                         async with self.lifecycle.account_lock(req, session):
-                            self.guard_evidence(req)
-                            action = await session.prepare(method, req)
+                            self.route_authorizer(req,method)()
+                            action = await session.prepare(method, req, authorize=self.route_authorizer(req,method))
+                            self.route_authorizer(req,method)()
                             return await action()
         except Exception:
             # A concurrent identical request may have completed while this
@@ -1594,26 +1598,31 @@ class Core:
             raise
         if not self.accepting:
             raise TelyxError("core_stopping")
-        self.authority.check(req, method)
-        for field in ("thread_peer_id","source_thread_peer_id","send_as_id"):
-            mid=getattr(req,field,None)
-            if mid is not None:
-                self.authority.check(req,method,marked_id=mid)
-        if source_scope is not None:
-            self.authority.check(source_scope, source_method)
-        guard(req)
-        if account_only:
-            check_account_authority(intent.get("marked_id"))
-            for mid in intent.get("affected_peer_ids",[]):
-                check_account_authority(mid)
-        elif method in INTERACTION_MUTATIONS:
-            authorize_interaction()
-        elif method in CHAT_MUTATIONS:
-            authorize_chat()
-            if method in PARTICIPANT_MUTATIONS:
-                authorize_chat(req.participant_id)
-        elif method in PARTICIPANT_MUTATIONS:
-            check_subject_authority()
+        def authorize_effect():
+            # Use the same current grant/association at reservation and at
+            # the actual task boundary, including after a resource-lock wait.
+            # Already dispatched effects retain their existing recovery path.
+            self.authority.check(req, method)
+            for field in ("thread_peer_id","source_thread_peer_id","send_as_id"):
+                mid=getattr(req,field,None)
+                if mid is not None:
+                    self.authority.check(req,method,marked_id=mid)
+            if source_scope is not None:
+                self.authority.check(source_scope, source_method)
+            guard(req)
+            if account_only:
+                check_account_authority(intent.get("marked_id"))
+                for mid in intent.get("affected_peer_ids",[]):
+                    check_account_authority(mid)
+            elif method in INTERACTION_MUTATIONS:
+                authorize_interaction()
+            elif method in CHAT_MUTATIONS:
+                authorize_chat()
+                if method in PARTICIPANT_MUTATIONS:
+                    authorize_chat(req.participant_id)
+            elif method in PARTICIPANT_MUTATIONS:
+                check_subject_authority()
+        authorize_effect()
         created, record = self.journal.begin(req.operation_id, scope, fingerprint,
                                              intent, account_only=account_only or method == "bot_create",
                                              equivalent_fingerprint=equivalent)
@@ -1639,9 +1648,14 @@ class Core:
             lock = self._resource_locks.setdefault(key, asyncio.Lock())
             async def serialized(invoke=invoke, lock=lock):
                 async with lock:
-                    guard(req)
+                    authorize_effect()
                     return await invoke()
             invoke = serialized
+        else:
+            async def authorized(invoke=invoke):
+                authorize_effect()
+                return await invoke()
+            invoke = authorized
         held = {scope} if source_key is None else {scope, source_key}
         for key in held:
             self.hold_scope(key)

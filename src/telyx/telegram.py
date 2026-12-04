@@ -1637,7 +1637,7 @@ class TelegramAccount:
             raise TelyxError("native_payload_button_mismatch")
         return source
 
-    async def prepare(self, action, req):
+    async def prepare(self, action, req, *, authorize=lambda: None):
         client, bot = await self.resolve(req.target)
         chat_id = peer_id(bot)
         kind = describe_peer(bot, actor_id=self.user_id).kind
@@ -1648,7 +1648,7 @@ class TelegramAccount:
                 if self.client is not client or self.user_id != actor or self.targets.get(req.target) is not bot:
                     raise TelyxError("membership_context_changed")
             async def invoke():
-                return await change_membership(client, bot, actor, action, request, check_context)
+                return await change_membership(client, bot, actor, action, request, check_context, authorize=authorize)
             return invoke
         if action == "forward_messages":
             return await self.prepare_forward(client, bot, req)
@@ -1766,6 +1766,7 @@ class TelegramAccount:
                     streams = []
                     for item in items:
                         streams.append(await stack.enter_async_context(item.open_content()))
+                    authorize()
                     if action == "send_media":
                         message = await client.send_file(bot, streams[0], **options)
                         verified_media_message(message, req, req, self.user_id, chat_id,

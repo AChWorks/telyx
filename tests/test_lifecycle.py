@@ -310,6 +310,67 @@ class LifecycleFixture(unittest.IsolatedAsyncioTestCase):
 
 
 class LifecycleTests(LifecycleFixture):
+    async def set_grant(self, expected, grant):
+        result = await self.core.dispatch("operator_access_set", {
+            "network": "main", "account": "alice", "expected": expected,
+            "grant": grant}, trusted_caller="operator")
+        self.assertTrue(result["ok"], result)
+
+    async def test_revoked_grant_while_waiting_for_bot_lock(self):
+        self.token()
+        full, read_only = {"mode":"full_management"}, {"mode":"read_only"}
+        await self.set_grant(None, full)
+        session = self.core.sessions["alice"]
+        await session.identity("probe")
+        req = REQUESTS["bot_configure"].model_validate({
+            **SCOPE, "operation_id":"queued-setting", "setting":"commands",
+            "value":[{"command":"start","description":"Start"}]})
+        async with self.core.lifecycle.account_lock(req,session):
+            task = asyncio.create_task(self.call("bot_configure","queued-setting",
+                                                setting="commands",value=req.value))
+            try:
+                async with asyncio.timeout(2):
+                    while "queued-setting" not in self.core.mutations:
+                        if task.done():
+                            self.fail(str(task.result()))
+                        await asyncio.sleep(0)
+                await self.set_grant(full,read_only)
+            except BaseException:
+                task.cancel()
+                raise
+        result = await task
+        self.assertFalse(result["ok"],result)
+        self.assertEqual(result["error"]["kind"],"authority_method_denied")
+        self.assertEqual(self.provider.actions,[])
+        self.assertEqual(self.provider.settings["synthetic_bot"]["Commands"],[])
+        await self.set_grant(read_only,full)
+        replay = await self.call("bot_configure","queued-setting",setting="commands",value=req.value)
+        self.assertEqual(replay,result)
+        self.assertEqual(self.provider.actions,[])
+
+    async def test_revoked_grant_stops_next_botfather_exchange(self):
+        full, read_only = {"mode":"full_management"}, {"mode":"read_only"}
+        await self.set_grant(None,full)
+        self.provider.release.clear()
+        task=asyncio.create_task(self.call("bot_create","revoked-create",
+                                          username="synthetic_bot",name="Synthetic"))
+        try:
+            await asyncio.wait_for(self.provider.entered.wait(),2)
+            await self.set_grant(full,read_only)
+        finally:
+            self.provider.release.set()
+        result=await task
+        self.assertFalse(result["ok"],result)
+        self.assertEqual(result["error"]["kind"],"authority_method_denied")
+        self.assertEqual(self.provider.actions,[("BotFather","/newbot")])
+        self.assertNotIn("synthetic_bot",self.provider.bots)
+        self.assertFalse((self.state/"probe.token").exists())
+        await self.set_grant(read_only,full)
+        replay=await self.call("bot_create","revoked-create",
+                               username="synthetic_bot",name="Synthetic")
+        self.assertEqual(replay,result)
+        self.assertEqual(self.provider.actions,[("BotFather","/newbot")])
+
     async def test_create_configure_rotate_delete_and_exact_replay(self):
         create = await self.call("bot_create", "create", username="synthetic_bot", name="Synthetic")
         self.assertTrue(create["ok"], create)

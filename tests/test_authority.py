@@ -170,6 +170,82 @@ class AuthorityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["error"]["kind"],"authority_method_denied",result)
         self.assertNotIn("result",result)
 
+    async def test_plain_reads_recheck_revoked_grant_after_provider_wait(self):
+        from unittest.mock import AsyncMock
+        from dataclasses import dataclass
+
+        @dataclass
+        class Membership:
+            state: str = "member"
+
+        self.start({"mode":"full_management"})
+        core=self.core
+        session=core.sessions["alice"]
+        await session.identity("probe")
+        for method, owner, attr, params, result in (
+            ("history",session,"history",{},[{"text":"private fixture"}]),
+            ("history",session,"history",{},[]),
+            ("membership_read",session,"read_registered_membership",{},Membership()),
+            ("download_media",session,"download_media",{"message_id":1},
+             {"message_id":1,"content_base64":"eA=="}),
+            ("bot_inspect",core.lifecycle,"inspect",{},{"settings":{"name":"private fixture"}}),
+        ):
+            with self.subTest(method=method, result_type=type(result).__name__):
+                entered,release=asyncio.Event(),asyncio.Event()
+                async def delayed(*args,**kwargs):
+                    entered.set()
+                    await release.wait()
+                    return result
+                setattr(owner,attr,AsyncMock(side_effect=delayed))
+                task=asyncio.create_task(core.dispatch(method,{**SCOPE,**params}))
+                try:
+                    await asyncio.wait_for(entered.wait(),1)
+                    changed=await core.dispatch("operator_access_set",{
+                        "network":"main","account":"alice","expected":{"mode":"full_management"},
+                        "grant":{"mode":"custom_access","methods":["identity"],"peer_ids":[202]}},
+                        trusted_caller="operator")
+                    self.assertTrue(changed["ok"],changed)
+                finally:
+                    release.set()
+                    response=await task
+                restored=await core.dispatch("operator_access_set",{
+                    "network":"main","account":"alice",
+                    "expected":{"mode":"custom_access","methods":["identity"],"peer_ids":[202]},
+                    "grant":{"mode":"full_management"}},trusted_caller="operator")
+                self.assertTrue(restored["ok"],restored)
+                self.assertFalse(response["ok"],response)
+                self.assertEqual(response["error"]["kind"],"authority_method_denied")
+                self.assertNotIn("result",response)
+
+    async def test_reserved_send_rechecks_grant_before_effect_task_starts(self):
+        self.start({"mode":"full_management"})
+        core=self.core
+        session=core.sessions["alice"]
+        original=core.journal.begin
+        revocation=None
+        full, read_only={"mode":"full_management"},{"mode":"read_only"}
+        def reserve(*args,**kwargs):
+            nonlocal revocation
+            result=original(*args,**kwargs)
+            # Queue the actual operator CAS before the shielded effect task.
+            revocation=asyncio.create_task(core.dispatch("operator_access_set",{
+                "network":"main","account":"alice","expected":full,"grant":read_only},
+                trusted_caller="operator"))
+            return result
+        from unittest.mock import patch
+        with patch.object(core.journal,"begin",side_effect=reserve):
+            result=await core.dispatch("send",send())
+        self.assertIsNotNone(revocation)
+        self.assertTrue((await revocation)["ok"])
+        self.assertFalse(result["ok"],result)
+        self.assertEqual(result["error"]["kind"],"authority_method_denied")
+        self.assertEqual(session.sent,[])
+        self.assertTrue((await core.dispatch("operator_access_set",{
+            "network":"main","account":"alice","expected":read_only,"grant":full},
+            trusted_caller="operator"))["ok"])
+        self.assertEqual(await core.dispatch("send",send()),result)
+        self.assertEqual(session.sent,[])
+
     async def test_retained_scenario_history_rechecks_related_peers(self):
         self.start({"mode":"full_management"})
         core=self.core
