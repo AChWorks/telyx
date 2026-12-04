@@ -382,6 +382,21 @@ class TargetRegistry:
                 lease.close()
             self.core.changing_accounts.discard(alias)
 
+    def remove_application(self, req):
+        self.assert_current()
+        if self.registry_digest(self.expected) != req.expected_registry_sha256:
+            raise TelyxError("registry_changed")
+        try:
+            changed = CredentialFiles(self.core.state).remove_application(
+                req.application, self.config, identity=(req.device, req.inode),
+                expected_recovery=req.expected_recovery)
+        except TelyxError as exc:
+            if exc.details["kind"] != "application_removal_unconfirmed":
+                raise
+            return {"ok": False, "outcome": "local_effect_unknown", "error": exc.details}
+        return {"ok": True, "result": {"application": req.application,
+                "changed": changed, "basis": "local_registry"}}
+
     async def reassign_applications(self, req):
         """Change local API application references without replacing Core.
 

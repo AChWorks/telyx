@@ -192,7 +192,7 @@ class EnrollmentRecoveryTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(invalid, 0)
                 self.assertEqual(len(entries), 1)
                 path, record = entries[0]
-                self.assertEqual(record, {"kind": "enrollment", "network": "main", "session": session})
+                self.assertEqual(record, {"kind": "enrollment", "network": "main", "session": session, "api_file": str(self.api.resolve())})
                 self.assertEqual(path.stat().st_mode & 0o777, 0o600)
                 self.client.disconnect.assert_awaited_once()
                 self.client.send_code_request.assert_awaited_once()

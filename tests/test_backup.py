@@ -78,7 +78,8 @@ class BackupTests(unittest.IsolatedAsyncioTestCase):
         recovery=Recovery(self.state).remember("operation",**SCOPE,operation_id="unknown")
         recovery_name=recovery.relative_to(self.state)
         enrollment=Recovery(self.state).remember("enrollment",network="main",
-                                                 session=str(self.state/"alice.session"))
+                                                 session=str(self.state/"alice.session"),
+                                                 api_file=str(self.state/"alice.json"))
         enrollment_name=enrollment.relative_to(self.state)
         # Mix relative and absolute in-root references.
         cfg=json.loads((self.state/"config.json").read_text())
@@ -112,8 +113,9 @@ class BackupTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await core.dispatch("scenario_run",plan),settled)
         self.assertEqual(core.sessions["alice"].sent,[])
         self.assertTrue((self.state/recovery_name).exists())
-        self.assertEqual(json.loads((self.state/enrollment_name).read_text())["session"],
-                         str(self.state/"alice.session"))
+        self.assertEqual(json.loads((self.state/enrollment_name).read_text()), {
+            "kind":"enrollment","network":"main","session":str(self.state/"alice.session"),
+            "api_file":str(self.state/"alice.json")})
         relocated_cfg=json.loads((self.state/"config.json").read_text())
         self.assertEqual(relocated_cfg["accounts"]["bob"]["api_file"],str(self.state/"bob.json"))
         self.assertEqual(relocated_cfg["accounts"]["bob"]["session_file"],str(self.state/"bob.session"))
@@ -278,6 +280,33 @@ class BackupTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(restore(self.state,self.archive)["ok"])
         self.assertEqual(api.read_bytes(),saved)
         await self.start()
+
+    async def test_retained_application_recovery_dependency(self):
+        external=self.root/"external"
+        external.mkdir(mode=0o700)
+        api=external/"api.json"
+        private_write(api,{"api_id":17,"api_hash":"synthetic-recovery"})
+        record=Recovery(self.state).remember("enrollment",network="main",
+            session=str(self.state/"alice.session"),api_file=str(api))
+        legacy=Recovery(self.state).remember("enrollment",network="test",
+            session=str(self.state/"bob.session"))
+        original=api.read_bytes()
+        self.assertEqual(create(self.state,self.archive)["result"]["external_dependencies"],1)
+        self.assertFalse(verify(self.archive)["result"]["self_contained"])
+        self.move_original()
+        self.state=self.root/"relocated"
+        private_write(api,{"api_id":18,"api_hash":"changed-synthetic"})
+        with self.assertRaisesRegex(TelyxError,"backup_external_dependency_changed"):
+            restore(self.state,self.archive)
+        self.assertFalse(self.state.exists())
+        api.write_bytes(original)
+        self.assertTrue(restore(self.state,self.archive)["ok"])
+        self.assertEqual(api.read_bytes(),original)
+        rows={p.name:row for p,row in Recovery(self.state).records("enrollment")[0]}
+        self.assertEqual(rows[record.name],{"kind":"enrollment","network":"main",
+            "session":str(self.state/"alice.session"),"api_file":str(api)})
+        self.assertEqual(rows[legacy.name],{"kind":"enrollment","network":"test",
+            "session":str(self.state/"bob.session")})
 
     async def test_external_registry_alias_does_not_retarget_snapshot(self):
         external=self.root/"external"

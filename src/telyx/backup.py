@@ -157,9 +157,11 @@ def source_paths(state,config):
     # to files no longer selected by the current registry. Do not lose them.
     from .recovery import Recovery
     for _,row in Recovery(state).records("enrollment")[0]:
-        path=Path(row["session"])
-        if path.is_absolute():
-            paths.add(path)
+        for key in ("session", "api_file"):
+            if key in row:
+                path=Path(row[key])
+                if path.is_absolute():
+                    paths.add(path)
     journal=state/"journal.sqlite3"
     if present(journal):
         private_stat(journal)
@@ -541,6 +543,8 @@ def relocate_state_references(stage,source,destination,config,manifest):
     records,_=Recovery(stage).records("enrollment")
     for path,row in records:
         row["session"]=remap(row["session"])
+        if "api_file" in row:
+            row["api_file"]=remap(row["api_file"])
         atomic_write(path,encode(row).encode())
     atomic_write(stage/"config.json",new_bytes)
     return hashlib.sha256(old_bytes).hexdigest(),hashlib.sha256(new_bytes).hexdigest()

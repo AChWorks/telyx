@@ -11,7 +11,7 @@ import os
 import asyncio
 import sqlite3
 
-from .config import FileLease, TelyxError, atomic_write, private_stat
+from .config import TelyxError, atomic_write, private_stat
 from .operator import nonempty, integer
 from .operator_credentials import CredentialFiles, hidden_value
 from .recovery import sync_directory
@@ -125,30 +125,19 @@ class ManagementMenu:
                     t.line("Application is in use. Reassign its accounts before removing it.", "warning")
                     t.pause()
                     continue
+                info = private_stat(path.parent, directory=True)
+                recovery = self.files.application_recovery(path.parent.name)
+                if recovery["related"]:
+                    t.line(f"{recovery['related']} retained enrollment reference(s) use this application. "
+                           "Session files and references are kept; recovery may require another application.",
+                           "warning")
+                if recovery["legacy"] or recovery["invalid"]:
+                    t.line("Some retained recovery references have unknown application associations.",
+                           "warning")
                 if t.choice(["Remove this unused local application", "Cancel"]) != 0:
                     continue
-                # Recheck references under the same ownership as configure.
-                with op.offline_owner():
-                    lease = FileLease(op.state / "core.lock", create=True)
-                    try:
-                        accounts = op.read_registry()[0]["accounts"]
-                        if any((op.state / Path(a["api_file"]).expanduser()).resolve() == path.resolve()
-                               for a in accounts.values()):
-                            raise TelyxError("registry_changed")
-                        current, _ = self.files.applications()
-                        if str(path) not in current:
-                            raise TelyxError("registry_changed")
-                        private_stat(path.parent, directory=True)
-                        if set(p.name for p in path.parent.iterdir()) != {"name", "api.json"}:
-                            raise TelyxError("credential_storage_failed")
-                        for item in (path, path.parent / "name"):
-                            private_stat(item)
-                        path.unlink()
-                        (path.parent / "name").unlink()
-                        path.parent.rmdir()
-                        sync_directory(path.parent.parent)
-                    finally:
-                        lease.close()
+                op.remove_application(path.parent.name, (info.st_dev, info.st_ino),
+                                      baseline=baseline, expected_recovery=recovery["signature"])
                 t.line("Unused application removed locally.", "success")
                 t.pause()
 

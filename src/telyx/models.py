@@ -64,6 +64,14 @@ class OperatorSessionReplace(AccountScope):
     session_file: str = Field(min_length=1)
 
 
+class OperatorApplicationRemove(StrictModel):
+    application: str = Field(min_length=1)
+    device: int = Field(ge=0)
+    inode: int = Field(gt=0)
+    expected_registry_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    expected_recovery: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
 class ApplicationAssignment(AccountScope):
     api_file: str = Field(min_length=1)
 

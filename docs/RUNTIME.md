@@ -41,6 +41,12 @@ Other registry edits remain subject to their existing ownership workflow.
 QR login uses the official native export/update/import protocol with a
 provider-derived expiry, network-verified DC migration, shared private
 password entry and the same session lease and recovery locator as phone login.
+Both login paths retain the canonical private application-file reference
+alongside the session locator before submitting authentication; no API
+hash, code, password, or session contents are written to the locator.
+Legacy session-only locators remain readable without inventing an
+application association. Recovery snapshots preserve and rebase both
+local references; external applications remain explicit dependencies.
 The QR is rendered only in the trusted operator terminal; no login tokens,
 URLs, images or authorization materials are persisted in application evidence
 or exposed by the API/MCP. See the [terminal guide](TERMINAL.md#use-the-menu)
@@ -1610,7 +1616,7 @@ payload remain private. Checksums detect corruption, not a malicious
 archive supplied by an untrusted party.
 
 Restore at a new state root rebases declared in-root registry paths,
-enrollment locators, tunnel client paths and retained lifecycle credential
+enrollment session/application locators, tunnel client paths and retained lifecycle credential
 associations (including operation-specific staged names). It preserves
 operation IDs, fingerprints and remote identities; opaque payloads and
 scenario plans are not rewritten. Only an exact captured post-commit

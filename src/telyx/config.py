@@ -313,8 +313,8 @@ def load_accounts(state: Path, config: Config | None = None) -> dict[str, Accoun
 
 class FileLease:
     """Advisory Linux flock on the actual file/inode, not on an alias."""
-    def __init__(self, path: Path, *, create=False):
-        flags = os.O_CLOEXEC | os.O_NOFOLLOW | os.O_RDWR
+    def __init__(self, path: Path, *, create=False, shared=False, read_only=False):
+        flags = os.O_CLOEXEC | os.O_NOFOLLOW | (os.O_RDONLY if shared or read_only else os.O_RDWR)
         if create:
             flags |= os.O_CREAT
         self.fd = None
@@ -324,7 +324,7 @@ class FileLease:
             if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
                 raise TelyxError("private_state_permissions")
             try:
-                fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(self.fd, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
             except BlockingIOError:
                 raise TelyxError("session_owner_active") from None
         except BaseException:

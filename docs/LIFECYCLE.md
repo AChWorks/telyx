@@ -8,8 +8,19 @@ The shared API/MCP never handles login codes or passwords. The optional
 
 ## Adopt and manage enrolled sessions
 
-The existing private configuration is the single registry. The operator
-menu provides Add account (login/adoption with optional reuse of an
+The existing private configuration is the single registry. Managed unused
+API applications can be removed by the private operator through the live
+Core (or under the offline registry lease), without pausing unrelated
+accounts. The existing removal confirmation includes known enrollment
+recovery dependencies. An active enrollment holds a shared lease on its
+application file; removal requires exclusive ownership and a fresh
+registry/recovery snapshot. Intentional removal of an unregistered
+application remains possible after reviewing retained references. It does
+not discard any enrollment locator or session. If the credential unlink
+committed but label cleanup was interrupted, exact reconciliation can
+finish local cleanup without unlinking another credential.
+
+The operator menu provides Add account (login/adoption with optional reuse of an
 existing API application) and Remove account (local registration and
 dependent registry references only, without deleting sessions or evidence).
 While Core is running, removing a local account disconnects only its idle

@@ -369,7 +369,11 @@ service, Select active target and MCP Tunnel Management.
   **API applications** lists saved/imported applications and their account
   references, supports new applications, replacement/reassignment, rename,
   and removal of unused managed applications. Existing referenced
-  credentials are preserved. Application reassignment uses the running
+  credentials are preserved. Removing an unused managed application uses the
+  existing live Core and the existing confirmation. Active enrollment and
+  registered accounts retain their application; retained recovery references
+  are shown before confirmation and are not discarded by removal.
+  Application reassignment uses the running
   Core without restarting unrelated accounts; a changed application
   reconnects only its selected idle session on the next native request.
   **Edit account / AI access**

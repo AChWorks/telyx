@@ -21,7 +21,7 @@ from pydantic import ValidationError
 
 from .config import (FileLease, TelyxError, load_accounts, load_backend_hooks,
                      load_config, state_directory, private_stat)
-from .models import INTERACTION_READS, INTERACTION_MUTATIONS, INTERACTION_ACTIONS, REQUESTS, LIFECYCLE_MUTATIONS, MUTATIONS, ACCOUNT_MUTATIONS, MEMBERSHIP_MUTATIONS, PARTICIPANT_MUTATIONS, CHAT_MUTATIONS, Scope, AccountScope, AccountAccessChange, OperatorAccountAdd, OperatorAccountRemove, OperatorApplicationsReassign, OperatorSessionReplace, InviteAdminReference, FolderInviteReference, FolderInviteJoin, normalize_folder_invite, normalize_invite, validation_issues
+from .models import INTERACTION_READS, INTERACTION_MUTATIONS, INTERACTION_ACTIONS, REQUESTS, LIFECYCLE_MUTATIONS, MUTATIONS, ACCOUNT_MUTATIONS, MEMBERSHIP_MUTATIONS, PARTICIPANT_MUTATIONS, CHAT_MUTATIONS, Scope, AccountScope, AccountAccessChange, OperatorAccountAdd, OperatorAccountRemove, OperatorApplicationsReassign, OperatorApplicationRemove, OperatorSessionReplace, InviteAdminReference, FolderInviteReference, FolderInviteJoin, normalize_folder_invite, normalize_invite, validation_issues
 from .bot_api import redact, redact_json
 from .bot_actor import BotActor
 from .models import BOT_ACTOR_METHODS, BOT_ACTOR_MUTATIONS, PEER_FILE_MUTATIONS, ACCOUNT_FILE_MUTATIONS, ScopedArtifact
@@ -484,18 +484,21 @@ class Core:
                             "error": {"kind": "registry_commit_unconfirmed",
                                       **exception_details(exc)}}
             if method in ("operator_account_remove","operator_applications_reassign",
-                          "operator_account_replace_session"):
+                          "operator_account_replace_session","operator_application_remove"):
                 if not is_operator():
                     raise TelyxError("operator_required")
                 model = {"operator_account_remove":OperatorAccountRemove,
                          "operator_applications_reassign":OperatorApplicationsReassign,
-                         "operator_account_replace_session":OperatorSessionReplace}[method]
+                         "operator_account_replace_session":OperatorSessionReplace,
+                         "operator_application_remove":OperatorApplicationRemove}[method]
                 req = model.model_validate(payload)
                 stage = "registry_account_lifecycle"
                 try:
                     async with self._close_lock:
                         if not self.accepting:
                             raise TelyxError("core_stopping")
+                        if method=="operator_application_remove":
+                            return self.registry.remove_application(req)
                         if method=="operator_account_remove":
                             return await self.registry.remove_account(req)
                         if method=="operator_account_replace_session":

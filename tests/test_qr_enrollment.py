@@ -121,7 +121,7 @@ class QRNativeTests(unittest.IsolatedAsyncioTestCase):
         self.client.send_code_request.assert_not_awaited()
         [(path,row)],invalid=Recovery(self.state).records("enrollment")
         self.assertEqual(invalid,0)
-        self.assertEqual(row,{"kind":"enrollment","network":self.network,"session":session})
+        self.assertEqual(row,{"kind":"enrollment","network":self.network,"session":session,"api_file":str(self.api.resolve())})
         self.assertNotIn(TOKEN.decode(),path.read_text())
         self.assertNotIn("synthetic-private-api",path.read_text())
         self.assertNotIn("tg://login",str(self.terminal.line.call_args_list))

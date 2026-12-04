@@ -5,13 +5,14 @@
 
 """Operator-entered existing-user login, never invoked by API/MCP."""
 import asyncio
+import os
 from pathlib import Path
 import shutil
 import tempfile
 
 from telethon import errors, functions, types, utils
 
-from .config import FileLease, TelyxError, load_api_config
+from .config import FileLease, TelyxError, load_api_config, private_stat
 from .diagnostic import exception_details
 from .telegram import provider_error
 from .native_client import NetworkClient, verify_network
@@ -111,9 +112,30 @@ async def enroll_existing(state, api_file, terminal, *, network, method="phone",
     """
     if network not in ("main", "test"):
         raise TelyxError("account_network_mismatch")
+    path = (Path(state) / Path(api_file).expanduser()).absolute()
+    private_stat(path)
+    path = path.resolve()
+    # A saved application cannot be removed during private enrollment.
+    # Multiple independent enrollments may share the same application.
+    lease = FileLease(path, shared=True)
+    try:
+        info, held = private_stat(path), os.fstat(lease.fd)
+        if (info.st_dev, info.st_ino) != (held.st_dev, held.st_ino):
+            raise TelyxError("registry_changed")
+        api = load_api_config(path)
+        return await _enroll_existing(state, path, api, terminal, network=network,
+                                      method=method, factory=factory)
+    except TelyxError as exc:
+        if exc.details.get("retained_session"):
+            exc.details["retained_api_file"] = str(path)
+        raise
+    finally:
+        lease.close()
+
+
+async def _enroll_existing(state, api_file, api, terminal, *, network, method, factory):
     if factory is None:
         factory = TestEnrollmentClient if network == "test" else EnrollmentClient
-    api = load_api_config(Path(api_file))
     phone=None
     if method=="qr":
         # Check the actual terminal before any native login-token export.
@@ -155,7 +177,7 @@ async def enroll_existing(state, api_file, terminal, *, network, method="phone",
         # Never delete its session because the local write response was lost.
         keep_session = True
         try:
-            Recovery(state).remember("enrollment", network=network, session=str(session))
+            Recovery(state).remember("enrollment", network=network, session=str(session), api_file=str(api_file))
         except (OSError,TelyxError) as exc:
             raise TelyxError("enrollment_recovery_unconfirmed",retained_session=str(session),
                              login_submitted=False,**exception_details(exc)) from None
@@ -221,7 +243,7 @@ async def enroll_existing(state, api_file, terminal, *, network, method="phone",
                         # cannot be written after an uncertain disconnect.
                         keep_session = True
                         try:
-                            Recovery(state).remember("enrollment", network=network, session=str(session))
+                            Recovery(state).remember("enrollment", network=network, session=str(session), api_file=str(api_file))
                         except (OSError, TelyxError) as locator:
                             locator_error = (locator.details if isinstance(locator, TelyxError)
                                              else {"kind": "recovery_locator_write_failed"})

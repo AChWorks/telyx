@@ -188,6 +188,11 @@ def verify_response(method, payload, status, value):
                 or result.get("native_identity_verified") is not False
                 or result.get("basis")!="local_registry"):
             raise ResponseMismatch("account_registration_mismatch")
+    if method == "operator_application_remove" and value["ok"]:
+        result=value.get("result")
+        if (not isinstance(result,dict) or result.get("application")!=payload.get("application")
+                or type(result.get("changed")) is not bool or result.get("basis")!="local_registry"):
+            raise ResponseMismatch("application_removal_mismatch")
     if method in ("operator_account_remove","operator_applications_reassign","operator_account_replace_session") and value["ok"]:
         result=value.get("result")
         if (not isinstance(result,dict) or type(result.get("changed")) is not bool
@@ -298,7 +303,7 @@ async def request(state, method, payload=None, *, operator=False):
         value = {"ok": False, "error": error}
         if unknown:
             value.update(outcome="outcome_unknown", operation_id=fields.get("operation_id"))
-        if not unknown and (method in ("operator_account_add","operator_account_remove","operator_applications_reassign","operator_account_replace_session","operator_access_set","scenario_cancel") or
+        if not unknown and (method in ("operator_account_add","operator_account_remove","operator_applications_reassign","operator_account_replace_session","operator_application_remove","operator_access_set","scenario_cancel") or
                             method in CORE_METHODS and CORE_METHODS[method].effect == "local_write"):
             value.update(outcome="local_effect_unknown")
             if method == "target_reconcile":

@@ -28,7 +28,7 @@ from uuid import uuid4
 
 from .artifacts import BUFFER, hash_stream
 from .bot_api import redact_json
-from .config import TelyxError, configure, private_stat, state_directory, registry_bytes, validate_registry, session_replacement_matches
+from .config import FileLease, TelyxError, configure, private_stat, state_directory, registry_bytes, validate_registry, session_replacement_matches
 from .local_api import request
 from .operator_credentials import CredentialFiles, hidden_value, secret_entry
 from .recovery import Recovery
@@ -58,6 +58,10 @@ ERRORS = {
     "target_registration_changed": "The selected registration has changed. Refresh target details before removing it.",
     "target_busy": "An operation or scenario is still using this target. Inspect its result, then retry the local change.",
     "account_busy": "An operation, scenario or local lifecycle change is still using this account. Let it finish and retry the selected change.",
+    "application_in_use": "The application is referenced by a registered account or active private enrollment.",
+    "application_recovery_changed": "Enrollment recovery references changed. Reopen the application and review its current references before confirming removal.",
+    "application_changed": "The selected managed application changed. Reopen the current list before removing it.",
+    "application_removal_unconfirmed": "Local application removal could not be confirmed. Inspect the selected managed record before retrying.",
     "target_has_backend_hooks": "This target has operator-configured backend hooks. Use local target management to review and remove the registration and its hooks.",
     "creation_requires_reconciliation": "A previous creation is uncertain. Inspect its operation ID and reconcile retained credentials instead of creating again.",
     "credential_operation_required": "Use the original bot_create or bot_rotate operation ID to reconcile its private credentials.",
@@ -208,7 +212,7 @@ def describe(result):
     kind = error.get("kind", "unknown_error")
     text = ERRORS.get(kind, kind.replace("_", " ").capitalize() + ". Review the details below.")
     lines = [text, f"Code: {kind}"]
-    for key in ("stage", "provider_error", "provider_code", "retry_after", "type", "step_index", "retained_session"):
+    for key in ("stage", "provider_error", "provider_code", "retry_after", "type", "step_index", "retained_session", "retained_api_file", "application", "credential_unlinked"):
         if key in error:
             lines.append(f"{key.replace('_', ' ').capitalize()}: {error[key]}")
     if error.get("retained_credential_path"):
@@ -537,7 +541,10 @@ class Operator:
                     f"{record['network']} / {record['account']} / {record.get('target', 'account scope')}")
         if record["kind"] == "scenario":
             return f"Scenario run {record['run_id']}"
-        return f"Session for verification/adoption ({record['network']}): {record['session']}"
+        label = f"Session for verification/adoption ({record['network']}): {record['session']}"
+        if record.get("api_file"):
+            label += f" | API application: {record['api_file']}"
+        return label
 
     def choose_recovery(self, kind):
         entries = self.recovery_records(kind)
@@ -901,10 +908,10 @@ class Operator:
         t.line("Add or reuse your API application; existing private files can also be imported.", "muted")
         baseline = self.read_registry()
         alias = self.alias_input("Account alias", baseline[0]["accounts"])
-        api = self.choose_api_file(baseline[0]["accounts"])
         for _, record in self.recovery_records("enrollment"):
             if record["network"] == network:
                 t.line(self.recovery_label(record), "warning")
+        api = self.choose_api_file(baseline[0]["accounts"])
         session = t.ask("Path to existing .session file", self.session_path)
         self.add_account(alias, network, api, session, baseline=baseline)
 
@@ -972,6 +979,37 @@ class Operator:
         self.notice=("Registry saved. Existing session and evidence files were preserved.","success")
         self.snapshot()
 
+    def remove_application(self, name, identity, *, baseline, expected_recovery):
+        self.snapshot()
+        if self.running and baseline[1] is not None:
+            payload = {"application": name, "device": identity[0], "inode": identity[1],
+                       "expected_registry_sha256": hashlib.sha256(baseline[1]).hexdigest(),
+                       "expected_recovery": expected_recovery}
+            result = self.call("operator_application_remove", payload)
+            if result.get("outcome") == "local_effect_unknown":
+                # Exact committed absence allows confirmation/label cleanup,
+                # never another destructive attempt against a retained file.
+                directory = CredentialFiles(self.state).application_directory(name)
+                path = directory / "api.json"
+                if not path.exists() and not path.is_symlink():
+                    result = self.call("operator_application_remove", payload)
+            if not result.get("ok"):
+                error = dict(result.get("error") or {"kind": "application_removal_unconfirmed"})
+                kind = error.pop("kind")
+                raise TelyxError(kind, **error)
+            return
+        # No need to pause unrelated services to remove a credential.
+        lease = FileLease(self.state / "core.lock", create=True)
+        try:
+            current, raw = self.read_registry()
+            if raw != baseline[1]:
+                raise TelyxError("registry_changed")
+            CredentialFiles(self.state).remove_application(
+                name, validate_registry(current), identity=identity,
+                expected_recovery=expected_recovery)
+        finally:
+            lease.close()
+
     def reassign_applications(self, assignments, *, baseline, retained_path=None):
         def mutate(data):
             for alias,api in assignments.items():
@@ -1018,6 +1056,8 @@ class Operator:
         else:
             self.edit_registry(lambda data: data["accounts"][alias].update(session_file=session_file),
                                baseline=baseline,verify=verify)
+        self.recovery.forget_session(baseline[0]["accounts"][alias]["network"],
+                                     (self.state / Path(session_file).expanduser()).resolve())
 
     def remove_account(self):
         baseline = self.read_registry()
