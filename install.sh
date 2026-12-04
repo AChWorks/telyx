@@ -193,6 +193,8 @@ env_dir="${selected_paths[0]}"
 state="${selected_paths[1]}"
 export XDG_CONFIG_HOME="${selected_paths[2]}"
 export XDG_RUNTIME_DIR="${selected_paths[3]}"
+# Old installed versions also need a clean current-owner service environment.
+unset DBUS_SESSION_BUS_ADDRESS
 if [[ -e "$env_dir" || -L "$env_dir" ]]; then
     [[ -d "$env_dir" && ! -L "$env_dir" && -f "$env_dir/pyvenv.cfg" ]] || fail "The selected path is not a normal virtual environment. It was left untouched. Choose another path with --venv."
     python="$env_dir/bin/python"

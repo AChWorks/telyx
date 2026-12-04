@@ -9,6 +9,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import pwd
 import stat
 import tempfile
 from dataclasses import dataclass
@@ -24,6 +25,30 @@ class TelyxError(Exception):
     def __init__(self, kind: str, **details):
         super().__init__(kind)
         self.details = {"kind": kind, **details}
+
+
+def _owner_base(value, fallback, uid):
+    path = Path(value) if value else fallback
+    if not path.is_absolute():
+        return fallback
+    # Match the independent pre-install launcher. Existing, shared and
+    # not-yet-created custom directories remain supported.
+    for part in (*reversed(path.parents), path):
+        try:
+            info = part.stat()
+        except OSError:
+            break
+        if (stat.S_ISDIR(info.st_mode) and info.st_uid != uid
+                and not os.access(part, os.X_OK)):
+            return fallback
+    return path
+
+
+def xdg_base_directory(name, relative_default):
+    """Retain usable owner HOME/XDG paths, not an inaccessible foreign login."""
+    account = pwd.getpwuid(os.getuid())
+    home = _owner_base(os.environ.get("HOME"), Path(account.pw_dir), account.pw_uid)
+    return _owner_base(os.environ.get(name), home / relative_default, account.pw_uid)
 
 
 def private_stat(path: Path, *, directory=False):

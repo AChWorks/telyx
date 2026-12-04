@@ -17,13 +17,8 @@ import stat
 from pathlib import Path
 
 import httpx2 as httpx
-import uvicorn
-from starlette.applications import Starlette
-from starlette.responses import JSONResponse
-from starlette.routing import Route
 
 from .config import TelyxError, state_directory, load_config
-from .core import Core
 from .diagnostic import exception_details
 from .models import DURABLE_OPERATIONS, PRIVATE_DURABLE_OPERATIONS, CORE_METHODS
 
@@ -83,6 +78,10 @@ class PrivateSocket:
 
 
 def api_app(core, *, operator=False):
+    from starlette.applications import Starlette
+    from starlette.responses import JSONResponse
+    from starlette.routing import Route
+
     role = "operator" if operator else "delegated"
 
     async def status(request):
@@ -104,6 +103,8 @@ def api_app(core, *, operator=False):
 
 
 async def run_private_http(app, path, *, lifespan="auto", on_shutdown=None, additional=()):
+    import uvicorn
+
     class Server(uvicorn.Server):
         @contextmanager
         def capture_signals(self):
@@ -149,6 +150,7 @@ async def run_private_http(app, path, *, lifespan="auto", on_shutdown=None, addi
 
 
 async def serve(state):
+    from .core import Core
     from .webhook_ingress import webhook_app
     core = Core(state)
     try:

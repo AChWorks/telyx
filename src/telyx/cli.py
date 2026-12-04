@@ -11,17 +11,16 @@ import os
 from pathlib import Path
 import sys
 
-from .config import TelyxError, configure, state_directory
+from .config import TelyxError, configure, state_directory, xdg_base_directory
 from .diagnostic import exception_details
 from .surface import PUBLIC_METHODS
-from .local_api import request, serve
-from .mcp_adapter import serve_stdio, serve_mcp
+from .local_api import request
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state", type=Path,
-                        default=Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "telyx")
+                        default=xdg_base_directory("XDG_STATE_HOME", ".local/state") / "telyx")
     sub = parser.add_subparsers(dest="command")
     sub.add_parser("serve", help="Run the shared session core and private HTTP API")
     sub.add_parser("status", help="Discover the running core and configured identities")
@@ -102,9 +101,11 @@ def main():
             emit({"phase":"finished",**result})
             return 0 if result.get("ok") else 1
         if args.command == "serve":
+            from .local_api import serve
             asyncio.run(serve(state))
             return 0
         if args.command == "mcp":
+            from .mcp_adapter import serve_stdio, serve_mcp
             if args.transport == "stdio":
                 asyncio.run(serve_stdio(state))
             else:

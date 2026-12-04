@@ -72,9 +72,45 @@ def default_paths(account):
             Path(account.pw_dir) / ".local/state/telyx")
 
 
+def owner_base(account, value, fallback):
+    # XDG base directories may legitimately be custom, absent or shared.
+    # Only ignore an invalid relative value or a foreign directory which
+    # the actual owner cannot traverse (e.g. an inherited root login path).
+    path = Path(value) if value else Path(fallback)
+    if not path.is_absolute():
+        return Path(fallback)
+    for part in (*reversed(path.parents), path):
+        try:
+            info = part.stat()
+        except OSError:
+            break
+        if (stat.S_ISDIR(info.st_mode) and info.st_uid != account.pw_uid
+                and not os.access(part, os.X_OK)):
+            return Path(fallback)
+    return path
+
+
+def owner_runtime(account, value):
+    # The generated launcher is self-contained, including before Telyx is
+    # installed. Match TunnelManager's current-owner XDG runtime selection.
+    if value:
+        path = Path(value)
+        if path.is_absolute():
+            try:
+                info = path.stat()
+                if stat.S_ISDIR(info.st_mode) and info.st_uid == account.pw_uid:
+                    return path
+            except OSError:
+                pass
+    return Path("/run/user") / str(account.pw_uid)
+
+
 def selection(account, venv, state, config=None, runtime=None):
-    config = config or os.environ.get("XDG_CONFIG_HOME") or Path(account.pw_dir) / ".config"
-    runtime = runtime or os.environ.get("XDG_RUNTIME_DIR") or Path("/run/user") / str(account.pw_uid)
+    config = (config if config is not None else owner_base(
+        account, os.environ.get("XDG_CONFIG_HOME"), Path(account.pw_dir) / ".config"))
+    # Preserve an existing registration, including a temporarily absent
+    # runtime. Resolve the effective directory again on each invocation.
+    runtime = runtime if runtime is not None else owner_runtime(account, os.environ.get("XDG_RUNTIME_DIR"))
     return {"user": account.pw_name, "uid": account.pw_uid,
             "home": account.pw_dir, "venv": str(venv), "state": str(state),
             "config": str(Path(config).absolute()), "runtime": str(Path(runtime).absolute())}
@@ -178,13 +214,14 @@ def switch_owner(account):
 
 def apply_service_environment(record):
     # Both launch paths select the same unit directory and user manager.
-    os.environ["XDG_CONFIG_HOME"] = record["config"]
-    runtime = Path(record["runtime"])
+    account = account_for(record)
+    os.environ["XDG_CONFIG_HOME"] = str(owner_base(account, record["config"],
+                                                   Path(account.pw_dir) / ".config"))
+    runtime = owner_runtime(account, record["runtime"])
     os.environ["XDG_RUNTIME_DIR"] = str(runtime)
-    if (runtime / "bus").exists() and runtime.stat().st_uid == os.getuid():
-        os.environ["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=" + str(runtime / "bus")
-    else:
-        os.environ.pop("DBUS_SESSION_BUS_ADDRESS", None)
+    # The application selects its own user-manager transport, including
+    # headless managers. Do not probe or inherit another login's bus here.
+    os.environ.pop("DBUS_SESSION_BUS_ADDRESS", None)
 
 
 def validate_root_tree(root):
@@ -357,8 +394,15 @@ def selected_paths(account, venv, state, *, use_xdg=False, default_venv=None,
     canonical_venv, canonical_state = default_paths(account)
     persistent, default_state = canonical_venv, canonical_state
     if use_xdg:
-        persistent = Path(os.environ.get("XDG_DATA_HOME", canonical_venv.parents[1])) / "telyx/venv"
-        default_state = Path(os.environ.get("XDG_STATE_HOME", canonical_state.parent)) / "telyx"
+        data_home = os.environ.get("XDG_DATA_HOME")
+        persistent = owner_base(account, data_home, canonical_venv.parents[1]) / "telyx/venv"
+        default_state = owner_base(account, os.environ.get("XDG_STATE_HOME"),
+                                   canonical_state.parent) / "telyx"
+        # The bootstrap supplies its XDG-derived persistent fallback before
+        # this owner-aware selection. Normalize that fallback too, but not
+        # a separately selected checkout or an explicit --venv.
+        if data_home and default_venv and Path(default_venv) == Path(data_home) / "telyx/venv":
+            default_venv = persistent
     fallback = Path(default_venv) if default_venv else persistent
     if old:
         defaults = Path(old["venv"]), Path(old["state"])
@@ -492,7 +536,10 @@ def installer():
         validate_runtime(record)
     if args.action == "paths":
         # A NUL-delimited result preserves spaces and other shell characters.
-        sys.stdout.buffer.write(b"".join(os.fsencode(record[k]) + b"\0"
+        selected = {**record,
+                    "config": str(owner_base(account, record["config"], Path(account.pw_dir) / ".config")),
+                    "runtime": str(owner_runtime(account, record["runtime"]))}
+        sys.stdout.buffer.write(b"".join(os.fsencode(selected[k]) + b"\0"
                                          for k in ("venv", "state", "config", "runtime")))
         return
     validate_runtime(record)

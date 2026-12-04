@@ -933,6 +933,37 @@ class TunnelTests(unittest.TestCase):
         self.assertEqual(env["XDG_RUNTIME_DIR"], str(manager.runtime_dir))
         self.assertNotIn("DBUS_SESSION_BUS_ADDRESS", env)
 
+    def test_systemd_bus_errors_are_typed_across_native_wording(self):
+        manager = TunnelManager(self.state, runtime_dir=self.state / "missing")
+        for message, reason in (
+            (b"Failed to connect to bus: No such file or directory", "user_bus_unavailable"),
+            (b"Failed to connect to user scope bus via local transport", "user_bus_unavailable"),
+            (b"Failed to connect to user scope bus: Permission denied", "permission_denied"),
+        ):
+            with self.subTest(message=message), patch("telyx.tunnel.subprocess.run",
+                    return_value=subprocess.CompletedProcess([], 1, b"", message)):
+                with self.assertRaises(TelyxError) as failure:
+                    manager.ctl("show-environment")
+                self.assertEqual(failure.exception.details["kind"], "tunnel_supervisor_failed")
+                self.assertEqual(failure.exception.details["reason"], reason)
+
+    def test_unavailable_user_manager_and_unit_directory_keep_typed_evidence(self):
+        manager = TunnelManager(self.state, runtime_dir=self.state / "missing")
+        with patch.object(manager, "ctl", return_value=subprocess.CompletedProcess(
+                [], 1, b"", b"Failed to connect to user scope bus via local transport")):
+            with self.assertRaises(TelyxError) as failure:
+                manager.service_state(manager.core_unit)
+            self.assertEqual(failure.exception.details["kind"], "tunnel_supervisor_unavailable")
+            self.assertEqual(failure.exception.details["stage"], "systemd_status")
+            self.assertEqual(failure.exception.details["reason"], "user_bus_unavailable")
+        with patch("telyx.tunnel.exists", side_effect=PermissionError(13, "private path")):
+            with self.assertRaises(TelyxError) as failure:
+                manager.verify_units()
+            self.assertEqual(failure.exception.details["kind"], "tunnel_supervisor_unavailable")
+            self.assertEqual(failure.exception.details["stage"], "unit_validation")
+            self.assertEqual(failure.exception.details["reason"], "unit_access_failed")
+            self.assertEqual(failure.exception.details["errno"], 13)
+
     def test_runtime_socket_probe_permission_error_is_typed(self):
         manager = TunnelManager(self.state, runtime_dir=self.state / "denied")
         with patch.object(Path, "exists", side_effect=PermissionError(13, "private path")), \

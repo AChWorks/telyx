@@ -33,7 +33,7 @@ from zipfile import BadZipFile, ZipFile
 import httpx2 as httpx
 
 from .config import (FileLease, TelyxError, atomic_write, private_directory,
-                     private_stat, read_private_json)
+                     private_stat, read_private_json, xdg_base_directory)
 from .diagnostic import exception_details
 from .local_api import request as core_request
 from .recovery import sync_directory
@@ -52,6 +52,15 @@ def exists(path):
 def connection_rejection(status):
     code = status.get("health", {}).get("control_plane", {}).get("poll_observations", {}).get("http_status")
     return code if code in (401, 403, 404) else None
+
+
+def supervisor_reason(output):
+    output = output.lower()
+    return ("permission_denied" if b"access denied" in output or b"permission denied" in output else
+            "user_bus_unavailable" if (b"failed to connect to bus" in output or
+                                       b"failed to connect to user scope bus" in output) else
+            "unit_masked" if b"masked" in output else
+            "unit_not_found" if b"not found" in output else "systemctl_failed")
 
 
 def user_runtime_directory():
@@ -179,7 +188,8 @@ class TunnelManager:
         self.core_unit = f"telyx-core-{suffix}.service"
         self.tunnel_unit = f"telyx-tunnel-{suffix}.service"
         self.runtime_name = f"telyx-tunnel-{suffix}"
-        self.unit_dir = Path(unit_dir or Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "systemd/user")
+        self.unit_dir = (Path(unit_dir) if unit_dir is not None else
+                         xdg_base_directory("XDG_CONFIG_HOME", ".config") / "systemd/user")
         self.runtime_dir = Path(runtime_dir) if runtime_dir is not None else user_runtime_directory()
         self.health_socket = self.runtime_dir / self.runtime_name / "health.sock"
 
@@ -238,12 +248,7 @@ class TunnelManager:
             raise TelyxError("tunnel_supervisor_unavailable", stage="systemd",
                              **exception_details(exc)) from None
         if check and r.returncode:
-            output = r.stderr.lower()
-            reason = ("user_bus_unavailable" if b"failed to connect to bus" in output else
-                      "permission_denied" if b"access denied" in output or b"permission denied" in output else
-                      "unit_masked" if b"masked" in output else
-                      "unit_not_found" if b"not found" in output else "systemctl_failed")
-            raise TelyxError("tunnel_supervisor_failed", stage="systemd", reason=reason,
+            raise TelyxError("tunnel_supervisor_failed", stage="systemd", reason=supervisor_reason(r.stderr),
                              action=args[0], exit_code=r.returncode)
         return r
 
@@ -281,7 +286,7 @@ class TunnelManager:
                 return
             time.sleep(.2)
         raise TelyxError("tunnel_supervisor_unavailable", stage="systemd",
-                         exit_code=result.returncode)
+                         reason=supervisor_reason(result.stderr), exit_code=result.returncode)
 
     def unit_contents(self):
         command = " ".join(unit_arg(a) for a in (self.python, "-I", "-m", "telyx.cli", "--state", self.state))
@@ -298,15 +303,19 @@ class TunnelManager:
         }
 
     def verify_units(self, *, allow_missing=False):
-        for name, content in self.unit_contents().items():
-            path = self.unit_dir / name
-            if not exists(path):
-                if allow_missing:
-                    continue
-                raise TelyxError("tunnel_unit_missing", stage="unit_validation")
-            private_stat(path)
-            if path.read_bytes() != content.encode():
-                raise TelyxError("tunnel_unit_conflict", stage="unit_validation")
+        try:
+            for name, content in self.unit_contents().items():
+                path = self.unit_dir / name
+                if not exists(path):
+                    if allow_missing:
+                        continue
+                    raise TelyxError("tunnel_unit_missing", stage="unit_validation")
+                private_stat(path)
+                if path.read_bytes() != content.encode():
+                    raise TelyxError("tunnel_unit_conflict", stage="unit_validation")
+        except OSError as exc:
+            raise TelyxError("tunnel_supervisor_unavailable", stage="unit_validation",
+                             reason="unit_access_failed", **exception_details(exc)) from None
 
     def install_units(self):
         self.verify_units(allow_missing=True)
@@ -329,7 +338,7 @@ class TunnelManager:
         values = dict(line.split("=", 1) for line in r.stdout.decode(errors="replace").splitlines() if "=" in line)
         if r.returncode and values.get("LoadState") != "not-found":
             raise TelyxError("tunnel_supervisor_unavailable", stage="systemd_status",
-                             exit_code=r.returncode)
+                             reason=supervisor_reason(r.stderr), exit_code=r.returncode)
         path = values.pop("FragmentPath", "")
         if values.get("LoadState") not in ("loaded", "not-found"):
             raise TelyxError("tunnel_unit_conflict", stage="systemd_status")
@@ -1062,4 +1071,6 @@ class TunnelManager:
         profile = directory / "profile.yaml"
         atomic_write(profile, json.dumps(self.native_profile(data, health_socket=self.health_socket)).encode())
         client = data["client"]
-        os.execve(client, [client, "run", "--profile-file", str(profile)], native_env())
+        env = native_env()
+        env["XDG_RUNTIME_DIR"] = str(self.runtime_dir)
+        os.execve(client, [client, "run", "--profile-file", str(profile)], env)

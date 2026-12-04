@@ -153,6 +153,14 @@ service files.
 Re-register from the trusted release if a later release changes the shared
 launcher itself. Routine package updates as the selected owner retain the
 same system command, state and user service identity.
+The installer and launcher select the current owner's XDG service context,
+even when invoked through an administrator's inherited login environment.
+Usable custom XDG directories are preserved; a relative or inaccessible
+foreign base directory is not used as an owner default. The effective
+runtime is selected again on each invocation because the user manager's
+runtime may be absent until login/linger starts it. A foreign D-Bus address
+is never inherited for the managed service operation. Explicit installation
+paths and existing registration identity remain unchanged.
 
 ### Existing root-owned installations
 
