@@ -98,8 +98,8 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.source.exists())
         session = self.core.sessions["alice"]
         prepare = session.prepare
-        async def with_backend(action, req):
-            invoke = await prepare(action, req)
+        async def with_backend(action, req, *, authorize=lambda: None):
+            invoke = await prepare(action, req, authorize=authorize)
             async def effect():
                 if action == "click":
                     # Representative application-side commit before feedback.
