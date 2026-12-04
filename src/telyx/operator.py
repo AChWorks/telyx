@@ -99,6 +99,10 @@ ERRORS = {
     "enrollment_code_expired": "Telegram reports that the login code expired. No new code was requested. Inspect the retained session before starting another login.",
     "enrollment_restart_required": "Telegram requested a fresh authentication attempt. No new code was requested. Inspect the retained session before starting another login.",
     "enrollment_provider_payment_required": "Telegram returned a payment-required login response. No payment or additional authentication request was made. Inspect the provider requirements.",
+    "enrollment_qr_token_unavailable": "Telegram did not return a usable QR login token. Inspect the retained session before another login.",
+    "enrollment_qr_migration_unconfirmed": "Telegram QR login migration could not be confirmed. Inspect the retained session.",
+    "enrollment_qr_expiry_unavailable": "Telegram did not return a usable QR expiry. No QR was displayed.",
+    "enrollment_qr_expired_response": "Telegram returned an already-expired QR token. Inspect the retained session before another login.",
     "enrollment_code_unavailable": "Telegram did not return a usable login-code reference. Inspect the retained session and provider outcome.",
     "enrollment_failed": "Telegram login could not start. Check the API credentials, network access and provider error.",
     "enrollment_recovery_unconfirmed": "The private recovery locator could not be confirmed. No login request was submitted; the session path was retained.",
@@ -911,6 +915,7 @@ class Operator:
         if action == 1:
             self.adopt(network)
             return
+        method=("phone","qr")[t.choice(["Phone code","QR code"],prompt="Sign in to existing account")]
         # New sessions have independent private leases. The existing Core
         # can register one via its operator-only live path after login.
         self.snapshot()
@@ -921,13 +926,17 @@ class Operator:
         if network == "test":
             t.line("Create your Test Network account in an official Telegram client first. Telyx signs in to existing accounts only.", "warning")
             t.line("iOS: tap Settings 10 times > Accounts > Login to another account > Test.", "muted")
-        t.line("Phone and login code are visible while you type in this trusted terminal; the two-step password remains hidden.", "muted")
+        if method=="qr":
+            t.line("Scan and approve the QR code in an already signed-in Telegram app on the selected network.", "muted")
+            t.line("The two-step password remains hidden. Enter or Ctrl+C cancels QR login.", "muted")
+        else:
+            t.line("Phone and login code are visible while you type in this trusted terminal; the two-step password remains hidden.", "muted")
         t.line("Never share authentication inputs or record the login terminal.", "warning")
         if t.choice(["Continue with operator login", "Cancel"]) != 0:
             return
         from .enrollment import enroll_existing
         try:
-            session, user_id = asyncio.run(enroll_existing(self.state, api, t, network=network))
+            session, user_id = asyncio.run(enroll_existing(self.state, api, t, network=network,method=method))
         except ValueError as exc:
             self.notice = (str(exc), "error")
             return

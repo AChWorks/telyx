@@ -302,7 +302,7 @@ service, Select active target and MCP Tunnel Management.
   uses plain text without screen-control sequences.
 - Select **Main Network** or **Test Network**, then **Sign in to existing
   account** or **Adopt existing authorized session** in the trusted operator
-  terminal. Select or create your
+  terminal. Under Sign in, select **Phone code** or **QR code**. Select or create your
   Telegram API application from [my.telegram.org](https://my.telegram.org): choose
   **Add new API application**, enter its name and positive API ID, then the
   hidden API Hash. Telyx creates and saves its private files automatically.
@@ -311,17 +311,31 @@ service, Select active target and MCP Tunnel Management.
   existing API JSON file (advanced)** to use an already prepared owner-only
   file in place. The registry continues to store references; application
   credentials are not exposed through the Core API or MCP.
-  New login uses a unique private session directory, visible local entry of
-  the phone and login code, hidden two-step verification password, actual
-  network/user verification and no automatic code resend or network fallback.
-  Use a trusted, unrecorded terminal: entered values are not written to
-  application logs, recovery references, API or MCP responses.
+  New login uses a unique private session directory, actual network/user
+  verification and hidden two-step verification password in both methods.
+  Phone-code login uses visible local phone/code entry, without automatic
+  resend. QR login uses a local pure-Python QR encoder (no image files or
+  external QR service), renders the code in the trusted terminal's screen
+  and listens for the native Telegram login-token update. In an already
+  signed-in Telegram app on the chosen network, open Settings > Devices >
+  Link Desktop Device, scan the code and approve the requested session.
+  Follow the terminal's resize guidance if needed. The QR refreshes on
+  native token expiry, not on transport uncertainty; Enter or Ctrl+C
+  cancels the wait. The code is cleared on expiry, acceptance or cancel.
+  Screen-capable interactive TTYs are required for this visual method;
+  use Phone code if unavailable. NO_COLOR continues to disable semantic
+  colors, not the black/white QR symbol. Neither method falls back to the
+  other network. Use a trusted, unrecorded terminal: authentication values
+  and QR tokens are never written to application logs, recovery references,
+  API or MCP responses.
   Explicit provider-directed DC migration continues the same rejected
   request after native Telethon switches DC; ambiguous server or transport
   failures are not retried by the enrollment layer. Provider rejection
   permits the operator to correct the code/password; expired or uncertain
-  login is not silently retried. The private session locator is saved
-  before the first login-code request and remains available after
+  phone-code login is not silently retried. QR expiry refresh follows the
+  [native QR protocol](https://core.telegram.org/api/qr-login); an ambiguous
+  export/import response is not retried. The private session locator is saved
+  before the first code request or QR export and remains available after
   interruption, including before registry registration. A local locator
   publication failure retains the session and reports that no login was
   submitted; an inconsistent native authorization/user result is not

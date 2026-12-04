@@ -26,7 +26,7 @@ Use an operator-enrolled Telethon SQLite session for each account. Enrollment
 and bot lifecycle qualification are described in [the fixture guide](../qualification/README.md)
 and [Issue #1](https://github.com/AChWorks/telyx/issues/1). The shared core and API/MCP do not enroll accounts, copy sessions or log in
 using chat-supplied secrets. The optional operator terminal provides
-guided local login to an existing Main or Test Network user account, or
+guided local phone-code or QR login to an existing Main or Test Network user account, or
 adoption of an already authorized session on the selected network. Existing authorized sessions can be used in place.
 A running Core can register a new independent account through its private
 operator transport, using the exact registry snapshot and a newly acquired
@@ -35,6 +35,15 @@ or replace any existing session owner. Local registration is distinct from
 native identity verification. Exact committed registrations can be
 reconciled after a lost local response without another login; unrelated
 registry edits remain subject to their existing ownership workflow.
+QR login uses the official native export/update/import protocol with a
+provider-derived expiry, network-verified DC migration, shared private
+password entry and the same session lease and recovery locator as phone login.
+The QR is rendered only in the trusted operator terminal; no login tokens,
+URLs, images or authorization materials are persisted in application evidence
+or exposed by the API/MCP. See the [terminal guide](TERMINAL.md#use-the-menu)
+for scan and cancellation instructions. Actual fresh QR login requires the
+operator and an already signed-in official Telegram client; synthetic
+qualification does not establish live authentication.
 Use the [account configuration and bot lifecycle guide](LIFECYCLE.md)
 for atomic registry updates, targetless identity checks and managed bots. Keep configuration,
 API credentials and sessions owner-only (directories 0700, files 0600).
@@ -634,8 +643,11 @@ revocation: recover the original operation ID. Web Login related bot IDs use
 the existing peer grant on live reads, mutations and retained evidence.
 Two-step verification inspection projects configuration flags and pending reset
 date only, never password/SRP challenge data, hint or email pattern. Passkey
-enrollment/authentication, password/recovery change and current-session logout
-are separate remaining workflows; the provider's native restrictions apply.
+enrollment/authentication requires an official Telegram client; the provider
+currently requires the telegram.org relying-party identity and does not
+support unofficial app passkeys ([provider documentation](https://core.telegram.org/api/passkeys)).
+Password/recovery change and current-session logout are separate remaining
+workflows; the provider's native restrictions apply.
 Privacy rules preserve rule-vector order; user exceptions use positive IDs and
 chat-participant exceptions use exact marked chat/channel IDs. Supported keys
 are status_timestamp, chat_invite, phone_call, phone_p2p, forwards,

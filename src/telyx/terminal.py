@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import asyncio
 import os
 import getpass
 import warnings
@@ -210,6 +211,94 @@ class Terminal:
         if not value:
             raise Back()
         return value
+
+    def require_login_qr(self):
+        # QR is a short-lived login credential. Use the same trusted local
+        # TTY boundary as secret entry, and a screen capable of erasing it.
+        if not self.fullscreen:
+            raise ValueError("QR login requires a trusted interactive terminal with screen support. Phone code remains available.")
+
+    def login_qr_frame(self,matrix,network):
+        # Render two square modules per cell with explicit black/white
+        # foreground and background, independent of the terminal theme.
+        # The matrix includes the encoder's four-module quiet zone.
+        n=len(matrix)
+        size=self.size()
+        width=max(2,size.columns-1)
+        # Calculate a consistent frame from one size snapshot.
+        fit_width=max(n,width)
+        instructions=list(wrap(f"Telyx | QR login ({network.title()} Network)",fit_width))
+        instructions+=list(wrap("Telegram > Settings > Devices > Link Desktop Device",fit_width))
+        instructions+=list(wrap("Enter or Ctrl+C: cancel | Refreshes at expiry",fit_width))
+        rows=(n+1)//2
+        self.clear()
+        if n>width or rows+len(instructions)>size.lines:
+            self.line(f"Resize terminal to at least {n+1} columns and {rows+len(instructions)} rows to scan.", "warning")
+            self.line("Enter or Ctrl+C to cancel. Code refreshes at expiry.", "muted")
+            return
+        lines=instructions
+        for y in range(0,n,2):
+            lower=matrix[y+1] if y+1<n else [False]*n
+            rendered=[]
+            prior=None
+            for top,bottom in zip(matrix[y],lower):
+                color=(30 if top else 37,40 if bottom else 47)
+                if color!=prior:
+                    rendered.append(f"\x1b[{color[0]};{color[1]}m")
+                    prior=color
+                rendered.append("\u2580")
+            lines.append("".join(rendered)+"\x1b[0m")
+        # No trailing newline: a symbol fitting the final row must not
+        # scroll its quiet zone or first finder patterns off the display.
+        self.raw("\r\n".join(lines))
+        self.lines_written=len(lines)
+
+    async def wait_login_qr(self,matrix,network,accepted,deadline):
+        self.require_login_qr()
+        loop=asyncio.get_running_loop()
+        fd=self.stdin.fileno()
+        cancelled=loop.create_future()
+        event=asyncio.create_task(accepted.wait())
+        def input_ready():
+            if cancelled.done():
+                return
+            try:
+                data=os.read(fd,4096)
+            except OSError:
+                data=b""
+            cancelled.set_result(bool(data))
+            loop.remove_reader(fd)
+        try:
+            # Linux TTY canonical input: Enter (or EOF) can cancel without
+            # blocking the native update loop or spawning a reader thread.
+            loop.add_reader(fd,input_ready)
+            size=None
+            while True:
+                if cancelled.done():
+                    if cancelled.result():
+                        raise Back()
+                    raise EndInput()
+                if accepted.is_set():
+                    return
+                remaining=deadline-loop.time()
+                if remaining<=0:
+                    return
+                current=self.size()
+                if current!=size:
+                    self.login_qr_frame(matrix,network)
+                    size=current
+                # Redraw on resize only; no network polling or extra login
+                # requests during the provider's current token lifetime.
+                await asyncio.wait((event,cancelled),timeout=min(remaining,.5),
+                                   return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            loop.remove_reader(fd)
+            event.cancel()
+            cancelled.cancel()
+            try:
+                self.clear()
+            finally:
+                await asyncio.gather(event,return_exceptions=True)
 
     def pause(self):
         self.read("Press Enter to return")

@@ -262,7 +262,7 @@ class RegistrationRecoveryTests(unittest.TestCase):
             client.return_value = SimpleNamespace(test_mode=False)
             client.get_me.return_value = SimpleNamespace(id=101, bot=False)
             client.send_code_request.return_value = SimpleNamespace(phone_code_hash="synthetic")
-            t, output = scripted("1\n1\nalice\n2\napi.json\n1\n", tty=True)
+            t, output = scripted("1\n1\n1\nalice\n2\napi.json\n1\n", tty=True)
             t.secret = Mock(side_effect=["+10000000000", "synthetic-code"])
             op = Operator(state, t)
             async def login(*args, **kwargs):

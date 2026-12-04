@@ -36,7 +36,7 @@ optionally configure a persistent OpenAI Secure MCP Tunnel; manage it from
 **MCP Tunnel Management** without keeping a terminal open. Local/Agent use
 does not require this integration. See the [tunnel setup guide](docs/TERMINAL.md#optional-persistent-mcp-tunnel).
 For account setup, the [guided terminal menu](docs/TERMINAL.md#use-the-menu)
-supports Main/Test sign-in and adoption, manages API applications and
+supports Main/Test phone-code and QR sign-in and adoption, manages API applications and
 private credentials, and provides guided target, interaction, scenario and
 evidence workflows. AI-assisted dedicated bot provisioning uses the unified account authority
 (Full Management includes provisioning) and the same Core as the terminal. See
