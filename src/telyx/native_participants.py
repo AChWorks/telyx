@@ -23,6 +23,21 @@ def admin_fields():
     return tuple(signature(types.ChatAdminRights).parameters)
 
 
+def equivalent_admin_rights(expected, observed):
+    """Compare effective MTProto rights, including the implied other flag.
+
+    Telegram may return other=True with any concrete administrative right.
+    Preserve the actual readback and compare every concrete flag exactly.
+    With no concrete right, other is independently significant.
+    """
+    if expected is None or observed is None:
+        return expected == observed
+    def effective(rights):
+        return {**rights, "other":bool(rights.get("other") or
+                    any(value for name,value in rights.items() if name!="other"))}
+    return effective(expected)==effective(observed)
+
+
 def rights_projection(value, expected):
     if not isinstance(value,expected):
         return None
@@ -180,7 +195,7 @@ async def change_admin(client, entity, actor, subject_id, subject, request, chec
         if request.is_admin and not any(desired_rights.values()):
             raise TelyxError("admin_rights_required")
         desired_rank=(request.rank if request.rank is not None else before.get("rank") or "") if request.is_admin else ""
-        if ((before["state"]=="admin")==request.is_admin and current==desired_rights
+        if ((before["state"]=="admin")==request.is_admin and equivalent_admin_rights(desired_rights,current)
                 and (before.get("rank") or "")==desired_rank):
             return redact_json({**before,"transition":"already_in_requested_state"})
         native=functions.channels.EditAdminRequest(channel,input_user,types.ChatAdminRights(**desired_rights),
@@ -200,7 +215,7 @@ async def change_admin(client, entity, actor, subject_id, subject, request, chec
         raise TelyxError("admin_effect_unconfirmed")
     check_authority()
     if desired_rights is not None and request.is_admin:
-        if after["admin_rights"]!=desired_rights or (after.get("rank") or "")!=desired_rank:
+        if not equivalent_admin_rights(desired_rights,after["admin_rights"]) or (after.get("rank") or "")!=desired_rank:
             raise TelyxError("admin_rights_readback_mismatch")
     return redact_json({**after,"transition":"requested_state_verified"})
 

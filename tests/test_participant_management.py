@@ -53,6 +53,10 @@ class ParticipantManagementTests(unittest.IsolatedAsyncioTestCase):
                 if mode!="mismatch":
                     state["rights"]={name:bool(getattr(req.admin_rights,name)) for name in admin_fields()}
                     state["rank"]=req.rank or ""
+                    if mode in ("implied_other","unexpected_right") and any(state["rights"].values()):
+                        state["rights"]["other"]=True
+                    if mode=="unexpected_right":
+                        state["rights"]["add_admins"]=True
                 if mode=="lost":
                     raise ConnectionError()
                 return types.Updates([],[],[],None,1)
@@ -82,6 +86,27 @@ class ParticipantManagementTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["ok"],result)
         self.assertEqual(result["result"]["state"],"member")
         self.assertFalse(any(state["rights"].values()))
+
+    async def test_implied_other_is_semantically_equal_but_extra_right_is_not(self):
+        from telyx.native_participants import equivalent_admin_rights
+        self.grant()
+        state,calls=self.channel_fixture(mode="implied_other",admin=False)
+        args={"operation_id":"implied","participant_id":HUMAN.id,"is_admin":True,
+              "rights":{"manage_topics":True,"delete_messages":True}}
+        changed=await self.call("channel","participant_admin_set",**args)
+        self.assertTrue(changed["ok"],changed)
+        self.assertTrue(changed["result"]["admin_rights"]["other"])
+        self.assertEqual(await self.call("channel","participant_admin_set",**args),changed)
+        same=await self.call("channel","participant_admin_set",**{**args,
+            "operation_id":"effective-equivalence","rights":{"other":False}})
+        self.assertTrue(same["ok"],same)
+        self.assertEqual(same["result"]["transition"],"already_in_requested_state")
+        self.assertEqual(calls.count(functions.channels.EditAdminRequest),1)
+        state,calls=self.channel_fixture(mode="unexpected_right",admin=False)
+        bad=await self.call("channel","participant_admin_set",**{**args,"operation_id":"unexpected"})
+        self.assertFalse(bad["ok"],bad)
+        self.assertEqual(bad["error"]["kind"],"admin_rights_readback_mismatch")
+        self.assertFalse(equivalent_admin_rights({"other":True},{"other":False}))
 
     async def test_role_rejection_unknown_and_wrong_subject(self):
         self.grant()
