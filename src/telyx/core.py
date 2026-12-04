@@ -76,16 +76,22 @@ def media_intent(item):
     return result
 
 
+def delivery_intent(req):
+    from .message_content import DELIVERY_FIELDS
+    values={k:v for k,v in req.model_dump(mode="json").items() if k in DELIVERY_FIELDS and v is not None}
+    return {"delivery_sha256":digest(values)} if values else {}
+
+
 def operation_intent(method, req):
     if method in INTERACTION_MUTATIONS:
         return {"action":method,
-                **{key:getattr(req,key) for key in ("message_id","scheduled_id","poll_id","topic_id","thread_peer_id","send_as_id","shortcut_id")
+                **{key:getattr(req,key) for key in ("message_id","message_ids","scheduled_id","poll_id","topic_id","thread_peer_id","send_as_id","shortcut_id")
                    if getattr(req,key,None) is not None},
                 **(media_intent(req) if method in PEER_FILE_MUTATIONS else {}),
                 "parameters_sha256":digest(req.model_dump(mode="json",exclude={"operation_id"}))}
     if method in ("send", "edit_message"):
         # Match a candidate in actual history without duplicating text or links.
-        intent = {"action": method, "text_sha256": hashlib.sha256(req.text.encode()).hexdigest()}
+        intent = {"action": method, "text_sha256": hashlib.sha256(req.text.encode()).hexdigest(),**delivery_intent(req)}
         if req.entities is not None:
             intent["entities_sha256"] = digest([entity.model_dump() for entity in req.entities])
         if method == "edit_message":
@@ -143,7 +149,7 @@ def operation_intent(method, req):
                    if getattr(req,key) is not None}}
     if method == "send_payload":
         intent = {"action":method, "payload_kind":req.payload.kind,
-                  "fields_sha256":digest(comparable_payload(req.payload))}
+                  "fields_sha256":digest(comparable_payload(req.payload)),**delivery_intent(req)}
         for key in ("topic_id","thread_peer_id","send_as_id"):
             if getattr(req,key,None) is not None:
                 intent[key]=getattr(req,key)
@@ -156,7 +162,7 @@ def operation_intent(method, req):
         return {"action": method, "message_id": req.message_id, "revoke": req.revoke,
                 **{k:getattr(req,k) for k in ("topic_id","thread_peer_id") if getattr(req,k,None) is not None}}
     if method in ("send_media", "send_album"):
-        intent = {"action": method, "force_document": req.force_document}
+        intent = {"action": method, "force_document": req.force_document,**delivery_intent(req)}
         if method == "send_media":
             intent.update(media_intent(req))
             for key in ("voice_note", "video_note", "mime_type"):
@@ -847,9 +853,15 @@ class Core:
                 return {"ok":True,"result":redact_json(result)}
             if method in INTERACTION_READS:
                 result=await (session.interaction_read(method,req,authorize=self.route_authorizer(req,method))
-                              if method=="suggested_post_read" else session.interaction_read(method,req))
+                              if method in ("suggested_post_read","message_read_receipts") else session.interaction_read(method,req))
                 self.guard_evidence(req)
                 self.authority.check(req,method)
+                if method=="message_read_receipts" and "participants" in result:
+                    visible=self.authority.filter_rows(req,method,result["participants"],"participant_id")
+                    if len(visible)!=len(result["participants"]):
+                        result["peer_selection_partial"]=True
+                        result["complete"]=False
+                    result["participants"]=visible
                 if method=="chat_send_as_read":
                     visible=self.authority.filter_rows(req,method,result["peers"],"marked_id")
                     if len(visible)!=len(result["peers"]):
@@ -1300,7 +1312,8 @@ class Core:
                                 raise TelyxError("button_identity_changed")
                             return await action()
             elif method in ("send","send_payload","send_media","send_album","edit_message","delete_message") and (
-                    any(getattr(req,k,None) is not None for k in ("topic_id","thread_peer_id","send_as_id"))
+                    any(getattr(req,k,None) is not None for k in ("topic_id","thread_peer_id","send_as_id",
+                        "reply_quote","message_effect_id","silent","protect_content","link_preview_options"))
                     or self.accounts[req.account].targets[req.target].kind=="monoforum"):
                 def authorize_topic_send(mid=None):
                     guard(req)

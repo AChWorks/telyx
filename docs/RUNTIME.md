@@ -1506,6 +1506,9 @@ not a safe invitation to repeat an effect with a new operation ID.
 | bot_start | operation_id, native start_param, optional source_target (omit for private bot); exact native StartBot command acknowledgement and message readback, parameter digest in operation evidence |
 | bot_share_peers | operation_id, exact current request-peer button (message_id/row/column/button_key), explicit existing marked peer_ids; native service-message acknowledgement and readback with request_id and selected IDs |
 | message_interaction_read, message_reactions_set, message_pin_set | Exact message ID within its selected scope; native reaction selection, pin state; silent/one_side are requested flags, not proof of counterparty state |
+| message_read_receipts | Exact message ID in the selected peer/thread; private outgoing read date or group participant dates; explicit unavailable/not-read states and existing peer-grant filtering |
+| message_moderate_delete | Explicit message_ids in the selected group/channel; verify native own creator/admin deletion rights, exact message scope, bounded transport batches and readback absence; never infer a purge by sender |
+| account_message_effects_list | Native effect catalog, decimal-string effect IDs and Premium eligibility flags; no purchase or automatic upgrade |
 | poll_create, poll_vote, poll_close | Create with typed formatted question/answers; vote or retract by native poll ID and option_sha256 references from readback; verify selected options or closure |
 | scheduled_list, scheduled_create, scheduled_edit, scheduled_cancel, scheduled_send | Separate scheduled_id namespace; ISO timestamp with timezone, optional repeat period, queue readback; delivery verifies native queue-to-ordinary ID mapping and exact outgoing message readback; optional from_scheduled flag is reported, not required |
 | scheduled_create_media, scheduled_edit_media, scheduled_create_payload, scheduled_edit_payload | Native file/caption/entity or contact/location queue creation and replacement; exact scheduled identity, acknowledgement and readback; existing scoped artifacts or inline file input |
@@ -1649,6 +1652,39 @@ or member rights, and explicitly select a Business connection when required.
 | bot_actor_answer_callback | answer an exact observed callback query in the selected chat/message, optionally using a retained update key after acknowledgement |
 | bot_actor_business_read | native Business connection identity, owner, enabled state and rights |
 | managed_bot_access_read / managed_bot_access_set | actual manager-side access settings and verified replacement |
+
+### Native message delivery controls
+
+For ordinary MTProto sends (text, payload, media and albums), optional
+`reply_quote` contains `text`, optional UTF-16 `position`, and typed
+`entities`; it requires an exact `reply_to`. The selected original text
+and route are verified before sending. The same supported Bot API send
+families map these fields to native reply parameters. `silent`,
+`protect_content`, and `message_effect_id` are optional native controls,
+not assumed delivery properties. Supply effect IDs as decimal strings to
+preserve all 64 bits through JSON clients. The provider determines actual
+chat and account eligibility. Text send/edit supports `link_preview_options`
+(disable, explicit URL, preferred size, above-text placement). MTProto
+size selection uses an explicit native URL; Bot API follows its own contract.
+The effect catalog is available via `account_message_effects_list`.
+
+Supported Bot API sends/transfers accept `direct_messages_topic_id` for
+channel direct-message topics, distinct from forum `topic_id`. An optional
+`direct_messages_update_key` binds an exact captured message and its
+user thread. Existing peer grants apply; a topic ID is not a user ID,
+and unbound destinations follow the existing unknown-peer authority rule.
+No unrelated grant changes are performed.
+
+`delivery_verification` reports per-control evidence as `matched`,
+`provider_fields_differ`, or `not_observed`. Native send acknowledgement,
+message identity and content are distinct from exact flag/readback evidence;
+Bot API does not report silent delivery, and preview rendering is not
+established by options alone. Acknowledge-only transfer responses do not
+claim verified thread identity. `message_read_receipts` never marks a
+message as read, and native privacy/expiry/group-size limitations are
+reported, not bypassed. Administrative deletion is a separate explicit
+operation from normal outgoing deletion and retains acknowledged/verified
+message IDs for recovery. Acknowledgement without absence remains unconfirmed.
 
 For rich content choose exactly one of `html`, `markdown` or `blocks`.
 Typed blocks cover text, headings, preformatted text, divider, math,

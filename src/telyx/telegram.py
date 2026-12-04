@@ -250,7 +250,13 @@ def serialize_message(message, network, user_id, chat_id, *, peer_kind=None):
         result["guest_message"]=True
     effect=getattr(message,"effect",None)
     if type(effect) is int:
-        result["message_effect_id"]=effect
+        result["message_effect_id"]=str(effect)
+    from .message_content import native_preview_evidence
+    preview=native_preview_evidence(message)
+    if preview is not None:
+        result["link_preview"]=preview
+    if getattr(message,"silent",None) is True:
+        result["silent"]=True
     grouped_id = getattr(message, "grouped_id", None)
     if type(grouped_id) is int:
         result["grouped_id"] = grouped_id
@@ -743,8 +749,10 @@ class TelegramAccount:
             lambda m:serialize_message(m,self.account.network,actor,marked,peer_kind=kind))
 
     async def send_topic_media(self,client,entity,actor,req,method,check,authorize,progress):
+        from .message_content import native_send_options,native_delivery_evidence
         route=await message_route(client,entity,actor,req,check,authorize)
         peer,input_peer,reply=route.peer,route.input_peer,route.reply
+        delivery=native_send_options(req)
         prefix="forum" if route.topic_id is not None else "monoforum" if route.thread_peer_id is not None else "native"
         progress({"stage":prefix+"_media_prepared",**route.fields()})
         single=method=="send_media"
@@ -784,9 +792,9 @@ class TelegramAccount:
                 if len(batch)==1:
                     item=native_items[0]
                     native=functions.messages.SendMediaRequest(input_peer,item.media,item.message,
-                        random_id=item.random_id,entities=item.entities,reply_to=reply,send_as=route.send_as)
+                        random_id=item.random_id,entities=item.entities,reply_to=reply,send_as=route.send_as,**delivery)
                 else:
-                    native=functions.messages.SendMultiMediaRequest(input_peer,native_items,reply_to=reply,send_as=route.send_as)
+                    native=functions.messages.SendMultiMediaRequest(input_peer,native_items,reply_to=reply,send_as=route.send_as,**delivery)
                 response=await client(native)
             except Exception as exc:
                 if messages:
@@ -832,7 +840,7 @@ class TelegramAccount:
                 raise TelyxError(prefix+"_media_readback_unconfirmed",error_type=type(exc).__name__,
                     reason=exc.details["kind"] if isinstance(exc,TelyxError) else "native_readback_failed") from None
         projected=[{**serialize_message(m,self.account.network,actor,peer.marked_id,peer_kind=peer.kind),
-                    **route.fields()} for m in messages]
+                    **route.fields(),**native_delivery_evidence(req,m,reply)} for m in messages]
         return projected[0] if single else {"messages":projected,"groups":media_groups(messages),**route.fields()}
 
     async def prepare_topic_send(self,method,req,authorize,*,progress):
@@ -877,22 +885,37 @@ class TelegramAccount:
                 options={"parse_mode":None}
                 if req.entities is not None:
                     options["formatting_entities"]=native_entities(req.entities)
-                message=await client.edit_message(entity,req.message_id,req.text,**options)
+                from .message_content import native_preview,native_delivery_evidence
+                preview=getattr(req,"link_preview_options",None)
+                if preview is None:
+                    message=await client.edit_message(entity,req.message_id,req.text,**options)
+                else:
+                    flags,media=native_preview(preview)
+                    response=await client(functions.messages.EditMessageRequest(
+                        route.input_peer,req.message_id,message=req.text,media=media,
+                        entities=native_entities(req.entities),**flags))
+                    if not isinstance(response,(types.Updates,types.UpdatesCombined,types.UpdateShort)):
+                        raise TelyxError("unconfirmed_edit_result")
+                    progress({"stage":"native_edit_acknowledged","message_id":req.message_id,**route.fields()})
+                    message=await selected()
                 check()
                 if (not isinstance(message,types.Message) or message.id!=req.message_id
                         or not route.belongs(message) or not message.out):
                     raise TelyxError("unconfirmed_edit_result")
                 verify_text(message,req,error_kind="unconfirmed_edit_result")
                 route.authorize(authorize)
-                return {**serialize_message(message,self.account.network,actor,marked,peer_kind=route.peer.kind),**route.fields()}
+                return {**serialize_message(message,self.account.network,actor,marked,peer_kind=route.peer.kind),
+                        **route.fields(),**native_delivery_evidence(req,message)}
             affected=await client.delete_messages(entity,[req.message_id],revoke=req.revoke)
             if not (isinstance(affected,(list,tuple)) and len(affected)==1
                     and isinstance(affected[0],types.messages.AffectedMessages)):
                 raise TelyxError("unconfirmed_delete_result")
             remaining=await client.get_messages(entity,ids=req.message_id)
             check()
-            if remaining is not None:
-                raise TelyxError("unconfirmed_delete_result")
+            if remaining is not None and not (isinstance(remaining,types.MessageEmpty) and remaining.id==req.message_id):
+                raise TelyxError("unconfirmed_delete_result",provider_acknowledged=True,
+                    pts_count=affected[0].pts_count,message_id=req.message_id,
+                    readback_state="present" if isinstance(remaining,types.Message) else "unverified")
             route.authorize(authorize)
             return {"message_id":req.message_id,"revoke":req.revoke,"absence_confirmed":True,**route.fields()}
         return invoke
@@ -1003,6 +1026,9 @@ class TelegramAccount:
             return await read_send_as(client,entity,actor,check)
         if method=="suggested_post_read":
             return await read_proposal(client,entity,actor,req,check,authorize)
+        if method=="message_read_receipts":
+            from .native_interactions import read_receipts
+            return await read_receipts(client,entity,actor,req,check,authorize)
         peer,input_peer,subject=await interaction_context(client,entity,actor,req,check)
         project=lambda m:serialize_message(m,self.account.network,actor,peer.marked_id,peer_kind=peer.kind)
         if method=="message_search":
@@ -1042,6 +1068,9 @@ class TelegramAccount:
             async def invoke():
                 return await change_send_as(client,entity,actor,req,check,authorize)
             return invoke
+        if method=="message_moderate_delete":
+            from .native_interactions import prepare_moderate_delete
+            return await prepare_moderate_delete(client,entity,actor,req,check,authorize,progress)
         if method in ("live_location_edit","live_location_stop"):
             from .native_interactions import prepare_live_location
             peer=describe_peer(entity,actor_id=actor)
@@ -1603,8 +1632,10 @@ class TelegramAccount:
                     # A failed read after a possibly successful mutation
                     # cannot mean the delete was rejected.
                     raise TelyxError("delete_verification_unavailable", error_type=type(exc).__name__) from None
-                if remaining is not None:
-                    raise TelyxError("unconfirmed_delete_result")
+                if remaining is not None and not (isinstance(remaining,types.MessageEmpty) and remaining.id==req.message_id):
+                    raise TelyxError("unconfirmed_delete_result",provider_acknowledged=True,
+                        pts_count=affected[0].pts_count,message_id=req.message_id,
+                        readback_state="present" if isinstance(remaining,types.Message) else "unverified")
                 return {"message_id": req.message_id, "revoke": req.revoke, "absence_confirmed": True}
             return invoke
         if action == "send_payload":

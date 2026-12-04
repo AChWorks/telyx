@@ -155,6 +155,19 @@ class BotActorTests(LifecycleFixture):
                         value["entities"]=params["entities"]
                     if "reply_markup" in params:
                         value["reply_markup"]=params["reply_markup"]
+                    if "direct_messages_topic_id" in params:
+                        value["chat"]["type"]="supergroup"
+                        value["direct_messages_topic"]={"topic_id":params["direct_messages_topic_id"],"user":{"id":707}}
+                    if "message_effect_id" in params:
+                        value["effect_id"]=params["message_effect_id"]
+                    if "protect_content" in params:
+                        value["has_protected_content"]=params["protect_content"]
+                    if "link_preview_options" in params:
+                        value["link_preview_options"]=params["link_preview_options"]
+                    reply=params.get("reply_parameters",{})
+                    if "quote" in reply:
+                        value["quote"]={"text":reply["quote"],"position":reply.get("quote_position",0),
+                                        "entities":reply.get("quote_entities",[])}
                     self.messages[(params["chat_id"],mid)]=copy.deepcopy(value)
                     if self.bad_reply:
                         value["chat"]["id"]=999
@@ -369,6 +382,38 @@ class BotActorTests(LifecycleFixture):
         invalid=await self.core.dispatch("bot_actor_send_reply_markup",{**req,"operation_id":"invalid",
              "reply_markup":{"kind":"keyboard","keyboard":[[{"text":"x","request_location":True,"request_contact":True}]]}})
         self.assertFalse(invalid["ok"],invalid)
+
+    async def test_exact_delivery_and_direct_topic_identity(self):
+        chat=-1000000000101
+        self.updates=[{"update_id":1,"message":{"message_id":3,"chat":{"id":chat,"type":"supergroup"},
+            "from":{"id":707},"direct_messages_topic":{"topic_id":77,"user":{"id":707}},"text":"fixture"}}]
+        captured=await self.good("bot_actor_updates_capture")
+        key=captured["updates"][0]["update_key"]
+        args=dict(chat_id=chat,text="answer",direct_messages_topic_id=77,direct_messages_update_key=key,
+                  reply_to=3,reply_quote={"text":"fixture","position":0},
+                  message_effect_id="5107584321108051014",protect_content=True,silent=True,
+                  link_preview_options={"is_disabled":True})
+        self.account.ai_access=AccountAccess(mode="custom_access",methods=["bot_actor_send","operation"],
+                                            peer_ids=[self.mid,chat,707])
+        sent=await self.call("bot_actor_send","direct",**args)
+        self.assertTrue(sent["ok"],sent)
+        self.assertTrue(sent["result"]["direct_topic_verified"])
+        self.assertEqual(sent["result"]["thread_peer_id"],707)
+        self.assertEqual(sent["result"]["delivery_verification"],
+                         {"message_effect_id":"matched","protect_content":"matched","silent":"not_observed",
+                          "reply_quote":"matched","link_preview_options":"matched"})
+        self.assertEqual(self.calls[-1][1]["message_effect_id"],"5107584321108051014")
+        self.assertEqual(await self.call("bot_actor_send","direct",**args),sent)
+        self.assertEqual(self.count("sendMessage"),1)
+        wrong=await self.call("bot_actor_send","wrong-topic",**{**args,"direct_messages_topic_id":78})
+        self.assertFalse(wrong["ok"],wrong)
+        unbound=await self.call("bot_actor_send","unbound-topic",**{**args,"direct_messages_update_key":None})
+        self.assertFalse(unbound["ok"],unbound)
+        self.account.ai_access=AccountAccess(mode="custom_access",methods=["bot_actor_send","operation"],
+                                            peer_ids=[self.mid,chat])
+        denied=await self.call("bot_actor_send","direct",**args)
+        self.assertFalse(denied["ok"],denied)
+        self.assertEqual(self.count("sendMessage"),1)
 
     async def test_actor_text_keyboard_reply_edit_delete_and_replay(self):
         bot=await self.good("bot_actor_identity")

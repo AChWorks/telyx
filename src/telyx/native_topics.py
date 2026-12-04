@@ -395,7 +395,8 @@ async def topic_reply_header(client,entity,marked_id,topic_id,reply_to,check):
 
 
 async def send_topic_message(client,entity,actor,req,check,authorize,progress,project,*,payload=False,file=False,suggested=None):
-    from .message_content import native_entities, verify_text, reply_context
+    from .message_content import (native_entities,verify_text,reply_context,native_preview,
+                                  native_send_options,native_delivery_evidence)
     from .native_payload import native_media, verify_payload
     from .native_file_content import prepare_file,verify_file_content
     from .native_routing import message_route
@@ -405,18 +406,24 @@ async def send_topic_message(client,entity,actor,req,check,authorize,progress,pr
         raise TelyxError("suggested_post_monoforum_required")
     prefix="forum" if route.topic_id is not None else "monoforum" if route.thread_peer_id is not None else "native"
     random_id=secrets.randbits(63) or 1
+    options=native_send_options(req)
     if payload:
         request=functions.messages.SendMediaRequest(input_peer,native_media(req.payload),"",
-            random_id=random_id,reply_to=reply,send_as=route.send_as,suggested_post=suggested)
+            random_id=random_id,reply_to=reply,send_as=route.send_as,suggested_post=suggested,**options)
     elif file:
         media=await prepare_file(client,req,req,check,lambda:route.authorize(authorize))
         request=functions.messages.SendMediaRequest(input_peer,media,req.caption,
             random_id=random_id,reply_to=reply,entities=native_entities(req.entities),
-            send_as=route.send_as,suggested_post=suggested)
+            send_as=route.send_as,suggested_post=suggested,**options)
     else:
-        request=functions.messages.SendMessageRequest(input_peer,req.text,
-            random_id=random_id,reply_to=reply,entities=native_entities(req.entities),send_as=route.send_as,
-            suggested_post=suggested)
+        flags,webpage=native_preview(getattr(req,"link_preview_options",None))
+        arguments=dict(random_id=random_id,reply_to=reply,entities=native_entities(req.entities),
+                       send_as=route.send_as,suggested_post=suggested,**options)
+        if webpage is None:
+            request=functions.messages.SendMessageRequest(input_peer,req.text,**arguments,**flags)
+        else:
+            flags.pop("no_webpage",None)
+            request=functions.messages.SendMediaRequest(input_peer,webpage,req.text,**arguments,**flags)
     route.authorize(authorize)
     if route.fields():
         progress({"stage":prefix+"_message_prepared",**route.fields()})
@@ -460,6 +467,7 @@ async def send_topic_message(client,entity,actor,req,check,authorize,progress,pr
             if (message.reply_to_msg_id!=req.reply_to or context is None or
                     not context["same_chat"]):
                 raise TelyxError(prefix+"_send_reply_mismatch")
+        verification.update(native_delivery_evidence(req,message,reply))
         route.authorize(authorize)
     except Exception as exc:
         raise TelyxError(prefix+"_send_readback_unconfirmed",error_type=type(exc).__name__,

@@ -596,6 +596,25 @@ def validate_literals(step, run_id):
                     raise TelyxError("invalid_request")
                 TypeAdapter(field.rebuild_annotation()).validate_python(literal,strict=True)
                 continue
+            if key in ("reply_quote","link_preview_options") and isinstance(value,dict):
+                from .message_content import ReplyQuote,LinkPreviewOptions
+                nested=ReplyQuote if key=="reply_quote" else LinkPreviewOptions
+                if set(value)-set(nested.model_fields) or any(
+                        field.is_required() and name not in value for name,field in nested.model_fields.items()):
+                    raise TelyxError("invalid_scenario_step")
+                known={}
+                for name,item in value.items():
+                    if isinstance(item,dict) and "$ref" in item:
+                        continue
+                    if name=="entities" and isinstance(item,list):
+                        known[name]=[entity for entity in item if is_reference_free(entity)]
+                        TypeAdapter(nested.model_fields[name].rebuild_annotation()).validate_python(entity_literals(item),strict=True)
+                    else:
+                        known[name]=item
+                        TypeAdapter(nested.model_fields[name].rebuild_annotation()).validate_python(item,strict=True)
+                if key!="reply_quote" or "text" in known:
+                    nested.model_validate(known)
+                continue
             literal = (bot_content_literals(value) if step.action in BOT_ACTOR_METHODS and key in (
                            "rich_message","media","photo","video","results","result") else
                        entity_literals(value) if key == "entities" else artifact_literals(value) if key == "artifact"

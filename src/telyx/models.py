@@ -24,7 +24,8 @@ from .artifacts import ArtifactRef, NamedStream, disk_io, hash_stream
 from .native_payload import NativePayload, InlinePayload, PayloadButton, LiveLocationFields
 from .native_participants import admin_fields, banned_fields
 from .predicates import Predicate, evaluate, matches_fields
-from .message_content import TextContent, FormattingEntity, validate_text_spans
+from .message_content import (TextContent, FormattingEntity, validate_text_spans, LinkPreviewOptions,
+                              SingleDeliveryOptions, PreviewControl, omit_absent_delivery)
 from .rich_content import RichText, RichActionButton, RichBlockCaption
 from .bot_settings import (BotCommand, SETTINGS, SettingSelectors, known_setting, normalize_value)
 
@@ -1218,7 +1219,8 @@ class SendRouteFields(MessageRouteFields):
         return value
 
 
-class Send(Operation, TextContent, SendRouteFields):
+class Send(Operation, TextContent, SendRouteFields, SingleDeliveryOptions):
+    link_preview_options: LinkPreviewOptions | None = None
     reply_to: int | None = Field(default=None, gt=0)
 
     @model_serializer(mode="wrap")
@@ -1227,7 +1229,7 @@ class Send(Operation, TextContent, SendRouteFields):
         for key in ("topic_id","thread_peer_id","send_as_id"):
             if result.get(key) is None:
                 result.pop(key,None)
-        return result
+        return omit_absent_delivery(result)
 
 
 class ForwardMessages(Operation, SendRouteFields):
@@ -1259,7 +1261,7 @@ class ForwardMessages(Operation, SendRouteFields):
         return value
 
 
-class EditMessage(Operation, TextContent, MessageRouteFields):
+class EditMessage(Operation, TextContent, MessageRouteFields, PreviewControl):
     message_id: int = Field(gt=0)
     _recorded_send: bool = PrivateAttr(default=False)
 
@@ -1269,11 +1271,11 @@ class EditMessage(Operation, TextContent, MessageRouteFields):
         for key in ("topic_id","thread_peer_id"):
             if result.get(key) is None:
                 result.pop(key,None)
-        return result
+        return omit_absent_delivery(result)
 
 
 
-class SendPayload(Operation, SendRouteFields):
+class SendPayload(Operation, SendRouteFields, SingleDeliveryOptions):
     payload: NativePayload
     button: PayloadButton | None = None
     reply_to: int | None = Field(default=None, gt=0)
@@ -1290,7 +1292,7 @@ class SendPayload(Operation, SendRouteFields):
         for key in ("topic_id","thread_peer_id","send_as_id"):
             if result.get(key) is None:
                 result.pop(key,None)
-        return result
+        return omit_absent_delivery(result)
 
 
 class DeleteMessage(Operation, MessageRouteFields):
@@ -1410,7 +1412,7 @@ class NativeFileContent(MediaItem):
         return self
 
 
-class SendMedia(Operation, NativeFileContent, SendRouteFields):
+class SendMedia(Operation, NativeFileContent, SendRouteFields, SingleDeliveryOptions):
     reply_to: int | None = Field(default=None, gt=0)
 
     @model_serializer(mode="wrap")
@@ -1422,10 +1424,10 @@ class SendMedia(Operation, NativeFileContent, SendRouteFields):
         for key in ("voice_note", "video_note"):
             if not result[key]:
                 result.pop(key)
-        return result
+        return omit_absent_delivery(result)
 
 
-class SendAlbum(Operation, SendRouteFields):
+class SendAlbum(Operation, SendRouteFields, SingleDeliveryOptions):
     files: list[MediaItem] = Field(min_length=2)
     force_document: bool = False
     reply_to: int | None = Field(default=None, gt=0)
@@ -1437,7 +1439,7 @@ class SendAlbum(Operation, SendRouteFields):
         for key in ("topic_id","thread_peer_id","send_as_id"):
             if result.get(key) is None:
                 result.pop(key,None)
-        return result
+        return omit_absent_delivery(result)
 
 
 class DownloadMedia(Scope, MessageRouteFields):
@@ -1634,6 +1636,28 @@ class BotActorRoute(BotActorChat):
     topic_id: int | None = Field(default=None,gt=0)
 
 
+class BotDirectTopic(StrictModel):
+    direct_messages_topic_id: int | None = Field(default=None,gt=0)
+    direct_messages_update_key: str | None = Field(default=None,pattern=r"^[0-9a-f]{64}$",
+        description="Optional captured native message that binds the direct-messages topic to its user.")
+
+    @model_validator(mode="after")
+    def native_topic_kind(self):
+        if self.direct_messages_topic_id is not None and getattr(self,"topic_id",None) is not None:
+            raise ValueError("select forum or direct-messages topic")
+        if self.direct_messages_update_key is not None and self.direct_messages_topic_id is None:
+            raise ValueError("a direct-messages observation requires its topic ID")
+        return self
+
+    @model_serializer(mode="wrap")
+    def direct_topic_shape(self,handler):
+        return omit_absent_delivery(handler(self))
+
+
+class BotSendRoute(BotActorRoute,BotDirectTopic,SingleDeliveryOptions):
+    pass
+
+
 class BotInlineButton(StrictModel):
     text: str = Field(min_length=1)
     callback_data: str | None = None
@@ -1648,7 +1672,8 @@ class BotInlineButton(StrictModel):
         return self
 
 
-class BotActorSend(BotOperation,BotActorRoute,TextContent):
+class BotActorSend(BotOperation,BotSendRoute,TextContent):
+    link_preview_options: LinkPreviewOptions | None = None
     reply_to: int | None = Field(default=None,gt=0)
     inline_keyboard: list[list[BotInlineButton]] | None = None
 
@@ -1728,13 +1753,14 @@ class BotReplyForce(StrictModel):
     input_field_placeholder: str | None = None
 
 
-class BotActorReplyMarkup(BotOperation,BotActorChat,TextContent):
+class BotActorReplyMarkup(BotOperation,BotActorChat,TextContent,BotDirectTopic,SingleDeliveryOptions):
+    link_preview_options: LinkPreviewOptions | None = None
     reply_markup: Annotated[BotReplyKeyboard | BotReplyRemove | BotReplyForce,Field(discriminator="kind")]
     topic_id: int | None = Field(default=None,gt=0)
     reply_to: int | None = Field(default=None,gt=0)
 
 
-class BotActorPayload(BotOperation,BotActorRoute):
+class BotActorPayload(BotOperation,BotSendRoute):
     payload: NativePayload
     reply_to: int | None = Field(default=None,gt=0)
     inline_keyboard: list[list[BotInlineButton]] | None = None
@@ -1760,7 +1786,7 @@ class BotActorMediaFields(StrictModel):
         return self
 
 
-class BotActorMedia(BotOperation,BotActorRoute,BotActorMediaFields):
+class BotActorMedia(BotOperation,BotSendRoute,BotActorMediaFields):
     reply_to: int | None = Field(default=None,gt=0)
 
 
@@ -1779,7 +1805,7 @@ def validate_bot_album_kinds(kinds):
         raise ValueError("native audio and document albums must each use a single media kind")
 
 
-class BotActorAlbum(BotOperation,BotActorRoute):
+class BotActorAlbum(BotOperation,BotSendRoute):
     files: list[BotActorAlbumItem] = Field(min_length=2,max_length=10,
         description="One native Bot API media group (2-10 items).")
     reply_to: int | None = Field(default=None,gt=0)
@@ -1791,8 +1817,13 @@ class BotActorAlbum(BotOperation,BotActorRoute):
         validate_bot_album_kinds(item.media_kind for item in self.files)
         return self
 
+    @model_serializer(mode="wrap")
+    def existing_delivery_shape(self,handler):
+        return omit_absent_delivery(handler(self),retain=("silent","protect_content"))
 
-class BotActorEdit(BotOperation,BotActorChat,TextContent):
+
+
+class BotActorEdit(BotOperation,BotActorChat,TextContent,PreviewControl):
     message_id: int = Field(gt=0)
     business_connection_id: str | None = Field(default=None,min_length=1)
     inline_keyboard: list[list[BotInlineButton]] | None = None
@@ -1828,7 +1859,7 @@ class BotActorEditMedia(BotActorMessage,BotActorMediaFields):
     media_kind: Literal["document","photo","audio","video","animation"]
 
 
-class BotActorTransfer(BotOperation,BotActorChat):
+class BotActorTransfer(BotOperation,BotActorChat,BotDirectTopic):
     source_chat_id: int
     message_ids: list[Annotated[int,Field(gt=0)]] = Field(min_length=1,max_length=100)
     mode: Literal["forward","copy"] = "forward"
@@ -1848,6 +1879,11 @@ class BotActorTransfer(BotOperation,BotActorChat):
             raise ValueError("native batch message IDs must be strictly increasing")
         return value
 
+    @model_serializer(mode="wrap")
+    def existing_delivery_shape(self,handler):
+        return omit_absent_delivery(handler(self),retain=("silent","protect_content"))
+
+
 
 class BotActorCaption(BotActorMessage):
     caption: str
@@ -1864,7 +1900,7 @@ class BotActorKeyboard(BotActorMessage):
     inline_keyboard: list[list[BotInlineButton]]
 
 
-class BotActorPoll(BotOperation,BotActorRoute):
+class BotActorPoll(BotOperation,BotActorRoute,SingleDeliveryOptions):
     question: TextContent
     answers: list[TextContent] = Field(min_length=1,max_length=12)
     anonymous: bool = True
@@ -2119,7 +2155,7 @@ class BotRichContent(StrictModel):
         return result
 
 
-class BotRichSend(BotOperation,BotActorRoute):
+class BotRichSend(BotOperation,BotSendRoute):
     rich_message: BotRichContent
     reply_to: int | None = Field(default=None,gt=0)
     inline_keyboard: list[list[BotInlineButton]] | None = None
@@ -2234,6 +2270,7 @@ class BotActorTopicEdit(BotOperation,BotActorChat):
 
 
 class BotInlineArticle(TextContent):
+    link_preview_options: LinkPreviewOptions | None = None
     id: str = Field(min_length=1)
     title: str = Field(min_length=1)
     description: str | None = None
@@ -2244,7 +2281,7 @@ class BotInlineArticle(TextContent):
         result=handler(self)
         if self.inline_keyboard is None:
             result.pop("inline_keyboard",None)
-        return result
+        return omit_absent_delivery(result)
 
     @field_validator("id")
     @classmethod
@@ -2501,10 +2538,15 @@ class BotActorLivePhoto(BotOperation,BotActorRoute):
         return self
 
 
-class BotActorLivePhotoSend(BotActorLivePhoto):
+class BotActorLivePhotoSend(BotActorLivePhoto,BotDirectTopic,SingleDeliveryOptions):
     reply_to: int | None = Field(default=None,gt=0)
     silent: bool | None = None
     protect_content: bool | None = None
+
+    @model_serializer(mode="wrap")
+    def existing_delivery_shape(self,handler):
+        return omit_absent_delivery(handler(self),retain=("silent","protect_content"))
+
 
 
 class BotActorLivePhotoEdit(BotActorLivePhoto):
@@ -3090,6 +3132,17 @@ class InteractionOperation(InteractionMessage, Operation):
     pass
 
 
+class MessageModerateDelete(Operation,MessageRouteFields):
+    message_ids: list[Annotated[int,Field(gt=0)]] = Field(min_length=1)
+
+    @field_validator("message_ids")
+    @classmethod
+    def distinct_message_ids(cls,value):
+        if len(value)!=len(set(value)):
+            raise ValueError("provide distinct native message IDs")
+        return value
+
+
 class LiveLocationEdit(InteractionOperation,LiveLocationFields):
     pass
 
@@ -3263,6 +3316,7 @@ class MethodContract:
 # reconciliation and scenario eligibility consume the same explicit contract.
 CORE_METHODS = {
     "capabilities": MethodContract(Capabilities, "Discover local runtime identity and supported method contracts; optional selected scope or schema, no Telegram call."),
+    "account_message_effects_list": MethodContract(AccountScope, "Read native animated message effects and their actual Premium requirements.", scenario=True, account_wide=True),
     "account_entitlements_read": MethodContract(AccountScope, "Read verified own Premium flag and native purchase eligibility, feature order and applicable free/Premium limits.", scenario=True, account_wide=True),
     "account_premium_options": MethodContract(AccountScope, "Read actual native Premium subscription options without opening checkout or exposing payment URLs.", scenario=True, account_wide=True),
     "account_stars_balance": MethodContract(AccountScope, "Read own native Stars balance, preserving fractional nanos.", scenario=True, account_wide=True),
@@ -3326,6 +3380,8 @@ CORE_METHODS = {
     "suggested_post_propose_media_free": MethodContract(SuggestedPostProposeMedia, "Propose a free native channel direct-message post or counterproposal with uploaded media; verify content, thread and proposal.", "message_mutation", scenario=True, account_wide=True),
     "suggested_post_propose_payload_free": MethodContract(SuggestedPostProposePayload, "Propose a free native channel direct-message post or counterproposal with a contact or location payload; verify content and proposal.", "message_mutation", scenario=True, account_wide=True),
     "suggested_post_decide_free": MethodContract(SuggestedPostDecide, "Approve or reject an exact free incoming native suggested post; verify proposal state. Paid effects remain outside this method.", "message_mutation", scenario=True, account_wide=True),
+    "message_read_receipts": MethodContract(InteractionMessage, "Read native private outgoing read date or selected group message read participants, distinguishing unavailable evidence.", scenario=True, account_wide=True),
+    "message_moderate_delete": MethodContract(MessageModerateDelete, "Delete exact selected messages as an authorized chat administrator, verify native absence; no purge by sender or history.", "message_mutation", scenario=True, account_wide=True),
     "message_interaction_read": MethodContract(InteractionMessage, "Read actual exact message pin, reactions and poll state with native option references and partial-result evidence.", scenario=True, account_wide=True),
     "message_reactions_set": MethodContract(MessageReactionsSet, "Replace the selected native account context's ordinary/custom reactions, empty clears; verify actual readback; no paid reaction.", "message_mutation", scenario=True, account_wide=True),
     "live_location_edit": MethodContract(LiveLocationEdit, "Edit one exact outgoing live-location message in the selected peer/topic/thread.", "message_mutation", scenario=True, account_wide=True),
@@ -3582,8 +3638,8 @@ PARTICIPANT_ACTIONS = PARTICIPANT_MUTATIONS | {"participant_read","participant_l
 CHAT_MUTATIONS = frozenset(
     name for name in MEMBERSHIP_MUTATIONS if name.startswith(("chat_","community_","monoforum_","invite_admin_","topic_","dialog_")))
 CHAT_ACTIONS = CHAT_MUTATIONS | {"chat_usernames_read","chat_username_check","chat_photo_read","chat_photo_history","chat_inspect","chat_links","chat_direct_messages_read","monoforum_list","monoforum_read","monoforum_history","community_inspect","community_link_requests","community_participant_chats","invite_admin_list","invite_admin_link","invite_admin_owners","invite_admin_importers","topic_list","topic_read","dialog_read"}
-INTERACTION_READS = frozenset({"inline_query_read","message_search","message_interaction_read","scheduled_list","chat_send_as_read","suggested_post_read"})
-INTERACTION_MUTATIONS = frozenset({"live_location_edit","live_location_stop","bot_start","bot_share_peers","inline_result_send","suggested_post_propose_free","suggested_post_propose_media_free","suggested_post_propose_payload_free","suggested_post_decide_free","quick_reply_send","chat_send_as_set","message_reactions_set","message_pin_set","poll_create","poll_vote","poll_close",
+INTERACTION_READS = frozenset({"message_read_receipts","inline_query_read","message_search","message_interaction_read","scheduled_list","chat_send_as_read","suggested_post_read"})
+INTERACTION_MUTATIONS = frozenset({"message_moderate_delete","live_location_edit","live_location_stop","bot_start","bot_share_peers","inline_result_send","suggested_post_propose_free","suggested_post_propose_media_free","suggested_post_propose_payload_free","suggested_post_decide_free","quick_reply_send","chat_send_as_set","message_reactions_set","message_pin_set","poll_create","poll_vote","poll_close",
                                   "scheduled_create","scheduled_create_media","scheduled_create_payload","scheduled_edit","scheduled_edit_media","scheduled_edit_payload","scheduled_cancel","scheduled_send"})
 INTERACTION_ACTIONS = INTERACTION_READS | INTERACTION_MUTATIONS
 PEER_FILE_MUTATIONS = frozenset({"chat_photo_upload","send_media","send_album","scheduled_create_media",

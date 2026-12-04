@@ -7,14 +7,16 @@
 from __future__ import annotations
 
 from typing import Annotated, Literal
+import re
 from datetime import datetime, timezone
 from urllib.parse import unquote, unquote_plus, urlsplit
 
-from pydantic import Field, model_validator, field_validator
+from pydantic import Field, model_validator, field_validator, model_serializer
 from telethon import types, utils
 
 from .config import StrictModel, TelyxError
 from .provider_catalog import span_entity_kinds
+from .values import digest
 
 
 class Span(StrictModel):
@@ -106,6 +108,194 @@ class TextContent(StrictModel):
     def entity_ranges(self):
         validate_text_spans(self.text, self.entities)
         return self
+
+
+class ReplyQuote(TextContent):
+    position: int | None = Field(default=None,ge=0,
+        description="UTF-16 offset in the exact original message; omitted uses its first matching occurrence.")
+
+
+class LinkPreviewOptions(StrictModel):
+    is_disabled: bool | None = None
+    url: str | None = Field(default=None,min_length=1)
+    prefer_small_media: bool | None = None
+    prefer_large_media: bool | None = None
+    show_above_text: bool | None = None
+
+    @model_validator(mode="after")
+    def distinct_size(self):
+        if self.prefer_small_media and self.prefer_large_media:
+            raise ValueError("select one preferred link preview size")
+        if self.is_disabled and (self.url is not None or self.prefer_small_media or
+                                 self.prefer_large_media or self.show_above_text):
+            raise ValueError("disabled preview cannot select a URL, size or position")
+        return self
+
+
+DELIVERY_FIELDS=("reply_quote","message_effect_id","silent","protect_content","link_preview_options",
+                 "direct_messages_topic_id","direct_messages_update_key")
+
+
+def omit_absent_delivery(result,*,retain=()):
+    for key in DELIVERY_FIELDS:
+        if key not in retain and result.get(key) is None:
+            result.pop(key,None)
+    return result
+
+
+class ReplyDeliveryOptions(StrictModel):
+    reply_quote: ReplyQuote | None = None
+    silent: bool | None = None
+    protect_content: bool | None = None
+
+    @model_validator(mode="after")
+    def quote_requires_reply(self):
+        if self.reply_quote is not None and getattr(self,"reply_to",None) is None:
+            raise ValueError("a native reply quote requires an exact reply_to message")
+        return self
+
+    @model_serializer(mode="wrap")
+    def delivery_shape(self,handler):
+        return omit_absent_delivery(handler(self))
+
+
+class SingleDeliveryOptions(ReplyDeliveryOptions):
+    message_effect_id: str | int | None = Field(default=None,description="Exact native 64-bit effect ID; decimal string recommended.")
+
+    @field_validator("message_effect_id")
+    @classmethod
+    def exact_effect_id(cls,value):
+        if value is None:
+            return None
+        if type(value) is str and not re.fullmatch(r"-?[0-9]+",value):
+            raise ValueError("effect ID must be a decimal integer")
+        number=int(value)
+        if not -(1<<63)<=number<(1<<63):
+            raise ValueError("effect ID must fit a native signed 64-bit integer")
+        return str(number)
+
+
+class PreviewControl(StrictModel):
+    link_preview_options: LinkPreviewOptions | None = None
+
+    @model_serializer(mode="wrap")
+    def preview_shape(self,handler):
+        return omit_absent_delivery(handler(self))
+
+
+def quote_position(source,quote):
+    if quote.position is None:
+        index=source.find(quote.text)
+        if index<0:
+            raise TelyxError("reply_quote_source_mismatch",effect_dispatched=False)
+        return len(source[:index].encode("utf-16-le"))//2
+    raw=source.encode("utf-16-le")
+    start=quote.position*2
+    length=len(quote.text.encode("utf-16-le"))
+    if raw[start:start+length]!=quote.text.encode("utf-16-le"):
+        raise TelyxError("reply_quote_source_mismatch",effect_dispatched=False)
+    # Exclude a malformed offset that begins within a surrogate pair.
+    try:
+        raw[:start].decode("utf-16-le")
+    except UnicodeError:
+        raise TelyxError("reply_quote_source_mismatch",effect_dispatched=False) from None
+    return quote.position
+
+
+def apply_native_quote(reply,source,quote):
+    if quote is None:
+        return reply
+    if not isinstance(reply,types.InputReplyToMessage):
+        raise TelyxError("reply_quote_context_unavailable",effect_dispatched=False)
+    reply.quote_offset=quote_position(source.raw_text or "",quote)
+    reply.quote_text=quote.text
+    reply.quote_entities=native_entities(quote.entities)
+    return reply
+
+
+def native_preview(options):
+    """Return MTProto text request flags and an optional explicit webpage."""
+    if options is None:
+        return {},None
+    flags={}
+    if options.is_disabled is not None:
+        flags["no_webpage"]=options.is_disabled
+    if options.show_above_text is not None:
+        flags["invert_media"]=options.show_above_text
+    if (options.prefer_large_media or options.prefer_small_media) and options.url is None:
+        raise TelyxError("link_preview_size_requires_native_url",effect_dispatched=False)
+    media=(types.InputMediaWebPage(options.url,force_large_media=options.prefer_large_media,
+           force_small_media=options.prefer_small_media,optional=True) if options.url is not None else None)
+    return flags,media
+
+
+def native_send_options(req,*,effect=True):
+    fields={"silent":getattr(req,"silent",None),"noforwards":getattr(req,"protect_content",None)}
+    if effect:
+        value=getattr(req,"message_effect_id",None)
+        fields["effect"]=int(value) if value is not None else None
+    return {k:v for k,v in fields.items() if v is not None}
+
+
+def native_preview_evidence(message):
+    media=getattr(message,"media",None)
+    if not isinstance(media,types.MessageMediaWebPage):
+        return None
+    page=media.webpage
+    result={"state":"available" if isinstance(page,types.WebPage) else
+            "pending" if isinstance(page,types.WebPagePending) else "unavailable",
+            "prefer_large_media":bool(media.force_large_media),
+            "prefer_small_media":bool(media.force_small_media),
+            "show_above_text":bool(getattr(message,"invert_media",False))}
+    url=getattr(page,"url",None)
+    if isinstance(url,str):
+        result["url_sha256"]=digest(url)
+    return result
+
+
+def observed_fields(expected,actual):
+    if actual is None:
+        return "not_observed"
+    return "matched" if all(actual.get(k)==v for k,v in expected.items()) else "provider_fields_differ"
+
+
+def native_delivery_evidence(req,message,reply=None):
+    evidence={}
+    if getattr(req,"message_effect_id",None) is not None:
+        actual=getattr(message,"effect",None)
+        evidence["message_effect_id"]=("not_observed" if actual is None else
+            "matched" if str(actual)==str(req.message_effect_id) else "provider_fields_differ")
+    if getattr(req,"silent",None) is not None:
+        evidence["silent"]="matched" if bool(message.silent)==req.silent else "provider_fields_differ"
+    if getattr(req,"protect_content",None) is not None:
+        evidence["protect_content"]="matched" if bool(message.noforwards)==req.protect_content else "provider_fields_differ"
+    quote=getattr(req,"reply_quote",None)
+    if quote is not None:
+        ctx=reply_context(message,message.chat_id)
+        expected={"quote_text":quote.text}
+        position=getattr(reply,"quote_offset",quote.position)
+        if position is not None:
+            expected["quote_offset"]=position
+        if quote.entities is not None:
+            expected["quote_entities"]=projected_entities(native_entities(quote.entities),quote.text)
+        actual=None if ctx is None or "quote_text" not in ctx else dict(ctx)
+        if actual is not None and quote.entities is not None:
+            actual.setdefault("quote_entities",[])
+        evidence["reply_quote"]=observed_fields(expected,actual)
+    preview=getattr(req,"link_preview_options",None)
+    if preview is not None:
+        actual=native_preview_evidence(message)
+        if preview.is_disabled:
+            evidence["link_preview_options"]="matched" if actual is None else "provider_fields_differ"
+        elif actual is None or actual["state"]!="available":
+            evidence["link_preview_options"]="not_observed"
+        else:
+            expected={key:getattr(preview,key) for key in ("prefer_small_media","prefer_large_media",
+                       "show_above_text") if getattr(preview,key) is not None}
+            if preview.url is not None:
+                expected["url_sha256"]=digest(preview.url)
+            evidence["link_preview_options"]=observed_fields(expected,actual)
+    return {"delivery_verification":evidence} if evidence else {}
 
 
 def native_entities(entities):

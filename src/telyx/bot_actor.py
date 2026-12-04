@@ -9,7 +9,7 @@ from contextlib import nullcontext, AsyncExitStack
 
 from .bot_api import redact_json
 from .config import TelyxError
-from .message_content import redact_projected_links
+from .message_content import redact_projected_links,observed_fields
 from .store import digest, encode
 from .models import Scope
 from .native_bot_content import ContentFiles
@@ -121,6 +121,8 @@ def inline_result(item):
             content={"message_text":item.text}
             if item.entities is not None:
                 content["entities"]=text_entities(item.entities)
+            if getattr(item,"link_preview_options",None) is not None:
+                content["link_preview_options"]=item.link_preview_options.model_dump(exclude_none=True)
             row["input_message_content"]=content
     elif kind in ("widget_article","shared_widget_article"):
         row.update(type="article",title=item.title)
@@ -259,6 +261,21 @@ def message_projection(value):
             row[destination]=user_id(value[field])
     if value.get("guest_bot_caller_chat") is not None:
         row["guest_bot_caller_chat_id"]=chat_projection(value["guest_bot_caller_chat"])["chat_id"]
+    effect=value.get("effect_id")
+    if isinstance(effect,str):
+        row["message_effect_id"]=effect
+    preview=value.get("link_preview_options")
+    if isinstance(preview,dict):
+        row["link_preview"]={k:bool(preview.get(k)) for k in ("is_disabled","prefer_large_media",
+                            "prefer_small_media","show_above_text")}
+        if isinstance(preview.get("url"),str):
+            row["link_preview"]["url_sha256"]=digest(preview["url"])
+    quote=value.get("quote")
+    if isinstance(quote,dict) and isinstance(quote.get("text"),str):
+        row["reply_quote"]={"text_sha256":digest(quote["text"])}
+        if type(quote.get("position")) is int:
+            row["reply_quote"]["position"]=quote["position"]
+        row["reply_quote"]["entities_sha256"]=digest(quote.get("entities",[]))
     row.update(native_fields(value,{"is_topic_message":bool,"has_protected_content":bool,
         "is_automatic_forward":bool,"is_from_offline":bool}))
     service=service_metadata(value)
@@ -313,6 +330,36 @@ def poll_projection(value):
     return row
 
 
+def bot_delivery_evidence(req,row):
+    evidence={}
+    effect=getattr(req,"message_effect_id",None)
+    if effect is not None:
+        actual=row.get("message_effect_id")
+        evidence["message_effect_id"]=("not_observed" if actual is None else
+            "matched" if actual==str(effect) else "provider_fields_differ")
+    protected=getattr(req,"protect_content",None)
+    if protected is not None:
+        evidence["protect_content"]="matched" if row.get("has_protected_content",False)==protected else "provider_fields_differ"
+    if getattr(req,"silent",None) is not None:
+        # Bot API Message does not expose the silent delivery flag.
+        evidence["silent"]="not_observed"
+    quote=getattr(req,"reply_quote",None)
+    if quote is not None:
+        expected={"text_sha256":digest(quote.text)}
+        if quote.position is not None:
+            expected["position"]=quote.position
+        if quote.entities is not None:
+            expected["entities_sha256"]=digest(text_entities(quote.entities))
+        evidence["reply_quote"]=observed_fields(expected,row.get("reply_quote"))
+    preview=getattr(req,"link_preview_options",None)
+    if preview is not None:
+        expected=preview.model_dump(exclude_none=True,exclude={"url"})
+        if preview.url is not None:
+            expected["url_sha256"]=digest(preview.url)
+        evidence["link_preview_options"]=observed_fields(expected,row.get("link_preview"))
+    return {"delivery_verification":evidence} if evidence else {}
+
+
 def verify_route(value,req,bot_id,business):
     row=message_projection(value)
     if row["message_id"]<=0 or "ephemeral_message_id" in row:
@@ -323,6 +370,9 @@ def verify_route(value,req,bot_id,business):
         raise TelyxError("bot_actor_message_identity_mismatch")
     if getattr(req,"topic_id",None) is not None and row.get("topic_id")!=req.topic_id:
         raise TelyxError("bot_actor_message_topic_mismatch")
+    if getattr(req,"direct_messages_topic_id",None) is not None and (
+            row.get("direct_messages_topic_id")!=req.direct_messages_topic_id):
+        raise TelyxError("bot_actor_direct_topic_mismatch")
     if getattr(req,"reply_to",None) is not None and (
             row.get("reply_to")!=req.reply_to or row.get("reply_chat_id")!=req.chat_id):
         raise TelyxError("bot_actor_reply_unconfirmed")
@@ -334,6 +384,7 @@ def verify_route(value,req,bot_id,business):
             raise TelyxError("bot_actor_business_sender_unconfirmed")
     elif row["chat_type"]!="channel" and "sender_chat_id" not in row and row.get("sender_id")!=bot_id:
         raise TelyxError("bot_actor_message_sender_mismatch")
+    row.update(bot_delivery_evidence(req,row))
     return row
 
 
@@ -906,6 +957,8 @@ class BotActor:
                 for item in files:
                     item.attach_store(store)
         expected_markup=markup(req)
+        if getattr(req,"reply_quote",None) is not None:
+            text_entities(req.reply_quote.entities)
         content=ContentFiles(uploads=method not in ("bot_actor_inline_edit","bot_actor_draft_send"),
                              urls=method!="bot_actor_draft_send")
         prepared={}
@@ -937,6 +990,23 @@ class BotActor:
         intent={"action":method,"username":bot["username"].casefold(),
                 "bot_actor_id":expected,"affected_peer_ids":sorted(set(self.input_ids(req))),
                 "parameters_sha256":digest(req.model_dump(mode="json",exclude={"operation_id"}))}
+        def direct_topic_peer():
+            topic=getattr(req,"direct_messages_topic_id",None)
+            if topic is None:
+                return None
+            user=None
+            if req.direct_messages_update_key is not None:
+                record=self.core.journal.bot_update(scope,req.direct_messages_update_key)
+                row=(record or {}).get("update",{}).get("message",{})
+                if row.get("chat_id")!=req.chat_id or row.get("direct_messages_topic_id")!=topic:
+                    raise TelyxError("bot_actor_direct_topic_not_observed",effect_dispatched=False)
+                user=row.get("thread_peer_id")
+            self.core.authority.check_peer_result(req,method,user)
+            return user
+
+        if getattr(req,"direct_messages_topic_id",None) is not None:
+            intent["direct_messages_topic_id"]=req.direct_messages_topic_id
+            intent["direct_topic_thread_peer_id"]=direct_topic_peer()
         if method=="bot_actor_widget_edit":
             intent["shared_public_data_effect_possible"]=req.public_data is not None
         if content.files:
@@ -954,7 +1024,7 @@ class BotActor:
                 intent.update(evidence(files[0]))
         if method=="bot_actor_updates_ack":
             intent["update_keys"]=list(req.update_keys)
-        for field in ("update_key","source_update_key","source_operation_id"):
+        for field in ("update_key","source_update_key","source_operation_id","direct_messages_update_key"):
             if getattr(req,field,None) is not None:
                 intent[field]=getattr(req,field)
 
@@ -971,6 +1041,11 @@ class BotActor:
                 if actor["bot_id"]!=expected:
                     raise TelyxError("bot_actor_identity_changed")
                 affected=set(self.input_ids(req))
+                expected_thread=direct_topic_peer()
+                if expected_thread!=intent.get("direct_topic_thread_peer_id"):
+                    raise TelyxError("bot_actor_direct_topic_identity_changed",effect_dispatched=False)
+                if expected_thread is not None:
+                    affected.add(expected_thread)
                 business=None
                 if getattr(req,"business_connection_id",None) is not None:
                     business=await self.business(req,method,api,req.business_connection_id)
@@ -1122,6 +1197,8 @@ class BotActor:
                 try:
                     def record_media_ack(rows):
                         for row in rows:
+                            if expected_thread is not None and row.get("thread_peer_id") not in (None,expected_thread):
+                                raise TelyxError("bot_actor_direct_topic_user_mismatch")
                             if "ephemeral_message_id" in row:
                                 affected.update(related_message_peers(row))
                             if row.get("thread_peer_id") is not None:
@@ -1130,7 +1207,7 @@ class BotActor:
                         self.core.journal.progress(req.operation_id,self.project({"stage":"native_bot_media_ack",
                             "bot_actor_id":expected,"affected_peer_ids":sorted(affected),
                             "messages":[{k:row[k] for k in ("chat_id","message_id","media_group_id",
-                                "topic_id","business_connection_id","thread_peer_id",
+                                "topic_id","business_connection_id","thread_peer_id","direct_messages_topic_id",
                                 "receiver_user_id","ephemeral_message_id") if k in row}
                                 for row in rows]},token))
                     result=await self.effect(method,req,api,actor,business,expected_entities,expected_markup,
@@ -1142,6 +1219,18 @@ class BotActor:
                         from .lifecycle import ConfigurationRejected
                         raise ConfigurationRejected(**exc.details) from None
                     raise
+                if expected_thread is not None and result.get("thread_peer_id") not in (None,expected_thread):
+                    raise TelyxError("bot_actor_direct_topic_user_mismatch")
+                if getattr(req,"direct_messages_topic_id",None) is not None:
+                    if not ("direct_messages_topic_id" in result or "messages" in result):
+                        result["requested_direct_messages_topic_id"]=req.direct_messages_topic_id
+                        result["direct_topic_verified"]=False
+                    elif "messages" in result:
+                        result["direct_messages_topic_id"]=req.direct_messages_topic_id
+                        result["direct_topic_verified"]=all(row.get("direct_messages_topic_id")==req.direct_messages_topic_id
+                            for row in result["messages"])
+                    else:
+                        result["direct_topic_verified"]=result["direct_messages_topic_id"]==req.direct_messages_topic_id
                 if result.get("thread_peer_id") is not None:
                     affected.add(result["thread_peer_id"])
                 if method=="bot_actor_ephemeral_send":
@@ -1159,8 +1248,26 @@ class BotActor:
             params["business_connection_id"]=req.business_connection_id
         if getattr(req,"topic_id",None) is not None:
             params["message_thread_id"]=req.topic_id
+        if getattr(req,"direct_messages_topic_id",None) is not None:
+            params["direct_messages_topic_id"]=req.direct_messages_topic_id
         if getattr(req,"reply_to",None) is not None:
-            params["reply_parameters"]={"message_id":req.reply_to,"allow_sending_without_reply":False}
+            reply={"message_id":req.reply_to,"allow_sending_without_reply":False}
+            quote=getattr(req,"reply_quote",None)
+            if quote is not None:
+                reply["quote"]=quote.text
+                if quote.position is not None:
+                    reply["quote_position"]=quote.position
+                if quote.entities is not None:
+                    reply["quote_entities"]=text_entities(quote.entities)
+            params["reply_parameters"]=reply
+        for field,native in (("silent","disable_notification"),("protect_content","protect_content"),
+                             ("message_effect_id","message_effect_id")):
+            value=getattr(req,field,None)
+            if value is not None:
+                params[native]=str(value) if field=="message_effect_id" else value
+        preview=getattr(req,"link_preview_options",None)
+        if preview is not None:
+            params["link_preview_options"]=preview.model_dump(exclude_none=True)
         return params
 
     async def effect(self,method,req,api,actor,business,entities,keyboard,record_media_ack,content,prepared,ephemeral_route):
@@ -1168,10 +1275,6 @@ class BotActor:
         if method=="bot_actor_transfer":
             params=self.send_arguments(req,None,None)
             params["from_chat_id"]=req.source_chat_id
-            if req.silent is not None:
-                params["disable_notification"]=req.silent
-            if req.protect_content is not None:
-                params["protect_content"]=req.protect_content
             single=len(req.message_ids)==1
             native=("forwardMessage" if req.mode=="forward" else "copyMessage")+("" if single else "s")
             if single:
@@ -1578,10 +1681,6 @@ class BotActor:
             return {**verify_format(row,None,keyboard),"basis":"native_bot_api_message_acknowledgement"}
         if method=="bot_actor_send_album":
             params=self.send_arguments(req,business,None)
-            if req.silent is not None:
-                params["disable_notification"]=req.silent
-            if req.protect_content is not None:
-                params["protect_content"]=req.protect_content
             params["media"]=[input_media(item,item.media_kind,f"file{i}",entity)
                              for i,(item,entity) in enumerate(zip(req.files,entities))]
             async with AsyncExitStack() as stack:
@@ -1643,6 +1742,8 @@ class BotActor:
             if entities is not None:
                 params["entities"]=entities
             value=await api.call("sendMessage",**params)
+            row=verify_route(value,req,actor["bot_id"],None)
+            record_media_ack([row])
             row=verify_message(value,req,actor["bot_id"],None,entities,None)
             return {**row,"reply_markup_kind":req.reply_markup.kind,
                     "reply_markup_sha256":digest(keyboard),"reply_markup_verified":False,
@@ -1654,6 +1755,8 @@ class BotActor:
             if method=="bot_actor_edit":
                 params["message_id"]=req.message_id
             value=await api.call("sendMessage" if method=="bot_actor_send" else "editMessageText",**params)
+            row=verify_route(value,req,actor["bot_id"],business)
+            record_media_ack([row])
             return {**verify_message(value,req,actor["bot_id"],business,entities,keyboard),
                     "basis":"native_bot_api_message_acknowledgement"}
         if method=="bot_actor_delete":

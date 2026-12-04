@@ -103,6 +103,9 @@ Supported actions:
 | send_payload | Explicit typed contact/location, optional exact request-button reference, reply_to and topic_id. |
 | bot_start | Selected destination, native start_param, optional same-account source_target for group start; exact command message and digest. |
 | bot_actor_send_reply_markup | Bot actor and chat_id; text/entities and typed reply_markup (keyboard/remove/force_reply), optional topic_id/reply_to. Recipient history is independent evidence. |
+| account_message_effects_list | Read provider effect identifiers as decimal strings and native Premium eligibility. |
+| message_read_receipts | Read exact private outgoing or group message receipts; distinguish unavailable/partial observations. |
+| message_moderate_delete | Explicit exact message IDs and native admin rights; verify absence; never a broad history purge. |
 | bot_share_peers | Private bot scope, explicit existing peer_ids and current button reference; native request_id, shared_peer_ids and service message ID. |
 | click | `message_id`, `row`, `column`, exactly one `callback_key` or `button_key`, optional `topic_id` or `thread_peer_id`; recorded action on the exact keyboard. |
 | wait_event | `after` (exclusive event sequence), nonempty exact-field `match` and/or typed `predicate`, finite nonnegative `timeout_seconds`. Returns the first matching recorded event. |
@@ -675,3 +678,16 @@ results but cannot establish effects after the snapshot. Unfinished restored
 runs require reconciliation before new work; use the current replay ID
 generation for explicitly authored remaining actions. See the
 [private backup and restore contract](RUNTIME.md#private-state-backup-and-restore).
+
+
+### Delivery and receipt evidence
+
+Use the existing send/edit/media/payload/album actions and supported Bot API
+send actions for typed quote, preview, silent/protected delivery and native
+message effects. Quote fields and preview fields may be resolved from
+previous step references; resolved arguments are validated before execution.
+Use retained update keys to bind Bot API direct-message topics to their
+actual user thread. Assert requested `delivery_verification` fields
+separately from a confirmed send, and inspect `complete` and `read_state`
+for receipts. Administrative delete steps must name exact message IDs and
+verify `absence_confirmed`; preserve operation IDs on recovery.

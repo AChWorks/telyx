@@ -239,6 +239,8 @@ class EffectiveAuthority:
         if action in ("bot_actor_inline_edit","bot_actor_inline_widget_edit","bot_actor_shared_widget_edit") or (
                 action=="bot_actor_widget_edit" and intent.get("shared_public_data_effect_possible")):
             self.check_peer_result(req,method,None)
+        if action and action.startswith("bot_actor_") and intent.get("direct_messages_topic_id") is not None:
+            self.check_peer_result(req,method,intent.get("direct_topic_thread_peer_id"))
         if action and action.startswith(("bot_actor_","managed_bot_access_")):
             for mid in set(intent.get("affected_peer_ids",[]))|set(result.get("affected_peer_ids",[]))|set((progress or {}).get("affected_peer_ids",[])):
                 self.check(req,method,marked_id=mid)
@@ -338,6 +340,9 @@ class EffectiveAuthority:
             subject = result.get("participant_id",intent.get("participant_id"))
             if subject is not None:
                 self.check(req, method, marked_id=subject)
+        if action=="message_read_receipts":
+            for row in result.get("participants",[]):
+                self.check(req,method,marked_id=row["participant_id"])
         if action in ("participant_list","participant_request_list","invite_admin_importers"):
             for participant in result.get("participants",[]):
                 self.check(req,method,marked_id=participant["participant_id"])

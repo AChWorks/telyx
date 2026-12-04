@@ -134,6 +134,14 @@ async def message_route(client,entity,actor,req,check,authorize,*,for_forward=Fa
                     raise TelyxError("reply_message_mismatch")
                 reply=types.InputReplyToMessage(reply_to)
         route=MessageRoute(peer,input_peer,actor,topic_id=topic,reply=reply)
+    quote=getattr(req,"reply_quote",None)
+    if quote is not None and not for_read and not for_forward:
+        from .message_content import apply_native_quote
+        source=await client.get_messages(entity,ids=reply_to)
+        check()
+        if not isinstance(source,types.Message) or source.id!=reply_to or not route.belongs(source):
+            raise TelyxError("reply_quote_source_mismatch",effect_dispatched=False)
+        route.reply=apply_native_quote(route.reply,source,quote)
     selected=getattr(req,"send_as_id",None)
     if selected is not None:
         from .native_interactions import send_as_snapshot

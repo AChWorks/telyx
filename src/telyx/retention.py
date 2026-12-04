@@ -90,7 +90,7 @@ def plan_journal(db, policy, stamp):
         """):
             intent=json.loads(raw) if raw else {}
             keys=list(intent.get("update_keys",[]))
-            keys.extend(intent[k] for k in ("update_key","source_update_key") if intent.get(k))
+            keys.extend(intent[k] for k in ("update_key","source_update_key","direct_messages_update_key") if intent.get(k))
             for key in keys:
                 seq=db.execute("""
                     SELECT MIN(seq) FROM events

@@ -14,6 +14,7 @@ from .peers import peer_id
 from .bot_api import redact_json
 
 ENTITLEMENT_READS = {
+    "account_message_effects_list",
     "account_entitlements_read", "account_premium_options", "account_stars_balance",
     "account_stars_transactions", "account_stars_subscriptions",
     "account_stars_topup_options", "account_premium_gift_options", "account_star_gifts_catalog",
@@ -131,6 +132,24 @@ def page(rows, cursor, prior, key, *, identity):
 
 
 async def read_entitlement(client, actor, req, method, check):
+    if method=="account_message_effects_list":
+        response=await client(functions.messages.GetAvailableEffectsRequest(0))
+        check()
+        if not isinstance(response,types.messages.AvailableEffects):
+            raise TelyxError("message_effect_catalog_unconfirmed")
+        rows=[]
+        seen=set()
+        for item in response.effects:
+            if (not isinstance(item,types.AvailableEffect) or type(item.id) is not int
+                    or item.id==0 or item.id in seen):
+                raise TelyxError("message_effect_catalog_unconfirmed")
+            seen.add(item.id)
+            rows.append({"message_effect_id":str(item.id),"emoji":item.emoticon,
+                         "premium_required":bool(item.premium_required),
+                         "effect_sticker_id":item.effect_sticker_id,
+                         **{k:getattr(item,k) for k in ("static_icon_id","effect_animation_id")
+                            if getattr(item,k) is not None}})
+        return {"effects":rows,"complete":True,"basis":"native_message_effect_catalog"}
     if method == "account_entitlements_read":
         users = await client(functions.users.GetUsersRequest([types.InputUserSelf()]))
         check()

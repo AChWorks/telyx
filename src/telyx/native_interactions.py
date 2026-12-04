@@ -719,3 +719,116 @@ async def prepare_live_location(client,entity,actor,req,method,check,authorize,p
         except Exception as exc:
             raise native_readback_error("live_location_readback_unconfirmed",exc) from None
     return invoke
+
+
+async def read_receipts(client,entity,actor,req,check,authorize):
+    """Observe provider read evidence without marking a message as read."""
+    from .native_routing import message_route
+    route=await message_route(client,entity,actor,req,check,authorize,for_read=True)
+    route.authorize(authorize)
+    message=await client.get_messages(entity,ids=req.message_id)
+    check()
+    if not isinstance(message,types.Message) or message.id!=req.message_id or not route.belongs(message):
+        raise TelyxError("interaction_message_mismatch")
+    base={"message_id":req.message_id,**route.fields(),"basis":"native_read_receipts"}
+    kind=route.peer.kind
+    if kind in ("user","bot"):
+        if not route.outgoing(message):
+            raise TelyxError("outgoing_message_required")
+        request=functions.messages.GetOutboxReadDateRequest(route.input_peer,req.message_id)
+    elif kind in ("basic_group","supergroup","gigagroup"):
+        request=functions.messages.GetMessageReadParticipantsRequest(route.input_peer,req.message_id)
+    else:
+        return {**base,"read_state":"unavailable","reason":"native_receipts_not_available_for_peer",
+                "complete":False}
+    try:
+        response=await client(request)
+    except errors.RPCError as exc:
+        check()
+        route.authorize(authorize)
+        reason={"UserPrivacyRestrictedError":"USER_PRIVACY_RESTRICTED",
+                "ChatTooBigError":"CHAT_TOO_BIG","MsgTooOldError":"MSG_TOO_OLD"}.get(type(exc).__name__,exc.message)
+        if reason=="MESSAGE_NOT_READ_YET":
+            return {**base,"read_state":"not_read","complete":True,"reason":reason}
+        if reason in ("MESSAGE_TOO_OLD","MSG_TOO_OLD","CHAT_TOO_BIG","USER_PRIVACY_RESTRICTED","YOUR_PRIVACY_RESTRICTED"):
+            return {**base,"read_state":"unavailable","reason":reason,"complete":False}
+        raise
+    check()
+    route.authorize(authorize)
+    if kind in ("user","bot"):
+        if not isinstance(response,types.OutboxReadDate) or response.date is None:
+            raise TelyxError("message_read_receipt_unconfirmed")
+        return {**base,"read_state":"read","read_at":response.date.isoformat(),"complete":True}
+    if not isinstance(response,list):
+        raise TelyxError("message_read_receipt_unconfirmed")
+    rows=[]
+    seen=set()
+    for row in response:
+        if (not isinstance(row,types.ReadParticipantDate) or row.user_id<=0
+                or row.user_id in seen or row.date is None):
+            raise TelyxError("message_read_receipt_unconfirmed")
+        seen.add(row.user_id)
+        rows.append({"participant_id":row.user_id,"read_at":row.date.isoformat()})
+    return {**base,"read_state":"participants_observed","participants":rows,"complete":True}
+
+
+async def prepare_moderate_delete(client,entity,actor,req,check,authorize,progress):
+    """Separate explicit administrative deletion from ordinary outgoing delete."""
+    from .native_routing import message_route
+    from .native_participants import read_participant
+    from .diagnostic import native_readback_error
+    route=await message_route(client,entity,actor,req,check,authorize,for_read=True)
+    if route.peer.kind not in ("basic_group","supergroup","gigagroup","broadcast"):
+        raise TelyxError("chat_moderation_required")
+    async def permission():
+        route.authorize(authorize)
+        own=await read_participant(client,entity,actor,actor,check,project=False)
+        if not (own["state"]=="creator" or own["state"]=="admin" and
+                (route.peer.namespace=="chat" or (own.get("admin_rights") or {}).get("delete_messages"))):
+            raise TelyxError("native_moderation_right_unavailable",effect_dispatched=False)
+
+    async def selected(ids):
+        rows=await client.get_messages(entity,ids=ids)
+        check()
+        if (not isinstance(rows,(list,tuple)) or len(rows)!=len(ids)
+                or any(not isinstance(m,(types.Message,types.MessageService)) or m.id!=mid
+                       or not route.belongs(m) for m,mid in zip(rows,ids))):
+            raise TelyxError("moderation_message_scope_mismatch",effect_dispatched=False)
+        return rows
+    await permission()
+    await selected(req.message_ids)
+
+    async def invoke():
+        await permission()
+        await selected(req.message_ids)
+        removed=[]
+        # The native deletion window is a transport batch, not a quota.
+        for start in range(0,len(req.message_ids),100):
+            ids=req.message_ids[start:start+100]
+            try:
+                await permission()
+                await selected(ids)
+                response=await client.delete_messages(entity,ids,revoke=True)
+            except Exception as exc:
+                if removed:
+                    raise native_readback_error("moderation_delete_incomplete",exc) from None
+                raise
+            try:
+                check()
+                if (not isinstance(response,(list,tuple)) or len(response)!=1
+                        or not isinstance(response[0],types.messages.AffectedMessages)):
+                    raise TelyxError("moderation_delete_acknowledgement_unconfirmed")
+                progress({"stage":"moderation_delete_acknowledged","acknowledged_ids":removed+ids,**route.fields()})
+                after=await client.get_messages(entity,ids=ids)
+                check()
+                if (not isinstance(after,(list,tuple)) or len(after)!=len(ids)
+                        or any(m is not None and not (isinstance(m,types.MessageEmpty) and m.id==mid) for mid,m in zip(ids,after))):
+                    raise TelyxError("moderation_delete_absence_unconfirmed")
+                removed.extend(ids)
+                route.authorize(authorize)
+                progress({"stage":"moderation_delete_verified","deleted_message_ids":removed,**route.fields()})
+            except Exception as exc:
+                raise native_readback_error("moderation_delete_readback_unconfirmed",exc) from None
+        return {"message_ids":removed,"absence_confirmed":True,"revoke":True,
+                "basis":"native_admin_delete_readback",**route.fields()}
+    return invoke

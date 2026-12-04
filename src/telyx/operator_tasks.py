@@ -38,6 +38,7 @@ PROFILE = (
     ("Read Stars balance","account_stars_balance"),("Read Stars transactions","account_stars_transactions"),
     ("Read Stars subscriptions","account_stars_subscriptions"),("Read Stars top-up options","account_stars_topup_options"),
     ("Read Premium gift options","account_premium_gift_options"),("Read Star gifts catalog","account_star_gifts_catalog"),
+    ("List native message effects","account_message_effects_list"),
 )
 CONTACTS = (
     ("List contacts","contacts_list"),("Add contact by ID","contact_add"),("Remove contact","contact_remove"),
@@ -140,6 +141,13 @@ INTERACTIONS = (
     ("Propose free file post / counterproposal","suggested_post_propose_media_free"),
     ("Propose free native payload post","suggested_post_propose_payload_free"),
     ("Approve / reject free suggested post","suggested_post_decide_free"),
+    ("Send text with native delivery options","send"),
+    ("Edit text and link preview","edit_message"),
+    ("Send file with native delivery options","send_media"),
+    ("Send album with native delivery options","send_album"),
+    ("Send payload with native delivery options","send_payload"),
+    ("Read message receipts","message_read_receipts"),
+    ("Delete exact messages as administrator","message_moderate_delete"),
 )
 DIALOG = (
     ("Read dialog state","dialog_read"),("Archive / pin / unread / notifications","dialog_configure"),
