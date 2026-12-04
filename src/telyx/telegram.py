@@ -27,6 +27,7 @@ from .peers import (peer_id, peer_fields, peer_namespace, matches_context,
 from .native_membership import read_membership, read_invite, membership_request, change_membership, join_invite
 from .native_account import read_profile, update_profile, read_contacts, contact_reference, change_contact
 from .native_business import deliver_shortcut,quick_reply_selection
+from .native_saved import SAVED_READS,read_saved
 from .native_account_settings import (read_account_setting, change_account_setting,
                                       SETTINGS_MUTATIONS, setting_peer_ids)
 from .native_participants import read_participant, list_participants, subject_reference, change_admin, change_participant
@@ -1189,6 +1190,9 @@ class TelegramAccount:
 
     async def account_setting(self,method,req):
         client,actor,check=await self.account_context()
+        if method in SAVED_READS:
+            return await read_saved(client,actor,req,method,check,
+                lambda m:serialize_message(m,self.account.network,actor,actor,peer_kind='self'))
         return await read_account_setting(client,actor,req,method,check)
 
     async def account_profile(self):

@@ -23,6 +23,7 @@ from .native_business_links import LINK_READS, LINK_MUTATIONS, read_links, chang
 from .native_account_media import MEDIA_READS, MEDIA_MUTATIONS, read_media_setting, change_media_setting
 from .native_account_preferences import (PREFERENCE_READS,PREFERENCE_MUTATIONS,
     read_account_preference,change_account_preference)
+from .native_saved import SAVED_READS,SAVED_MUTATIONS,change_saved
 from .native_usernames import username_inventory,check_name,change_name
 
 
@@ -397,13 +398,18 @@ async def change_close_friends(client,actor,req,check,authorize,progress):
 
 SETTINGS_READS={"account_authorizations_list","account_security_read","account_privacy_read","account_global_privacy_read","account_notification_read",
                 "account_preference_read","account_usernames_read","account_username_check","close_friends_read",
-                "account_notification_exceptions","account_status_read"} | BUSINESS_READS | ENTITLEMENT_READS | LINK_READS | MEDIA_READS | PREFERENCE_READS
+                "account_notification_exceptions","account_status_read"} | BUSINESS_READS | ENTITLEMENT_READS | LINK_READS | MEDIA_READS | PREFERENCE_READS | SAVED_READS
 SETTINGS_MUTATIONS={"account_authorization_set","account_authorization_revoke","account_privacy_set","account_global_privacy_set","account_notification_set",
                     "account_preference_set","account_username_set","account_username_toggle",
-                    "account_username_order","close_friends_set","account_status_set"} | BUSINESS_MUTATIONS | LINK_MUTATIONS | MEDIA_MUTATIONS | PREFERENCE_MUTATIONS
+                    "account_username_order","close_friends_set","account_status_set"} | BUSINESS_MUTATIONS | LINK_MUTATIONS | MEDIA_MUTATIONS | PREFERENCE_MUTATIONS | SAVED_MUTATIONS
 
 
 def setting_peer_ids(method,req):
+    if method in SAVED_MUTATIONS:
+        if method=='saved_dialog_order':
+            return list(req.peer_ids)
+        mid=getattr(req,'saved_peer_id',None)
+        return [] if mid is None else [mid]
     if method in ('top_peer_reset','contact_note_set'):
         return [req.marked_id]
     if method=="account_privacy_set":
@@ -454,6 +460,8 @@ async def read_account_setting(client,actor,req,method,check):
 
 
 async def change_account_setting(client,actor,req,method,check,authorize,progress):
+    if method in SAVED_MUTATIONS:
+        return await change_saved(client,actor,req,method,check,authorize,progress)
     if method in PREFERENCE_MUTATIONS:
         return await change_account_preference(client,actor,req,method,check,authorize,progress)
     if method in LINK_MUTATIONS:

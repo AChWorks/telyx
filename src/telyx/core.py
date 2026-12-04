@@ -590,6 +590,8 @@ class Core:
                         self.authority.check(req,method,marked_id=req.peer_id)
                     if method=="contact_note_read":
                         self.authority.check(req,method,marked_id=req.marked_id)
+                    if method.startswith("saved_") and getattr(req,"saved_peer_id",None) is not None:
+                        self.authority.check(req,method,marked_id=req.saved_peer_id)
                     result=await session.account_setting(method,req)
                     if method=="account_authorizations_list" and req.kind=="web":
                         visible=self.authority.filter_rows(req,method,result["authorizations"],"marked_id")
@@ -608,7 +610,7 @@ class Core:
                                 rule["peer_ids"]=[row["marked_id"] for row in visible]
                     if method in ("business_profile_read","business_connected_bots_list","account_extended_profile_read"):
                         result=self.authority.project_business(req,method,result)
-                    if method in ("close_friends_read","account_personal_channels_list","top_peers_read"):
+                    if method in ("close_friends_read","account_personal_channels_list","top_peers_read","saved_dialogs_list"):
                         visible=self.authority.filter_rows(req,method,result["peers"],"marked_id")
                         if len(visible)!=len(result["peers"]):
                             result["peer_selection_partial"]=True
@@ -1462,7 +1464,7 @@ class Core:
                 profile_effect=method == "account_profile_update" or method.startswith("account_username_"),
                 contact_effect=method in ("contact_add","contact_remove","block_set","contact_note_set"),
                 authorization_effect=method in ("account_authorization_set","account_authorization_revoke"),
-                interaction_effect=method in INTERACTION_MUTATIONS or method.startswith("quick_reply_") or method=="account_default_reaction_set")}
+                interaction_effect=method in INTERACTION_MUTATIONS or method.startswith("quick_reply_") or method in ("account_default_reaction_set","saved_message_tags_set","saved_tag_title_set"))}
             # A rejected later BotFather/album group says nothing conclusive
             # about earlier accepted effects in the same logical operation.
             response.update(outcome="outcome_unknown" if method in LIFECYCLE_MUTATIONS or method == "send_album"

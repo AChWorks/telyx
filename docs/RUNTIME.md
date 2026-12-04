@@ -164,6 +164,13 @@ JSON request/result. CLI and API operations:
 | account_default_reaction_read, account_default_reaction_set | network/account; native quick reaction from provider configuration (null if not supplied); set adds operation_id and explicit reaction (emoji or custom_emoji) |
 | account_reaction_notifications_read, account_reaction_notifications_set | network/account; message, story and non-anonymous poll-vote audiences, previews and sound; set adds operation_id and explicit value patch (messages/stories/poll_votes: all/contacts/off; show_previews; sound: default/none/native ringtone document ID) |
 | top_peers_read | network/account, category, optional offset/limit; provider page, enabled state and completeness, filtered by effective peer grant |
+| saved_dialogs_list | network/account, optional offset/limit, pinned_only; native Saved Messages source buckets and pinned order |
+| saved_dialog_read, saved_history | network/account, exact saved_peer_id; history adds limit/before_id |
+| saved_search | network/account, saved_peer_id, optional query/filter/tags, limit/before_id; search within one saved bucket |
+| saved_dialog_pin, saved_dialog_order | network/account, operation_id; pin uses saved_peer_id and pinned; order uses full current pinned peer_ids |
+| saved_dialog_clear | network/account, operation_id, saved_peer_id, optional max_id (omitted anchors to observed top); delete saved copies only |
+| saved_tags_read, saved_tag_recommendations | network/account, optional saved_peer_id for tag inventory; native tag names/counts or recommended reactions |
+| saved_tag_title_set, saved_message_tags_set | network/account, operation_id; title uses reaction and title (null/empty clears), message tags use saved_peer_id, message_id and exact emoji/custom-emoji tags |
 | top_peers_set, top_peer_reset | network/account, operation_id; set accepts enabled boolean; reset accepts category and exact marked_id, verifies zero or absence in a complete native inventory |
 | account_autodownload_read, account_autodownload_set | network/account; native low/medium/high client presets; set adds operation_id, preset and explicit typed value patch |
 | account_status_read, account_status_set | network/account; transient own presence representation and native timestamps; set adds operation_id and offline boolean |
@@ -413,6 +420,51 @@ the native text and explicit formatting; scoped related identity and
 same-operation replay checks apply. A native acknowledgement without matching
 readback remains outcome_unknown.
 
+
+### Saved Messages organization
+
+[Native Saved Messages](https://core.telegram.org/api/saved-messages)
+use the verified account as the parent of stored copies and the separate
+`saved_peer_id` as the source-bucket identity. They are not Monoforum
+topics or the original dialog. Direct-to-self and documented legacy
+forward-source derivation are distinguished from the explicit native
+saved-peer field; Telegram's anonymous-source bucket is not a recovered
+original identity. Native peer references are resolved through the
+enrolled session, without guessing access hashes.
+
+List pinned order separately from unpinned date/ID/peer pagination.
+`offset` counts native rows including any rows hidden by Custom Access;
+`next_offset` is a native traversal position, not visible-row count.
+Incomplete/moving inventories are reported as incomplete, and the
+existing peer grant filters returned bucket identities. Exact history
+and search verify the saved parent and source independently; a message
+from a different bucket or Monoforum is not accepted as evidence.
+`saved_dialog_order` reorders the complete currently pinned inventory;
+pin/unpin uses its own explicit operation. Neither affects original
+dialog pins. All readback and retained effects reuse the shared
+account operation journal and effective authority.
+
+`saved_dialog_clear` deletes only saved copies through a fixed upper
+message ID (the observed top if omitted, or the smaller explicit bound).
+Native continuation acknowledgements are retained and bounded absence
+must be verified; an interrupted partial deletion is not retried using a
+new operation ID or reported as rejected-with-no-effect. Original chat
+history is not modified. Use explicit exact-message deletion on an
+ordinary self target when deleting only one selected saved copy.
+Do not use bulk clear to remove unrelated test history.
+
+Tags are native reactions with the provider's `reactions_as_tags`
+flag, not legacy ordinary reactions. The tagged-message setter does not
+implicitly clear legacy reactions; use an explicit ordinary reaction
+clear before converting such a message. Premium eligibility and
+provider limits are decided by Telegram; no purchase is initiated.
+Tag-name mutations verify the requested title and retain its digest
+rather than title text in the direct operation record. Native
+`saved_dialog_pin_changed`, `saved_dialog_order_changed` and
+`saved_reaction_tags_changed` observations invalidate the relevant
+inventory but do not prove a mutation. Query exact current state.
+The ordinary configured self target and all existing native
+Forward/Copy contracts remain available.
 
 ## Configured authority (development candidate)
 

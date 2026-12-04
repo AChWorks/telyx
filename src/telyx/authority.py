@@ -224,7 +224,7 @@ class EffectiveAuthority:
             if selected is not None:
                 self.check(req,method,marked_id=selected)
         if action in ("top_peer_reset","contact_note_read","contact_note_set","chat_discussion_set","account_privacy_set","close_friends_set", "account_authorization_set","account_authorization_revoke","business_greeting_set","business_away_set",
-                      "account_personal_channel_set","business_connection_set","business_peer_set") or (action and action.startswith(("folder_","community_"))):
+                      "account_personal_channel_set","business_connection_set","business_peer_set") or (action and action.startswith(("folder_","community_","saved_"))):
             for identifier in (set(intent.get("affected_peer_ids",[]))|set(result.get("affected_peer_ids",[]))|
                                set((progress or {}).get("affected_peer_ids",[]))):
                 self.check(req,method,marked_id=identifier)
@@ -356,7 +356,7 @@ class EffectiveAuthority:
         # Thread and explicit participant subresources use the same marked
         # peer grant as monoforum_history/participant_read. Ordinary sender
         # metadata remains evidence of the selected chat as before.
-        for field in ("thread_peer_id","participant_id","source_marked_id","destination_marked_id","community_marked_id"):
+        for field in ("thread_peer_id","saved_peer_id","participant_id","source_marked_id","destination_marked_id","community_marked_id"):
             mid=event.get(field)
             if type(mid) is int:
                 self.check(req,method,marked_id=mid)

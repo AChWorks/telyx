@@ -60,6 +60,12 @@ FOLDERS = (
     ("Read available shared-folder updates","folder_updates_read"),("Join selected updates","folder_updates_join"),
     ("Hide folder updates","folder_updates_hide"),("Read suggested peers before leaving","folder_leave_suggestions"),
     ("Leave shared folder","folder_leave"),
+    ("List Saved Messages dialogs","saved_dialogs_list"),("Read saved dialog","saved_dialog_read"),
+    ("Read saved history","saved_history"),("Search saved messages","saved_search"),
+    ("Pin / unpin saved dialog","saved_dialog_pin"),("Order pinned saved dialogs","saved_dialog_order"),
+    ("Read saved reaction tags","saved_tags_read"),("Read suggested saved tags","saved_tag_recommendations"),
+    ("Set / clear saved tag title","saved_tag_title_set"),("Set / clear tags on saved message","saved_message_tags_set"),
+    ("Clear saved copies through message ID","saved_dialog_clear"),
 )
 SECURITY = (
     ("Read security status","account_security_read"),("List native sessions / Web Logins / passkeys","account_authorizations_list"),
@@ -246,6 +252,8 @@ CONSEQUENCES = {
     "bot_actor_transfer":"Deliver selected source messages to the explicit destination as the acting bot.",
     "bot_actor_poll_stop":"Close the selected native poll.",
     "managed_bot_access_set":"Replace the managed bot access settings with the explicitly selected values.",
+    "saved_dialog_clear":"Delete saved copies only, through the selected or observed latest ID; original chat messages are not deleted.",
+    "saved_message_tags_set":"Replace the tag selection on the exact saved message; ordinary legacy reactions are not implicitly cleared.",
     "top_peers_set":"Change native frequent-peer ratings. Disabling may discard prior ratings.",
     "top_peer_reset":"Reset the selected peer rating in the exact native category.",
     "contact_note_set":"Replace or clear the selected contact private note.",

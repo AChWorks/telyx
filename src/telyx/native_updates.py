@@ -14,6 +14,7 @@ from hashlib import sha256
 from telethon import types
 
 from .bot_api import redact_json
+from .config import TelyxError
 from .native_notifications import notification_projection
 from .native_participants import rights_projection
 from .native_membership import _basic_state,_channel_state
@@ -43,6 +44,7 @@ SUPPORTED_UPDATES=(
     types.UpdateUserName,types.UpdateUserPhone,types.UpdateUserStatus,
     types.UpdateUserTyping,types.UpdateAutoSaveSettings,types.UpdateSavedRingtones,
     types.UpdateRecentEmojiStatuses,types.UpdateStarsBalance,types.UpdateUserEmojiStatus,types.UpdateConfig,
+    types.UpdateSavedDialogPinned,types.UpdatePinnedSavedDialogs,types.UpdateSavedReactionTags,
     types.UpdateNewEphemeralMessage,types.UpdateEditEphemeralMessage,types.UpdateDeleteEphemeralMessages,
 )
 
@@ -155,6 +157,17 @@ def normalize(update,actor):
             raise ValueError("invalid native ephemeral removal")
         yield row(peer_id(update.peer),"ephemeral_messages_deleted",
                   ephemeral_message_ids=list(update.ids),persistent_message=False)
+    elif isinstance(update,types.UpdateSavedDialogPinned):
+        if not isinstance(update.peer,types.DialogPeer):
+            raise TelyxError("saved_dialog_update_identity_unconfirmed")
+        yield row(None,"saved_dialog_pin_changed",saved_peer_id=peer_id(update.peer.peer),
+                  pinned=bool(update.pinned),readback_required=True)
+    elif isinstance(update,types.UpdatePinnedSavedDialogs):
+        # An order vector can contain peers outside a Custom Access grant.
+        # Retain the invalidation, retrieve the scoped inventory separately.
+        yield row(None,"saved_dialog_order_changed",readback_required=True)
+    elif isinstance(update,types.UpdateSavedReactionTags):
+        yield row(None,"saved_reaction_tags_changed",readback_required=True)
     elif isinstance(update,types.UpdateConfig):
         yield row(None,"account_config_changed",readback_required=True)
     elif isinstance(update,types.UpdateStarsBalance):
@@ -280,12 +293,17 @@ def normalize(update,actor):
     elif isinstance(update,types.UpdateMessageReactions):
         native=update.reactions
         if isinstance(native,types.MessageReactions):
-            yield row(peer_id(update.peer),"message_reactions",message_id=update.msg_id,
+            context=thread_fields(update)
+            marked=peer_id(update.peer)
+            if marked==actor and "thread_peer_id" in context:
+                context["saved_peer_id"]=context.pop("thread_peer_id")
+            yield row(marked,"message_reactions",message_id=update.msg_id,
                       reactions=[{**reaction_summary(item.reaction),"count":item.count,
                                   "chosen_order":item.chosen_order} for item in native.results
                                  if isinstance(item,types.ReactionCount)],
                       complete=not bool(native.min) and all(isinstance(item,types.ReactionCount) for item in native.results),
-                      **thread_fields(update))
+                      **({"reactions_as_tags":bool(native.reactions_as_tags)} if marked==actor else {}),
+                      **context)
     elif isinstance(update,types.UpdateMessagePoll):
         if update.peer is not None and update.msg_id is not None:
             results=update.results

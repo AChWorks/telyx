@@ -832,6 +832,13 @@ class ChatReactionChoice(StrictModel):
         return self
 
 
+def distinct_reaction_choices(value):
+    keys=[(item.kind,item.emoji,item.document_id) for item in value]
+    if len(set(keys))!=len(keys):
+        raise ValueError("select distinct native reactions")
+    return value
+
+
 class AccountDefaultReactionSet(AccountOperation):
     reaction: ChatReactionChoice
 
@@ -871,19 +878,20 @@ class TopPeersSet(AccountOperation):
     enabled: bool
 
 
+def valid_marked_peer(value):
+    from .peers import peer_namespace
+    try:
+        peer_namespace(value)
+    except TelyxError:
+        raise ValueError("provide a valid marked peer ID") from None
+    return value
+
+
 class TopPeerReset(AccountOperation):
     category: TopPeerCategory
     marked_id: int
 
-    @field_validator("marked_id")
-    @classmethod
-    def native_peer(cls,value):
-        from .peers import peer_namespace
-        try:
-            peer_namespace(value)
-        except TelyxError:
-            raise ValueError("provide a valid marked peer ID") from None
-        return value
+    _native_peer=field_validator("marked_id")(valid_marked_peer)
 
 
 class ContactNoteRead(AccountScope):
@@ -3274,12 +3282,84 @@ class InteractionScope(Scope):
         return self
 
 
+MessageFilter = Literal["all","photos","videos","photo_video","documents","links","music",
+                        "voice","gif","round_video","polls","pinned"]
+
+
 class MessageSearch(InteractionScope):
     query: str = ""
-    filter: Literal["all","photos","videos","photo_video","documents","links","music",
-                    "voice","gif","round_video","polls","pinned"] = "all"
+    filter: MessageFilter = "all"
     limit: int = Field(default=20, gt=0)
     before_id: int | None = Field(default=None, gt=0)
+
+
+class SavedDialogsList(AccountScope):
+    offset: int = Field(default=0,ge=0)
+    limit: int = Field(default=50,gt=0)
+    pinned_only: bool = False
+
+
+class SavedDialogRead(AccountScope):
+    saved_peer_id: int
+
+    @field_validator("saved_peer_id")
+    @classmethod
+    def native_peer(cls,value):
+        return valid_marked_peer(value)
+
+
+class SavedHistory(SavedDialogRead):
+    limit: int = Field(default=20,gt=0)
+    before_id: int | None = Field(default=None,gt=0,le=2**31-1)
+
+
+class SavedSearch(SavedHistory):
+    query: str = ""
+    filter: MessageFilter = "all"
+    tags: list[ChatReactionChoice] = Field(default_factory=list)
+
+    _distinct=field_validator("tags")(distinct_reaction_choices)
+
+
+class SavedDialogPin(SavedDialogRead,AccountOperation):
+    pinned: bool
+
+
+class SavedDialogOrder(AccountOperation):
+    peer_ids: list[int]
+
+    @field_validator("peer_ids")
+    @classmethod
+    def exact_order(cls,value):
+        if len(set(value))!=len(value):
+            raise ValueError("provide distinct selected peer IDs")
+        return [valid_marked_peer(mid) for mid in value]
+
+
+class SavedDialogClear(SavedDialogRead,AccountOperation):
+    max_id: int | None = Field(default=None,gt=0,le=2**31-1,
+        description="Delete saved messages through this ID; omitted uses the observed top saved message. Does not delete original chat messages.")
+
+
+class SavedTagsRead(AccountScope):
+    saved_peer_id: int | None = None
+
+    @field_validator("saved_peer_id")
+    @classmethod
+    def native_peer(cls,value):
+        return None if value is None else valid_marked_peer(value)
+
+
+class SavedTagTitleSet(AccountOperation):
+    reaction: ChatReactionChoice
+    title: str | None = Field(default=None,description="Explicit tag title; null or empty removes the title.")
+
+
+class SavedMessageTagsSet(SavedDialogRead,AccountOperation):
+    message_id: int = Field(gt=0,le=2**31-1)
+    tags: list[ChatReactionChoice]
+
+    _distinct=field_validator("tags")(distinct_reaction_choices)
 
 
 class BotStart(Operation):
@@ -3396,9 +3476,7 @@ class MessageReactionsSet(InteractionOperation):
 
     @model_validator(mode="after")
     def distinct_reactions(self):
-        keys = [(item.kind,item.emoji,item.document_id) for item in self.reactions]
-        if len(set(keys)) != len(keys):
-            raise ValueError("select distinct native reactions")
+        distinct_reaction_choices(self.reactions)
         return self
 
 
@@ -3638,6 +3716,17 @@ CORE_METHODS = {
     "account_global_privacy_set": MethodContract(GlobalPrivacySet, "Patch explicitly supplied global privacy settings, preserving omitted fields; no Stars purchase.", "account_mutation", scenario=True, account_wide=True),
     "account_notification_read": MethodContract(AccountNotificationRead, "Read native account notification defaults for private chats, groups or broadcasts.", scenario=True, account_wide=True),
     "account_notification_set": MethodContract(AccountNotificationSet, "Patch native category notification flags and message/story sound choices; verify readback.", "account_mutation", scenario=True, account_wide=True),
+    "saved_dialogs_list": MethodContract(SavedDialogsList, "List native Saved Messages subdialogs (or pinned only), using provider pagination and scoped peer visibility.", scenario=True, account_wide=True),
+    "saved_dialog_read": MethodContract(SavedDialogRead, "Read the exact Saved Messages source bucket, distinct from its original dialog and Monoforum.", scenario=True, account_wide=True),
+    "saved_history": MethodContract(SavedHistory, "Read exact saved messages for one source bucket with native continuation.", scenario=True, account_wide=True),
+    "saved_search": MethodContract(SavedSearch, "Search within one saved-message bucket by text, media filter and optional native tags.", scenario=True, account_wide=True),
+    "saved_dialog_pin": MethodContract(SavedDialogPin, "Pin or unpin the exact saved-message bucket, not its original dialog; verify readback.", "account_mutation", scenario=True, account_wide=True),
+    "saved_dialog_order": MethodContract(SavedDialogOrder, "Reorder the full current pinned Saved Messages inventory without implicitly pinning or unpinning.", "account_mutation", scenario=True, account_wide=True),
+    "saved_dialog_clear": MethodContract(SavedDialogClear, "Delete saved copies in one exact bucket through an explicit or observed upper message ID; verify bounded absence.", "account_mutation", scenario=True, account_wide=True),
+    "saved_tags_read": MethodContract(SavedTagsRead, "Read account-wide or exact-bucket native saved reaction tag names and counts.", scenario=True, account_wide=True),
+    "saved_tag_recommendations": MethodContract(AccountScope, "Read provider-recommended Saved Messages tag reactions without modifying entitlement.", scenario=True, account_wide=True),
+    "saved_tag_title_set": MethodContract(SavedTagTitleSet, "Set or clear a native saved reaction tag title, with provider readback.", "account_mutation", scenario=True, account_wide=True),
+    "saved_message_tags_set": MethodContract(SavedMessageTagsSet, "Set explicit free/custom tag selections on one exact saved message, verify tags and preserve legacy ordinary reaction semantics.", "account_mutation", scenario=True, account_wide=True),
     "account_default_reaction_read": MethodContract(AccountScope, "Read the native account default quick reaction, distinguishing absent/unknown from a concrete emoji.", scenario=True, account_wide=True),
     "account_default_reaction_set": MethodContract(AccountDefaultReactionSet, "Set an explicit default emoji or custom emoji reaction and verify provider config; no paid reaction.", "account_mutation", scenario=True, account_wide=True),
     "account_reaction_notifications_read": MethodContract(AccountScope, "Read native message, story and non-anonymous poll-vote notification audiences, sound and preview settings.", scenario=True, account_wide=True),
