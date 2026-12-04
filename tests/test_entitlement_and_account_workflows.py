@@ -59,6 +59,10 @@ class NativeAccountWorkflows(unittest.IsolatedAsyncioTestCase):
         async def native(req):
             calls.append(req)
             bytes(req)
+            if isinstance(req,functions.messages.GetAvailableEffectsRequest):
+                self.assertEqual(req.hash,0)
+                return types.messages.AvailableEffects(1,[
+                    types.AvailableEffect(5107584321108051014,"fixture",123,premium_required=False)],[])
             if isinstance(req,functions.users.GetUsersRequest):
                 self.assertIsInstance(req.id[0],types.InputUserSelf)
                 return [types.User(404)] if state["bad_identity"] else [user]
@@ -144,6 +148,9 @@ class NativeAccountWorkflows(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(result["ok"],(method,result))
             self.assertNotIn("private-",json.dumps(result))
         self.assertEqual(writes,[])
+        catalog=await self.call("account_message_effects_list")
+        self.assertEqual(catalog["result"]["effects"][0]["message_effect_id"],"5107584321108051014")
+        self.assertFalse(catalog["result"]["effects"][0]["premium_required"])
         result=await self.call("account_entitlements_read")
         self.assertFalse(result["result"]["premium"])
         self.assertEqual(result["result"]["limits"]["channels_limit_premium"],1000)
