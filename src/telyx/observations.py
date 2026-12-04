@@ -116,7 +116,8 @@ class Observations:
                     "cursor_after":self.core.journal.event_cursor(key)}}
 
     async def checkpoint(self, scope):
-        identity = await self.core.dispatch("identity" if isinstance(scope,Scope) else "account_identity", scope.model_dump())
+        method = "checkpoint" if isinstance(scope,Scope) else "account_checkpoint"
+        identity = await self.core.verify_identity(scope,method)
         if not identity["ok"]:
             return identity
         key = self.checked_scope(scope)
@@ -131,11 +132,10 @@ class Observations:
         finally:
             self.active.discard(task)
 
-    async def _establish(self, scope, remaining):
+    async def _establish(self, scope, remaining, method):
         # Both stop and timeout may cancel only the read-side identity
         # verification; no durable Telegram mutation is dispatched here.
-        verify = asyncio.create_task(self.core.dispatch(
-            "identity" if isinstance(scope,Scope) else "account_identity",scope.model_dump()))
+        verify = asyncio.create_task(self.core.verify_identity(scope,method))
         stopping = asyncio.create_task(self.stopping.wait())
         try:
             done, _ = await asyncio.wait((verify, stopping), timeout=remaining,
@@ -201,7 +201,7 @@ class Observations:
                                                    "identity_probe": phase, **counts,
                                                    "local": self.diagnostics(scope)}}}
             if phase == "not_attempted":
-                outcome, verified = await self._establish(scope, remaining)
+                outcome, verified = await self._establish(scope, remaining, method)
                 if outcome == "stopping":
                     break
                 if outcome == "timeout":

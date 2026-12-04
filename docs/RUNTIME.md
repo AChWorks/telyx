@@ -1479,7 +1479,11 @@ ranks exact method names and ordered task/actor phrases before incidental
 mentions. When no literal match exists, common read/discovery verb synonyms
 can find existing read contracts; this fallback never substitutes a
 mutation for a read. Search is discovery, not an authority decision;
-Core validates the exact requested operation. Native programmatic calls
+Core validates the exact requested operation. Authorized checkpoint and
+wait tasks verify the selected identity internally under that task's grant;
+they do not require a separate public identity-method grant. Direct calls
+to identity still require their own configured permission. The original
+scope, provisioning and provider checks remain in force. Native programmatic calls
 are useful for combining predictable reads and projecting the specific
 fields a task needs. Load the needed tools before composing a program;
 return actual application status, errors and correlation IDs, not a

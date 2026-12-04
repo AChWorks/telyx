@@ -334,6 +334,32 @@ class Core:
             raise TelyxError("unknown_target")
         return session, encode([req.network, req.account, req.target])
 
+    async def verify_identity(self, req, method):
+        """Establish the selected identity under the authorized task contract.
+
+        Internal observation prerequisites are not separately delegated
+        public identity calls. Recheck the same task after provider I/O.
+        """
+        try:
+            if not self.accepting:
+                raise TelyxError("core_stopping",stage="shutdown")
+            self.authority.check(req,method)
+            if isinstance(req,Scope):
+                session,_=self.select(req)
+                target=self.accounts[req.account].targets[req.target]
+                if target.provision_id and not target.bot_id:
+                    raise TelyxError("target_provisioning_pending")
+                result=await session.identity(req.target)
+                self.guard_evidence(req)
+            else:
+                session=self.select_account(req)
+                result=await session.account_identity()
+                self.guard_account(req)
+            self.authority.check(req,method)
+            return {"ok":True,"result":result}
+        except Exception as exc:
+            return self.request_failure(exc,method,method)
+
     def check_session_file(self, alias):
         info = private_stat(self.accounts[alias].session)
         if (info.st_dev, info.st_ino) != self.session_files[alias]:
@@ -591,9 +617,7 @@ class Core:
             if method.startswith("invite_admin_") and getattr(req,"admin_id",None) is not None:
                 self.authority.check(req,method,marked_id=req.admin_id)
             if method == "account_identity":
-                session = self.select_account(req)
-                stage = "account_identity"
-                return {"ok": True, "result": await session.account_identity()}
+                return await self.verify_identity(req,method)
             if method in ("account_checkpoint","account_wait_event","account_events",
                           "account_event_search","account_diagnostics","account_observation_recover"):
                 if method=="account_checkpoint":
@@ -849,7 +873,7 @@ class Core:
             if method == "diagnostics":
                 return {"ok": True, "result": self.observations.diagnostics(req)}
             if method == "identity":
-                return {"ok": True, "result": await session.identity(req.target)}
+                return await self.verify_identity(req,method)
             if method in ("invite_admin_list","invite_admin_link","invite_admin_owners","invite_admin_importers"):
                 result=await session.invite_admin_read(method,req)
                 self.guard_evidence(req)
@@ -1073,23 +1097,25 @@ class Core:
         except ValidationError as exc:
             return {"ok": False, "error": {"kind": "invalid_request", "stage": stage,
                     "issues": validation_issues(exc, model) if model is not None else []}}
-        except TelyxError as exc:
-            error = {"stage": stage, **exc.details}
-            if any(key in error for key in ("error_type", "provider_code", "provider_error", "cleanup_error")):
-                failure_log("request_failed", error, method=method if method in REQUESTS else None,
-                            correlation=correlation)
-            return {"ok": False, "error": error}
-        except sqlite3.Error as exc:
-            error = {"kind": "journal_unavailable", "stage": stage, **exception_details(exc)}
-            failure_log("request_failed", error, method=method if method in REQUESTS else None,
-                        correlation=correlation)
-            return {"ok": False, "error": error}
         except Exception as exc:
-            error = provider_error(exc)
-            error.update(kind="request_unavailable", stage=stage)
-            failure_log("request_failed", error, method=method if method in REQUESTS else None,
+            return self.request_failure(exc,stage,method,correlation)
+
+    @staticmethod
+    def request_failure(exc, stage, method, correlation=None):
+        if isinstance(exc,TelyxError):
+            error={"stage":stage,**exc.details}
+            log=any(key in error for key in ("error_type","provider_code","provider_error","cleanup_error"))
+        elif isinstance(exc,sqlite3.Error):
+            error={"kind":"journal_unavailable","stage":stage,**exception_details(exc)}
+            log=True
+        else:
+            error=provider_error(exc)
+            error.update(kind="request_unavailable",stage=stage)
+            log=True
+        if log:
+            failure_log("request_failed",error,method=method if method in REQUESTS else None,
                         correlation=correlation)
-            return {"ok": False, "error": error}
+        return {"ok":False,"error":error}
 
     @staticmethod
     def _terminal(record, response):

@@ -109,6 +109,67 @@ class AuthorityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await core.dispatch("scenario_run",plan),result)
         self.assertEqual((await core.dispatch("scenario_status",{"run_id":"read"}))["error"]["kind"],"authority_method_denied")
 
+    async def test_observation_verification_uses_its_own_grant(self):
+        self.start({"mode":"custom_access","methods":["checkpoint","wait_event","account_checkpoint",
+                   "account_wait_event","scenario_run","scenario_status"],"peer_ids":[202]})
+        core=self.core
+        session=core.sessions["alice"]
+        account={"network":"main","account":"alice"}
+        original=session.identity
+
+        async def peer_identity(target):
+            result=await original(target)
+            session.observe(target,{"kind":"message","message_id":23})
+            return result
+
+        async def account_identity():
+            session.bind("user",session.user_id)
+            session.observe(None,{"kind":"account_profile_changed"})
+            return {"user_id":session.user_id}
+
+        session.identity=peer_identity
+        session.account_identity=account_identity
+        # Cold identity establishment occurs inside the wait, not via an
+        # externally allowed identity call.
+        for method,scope,kind in (("wait_event",SCOPE,"message"),
+                                  ("account_wait_event",account,"account_profile_changed")):
+            r=await core.dispatch(method,{**scope,"after":0,"timeout_seconds":1,"match":{"kind":kind}})
+            self.assertTrue(r["ok"],r)
+            self.assertEqual(r["result"]["kind"],kind)
+        for method,scope in (("checkpoint",SCOPE),("account_checkpoint",account)):
+            self.assertTrue((await core.dispatch(method,scope))["ok"])
+            plan={"run_id":method,"steps":[{"id":"before","action":method,"scope":scope}]}
+            self.assertTrue((await core.dispatch("scenario_run",plan))["ok"])
+        for method,scope in (("identity",SCOPE),("account_identity",account)):
+            denied=await core.dispatch(method,scope)
+            self.assertEqual(denied["error"]["kind"],"authority_method_denied")
+        self.assertEqual(session.sent,[])
+
+    async def test_observation_grant_change_during_identity_probe_is_rechecked(self):
+        self.start({"mode":"custom_access","methods":["checkpoint"],"peer_ids":[202]})
+        core=self.core
+        session=core.sessions["alice"]
+        original=session.identity
+        entered,release=asyncio.Event(),asyncio.Event()
+        async def delayed(target):
+            entered.set()
+            await release.wait()
+            return await original(target)
+        session.identity=delayed
+        task=asyncio.create_task(core.dispatch("checkpoint",SCOPE))
+        try:
+            await asyncio.wait_for(entered.wait(),1)
+            changed=await core.dispatch("operator_access_set",{"network":"main","account":"alice",
+                "expected":{"mode":"custom_access","methods":["checkpoint"],"peer_ids":[202]},
+                "grant":{"mode":"custom_access","methods":["history"],"peer_ids":[202]}},
+                trusted_caller="operator")
+            self.assertTrue(changed["ok"],changed)
+        finally:
+            release.set()
+            result=await task
+        self.assertEqual(result["error"]["kind"],"authority_method_denied",result)
+        self.assertNotIn("result",result)
+
     async def test_retained_scenario_history_rechecks_related_peers(self):
         self.start({"mode":"full_management"})
         core=self.core

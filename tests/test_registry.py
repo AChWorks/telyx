@@ -47,6 +47,12 @@ class RegistryTests(LifecycleFixture):
         self.assertNotIn(str(path), json.dumps(listed))
         self.provider.add("synthetic_bot")
         self.assertEqual((await self.call("identity"))["error"]["kind"], "target_provisioning_pending")
+        plan={"run_id":"unprovisioned-checkpoint","steps":[
+              {"id":"before","action":"checkpoint","scope":SCOPE}]}
+        observed=await self.core.dispatch("scenario_run",plan)
+        self.assertEqual(observed["status"],"failed",observed)
+        self.assertEqual(observed["steps"][0]["response"]["error"]["kind"],"target_provisioning_pending")
+        self.assertIsNone(self.core.accounts["alice"].targets["probe"].bot_id)
         self.provider.bots.clear()
         self.provider.tokens.clear()
         created = await self.call("bot_create", "create", username="synthetic_bot", name="Synthetic")
