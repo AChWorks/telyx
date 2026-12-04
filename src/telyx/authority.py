@@ -236,6 +236,9 @@ class EffectiveAuthority:
                     self.check_peer_result(req,method,None)
                 for mid in related:
                     self.check(req,method,marked_id=mid)
+        if action in ("bot_actor_inline_edit","bot_actor_shared_widget_edit") or (
+                action=="bot_actor_widget_edit" and intent.get("shared_public_data_effect_possible")):
+            self.check_peer_result(req,method,None)
         if action and action.startswith(("bot_actor_","managed_bot_access_")):
             for mid in set(intent.get("affected_peer_ids",[]))|set(result.get("affected_peer_ids",[]))|set((progress or {}).get("affected_peer_ids",[])):
                 self.check(req,method,marked_id=mid)

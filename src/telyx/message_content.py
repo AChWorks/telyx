@@ -167,6 +167,16 @@ def projected_entities(entities, text=None):
     return result
 
 
+def native_rich_metadata(rich):
+    if not isinstance(rich, types.RichMessage):
+        return None
+    import hashlib
+    return {"block_types":[type(block).__name__ for block in rich.blocks],
+            "blocks_sha256":[hashlib.sha256(bytes(block)).hexdigest() for block in rich.blocks],
+            "rtl":bool(rich.rtl),"partial":bool(rich.part),
+            "has_embedded_media":bool(rich.photos or rich.documents)}
+
+
 def verify_text(message, req, *, error_kind):
     verify_content(message, req.text, req.entities, error_kind=error_kind)
 

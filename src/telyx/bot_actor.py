@@ -103,6 +103,43 @@ def markup(req):
         [button.model_dump(exclude_none=True) for button in row] for row in keyboard]}
 
 
+def inline_result(item):
+    kind=getattr(item,"kind","article")
+    row={"id":item.id}
+    keyboard=markup(item)
+    if keyboard is not None:
+        row["reply_markup"]=keyboard
+    if kind in ("article","rich_article"):
+        row.update(type="article",title=item.title)
+        if item.description is not None:
+            row["description"]=item.description
+        if kind=="rich_article":
+            row["input_message_content"]={"rich_message":item.rich_message.model_dump(exclude_none=True)}
+        else:
+            content={"message_text":item.text}
+            if item.entities is not None:
+                content["entities"]=text_entities(item.entities)
+            row["input_message_content"]=content
+    elif kind=="payload":
+        payload=item.payload.model_dump(exclude_none=True,exclude={"kind"})
+        if "accuracy_radius" in payload:
+            payload["horizontal_accuracy"]=payload.pop("accuracy_radius")
+        row.update(type=item.payload.kind,**payload)
+        if item.payload.kind=="location":
+            row["title"]=item.title
+    elif kind=="cached":
+        row.update(type=item.media_kind)
+        row[("mpeg4" if item.media_kind=="mpeg4_gif" else item.media_kind)+"_file_id"]=item.file_id
+        for key in ("title","description","caption"):
+            if getattr(item,key) is not None:
+                row[key]=getattr(item,key)
+        if item.entities is not None:
+            row["caption_entities"]=text_entities(item.entities)
+    else:
+        raise TelyxError("bot_actor_inline_result_unavailable")
+    return row
+
+
 def message_projection(value):
     if not isinstance(value,dict):
         raise TelyxError("bot_actor_message_unconfirmed")
@@ -170,6 +207,21 @@ def message_projection(value):
         row["forward_origin"]=origin_projection(value["forward_origin"])
     if isinstance(value.get("poll"),dict):
         row["poll"]=poll_projection(value["poll"])
+    if isinstance(value.get("widget"),dict):
+        widget=value["widget"]
+        if not isinstance(widget.get("html"),str):
+            raise TelyxError("bot_actor_widget_unconfirmed")
+        row["widget"]={**native_fields(widget,{"id":str,"width":int,"height":int}),
+                       **private_refs(widget,("html","public_data","chat_data"))}
+    if isinstance(value.get("rich_message"),dict):
+        rich=value["rich_message"]
+        blocks=rich.get("blocks")
+        if not isinstance(blocks,list) or any(not isinstance(b,dict) or not isinstance(b.get("type"),str) for b in blocks):
+            raise TelyxError("bot_actor_rich_content_unconfirmed")
+        row["rich_content"]={"block_types":[b["type"] for b in blocks],
+                            "blocks_sha256":digest(blocks)}
+        if type(rich.get("is_rtl")) is bool:
+            row["rich_content"]["is_rtl"]=rich["is_rtl"]
     for key in ("media_group_id","guest_query_id"):
         if isinstance(value.get(key),str):
             row[key]=value[key]
@@ -839,9 +891,16 @@ class BotActor:
                 for item in files:
                     item.attach_store(store)
         expected_markup=markup(req)
+        if method=="bot_actor_inline_answer":
+            for item in req.articles if req.articles is not None else req.results:
+                inline_result(item)
+        elif method=="bot_actor_guest_answer":
+            inline_result(req.result)
         intent={"action":method,"username":bot["username"].casefold(),
                 "bot_actor_id":expected,"affected_peer_ids":sorted(set(self.input_ids(req))),
                 "parameters_sha256":digest(req.model_dump(mode="json",exclude={"operation_id"}))}
+        if method=="bot_actor_widget_edit":
+            intent["shared_public_data_effect_possible"]=req.public_data is not None
         if files:
             def evidence(item):
                 return {"artifact":item.artifact.model_dump() if item.artifact is not None else None,
@@ -902,6 +961,33 @@ class BotActor:
                     if len(matches)!=1:
                         raise TelyxError("bot_actor_inline_query_not_observed",effect_dispatched=False)
                     affected.update(matches[0]["related_peer_ids"])
+                if method in ("bot_actor_guest_answer","bot_actor_inline_edit"):
+                    candidates=await self.observed(req,method,api,scope)
+                    if method=="bot_actor_guest_answer":
+                        matches=[row for row in candidates if row["kind"]=="guest_message"
+                                 and row.get("message",{}).get("guest_query_id")==req.guest_query_id
+                                 and row.get("message",{}).get("chat_id")==req.chat_id]
+                    else:
+                        matches=[row for row in candidates if row["kind"] in ("chosen_inline_result","callback_query")
+                                 and row.get("inline_message_id")==req.inline_message_id
+                                 and row.get("sender_id")==req.sender_id]
+                    if len(matches)!=1:
+                        raise TelyxError("bot_actor_query_not_observed",effect_dispatched=False)
+                    if method=="bot_actor_inline_edit":
+                        # Telegram's inline message identifier has no verified
+                        # destination chat. Use existing unknown-peer authority.
+                        self.core.authority.check_peer_result(req,method,None)
+                    affected.update(matches[0]["related_peer_ids"])
+                if method=="bot_actor_widget_answer":
+                    candidates=await self.observed(req,method,api,scope)
+                    matches=[row for row in candidates if row["kind"] in ("widget_query","shared_widget_query")
+                             and row.get("id")==req.widget_query_id and row.get("sender_id")==req.sender_id]
+                    if len(matches)!=1:
+                        raise TelyxError("bot_actor_widget_query_not_observed",effect_dispatched=False)
+                    affected.update(matches[0]["related_peer_ids"])
+                if method=="bot_actor_shared_widget_edit" or (method=="bot_actor_widget_edit" and req.public_data is not None):
+                    # Public shared data can affect messages in other chats.
+                    self.core.authority.check_peer_result(req,method,None)
                 if method=="bot_actor_updates_ack":
                     # Revalidate the native prefix under the same actor lock.
                     # A caller must explicitly own polling; no subscription
@@ -1083,26 +1169,153 @@ class BotActor:
                     **({"business_connection_id":req.business_connection_id} if business is not None else {}),
                     "basis":"native_bot_api_poll_acknowledgement"}
         if method=="bot_actor_inline_answer":
-            articles=[]
-            for item in req.articles:
-                content={"message_text":item.text}
-                if item.entities is not None:
-                    content["entities"]=text_entities(item.entities)
-                article={"type":"article","id":item.id,"title":item.title,"input_message_content":content}
-                keyboard=markup(item)
-                if keyboard is not None:
-                    article["reply_markup"]=keyboard
-                if item.description is not None:
-                    article["description"]=item.description
-                articles.append(article)
-            params={"inline_query_id":req.query_id,"results":articles}
+            items=req.articles if req.articles is not None else req.results
+            params={"inline_query_id":req.query_id,"results":[inline_result(item) for item in items]}
             for key in ("cache_time","is_personal","next_offset"):
                 if getattr(req,key) is not None:
                     params[key]=getattr(req,key)
             if await api.call("answerInlineQuery",**params) is not True:
                 raise TelyxError("bot_actor_inline_answer_unconfirmed")
-            return {"sender_id":req.sender_id,"query_id":req.query_id,"result_ids":[item.id for item in req.articles],
+            return {"sender_id":req.sender_id,"query_id":req.query_id,"result_ids":[item.id for item in items],
                     "answered":True,"basis":basis}
+        if method=="bot_actor_guest_answer":
+            value=await api.call("answerGuestQuery",guest_query_id=req.guest_query_id,result=inline_result(req.result))
+            if not isinstance(value,dict) or not isinstance(value.get("inline_message_id"),str) or not value["inline_message_id"]:
+                raise TelyxError("bot_actor_guest_answer_unconfirmed")
+            return {"chat_id":req.chat_id,"guest_query_id":req.guest_query_id,
+                    "inline_message_id":value["inline_message_id"],"result_id":req.result.id,
+                    "answered":True,"basis":basis}
+        if method=="bot_actor_inline_edit":
+            params={"inline_message_id":req.inline_message_id}
+            if keyboard is not None:
+                params["reply_markup"]=keyboard
+            if req.text is not None or req.rich_message is not None:
+                native="editMessageText"
+                if req.rich_message is not None:
+                    params["rich_message"]=req.rich_message.model_dump(exclude_none=True)
+                else:
+                    params["text"]=req.text
+                    if entities is not None:
+                        params["entities"]=entities
+            elif req.caption is not None:
+                native="editMessageCaption"
+                params["caption"]=req.caption
+                if entities is not None:
+                    params["caption_entities"]=entities
+            else:
+                native="editMessageReplyMarkup"
+            if await api.call(native,**params) is not True:
+                raise TelyxError("bot_actor_inline_edit_unconfirmed")
+            return {"sender_id":req.sender_id,"inline_message_id":req.inline_message_id,
+                    "edited":True,"content_verified":False,"basis":basis}
+        if method in ("bot_actor_rich_send","bot_actor_rich_edit"):
+            params=self.send_arguments(req,business,keyboard)
+            if method=="bot_actor_rich_edit":
+                # editMessageText does not accept the send-only topic selector.
+                params.pop("message_thread_id",None)
+                params["message_id"]=req.message_id
+            params["rich_message"]=req.rich_message.model_dump(exclude_none=True)
+            value=await api.call("sendRichMessage" if method=="bot_actor_rich_send" else "editMessageText",**params)
+            row=verify_route(value,req,actor["bot_id"],business)
+            record_media_ack([row])
+            if "rich_content" not in row:
+                raise TelyxError("bot_actor_rich_content_unconfirmed")
+            verify_format(row,None,keyboard)
+            return {**row,"requested_content_sha256":digest(params["rich_message"]),
+                    "content_verified":False,"basis":"native_bot_api_message_acknowledgement"}
+        if method=="bot_actor_draft_send":
+            params=self.send_arguments(req,None,None)
+            params["draft_id"]=req.draft_id
+            if req.rich_message is not None:
+                params["rich_message"]=req.rich_message.model_dump(exclude_none=True)
+            else:
+                if req.text is not None:
+                    params["text"]=req.text
+                if entities is not None:
+                    params["entities"]=entities
+            for key in ("can_stop","keep_on_stop"):
+                if getattr(req,key) is not None:
+                    params[key]=getattr(req,key)
+            if await api.call("sendRichMessageDraft" if req.rich_message is not None else "sendMessageDraft",**params) is not True:
+                raise TelyxError("bot_actor_draft_unconfirmed")
+            return {"chat_id":req.chat_id,"topic_id":req.topic_id,"draft_id":req.draft_id,
+                    "ephemeral":True,"persisted_message":False,"basis":basis}
+        if method in ("bot_actor_widget_send","bot_actor_shared_widget_send"):
+            params=self.send_arguments(req,None,keyboard)
+            for key in ("chat_data","caption","show_caption_above_media","protect_content"):
+                if getattr(req,key) is not None:
+                    params[key]=getattr(req,key)
+            if entities is not None:
+                params["caption_entities"]=entities
+            if req.silent is not None:
+                params["disable_notification"]=req.silent
+            if method=="bot_actor_widget_send":
+                native="sendWidget"
+                for key in ("html","width","height","public_data","allow_queries","is_shared"):
+                    if getattr(req,key) is not None:
+                        params[key]=getattr(req,key)
+            else:
+                native="sendSharedWidget"
+                params["widget_id"]=req.widget_id
+            value=await api.call(native,**params)
+            row=verify_route(value,req,actor["bot_id"],None)
+            record_media_ack([row])
+            widget=row.get("widget")
+            if widget is None:
+                raise TelyxError("bot_actor_widget_unconfirmed")
+            if method=="bot_actor_shared_widget_send" and widget.get("id")!=req.widget_id:
+                raise TelyxError("bot_actor_widget_identity_mismatch")
+            if method=="bot_actor_widget_send" and req.is_shared and not widget.get("id"):
+                raise TelyxError("bot_actor_widget_identity_unconfirmed")
+            if req.caption is not None and row.get("caption","")!=req.caption:
+                raise TelyxError("bot_actor_caption_unconfirmed")
+            verify_format(row,entities,keyboard,field="caption_entities")
+            checks={key:widget.get(key+"_sha256")==digest(params[key]) for key in ("html","public_data","chat_data")
+                    if key in params}
+            return {**row,"widget_fields_matched":checks,"content_verified":False,
+                    "basis":"native_bot_api_message_acknowledgement"}
+        if method=="bot_actor_widget_answer":
+            params={"widget_query_id":req.widget_query_id}
+            if req.data is not None:
+                params["data"]=req.data
+            if await api.call("answerWidgetQuery",**params) is not True:
+                raise TelyxError("bot_actor_widget_answer_unconfirmed")
+            return {"sender_id":req.sender_id,"widget_query_id":req.widget_query_id,"answered":True,
+                    **private_refs(params,("data",)),"basis":basis}
+        if method in ("bot_actor_widget_edit","bot_actor_shared_widget_edit"):
+            if method=="bot_actor_widget_edit":
+                native="editMessageWidgetData"
+                params={"chat_id":req.chat_id,"message_id":req.message_id}
+                for key in ("public_data","chat_data"):
+                    if getattr(req,key) is not None:
+                        params[key]=getattr(req,key)
+            else:
+                native="editSharedWidgetData"
+                params={"widget_id":req.widget_id,"public_data":req.public_data}
+                if req.cache_time is not None:
+                    params["cache_time"]=req.cache_time
+            if await api.call(native,**params) is not True:
+                raise TelyxError("bot_actor_widget_edit_unconfirmed")
+            return {**{key:params[key] for key in ("chat_id","message_id","widget_id","cache_time") if key in params},
+                    **private_refs(params,("public_data","chat_data")),"edited":True,
+                    "content_verified":False,"basis":basis}
+        if method in ("bot_actor_topic_create","bot_actor_topic_edit"):
+            params={"chat_id":req.chat_id}
+            for key in ("name","icon_color","icon_custom_emoji_id"):
+                if getattr(req,key,None) is not None:
+                    params[key]=getattr(req,key)
+            if method=="bot_actor_topic_create":
+                value=await api.call("createForumTopic",**params)
+                if not isinstance(value,dict) or value.get("name")!=req.name:
+                    raise TelyxError("bot_actor_topic_unconfirmed")
+                topic=require_id(value.get("message_thread_id"),"bot_actor_topic_unconfirmed")
+                return {"chat_id":req.chat_id,"topic_id":topic,"name":value["name"],
+                        **native_fields(value,{"icon_color":int,"icon_custom_emoji_id":str,
+                                               "is_name_implicit":bool}),"basis":basis}
+            params["message_thread_id"]=req.topic_id
+            if await api.call("editForumTopic",**params) is not True:
+                raise TelyxError("bot_actor_topic_unconfirmed")
+            return {"chat_id":req.chat_id,"topic_id":req.topic_id,"edited":True,"basis":basis}
         if method=="bot_actor_inline_callback":
             params={"callback_query_id":req.callback_query_id,"show_alert":req.show_alert}
             if req.text is not None:

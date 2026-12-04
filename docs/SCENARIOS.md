@@ -613,7 +613,12 @@ Use `bot_actor_identity`, `bot_actor_chat_read`, `bot_actor_member_read`,
 `bot_actor_keyboard_set`, `bot_actor_poll_send`, `bot_actor_poll_stop`,
 `bot_actor_pin_set`, `bot_actor_reaction_set`, `bot_actor_chat_action`,
 `bot_actor_business_message_read`, `bot_actor_business_message_delete`,
-`bot_actor_inline_answer`, `bot_actor_inline_callback`, `managed_bot_access_read` and
+`bot_actor_inline_answer`, `bot_actor_inline_callback`, `bot_actor_inline_edit`,
+`bot_actor_guest_answer`, `bot_actor_rich_send`, `bot_actor_rich_edit`,
+`bot_actor_draft_send`, `bot_actor_topic_create`, `bot_actor_topic_edit`,
+`bot_actor_widget_send`, `bot_actor_shared_widget_send`, `bot_actor_widget_answer`,
+`bot_actor_widget_edit`, `bot_actor_shared_widget_edit`,
+`managed_bot_access_read` and
 `managed_bot_access_set` in typed scenarios. The scope selects the acting
 bot; destination IDs are explicit action arguments. Reference the returned
 Bot API message ID for later bot-side edits or deletion. User-session
@@ -627,7 +632,15 @@ capture it and use a reference such as
 `{"$ref":"capture","path":["result","update_keys"]}` as the explicit
 acknowledgement argument only after consuming the selected observations.
 Reference a captured callback's `update_key` to answer it after queue
-acknowledgement. Use the ordinary durable operation IDs and recovery
+acknowledgement. Guest answers and inline edits similarly reference exact
+captured update keys; use the returned topic ID for a subsequent private
+topic message or draft. A draft acknowledgement does not imply a persisted
+message. Widget workflows can reference the returned `widget.id` to
+resend or update shared widgets, and captured update keys to answer
+widget queries. Widget rendering needs independent real-client evidence.
+The typed inline answer accepts either the existing `articles`
+or `results` (rich/text articles, contact/location or cached media).
+Use the ordinary durable operation IDs and recovery
 semantics; a failed precondition with `effect_dispatched:false` is distinct
 from an unknown acknowledgement effect. Do not resume uncertain effects
 by blindly creating a new operation. For media, the nested `media` object

@@ -220,6 +220,10 @@ def serialize_message(message, network, user_id, chat_id, *, peer_kind=None):
     summary = _media_metadata(message.media)
     if summary is not None:
         result["media"] = summary
+    from .message_content import native_rich_metadata
+    rich=native_rich_metadata(getattr(message,"rich_message",None))
+    if rich is not None:
+        result["native_rich_content"]=rich
     entities = projected_entities(getattr(message, "entities", None), result["text"])
     if entities:
         result["entities"] = entities

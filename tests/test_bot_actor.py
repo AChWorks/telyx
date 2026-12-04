@@ -67,6 +67,42 @@ class BotActorTests(LifecycleFixture):
                         if self.ack_response_lost:
                             raise TelyxError("outcome_unknown")
                     return copy.deepcopy(self.updates[:params.get("limit",100)])
+                if method in ("editMessageText","editMessageCaption","editMessageReplyMarkup") and "inline_message_id" in params:
+                    return True
+                if method in ("sendWidget","sendSharedWidget"):
+                    self.native_id+=1
+                    widget={"html":params.get("html","<p>Fixture</p>")}
+                    if params.get("is_shared") or method=="sendSharedWidget":
+                        widget["id"]=params.get("widget_id","shared-fixture")
+                    for k in ("public_data","chat_data","width","height"):
+                        if k in params:
+                            widget[k]=params[k]
+                    value={"message_id":self.native_id,
+                        "chat":{"id":params["chat_id"],"type":"private"},"from":{"id":self.mid},
+                        "widget":widget}
+                    if "caption" in params:
+                        value["caption"]=params["caption"]
+                    if "message_thread_id" in params:
+                        value["message_thread_id"]=params["message_thread_id"]
+                    return value
+                if method in ("answerWidgetQuery","editMessageWidgetData","editSharedWidgetData"):
+                    return True
+                if method=="answerGuestQuery":
+                    return {"inline_message_id":"guest-result"}
+                if method in ("sendMessageDraft","sendRichMessageDraft","editForumTopic"):
+                    return True
+                if method=="createForumTopic":
+                    return {"message_thread_id":70,"name":params["name"],"icon_color":7322096}
+                if method=="sendRichMessage" or method=="editMessageText" and "rich_message" in params:
+                    self.native_id+=1
+                    value={"message_id":params.get("message_id",self.native_id),
+                           "chat":{"id":params["chat_id"],"type":"private"},"from":{"id":self.mid},
+                           "rich_message":{"blocks":params["rich_message"].get("blocks",[{"type":"paragraph","text":"parsed"}])}}
+                    if "message_thread_id" in params:
+                        value["message_thread_id"]=params["message_thread_id"]
+                    if "reply_markup" in params:
+                        value["reply_markup"]=params["reply_markup"]
+                    return value
                 if method in ("sendMessage","editMessageText"):
                     if method=="sendMessage":
                         self.native_id+=1
@@ -910,5 +946,134 @@ class BotActorTests(LifecycleFixture):
         cb=await self.good("bot_actor_inline_callback","inline-callback",sender_id=101,
                            callback_query_id="callback-inline",inline_message_id="inline-1",update_key=page["update_keys"][1])
         self.assertTrue(cb["callback_answered"])
+
+    async def test_rich_inline_guest_edit_draft_and_private_topics(self):
+        self.updates=[
+            {"update_id":1,"inline_query":{"id":"query-1","from":{"id":101},"query":"fixture","offset":""}},
+            {"update_id":2,"guest_message":{"message_id":7,"chat":{"id":101,"type":"private"},
+                "from":{"id":101},"guest_query_id":"guest-q","text":"fixture"}},
+            {"update_id":3,"chosen_inline_result":{"result_id":"rich","from":{"id":101},
+                "inline_message_id":"inline-id","query":"fixture"}},
+        ]
+        page=await self.good("bot_actor_updates_capture")
+        await self.good("bot_actor_updates_ack","p1-ack",update_keys=page["update_keys"])
+        rich={"blocks":[{"type":"heading","text":"Fixture","size":2},
+                        {"type":"table","cells":[[{"text":"Value","align":"center","valign":"middle"}]]},
+                        {"type":"details","summary":"More","blocks":[{"type":"paragraph","text":"Nested"}]},
+                        {"type":"buttons","buttons":[{"text":"OK","callback_data":"ok","style":"success"}]}]}
+        results=[{"kind":"rich_article","id":"rich","title":"Rich","rich_message":rich},
+                 {"kind":"payload","id":"contact","payload":{"kind":"contact","phone_number":"+15550100000","first_name":"Fixture"}},
+                 {"kind":"payload","id":"location","title":"Location","payload":{"kind":"location","latitude":1.0,"longitude":2.0}},
+                 {"kind":"cached","id":"cached","media_kind":"mpeg4_gif","file_id":"fixture-file"}]
+        args={"sender_id":101,"query_id":"query-1","update_key":page["update_keys"][0],"results":results}
+        done=await self.call("bot_actor_inline_answer","p1-inline",**args)
+        self.assertTrue(done["ok"],done)
+        self.assertEqual(await self.call("bot_actor_inline_answer","p1-inline",**args),done)
+        self.assertEqual(self.count("answerInlineQuery"),1)
+        sent=next(p["results"] for m,p in self.calls if m=="answerInlineQuery")
+        self.assertEqual(sent[0]["input_message_content"]["rich_message"],rich)
+        self.assertEqual(sent[3]["mpeg4_file_id"],"fixture-file")
+        self.assertEqual(sent[1]["type"],"contact")
+        self.assertEqual(sent[2]["type"],"location")
+        wrong=await self.call("bot_actor_guest_answer","p1-wrong",chat_id=405,
+            guest_query_id="guest-q",update_key=page["update_keys"][1],result=results[0])
+        self.assertFalse(wrong["ok"])
+        self.assertEqual(self.count("answerGuestQuery"),0)
+        guest=await self.good("bot_actor_guest_answer","p1-guest",chat_id=101,
+            guest_query_id="guest-q",update_key=page["update_keys"][1],result=results[0])
+        self.assertEqual(guest["inline_message_id"],"guest-result")
+        edit=await self.good("bot_actor_inline_edit","p1-edit",sender_id=101,
+            inline_message_id="inline-id",update_key=page["update_keys"][2],rich_message=rich)
+        self.assertFalse(edit["content_verified"])
+        self.assertTrue(edit["edited"])
+        topic=await self.good("bot_actor_topic_create","p1-topic",chat_id=101,name="Fixture")
+        self.assertEqual(topic["topic_id"],70)
+        await self.good("bot_actor_topic_edit","p1-topic-edit",chat_id=101,topic_id=70,name="Renamed")
+        draft=await self.good("bot_actor_draft_send","p1-draft",chat_id=101,topic_id=70,draft_id=8,
+                              text="Working",can_stop=True)
+        self.assertFalse(draft["persisted_message"])
+        draft2=await self.good("bot_actor_draft_send","p1-draft-rich",chat_id=101,topic_id=70,draft_id=8,
+                               rich_message=rich,keep_on_stop=True)
+        self.assertTrue(draft2["ephemeral"])
+        message=await self.good("bot_actor_rich_send","p1-rich",chat_id=101,topic_id=70,rich_message=rich)
+        self.assertEqual(message["rich_content"]["block_types"],["heading","table","details","buttons"])
+        self.assertFalse(message["content_verified"])
+        await self.good("bot_actor_rich_edit","p1-rich-edit",chat_id=101,message_id=message["message_id"],
+                        rich_message={"markdown":"**Changed**"})
+        self.assertEqual(self.count("sendRichMessage"),1)
+
+    async def test_widget_shared_state_and_exact_query_workflow(self):
+        widget=await self.good("bot_actor_widget_send","widget-create",chat_id=101,
+            html="<p>Fixture</p>",public_data="public",chat_data="private-data",
+            is_shared=True,allow_queries=True)
+        self.assertEqual(widget["widget"]["id"],"shared-fixture")
+        self.assertEqual(widget["widget_fields_matched"],{"html":True,"public_data":True,"chat_data":True})
+        self.assertNotIn("private-data",json.dumps(widget))
+        self.assertNotIn("<p>Fixture</p>",json.dumps(widget))
+        self.assertFalse(widget["content_verified"])
+        resent=await self.good("bot_actor_shared_widget_send","widget-reuse",chat_id=102,
+            widget_id=widget["widget"]["id"],chat_data="second")
+        self.assertEqual(resent["widget"]["id"],"shared-fixture")
+        self.updates=[{"update_id":1,"widget_query":{"id":"wq","from":{"id":101},
+            "chat":{"id":101,"type":"private"},"message_id":widget["message_id"],
+            "chat_instance":"fixture","type":{"type":"data"},"data":"opaque-input",
+            "widget_id":"shared-fixture"}}]
+        page=await self.good("bot_actor_updates_capture")
+        await self.good("bot_actor_updates_ack","widget-ack",update_keys=page["update_keys"])
+        args={"sender_id":101,"widget_query_id":"wq","update_key":page["update_keys"][0],"data":"opaque-response"}
+        wrong=await self.call("bot_actor_widget_answer","widget-wrong",**{**args,"sender_id":102})
+        self.assertFalse(wrong["ok"])
+        self.assertEqual(self.count("answerWidgetQuery"),0)
+        done=await self.call("bot_actor_widget_answer","widget-answer",**args)
+        self.assertTrue(done["ok"],done)
+        self.assertEqual(await self.call("bot_actor_widget_answer","widget-answer",**args),done)
+        self.assertEqual(self.count("answerWidgetQuery"),1)
+        self.assertNotIn("opaque-response",json.dumps(done))
+        await self.good("bot_actor_widget_edit","widget-local-edit",chat_id=101,
+            message_id=widget["message_id"],chat_data="")
+        await self.good("bot_actor_shared_widget_edit","widget-global-edit",widget_id="shared-fixture",
+            public_data="updated",cache_time=30)
+        self.account.ai_access=AccountAccess(mode="custom_access",
+            methods=["bot_actor_shared_widget_edit"],peer_ids=[101,self.mid])
+        blocked=await self.call("bot_actor_shared_widget_edit","widget-outside-scope",
+                                widget_id="shared-fixture",public_data="restricted")
+        self.assertFalse(blocked["ok"])
+        self.assertEqual(self.count("editSharedWidgetData"),1)
+
+    async def test_topic_draft_rich_scenario_replays(self):
+        await self.good("bot_actor_identity")
+        topic={"$ref":"topic","path":["result","topic_id"]}
+        plan={"run_id":"rich-topic-workflow","steps":[
+            {"id":"topic","action":"bot_actor_topic_create","scope":SCOPE,
+             "args":{"chat_id":101,"name":"Fixture"}},
+            {"id":"draft","action":"bot_actor_draft_send","scope":SCOPE,
+             "args":{"chat_id":101,"topic_id":topic,"draft_id":17,
+                     "rich_message":{"markdown":"Working"}}},
+            {"id":"send","action":"bot_actor_rich_send","scope":SCOPE,
+             "args":{"chat_id":101,"topic_id":topic,
+                     "rich_message":{"blocks":[{"type":"paragraph","text":"Complete"}]}}},
+        ]}
+        result=await self.core.dispatch("scenario_run",plan)
+        self.assertTrue(result["ok"],result)
+        self.assertEqual(await self.core.dispatch("scenario_run",plan),result)
+        self.assertEqual(self.count("createForumTopic"),1)
+        self.assertEqual(self.count("sendRichMessageDraft"),1)
+        self.assertEqual(self.count("sendRichMessage"),1)
+
+    async def test_inline_edit_peer_authority_and_invalid_rich_content(self):
+        self.updates=[{"update_id":1,"chosen_inline_result":{"result_id":"rich","from":{"id":101},
+                             "inline_message_id":"inline-id","query":"fixture"}}]
+        page=await self.good("bot_actor_updates_capture")
+        self.account.ai_access=AccountAccess(mode="custom_access",methods=["bot_actor_inline_edit"],
+                                              peer_ids=[101,self.mid])
+        edit=await self.call("bot_actor_inline_edit","restricted-edit",sender_id=101,
+            inline_message_id="inline-id",update_key=page["update_keys"][0],text="Fixture")
+        self.assertFalse(edit["ok"])
+        self.assertEqual(self.count("editMessageText"),0)
+        self.account.ai_access=AccountAccess(mode="full_management")
+        invalid=await self.call("bot_actor_rich_send","invalid-rich",chat_id=101,
+                                rich_message={"html":"<b>A</b>","markdown":"**A**"})
+        self.assertFalse(invalid["ok"])
+        self.assertEqual(self.count("sendRichMessage"),0)
 
 del LifecycleFixture

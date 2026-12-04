@@ -49,6 +49,11 @@ def result_evidence(result, query_id):
         entities=projected_entities(message.entities)
         row["entity_sha256s"]=[digest(e) for e in entities]
         preview.update(text=message.message,entities=entities)
+    if isinstance(message,types.BotInlineMessageRichMessage):
+        from .message_content import native_rich_metadata
+        rich=native_rich_metadata(message.rich_message)
+        if rich is not None:
+            row["native_rich_content"]=rich
     if isinstance(message,types.BotInlineMessageMediaContact):
         row["payload"]={"kind":"contact","fields_sha256":digest(comparable_contact(
             message.phone_number,message.first_name,message.last_name,message.vcard))}
@@ -106,6 +111,9 @@ def content_readback(message,selected):
     if "media_kind" in selected and kind=="BotInlineMessageMediaAuto":
         media=getattr(message.media,selected["media_kind"],None)
         checks.append(getattr(media,"id",None)==selected["media_id"])
+    if "native_rich_content" in selected:
+        from .message_content import native_rich_metadata
+        checks.append(native_rich_metadata(getattr(message,"rich_message",None))==selected["native_rich_content"])
     if "payload" in selected:
         checks.append(payload_metadata(message.media)==selected["payload"])
     checks.append(markup_hash(message.reply_markup)==selected["markup_sha256"])
@@ -115,6 +123,8 @@ def content_readback(message,selected):
     # exact identity available in the result. Delivery is independently
     # verified; do not present unobservable content as an exact match.
     supported=(kind=="BotInlineMessageText" or "payload" in selected or
+               "native_rich_content" in selected and not selected["native_rich_content"]["partial"]
+               and not selected["native_rich_content"].get("has_embedded_media",False) or
                kind=="BotInlineMessageMediaAuto" and "media_id" in selected)
     return {"content_verified":supported,
             "content_verification":"matched_observed_fields" if supported else "partial_native_fields"}

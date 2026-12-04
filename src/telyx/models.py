@@ -1919,6 +1919,213 @@ class BotActorBusinessDelete(BotActorBusinessMessage):
         return self
 
 
+class RichTextBlock(StrictModel):
+    type: Literal["paragraph","footer","thinking"]
+    text: str
+
+
+class RichHeadingBlock(StrictModel):
+    type: Literal["heading"]
+    text: str
+    size: int = Field(ge=1,le=6)
+
+
+class RichPreBlock(StrictModel):
+    type: Literal["pre"]
+    text: str
+    language: str | None = None
+
+
+class RichDividerBlock(StrictModel):
+    type: Literal["divider"]
+
+
+class RichMathBlock(StrictModel):
+    type: Literal["mathematical_expression"]
+    expression: str
+
+
+class RichAnchorBlock(StrictModel):
+    type: Literal["anchor"]
+    name: str
+
+
+class RichTableCell(StrictModel):
+    text: str | None = None
+    is_header: Literal[True] | None = None
+    colspan: int | None = Field(default=None,gt=0)
+    rowspan: int | None = Field(default=None,gt=0)
+    align: Literal["left","center","right"]
+    valign: Literal["top","middle","bottom"]
+
+
+class RichTableBlock(StrictModel):
+    type: Literal["table"]
+    cells: list[list[RichTableCell]]
+    caption: str | None = None
+    is_bordered: Literal[True] | None = None
+    is_striped: Literal[True] | None = None
+    is_compact: Literal[True] | None = None
+
+
+class RichActionButton(BotInlineButton):
+    style: Literal["danger","success","primary","link"] | None = None
+
+
+class RichButtonsBlock(StrictModel):
+    type: Literal["buttons"]
+    buttons: list[RichActionButton] = Field(min_length=1,max_length=8)
+    align: Literal["left","center","right"] | None = None
+
+
+class RichNestedBlock(StrictModel):
+    type: Literal["blockquote","expandable_blockquote"]
+    blocks: list["RichBlock"]
+    credit: str | None = None
+
+
+class RichDetailsBlock(StrictModel):
+    type: Literal["details"]
+    summary: str
+    blocks: list["RichBlock"]
+    is_open: Literal[True] | None = None
+
+
+RichBlock = Annotated[RichTextBlock | RichHeadingBlock | RichPreBlock | RichDividerBlock |
+    RichMathBlock | RichAnchorBlock | RichTableBlock | RichButtonsBlock | RichNestedBlock |
+    RichDetailsBlock, Field(discriminator="type")]
+RichNestedBlock.model_rebuild()
+RichDetailsBlock.model_rebuild()
+
+
+class BotRichContent(StrictModel):
+    html: str | None = None
+    markdown: str | None = None
+    blocks: list[RichBlock] | None = None
+    is_rtl: bool | None = None
+    skip_entity_detection: bool | None = None
+
+    @model_validator(mode="after")
+    def one_format(self):
+        if sum(x is not None for x in (self.html,self.markdown,self.blocks))!=1:
+            raise ValueError("select exactly one rich message representation")
+        return self
+
+
+class BotRichSend(BotOperation,BotActorRoute):
+    rich_message: BotRichContent
+    reply_to: int | None = Field(default=None,gt=0)
+    inline_keyboard: list[list[BotInlineButton]] | None = None
+
+
+class BotRichEdit(BotOperation,BotActorRoute):
+    message_id: int = Field(gt=0)
+    rich_message: BotRichContent
+    inline_keyboard: list[list[BotInlineButton]] | None = None
+
+
+class BotActorDraft(BotOperation,BotActorChat):
+    topic_id: int | None = Field(default=None,gt=0)
+    draft_id: int
+    text: str | None = None
+    entities: list[FormattingEntity] | None = None
+    rich_message: BotRichContent | None = None
+    can_stop: bool | None = None
+    keep_on_stop: bool | None = None
+
+    @model_validator(mode="after")
+    def draft_content(self):
+        if self.draft_id==0:
+            raise ValueError("native draft ID must be nonzero")
+        if self.rich_message is not None and (self.text is not None or self.entities is not None):
+            raise ValueError("select text or rich draft content")
+        if self.rich_message is None:
+            validate_text_spans(self.text or "",self.entities)
+        return self
+
+
+class WidgetMessageFields(BotOperation,BotActorChat):
+    topic_id: int | None = Field(default=None,gt=0)
+    chat_data: str | None = None
+    caption: str | None = None
+    entities: list[FormattingEntity] | None = None
+    show_caption_above_media: bool | None = None
+    silent: bool | None = None
+    protect_content: bool | None = None
+    reply_to: int | None = Field(default=None,gt=0)
+    inline_keyboard: list[list[BotInlineButton]] | None = None
+
+    @model_validator(mode="after")
+    def caption_fields(self):
+        validate_text_spans(self.caption or "",self.entities)
+        return self
+
+
+class BotActorWidgetSend(WidgetMessageFields):
+    html: str = Field(min_length=1)
+    width: int | None = None
+    height: int | None = None
+    public_data: str | None = None
+    allow_queries: bool | None = None
+    is_shared: bool | None = None
+
+    @field_validator("html")
+    @classmethod
+    def native_html_size(cls,value):
+        import zlib
+        raw=value.encode("utf-8")
+        if len(raw)>32768 or len(zlib.compress(raw,9))>4096:
+            raise ValueError("native widget HTML exceeds provider byte limits")
+        return value
+
+
+class BotActorSharedWidgetSend(WidgetMessageFields):
+    widget_id: str = Field(min_length=1)
+
+
+class BotActorWidgetAnswer(BotOperation):
+    sender_id: int = Field(gt=0)
+    widget_query_id: str = Field(min_length=1)
+    update_key: str = Field(pattern=r"^[0-9a-f]{64}$")
+    data: str | None = None
+
+
+class BotActorWidgetEdit(BotOperation,BotActorChat):
+    message_id: int = Field(gt=0)
+    public_data: str | None = None
+    chat_data: str | None = None
+
+    @model_validator(mode="after")
+    def patch(self):
+        if self.public_data is None and self.chat_data is None:
+            raise ValueError("select widget data to change")
+        return self
+
+
+class BotActorSharedWidgetEdit(BotOperation):
+    widget_id: str = Field(min_length=1)
+    public_data: str
+    cache_time: int | None = Field(default=None,ge=5,le=3600)
+
+
+class BotActorTopicCreate(BotOperation,BotActorChat):
+    name: str = Field(min_length=1,max_length=128)
+    icon_color: int | None = None
+    icon_custom_emoji_id: str | None = None
+
+
+class BotActorTopicEdit(BotOperation,BotActorChat):
+    topic_id: int = Field(gt=0)
+    name: str | None = Field(default=None,max_length=128)
+    icon_custom_emoji_id: str | None = None
+
+    @model_validator(mode="after")
+    def patch(self):
+        if self.name is None and self.icon_custom_emoji_id is None:
+            raise ValueError("select at least one topic field")
+        return self
+
+
 class BotInlineArticle(TextContent):
     id: str = Field(min_length=1)
     title: str = Field(min_length=1)
@@ -1940,18 +2147,121 @@ class BotInlineArticle(TextContent):
         return value
 
 
+class BotInlineResultBase(StrictModel):
+    id: str = Field(min_length=1)
+    inline_keyboard: list[list[BotInlineButton]] | None = None
+
+    @field_validator("id")
+    @classmethod
+    def native_id(cls,value):
+        return BotInlineArticle.native_id(value)
+
+
+class BotInlineRichArticle(BotInlineResultBase):
+    kind: Literal["rich_article"]
+    title: str = Field(min_length=1)
+    description: str | None = None
+    rich_message: BotRichContent
+
+
+class BotInlinePayloadResult(BotInlineResultBase):
+    kind: Literal["payload"]
+    payload: NativePayload
+    title: str | None = None
+
+    @model_validator(mode="after")
+    def location_title(self):
+        if self.payload.kind=="location" and not self.title:
+            raise ValueError("native location result requires a title")
+        if self.payload.kind=="contact" and self.title is not None:
+            raise ValueError("native contact result uses contact names, not a title")
+        return self
+
+
+class BotInlineCachedResult(BotInlineResultBase):
+    kind: Literal["cached"]
+    media_kind: Literal["photo","gif","mpeg4_gif","sticker","document","video","voice","audio"]
+    file_id: str = Field(min_length=1)
+    title: str | None = None
+    description: str | None = None
+    caption: str | None = None
+    entities: list[FormattingEntity] | None = None
+
+    @model_validator(mode="after")
+    def native_fields(self):
+        if self.media_kind in ("document","video","voice") and not self.title:
+            raise ValueError("native cached result requires title")
+        if self.media_kind in ("sticker","audio") and self.title is not None:
+            raise ValueError("native cached result does not accept title")
+        if self.media_kind in ("sticker","audio","voice","gif","mpeg4_gif") and self.description is not None:
+            raise ValueError("native cached result does not accept description")
+        if self.media_kind=="sticker" and (self.caption is not None or self.entities is not None):
+            raise ValueError("native cached sticker does not accept caption")
+        validate_text_spans(self.caption or "",self.entities)
+        return self
+
+
+class BotInlineTextResult(BotInlineArticle):
+    kind: Literal["article"]
+
+
+BotInlineResult = Annotated[BotInlineTextResult | BotInlineRichArticle |
+    BotInlinePayloadResult | BotInlineCachedResult,Field(discriminator="kind")]
+
+
+class BotActorGuestAnswer(BotOperation,BotActorChat):
+    guest_query_id: str = Field(min_length=1)
+    update_key: str = Field(pattern=r"^[0-9a-f]{64}$")
+    result: BotInlineResult
+
+
+class BotActorInlineEdit(BotOperation):
+    sender_id: int = Field(gt=0)
+    inline_message_id: str = Field(min_length=1)
+    update_key: str = Field(pattern=r"^[0-9a-f]{64}$")
+    text: str | None = None
+    caption: str | None = None
+    entities: list[FormattingEntity] | None = None
+    rich_message: BotRichContent | None = None
+    inline_keyboard: list[list[BotInlineButton]] | None = None
+
+    @model_validator(mode="after")
+    def content(self):
+        if sum(x is not None for x in (self.text,self.caption,self.rich_message))>1:
+            raise ValueError("select text, rich content or caption")
+        if all(x is None for x in (self.text,self.caption,self.rich_message,self.inline_keyboard)):
+            raise ValueError("select content or keyboard")
+        if self.entities is not None and self.text is None and self.caption is None:
+            raise ValueError("entities require text or caption")
+        validate_text_spans(self.text if self.text is not None else self.caption or "",self.entities)
+        return self
+
+
 class BotActorInlineAnswer(BotOperation):
     sender_id: int = Field(gt=0)
     query_id: str = Field(min_length=1)
     update_key: str | None = Field(default=None,pattern=r"^[0-9a-f]{64}$")
-    articles: list[BotInlineArticle] = Field(max_length=50)
+    articles: list[BotInlineArticle] | None = Field(default=None,max_length=50)
+    results: list[BotInlineResult] | None = Field(default=None,max_length=50)
+
+    @model_serializer(mode="wrap")
+    def compatible_articles(self,handler):
+        result=handler(self)
+        if self.results is None:
+            result.pop("results",None)
+        if self.articles is None:
+            result.pop("articles",None)
+        return result
     cache_time: int | None = Field(default=None,ge=0)
     is_personal: bool | None = None
     next_offset: str | None = None
 
     @model_validator(mode="after")
     def exact_results(self):
-        if len({article.id for article in self.articles})!=len(self.articles):
+        if (self.articles is None)==(self.results is None):
+            raise ValueError("provide articles or typed results")
+        items=self.articles if self.articles is not None else self.results
+        if len({article.id for article in items})!=len(items):
             raise ValueError("provide distinct native inline result IDs")
         if self.next_offset is not None and len(self.next_offset.encode("utf-8"))>64:
             raise ValueError("native next offset must not exceed 64 UTF-8 bytes")
@@ -2840,7 +3150,19 @@ CORE_METHODS = {
     "bot_actor_chat_action": MethodContract(BotActorChatAction, "Send an explicit native typing/upload/recording action in a selected chat/topic.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
     "bot_actor_business_message_read": MethodContract(BotActorBusinessMessage, "Mark the exact incoming message read on behalf of a verified Business connection.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
     "bot_actor_business_message_delete": MethodContract(BotActorBusinessDelete, "Delete the exact Business message bound to the specified chat by retained native update or send evidence.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
-    "bot_actor_inline_answer": MethodContract(BotActorInlineAnswer, "Answer an exact observed inline query with typed text articles; no automatic update acknowledgement.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
+    "bot_actor_inline_answer": MethodContract(BotActorInlineAnswer, "Answer an observed inline query with text/rich articles, contact/location or cached media results; no automatic acknowledgement.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
+    "bot_actor_guest_answer": MethodContract(BotActorGuestAnswer, "Answer an exact captured guest message with one typed inline result.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
+    "bot_actor_inline_edit": MethodContract(BotActorInlineEdit, "Edit exact observed inline message content, caption or keyboard; provider acknowledgement only.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
+    "bot_actor_rich_send": MethodContract(BotRichSend, "Send native rich content with optional keyboard and topic.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
+    "bot_actor_rich_edit": MethodContract(BotRichEdit, "Edit exact native message rich content and optional keyboard.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
+    "bot_actor_draft_send": MethodContract(BotActorDraft, "Send a temporary text/rich generation draft with explicit draft ID and optional stop behavior.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
+    "bot_actor_widget_send": MethodContract(BotActorWidgetSend, "Send explicit native HTML widget, optional shared state, query permission, and chat data.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
+    "bot_actor_shared_widget_send": MethodContract(BotActorSharedWidgetSend, "Send an existing shared widget owned by the selected bot to an explicit chat.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
+    "bot_actor_widget_answer": MethodContract(BotActorWidgetAnswer, "Answer an exact captured native widget query without changing widget state.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
+    "bot_actor_widget_edit": MethodContract(BotActorWidgetEdit, "Change native message widget data using its exact chat/message identity.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
+    "bot_actor_shared_widget_edit": MethodContract(BotActorSharedWidgetEdit, "Change public data of a shared widget owned by the selected bot.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
+    "bot_actor_topic_create": MethodContract(BotActorTopicCreate, "Create a native bot forum topic in a private chat or supergroup; return the provider topic ID.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
+    "bot_actor_topic_edit": MethodContract(BotActorTopicEdit, "Edit exact bot forum topic name/icon in private chat or supergroup.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
     "bot_actor_inline_callback": MethodContract(BotActorInlineCallback, "Answer an exact observed inline-message callback for the verified sender.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
     "managed_bot_access_read": MethodContract(ManagedBotAccessRead, "Read the exact managed bot's native access settings through its manager bot.", scenario=True, token_reference=True, account_wide=True),
     "managed_bot_access_set": MethodContract(ManagedBotAccessSet, "Explicitly replace the selected managed bot's native access settings; verify actual readback.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),

@@ -179,3 +179,17 @@ class InlineTests(unittest.IsolatedAsyncioTestCase):
 
 
 del ContextTests
+
+
+class RichInlineEvidenceTests(unittest.TestCase):
+    def test_native_rich_blocks_match_and_differ(self):
+        from telyx.native_inline import result_evidence,content_readback
+        rich=types.RichMessage([types.PageBlockParagraph(types.TextPlain("Fixture"))],[],[])
+        result=types.BotInlineResult("rich","article",types.BotInlineMessageRichMessage(rich),title="Fixture")
+        evidence=result_evidence(result,12)
+        self.assertEqual(evidence["native_rich_content"]["block_types"],["PageBlockParagraph"])
+        message=native_message(HUMAN,text="")
+        message.rich_message=rich
+        self.assertTrue(content_readback(message,evidence)["content_verified"])
+        message.rich_message=types.RichMessage([types.PageBlockParagraph(types.TextPlain("Different"))],[],[])
+        self.assertFalse(content_readback(message,evidence)["content_verified"])

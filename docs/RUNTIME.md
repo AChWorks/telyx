@@ -1623,10 +1623,40 @@ or member rights, and explicitly select a Business connection when required.
 | bot_actor_poll_send / bot_actor_poll_stop | native poll/quiz and close, returned poll identity, options, flags and closure; explicit timer when selected |
 | bot_actor_pin_set / bot_actor_reaction_set / bot_actor_chat_action | exact pin/unpin, ordinary/custom reaction replacement or native ephemeral chat action; no paid reaction |
 | bot_actor_business_message_read / bot_actor_business_message_delete | native read acknowledgement or deletion; deletion requires exact retained update/send evidence linking connection, chat and message |
-| bot_actor_inline_answer / bot_actor_inline_callback | answer an exact observed inline query with typed articles and optional per-article inline keyboards, or inline callback; current observation or retained update key |
+| bot_actor_inline_answer / bot_actor_inline_callback | answer an exact observed inline query with typed text/rich articles, contact/location or cached media results, or inline callback; current observation or retained update key |
+| bot_actor_guest_answer | answer the exact captured guest query in its native chat with one typed inline result; returned inline message identifier |
+| bot_actor_inline_edit | edit text, rich content, caption or keyboard of an observed inline message; retained update key and sender correlation; no fabricated destination/readback |
+| bot_actor_rich_send / bot_actor_rich_edit | send or edit HTML, Markdown or typed rich blocks; returned block identities/digest and exact route acknowledgement |
+| bot_actor_draft_send | temporary text/rich draft with explicit native draft ID, optional stop behavior; does not establish a persisted message |
+| bot_actor_widget_send / bot_actor_shared_widget_send | native HTML widget creation or reuse by shared ID, explicit chat/topic, returned message and widget data digests |
+| bot_actor_widget_answer | answer exact captured query by sender and query ID; acknowledgement does not update widget state |
+| bot_actor_widget_edit / bot_actor_shared_widget_edit | explicit local message data or shared public-data mutation; provider acknowledgement only |
+| bot_actor_topic_create / bot_actor_topic_edit | create or edit bot forum topics, including private-chat topic mode; provider acknowledgement and returned creation identity |
 | bot_actor_answer_callback | answer an exact observed callback query in the selected chat/message, optionally using a retained update key after acknowledgement |
 | bot_actor_business_read | native Business connection identity, owner, enabled state and rights |
 | managed_bot_access_read / managed_bot_access_set | actual manager-side access settings and verified replacement |
+
+For rich content choose exactly one of `html`, `markdown` or `blocks`.
+Typed blocks currently cover text, headings, preformatted text, divider,
+math, anchor, table, buttons, quotation and details; remaining specialized
+blocks and embedded media upload are tracked in Issue #22. Native user-side
+inline readback compares observed TL block digests; partial rich content
+and embedded media do not establish complete content equality. Inline
+edits require an observed inline message ID; the existing unknown-peer
+authority behavior applies when the provider does not expose its destination.
+Guest answers bind the exact guest update, rather than treating the guest
+chat as a normal bot conversation. Drafts have a separate native ID from
+ordinary messages; send the final message explicitly to persist it.
+The current provider defines private-chat drafts and forum eligibility.
+Widget HTML and data are supplied explicitly, never executed by Core or
+retained in raw message evidence. Returned widget identity and data
+digests do not establish rendering or client-side execution. Shared public
+data can affect other destinations, so the approved unknown-peer authority
+rule applies when the destination set cannot be verified. Widget query
+responses are bound to captured queries; edit data separately. Native
+provider eligibility, expiry, byte and cache limits apply; no paid effect
+is implied. Inline widgets and real-client widget execution/qualification
+remain open in Issue #22.
 
 Bot API acknowledgements are not independent message readback. Confirm
 delivery/edit/delete separately through the enrolled user when applicable.
