@@ -43,7 +43,7 @@ evidence workflows. AI-assisted dedicated bot provisioning uses the unified acco
 [account and bot lifecycle](docs/LIFECYCLE.md). The comprehensive development
 candidate extends native peer discovery and stable association, ordinary
 channel/group membership workflows, private invitation inspection and join,
-account profile, native account/channel appearance and profile tabs, ordered profile music, ordered privacy rules, global privacy/preferences, native notification defaults, editable/collectible usernames, Close Friends, native session/Web Login/passkey inventory and exact authorization management, two-step verification metadata, known-user contacts and main/Stories blocklists, native group/channel/forum
+account profile, native account/channel appearance and profile tabs, ordered profile music, ordered privacy rules, global privacy/preferences, native notification defaults, editable/collectible usernames, Close Friends, native session/Web Login/passkey inventory and exact authorization management, two-step verification and consent/content-policy metadata, native contact admission and presence, private-dialog protection/TTL and translation preferences, known-user contacts and main/Stories blocklists, native group/channel/forum
 creation and one-way conversion, extended chat settings, reaction policies,
 discussion links, native Community configuration, administration, moderation and link-request management, direct-message channel/monoforum
 configuration and scoped user-thread reads, topic lifecycle, scoped media/album

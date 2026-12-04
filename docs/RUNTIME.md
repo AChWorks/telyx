@@ -163,6 +163,12 @@ JSON request/result. CLI and API operations:
 | account_authorization_set | network/account, operation_id, session authorization_ref and explicit confirmed=true / encrypted_requests_disabled / call_requests_disabled patch; native readback |
 | account_authorization_revoke | network/account, operation_id, kind, exact authorization_ref; revoke one other session, web login or passkey and verify absence |
 | account_security_read | network/account; two-step verification and recovery status, no password, email address, hint or SRP material |
+| account_content_policy_read | network/account; native sensitive-content state and provider change eligibility (inspection only) |
+| account_terms_read | network/account; pending native terms, expiry, text, projected entities, age/popup metadata and digest reference; never accepts terms or deletes an account |
+| account_paid_reaction_privacy_read | network/account; actual native default/anonymous/explicit peer privacy, scoped by effective grant; no Stars transfer |
+| contacts_ids_read | network/account; native contact ID vector aggregated by marked ID, explicit zero/unresolved count; no phone resolution |
+| contacts_statuses_read | network/account; native accessible contact statuses, privacy-preserving approximate or unknown states and exact native timestamps when available |
+| contact_requirements_read | network/account, explicit distinct positive peer_ids; position-correlated native none/Premium/paid-message requirement; does not send or prove delivery |
 | account_privacy_read | network/account, key; ordered native rule vector and exact marked peer exceptions, completeness |
 | account_privacy_set | network/account, operation_id, key, rules (complete ordered vector of kind and peer_ids where applicable); verified replacement, not a merge |
 | account_global_privacy_read, account_global_privacy_set | network/account; set adds operation_id and explicit native field patches (including nested disallowed_gifts and noncontact_peers_paid_stars) |
@@ -222,6 +228,9 @@ JSON request/result. CLI and API operations:
 | target_reconcile | original creation/rotation operation ID; verify retained credentials without repeating a provider mutation |
 | identity | none; connects/reuses the session and resolves the selected peer |
 | history | optional positive limit, before_id and topic_id (native forum thread) |
+| dialog_peer_settings_read | native action-bar/trust metadata, private call/voice/privacy and protection origin, TTL and translation-popup preference |
+| dialog_private_configure | operation_id, field (translations_disabled or ttl_period), typed value; exact native private-dialog readback |
+| dialog_contact_bar_dismiss | operation_id; dismiss report/contact action bar explicitly; no report/block/add/share; verifies disappearance of contact-bar flags |
 | dialog_read | native scoped dialog state, notifications, read pointers and draft; Community returns its own pin and notification state |
 | dialog_configure | operation_id, field (archived/pinned/unread_mark/notifications), boolean or explicit notification patch |
 | dialog_read_history | operation_id, optional max_id; mark through at most the observed latest message, verify read pointer |
@@ -427,6 +436,47 @@ the native text and explicit formatting; scoped related identity and
 same-operation replay checks apply. A native acknowledgement without matching
 readback remains outcome_unknown.
 
+
+### Native account privacy and contact admission
+
+The native contact-ID vector distinguishes zero (unresolved, which can mean
+no Telegram account or a hidden association) from a known marked user ID.
+Repeated known IDs are counted, not treated as distinct users. Contact
+status reads cover only provider-accessible contacts; approximate or unknown
+statuses are not converted into precise activity. Custom peer grants filter
+the returned identity rows and indicate partial selection.
+
+For explicit known users, the native requirements vector is correlated to
+the original input order. It distinguishes no reported admission requirement,
+Premium and paid-message requirements, without sending a message, importing
+a contact or authorizing a charge. A result of none is not proof that a send
+will succeed. Native account consent/content-policy and default paid-reaction
+privacy are read-only observations; missing native privacy updates are not
+interpreted as default. Terms are never accepted implicitly.
+
+Private dialog reads use a verified full-user snapshot; group/channel action
+bars use the exact native peer request. Provider protection ownership flags
+are separate, as are blocked/voice/call/read-date/trust flags. Private
+management links, phone-derived data and unrelated join-request names are
+not returned. Native translation-popup preference is not translation
+execution. Private history TTL is in seconds; a change affects the provider's
+future automatic expiration behavior, not a bulk deletion request. Dismissing
+a report/contact bar is explicit, may not be reversible and does not submit
+a report, block, add a contact or share phone information. Native safety
+notices remain distinct.
+
+Account/contact/peer-setting and paid-reaction privacy update events
+invalidate snapshots without including raw URLs, phone values or selected
+identities outside a peer grant. In accordance with Telegram's native
+[content protection](https://core.telegram.org/api/content-protection),
+protected attachment downloads (including digest-only downloads and artifact
+captures) and new profile-music publication from protected messages are
+rejected before obtaining bytes or submitting a save. Message flags, fresh
+group/channel flags and full-user private-chat protection flags are checked;
+metadata reads do not acquire file bytes. Telegram does not support
+chat-wide private protection with bots or self, but their protected
+message-level flags still apply. Existing profile music can still be
+reordered or removed from its native inventory.
 
 ### Native profile appearance and music
 

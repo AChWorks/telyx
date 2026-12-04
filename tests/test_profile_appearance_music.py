@@ -57,7 +57,11 @@ class AppearanceMusicTests(unittest.IsolatedAsyncioTestCase):
             bytes(req)
             fault=state["fault"]
             if isinstance(req,functions.users.GetFullUserRequest):
-                self.assertIsInstance(req.id,types.InputUserSelf)
+                if not isinstance(req.id,types.InputUserSelf):
+                    self.assertEqual(peer_id(req.id),MID)
+                    return types.users.UserFull(types.UserFull(MID,types.PeerSettings(),
+                        types.PeerNotifySettings(),0,noforwards_peer_enabled=state["fault"]=="protected_source"),[],
+                        [copy.deepcopy(ctx.HUMAN)])
                 if writes and fault=="lost_readback":
                     raise ConnectionError()
                 user=copy.deepcopy(actor)
@@ -319,6 +323,19 @@ class AppearanceMusicTests(unittest.IsolatedAsyncioTestCase):
                                  document_id=43,present=True,after_document_id=41)
         self.assertTrue(recovery["ok"],recovery)
         self.assertEqual(recovery["result"]["document_ids"],[41,43,42])
+
+    async def test_protected_music_source_metadata_but_no_republication(self):
+        state,calls,writes=self.fixture()
+        source={"marked_id":MID,"message_id":9}
+        for fault in ("protected_source","protected_message"):
+            state["fault"]=fault
+            state["source"].noforwards=fault=="protected_message"
+            r=await self.call("account_profile_music_source",source=source)
+            self.assertTrue(r["ok"],r)
+            r=await self.call("account_profile_music_set",operation_id=fault,
+                document_id=43,present=True,source=source)
+            self.assertEqual(r["error"]["kind"],"provider_content_protected",r)
+        self.assertFalse(writes)
 
     async def test_music_missing_anchor_bad_source_and_partial_inventory(self):
         state,calls,writes=self.fixture()

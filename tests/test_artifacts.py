@@ -165,6 +165,8 @@ class NativeArtifactTests(unittest.IsolatedAsyncioTestCase):
         bot = types.User(id=202,bot=True,username="fixture_bot")
         client = AsyncMock()
         session.resolve = AsyncMock(return_value=(client,bot))
+        session.client=client
+        session.targets["probe"]=bot
         native = message(document(size=len(DATA)),mid=71,text="")
         client.get_messages.return_value = native
         async def native_download(msg, file, **options):

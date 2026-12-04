@@ -28,6 +28,7 @@ from .native_membership import read_membership, read_invite, membership_request,
 from .native_account import read_profile, update_profile, read_contacts, contact_reference, change_contact
 from .native_business import deliver_shortcut,quick_reply_selection
 from .native_saved import SAVED_READS,read_saved
+from .native_privacy import DIALOG_PRIVACY_MUTATIONS,read_peer_settings,change_dialog_privacy,verify_transfer_allowed
 from .native_profile import CHAT_PROFILE_MUTATIONS,chat_appearance,change_chat_profile
 from .native_account_settings import (read_account_setting, change_account_setting,
                                       SETTINGS_MUTATIONS, setting_peer_ids)
@@ -931,6 +932,10 @@ class TelegramAccount:
             return {"message_id":req.message_id,"revoke":req.revoke,"absence_confirmed":True,**route.fields()}
         return invoke
 
+    async def dialog_peer_settings_read(self,req):
+        client,entity,actor,check=await self.participant_context(req.target)
+        return await read_peer_settings(client,entity,actor,check)
+
     async def dialog_read(self,req):
         client,entity,actor,check=await self.participant_context(req.target)
         return await read_dialog(client,entity,actor,check)
@@ -938,6 +943,8 @@ class TelegramAccount:
     async def prepare_dialog(self,method,req,authorize,*,progress):
         client,entity,actor,check=await self.participant_context(req.target)
         async def invoke():
+            if method in DIALOG_PRIVACY_MUTATIONS:
+                return await change_dialog_privacy(client,entity,actor,req,method,check,authorize,progress)
             return await change_dialog(client,entity,actor,req,method,check,authorize,progress)
         return invoke
 
@@ -1346,10 +1353,13 @@ class TelegramAccount:
         return message
 
     async def download_media(self, target, message_id, include_content, *, artifact_stream=None, live_photo_component=None):
-        client, bot = await self.resolve(target)
+        client,bot,actor,check=await self.participant_context(target)
         message = await self.scoped_message(client, bot, message_id, "media_message_unavailable")
-        return await self._download_attachment(client,message,include_content,artifact_stream=artifact_stream,
+        await verify_transfer_allowed(client,bot,actor,message,check)
+        result=await self._download_attachment(client,message,include_content,artifact_stream=artifact_stream,
                                                live_photo_component=live_photo_component)
+        check()
+        return result
 
     async def attachment_context(self,req,authorize):
         client,entity,actor,check=await self.participant_context(req.target)
@@ -1364,6 +1374,8 @@ class TelegramAccount:
         if not route.belongs(message):
             raise TelyxError("media_message_context_mismatch")
         route.authorize(authorize)
+        await verify_transfer_allowed(client,entity,self.user_id,message,check)
+        route.authorize(authorize)
         result=await self._download_attachment(client,message,include_content,artifact_stream=artifact_stream,
                                                live_photo_component=req.live_photo_component)
         check()
@@ -1371,6 +1383,8 @@ class TelegramAccount:
         return {**result,**route.fields()}
 
     async def _download_attachment(self,client,message,include_content,*,artifact_stream=None,live_photo_component=None):
+        if message.noforwards:
+            raise TelyxError("provider_content_protected",basis="native_message_flag")
         media = message.media
         document = isinstance(media, types.MessageMediaDocument) and isinstance(media.document, types.Document)
         photo = isinstance(media, types.MessageMediaPhoto) and isinstance(media.photo, types.Photo)

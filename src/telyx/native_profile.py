@@ -229,7 +229,7 @@ def source_ids(source):
     return sorted({source.marked_id}|({source.saved_peer_id} if source.saved_peer_id is not None else set()))
 
 
-async def music_source(client,actor,source,check):
+async def music_source(client,actor,source,check,*,for_save=False):
     entity=await client.get_entity(source.marked_id)
     check()
     peer=describe_peer(entity,actor_id=actor)
@@ -255,6 +255,11 @@ async def music_source(client,actor,source,check):
         raise TelyxError("profile_music_source_context_unconfirmed")
     if not isinstance(message.media,types.MessageMediaDocument):
         raise TelyxError("profile_music_audio_required")
+    if for_save:
+        # Metadata inspection remains available; republishing a song is a
+        # content transfer, so honor the actual native protection state.
+        from .native_privacy import verify_transfer_allowed
+        await verify_transfer_allowed(client,entity,actor,message,check,fresh_entity=True)
     doc=message.media.document
     return {**music_projection(doc),"source":source.model_dump(),"affected_peer_ids":source_ids(source),
             "basis":"native_profile_music_source"},doc
@@ -280,7 +285,7 @@ async def change_music(client,actor,req,check,authorize,progress):
     authorize(None)
     doc=docs.get(target)
     if req.source is not None:
-        _,doc=await music_source(client,actor,req.source,check)
+        _,doc=await music_source(client,actor,req.source,check,for_save=True)
         if doc.id!=target:
             raise TelyxError("profile_music_document_identity_mismatch")
     for mid in affected:

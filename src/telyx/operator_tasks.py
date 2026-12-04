@@ -47,6 +47,8 @@ PROFILE = (
     ("List native message effects","account_message_effects_list"),
 )
 CONTACTS = (
+    ("Read contact IDs","contacts_ids_read"),("Read accessible contact statuses","contacts_statuses_read"),
+    ("Check contact requirements","contact_requirements_read"),
     ("List contacts","contacts_list"),("Add contact by ID","contact_add"),("Remove contact","contact_remove"),
     ("Read private contact note","contact_note_read"),("Set / clear private contact note","contact_note_set"),
     ("Read frequent peer ratings","top_peers_read"),("Enable / disable frequent peer ratings","top_peers_set"),
@@ -72,6 +74,8 @@ FOLDERS = (
     ("Clear saved copies through message ID","saved_dialog_clear"),
 )
 SECURITY = (
+    ("Read content policy","account_content_policy_read"),("Check pending terms update","account_terms_read"),
+    ("Read default paid-reaction privacy","account_paid_reaction_privacy_read"),
     ("Read security status","account_security_read"),("List native sessions / Web Logins / passkeys","account_authorizations_list"),
     ("Change authorization settings","account_authorization_set"),("Revoke exact authorization","account_authorization_revoke"),
     ("Read privacy rules","account_privacy_read"),("Set privacy rules","account_privacy_set"),
@@ -167,6 +171,9 @@ INTERACTIONS = (
     ("Delete exact messages as administrator","message_moderate_delete"),
 )
 DIALOG = (
+    ("Read peer settings and private privacy","dialog_peer_settings_read"),
+    ("Change private translation popup / TTL","dialog_private_configure"),
+    ("Dismiss report / contact action bar","dialog_contact_bar_dismiss"),
     ("Read dialog state","dialog_read"),("Archive / pin / unread / notifications","dialog_configure"),
     ("Set / clear draft","dialog_draft_set"),("Mark history read","dialog_read_history"),
     ("Mark unread mentions / reactions / poll votes read","dialog_alerts_read"),
@@ -263,6 +270,8 @@ CONSEQUENCES = {
     "top_peers_set":"Change native frequent-peer ratings. Disabling may discard prior ratings.",
     "top_peer_reset":"Reset the selected peer rating in the exact native category.",
     "contact_note_set":"Replace or clear the selected contact private note.",
+    "dialog_private_configure":"Change only the selected private dialog setting; TTL may automatically expire future messages.",
+    "dialog_contact_bar_dismiss":"Dismiss the report/contact action bar; no report, block, add or phone sharing. Telegram may not offer restoration.",
     "account_authorization_revoke":"Revoke the selected remote authorization.",
     "account_profile_color_set":"Replace the selected palette and pattern; a custom profile palette can replace a collectible emoji status.",
     "chat_profile_color_set":"Replace the selected chat palette and pattern; a custom profile palette can replace a collectible emoji status.",

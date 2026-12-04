@@ -11,7 +11,7 @@ from telethon import errors,functions,types,utils
 
 from .bot_api import redact_json
 from .config import TelyxError
-from .native_account import verify_self,contact_snapshot,contact_reference,contact_projection
+from .native_account import verify_self,contact_snapshot,contact_reference,contact_projection,status_projection
 from .native_business import BUSINESS_READS,BUSINESS_MUTATIONS,read_business,change_business,business_related_ids
 from .native_authorizations import read_authorizations,read_security,change_authorization
 from .native_notifications import (notification_patch,notification_projection,notification_exceptions,
@@ -24,6 +24,7 @@ from .native_account_media import MEDIA_READS, MEDIA_MUTATIONS, read_media_setti
 from .native_account_preferences import (PREFERENCE_READS,PREFERENCE_MUTATIONS,
     read_account_preference,change_account_preference)
 from .native_profile import PROFILE_READS,PROFILE_MUTATIONS,read_profile_setting,change_profile_setting,source_ids
+from .native_privacy import PRIVACY_READS,read_privacy_state
 from .native_saved import SAVED_READS,SAVED_MUTATIONS,change_saved
 from .native_usernames import username_inventory,check_name,change_name
 
@@ -257,20 +258,8 @@ async def read_status(client,actor,check):
         raise TelyxError("account_status_identity_unconfirmed")
     user=response[0]
     verify_self(user,actor)
-    native=user.status
-    value={"user_id":actor,"basis":"native_own_user_status","transient":True}
-    if isinstance(native,types.UserStatusOnline):
-        value.update(status="online",expires=native.expires.isoformat() if native.expires is not None else None)
-    elif isinstance(native,types.UserStatusOffline):
-        value.update(status="offline",was_online=native.was_online.isoformat() if native.was_online is not None else None)
-    elif isinstance(native,(types.UserStatusRecently,types.UserStatusLastWeek,types.UserStatusLastMonth)):
-        value.update(status={types.UserStatusRecently:"recently",types.UserStatusLastWeek:"last_week",
-                             types.UserStatusLastMonth:"last_month"}[type(native)])
-    elif native is None or isinstance(native,types.UserStatusEmpty):
-        value.update(status="unknown")
-    else:
-        value.update(status="unknown",native_type=type(native).__name__)
-    return value
+    return {"user_id":actor,"basis":"native_own_user_status","transient":True,
+            **status_projection(user.status)}
 
 
 async def change_status(client,actor,req,check,authorize,progress):
@@ -399,7 +388,7 @@ async def change_close_friends(client,actor,req,check,authorize,progress):
 
 SETTINGS_READS={"account_authorizations_list","account_security_read","account_privacy_read","account_global_privacy_read","account_notification_read",
                 "account_preference_read","account_usernames_read","account_username_check","close_friends_read",
-                "account_notification_exceptions","account_status_read"} | BUSINESS_READS | ENTITLEMENT_READS | LINK_READS | MEDIA_READS | PREFERENCE_READS | SAVED_READS | PROFILE_READS
+                "account_notification_exceptions","account_status_read"} | BUSINESS_READS | ENTITLEMENT_READS | LINK_READS | MEDIA_READS | PREFERENCE_READS | SAVED_READS | PROFILE_READS | PRIVACY_READS
 SETTINGS_MUTATIONS={"account_authorization_set","account_authorization_revoke","account_privacy_set","account_global_privacy_set","account_notification_set",
                     "account_preference_set","account_username_set","account_username_toggle",
                     "account_username_order","close_friends_set","account_status_set"} | BUSINESS_MUTATIONS | LINK_MUTATIONS | MEDIA_MUTATIONS | PREFERENCE_MUTATIONS | SAVED_MUTATIONS | PROFILE_MUTATIONS
@@ -425,6 +414,8 @@ def setting_peer_ids(method,req):
 
 
 async def read_account_setting(client,actor,req,method,check):
+    if method in PRIVACY_READS:
+        return await read_privacy_state(client,actor,req,method,check)
     if method in PROFILE_READS:
         return await read_profile_setting(client,actor,req,method,check)
     if method in PREFERENCE_READS:

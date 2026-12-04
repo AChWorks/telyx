@@ -45,6 +45,7 @@ SUPPORTED_UPDATES=(
     types.UpdateUserTyping,types.UpdateAutoSaveSettings,types.UpdateSavedRingtones,
     types.UpdateRecentEmojiStatuses,types.UpdateStarsBalance,types.UpdateUserEmojiStatus,types.UpdateConfig,
     types.UpdateSavedDialogPinned,types.UpdatePinnedSavedDialogs,types.UpdateSavedReactionTags,
+    types.UpdatePeerSettings,types.UpdatePaidReactionPrivacy,types.UpdateContactsReset,
     types.UpdateNewEphemeralMessage,types.UpdateEditEphemeralMessage,types.UpdateDeleteEphemeralMessages,
 )
 
@@ -168,6 +169,14 @@ def normalize(update,actor):
         yield row(None,"saved_dialog_order_changed",readback_required=True)
     elif isinstance(update,types.UpdateSavedReactionTags):
         yield row(None,"saved_reaction_tags_changed",readback_required=True)
+    elif isinstance(update,types.UpdatePeerSettings):
+        # The native action bar may contain private links, unrelated
+        # identities and phone-derived details. Observe invalidation only.
+        yield row(peer_id(update.peer),"peer_settings_changed",readback_required=True)
+    elif isinstance(update,types.UpdatePaidReactionPrivacy):
+        yield row(None,"account_paid_reaction_privacy_changed",readback_required=True)
+    elif isinstance(update,types.UpdateContactsReset):
+        yield row(None,"account_contacts_changed",readback_required=True)
     elif isinstance(update,types.UpdateConfig):
         yield row(None,"account_config_changed",readback_required=True)
     elif isinstance(update,types.UpdateStarsBalance):

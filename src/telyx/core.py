@@ -588,6 +588,9 @@ class Core:
                             result["peer_selection_partial"]=True
                         result["peers"]=visible
                 elif method in SETTINGS_READS:
+                    if method=="contact_requirements_read":
+                        for mid in req.peer_ids:
+                            self.authority.check(req,method,marked_id=mid)
                     if method=="business_peer_read":
                         self.authority.check(req,method,marked_id=req.peer_id)
                     if method=="account_profile_music_source":
@@ -616,7 +619,7 @@ class Core:
                                 rule["peer_ids"]=[row["marked_id"] for row in visible]
                     if method in ("business_profile_read","business_connected_bots_list","account_extended_profile_read"):
                         result=self.authority.project_business(req,method,result)
-                    if method in ("close_friends_read","account_personal_channels_list","top_peers_read","saved_dialogs_list"):
+                    if method in ("close_friends_read","account_personal_channels_list","top_peers_read","saved_dialogs_list","contacts_ids_read","contacts_statuses_read"):
                         visible=self.authority.filter_rows(req,method,result["peers"],"marked_id")
                         if len(visible)!=len(result["peers"]):
                             result["peer_selection_partial"]=True
@@ -825,7 +828,7 @@ class Core:
                 self.authority.check_related_evidence(req,method,method,result)
                 return {"ok":True,"result":result}
             if method in ("chat_inspect","chat_links","chat_direct_messages_read","topic_read","topic_list","dialog_read",
-                          "chat_profile_appearance_read","chat_usernames_read","chat_username_check","chat_photo_read","chat_photo_history"):
+                          "dialog_peer_settings_read","chat_profile_appearance_read","chat_usernames_read","chat_username_check","chat_photo_read","chat_photo_history"):
                 result=await getattr(session,method)(req)
                 self.guard_evidence(req)
                 self.authority.check(req,method)

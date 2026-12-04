@@ -223,7 +223,7 @@ class EffectiveAuthority:
             selected=result.get("selected_admin_id",intent.get("admin_id"))
             if selected is not None:
                 self.check(req,method,marked_id=selected)
-        if action in ("top_peer_reset","contact_note_read","contact_note_set","chat_discussion_set","account_privacy_set","close_friends_set", "account_authorization_set","account_authorization_revoke","business_greeting_set","business_away_set",
+        if action in ("contact_requirements_read","account_paid_reaction_privacy_read","top_peer_reset","contact_note_read","contact_note_set","chat_discussion_set","account_privacy_set","close_friends_set", "account_authorization_set","account_authorization_revoke","business_greeting_set","business_away_set",
                       "account_personal_channel_set","business_connection_set","business_peer_set") or (action and action.startswith(("folder_","community_","saved_","account_profile_music_"))):
             for identifier in (set(intent.get("affected_peer_ids",[]))|set(result.get("affected_peer_ids",[]))|
                                set((progress or {}).get("affected_peer_ids",[]))):

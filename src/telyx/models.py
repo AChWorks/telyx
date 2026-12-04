@@ -621,6 +621,31 @@ class BusinessChatLinkDelete(BusinessChatLinkReference,AccountOperation):
     pass
 
 
+class ContactRequirements(AccountScope):
+    peer_ids: list[Annotated[int,Field(gt=0,le=2**63-1)]] = Field(min_length=1)
+
+    @field_validator("peer_ids")
+    @classmethod
+    def distinct_users(cls,value):
+        if len(set(value))!=len(value):
+            raise ValueError("provide distinct native user IDs")
+        return value
+
+
+class PrivateDialogConfigure(Operation):
+    field: Literal["translations_disabled","ttl_period"]
+    value: bool | int
+
+    @model_validator(mode="after")
+    def native_value(self):
+        if self.field=="translations_disabled":
+            if type(self.value) is not bool:
+                raise ValueError("translation popup setting requires a boolean")
+        elif type(self.value) is not int or not 0<=self.value<=2**31-1:
+            raise ValueError("provide a nonnegative native TTL in seconds")
+        return self
+
+
 class AccountPreferenceRead(AccountScope):
     field: Literal["contact_signup_silent","default_history_ttl_seconds",
                    "account_ttl_days","authorization_ttl_days"]
@@ -3791,6 +3816,12 @@ CORE_METHODS = {
     "account_authorizations_list": MethodContract(AuthorizationList, "Read native session, Web Login or passkey inventory with scoped references, never raw identifiers or credentials.", scenario=True, account_wide=True),
     "account_authorization_set": MethodContract(AuthorizationSet, "Patch one exact session's native confirmation, encrypted-chat or call settings; verify readback.", "account_mutation", scenario=True, account_wide=True),
     "account_authorization_revoke": MethodContract(AuthorizationRevoke, "Revoke one exact other session, Web Login or passkey; verify absence and retain original operation evidence. Current-session logout is a separate lifecycle.", "account_mutation", scenario=True, account_wide=True),
+    "account_content_policy_read": MethodContract(AccountScope, "Read provider sensitive-content settings and whether the provider permits changing them; no filtering change.", scenario=True, account_wide=True),
+    "account_terms_read": MethodContract(AccountScope, "Read pending native terms update, consent text and minimum age metadata; never automatically accept or delete an account.", scenario=True, account_wide=True),
+    "account_paid_reaction_privacy_read": MethodContract(AccountScope, "Read actual native default paid-reaction privacy without sending a paid reaction or changing its visibility.", scenario=True, account_wide=True),
+    "contacts_ids_read": MethodContract(AccountScope, "Read native contact ID inventory; separate unresolved/hidden contacts from exact Telegram IDs without resolving phone numbers.", scenario=True, account_wide=True),
+    "contacts_statuses_read": MethodContract(AccountScope, "Read accessible native contact presence states; preserve approximate and unknown status, without inferring hidden activity.", scenario=True, account_wide=True),
+    "contact_requirements_read": MethodContract(ContactRequirements, "Read native contact admission requirements for explicit authorized user IDs; no message, purchase or contact import.", scenario=True, account_wide=True),
     "account_security_read": MethodContract(AccountScope, "Read native two-step verification/recovery status without password, email address, hint or SRP material.", scenario=True, account_wide=True),
     "account_privacy_read": MethodContract(PrivacyRead, "Read ordered native rules and marked peer exceptions for one privacy key.", scenario=True, account_wide=True),
     "account_privacy_set": MethodContract(PrivacySet, "Replace one explicit native privacy key's ordered rule vector; verify readback and related peers.", "account_mutation", scenario=True, account_wide=True),
@@ -3926,6 +3957,9 @@ CORE_METHODS = {
     "bot_delete": MethodContract(BotOperation, "Irreversibly delete only the explicitly authorized dedicated bot after exact target confirmation.", "bot_mutation", token_reference=True),
     "identity": MethodContract(Scope, "Connect/reuse the selected session and verify the actual user and configured bot/group/channel identity.", scenario=True),
     "membership_read": MethodContract(Scope, "Read actual selected-account membership and role in a configured group or channel; unknown is not absence.", scenario=True),
+    "dialog_peer_settings_read": MethodContract(Scope, "Read native action-bar/trust metadata and, for a private dialog, call/voice/privacy, protection origin, translation-popup and TTL settings. No phone number or private management link.", scenario=True, account_wide=True),
+    "dialog_private_configure": MethodContract(PrivateDialogConfigure, "Set explicit private-dialog translation-popup preference or history TTL with native readback; no translation request, no retroactive deletion request.", "membership_mutation", scenario=True, account_wide=True),
+    "dialog_contact_bar_dismiss": MethodContract(Operation, "Explicitly dismiss the selected dialog's native report/contact action bar; verify actual flags. Does not report, block, add or share contacts.", "membership_mutation", scenario=True, account_wide=True),
     "dialog_read": MethodContract(Scope, "Read exact native dialog archive/pin/read/notification/draft state.", scenario=True, account_wide=True),
     "dialog_configure": MethodContract(DialogConfigure, "Set archive, pin, manual unread mark or explicit notification flags and message/story sound choices; verify readback.", "membership_mutation", scenario=True, account_wide=True),
     "dialog_read_history": MethodContract(DialogReadHistory, "Mark history read through the selected or observed latest message (at most the observed top ID); verify native read pointer.", "membership_mutation", scenario=True, account_wide=True),
@@ -4042,7 +4076,7 @@ PARTICIPANT_MUTATIONS = frozenset(name for name in MEMBERSHIP_MUTATIONS
 PARTICIPANT_ACTIONS = PARTICIPANT_MUTATIONS | {"participant_read","participant_list","participant_request_list"}
 CHAT_MUTATIONS = frozenset(
     name for name in MEMBERSHIP_MUTATIONS if name.startswith(("chat_","community_","monoforum_","invite_admin_","topic_","dialog_")))
-CHAT_ACTIONS = CHAT_MUTATIONS | {"chat_profile_appearance_read","chat_usernames_read","chat_username_check","chat_photo_read","chat_photo_history","chat_inspect","chat_links","chat_direct_messages_read","monoforum_list","monoforum_read","monoforum_history","community_inspect","community_link_requests","community_participant_chats","invite_admin_list","invite_admin_link","invite_admin_owners","invite_admin_importers","topic_list","topic_read","dialog_read"}
+CHAT_ACTIONS = CHAT_MUTATIONS | {"dialog_peer_settings_read","chat_profile_appearance_read","chat_usernames_read","chat_username_check","chat_photo_read","chat_photo_history","chat_inspect","chat_links","chat_direct_messages_read","monoforum_list","monoforum_read","monoforum_history","community_inspect","community_link_requests","community_participant_chats","invite_admin_list","invite_admin_link","invite_admin_owners","invite_admin_importers","topic_list","topic_read","dialog_read"}
 INTERACTION_READS = frozenset({"message_read_receipts","inline_query_read","message_search","message_interaction_read","scheduled_list","chat_send_as_read","suggested_post_read"})
 INTERACTION_MUTATIONS = frozenset({"message_moderate_delete","live_location_edit","live_location_stop","bot_start","bot_share_peers","inline_result_send","suggested_post_propose_free","suggested_post_propose_media_free","suggested_post_propose_payload_free","suggested_post_decide_free","quick_reply_send","chat_send_as_set","message_reactions_set","message_pin_set","poll_create","poll_vote","poll_close",
                                   "scheduled_create","scheduled_create_media","scheduled_create_payload","scheduled_edit","scheduled_edit_media","scheduled_edit_payload","scheduled_cancel","scheduled_send"})

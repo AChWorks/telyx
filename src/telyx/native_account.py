@@ -38,6 +38,22 @@ async def self_snapshot(client, actor, check_context):
     return user,response.full_user
 
 
+def status_projection(native):
+    value={}
+    if isinstance(native,types.UserStatusOnline):
+        value.update(status="online",expires=native.expires.isoformat() if native.expires is not None else None)
+    elif isinstance(native,types.UserStatusOffline):
+        value.update(status="offline",was_online=native.was_online.isoformat() if native.was_online is not None else None)
+    elif isinstance(native,(types.UserStatusRecently,types.UserStatusLastWeek,types.UserStatusLastMonth)):
+        value.update(status={types.UserStatusRecently:"recently",types.UserStatusLastWeek:"last_week",
+                             types.UserStatusLastMonth:"last_month"}[type(native)])
+    elif native is None or isinstance(native,types.UserStatusEmpty):
+        value.update(status="unknown")
+    else:
+        value.update(status="unknown",native_type=type(native).__name__)
+    return value
+
+
 async def read_profile(client, actor, check_context):
     user,full=await self_snapshot(client,actor,check_context)
     return {"user_id": actor, "first_name": user.first_name or "",

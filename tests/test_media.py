@@ -62,6 +62,8 @@ class NativeMediaTests(unittest.IsolatedAsyncioTestCase):
         self.bot = types.User(id=202, bot=True, username="fixture_bot")
         self.client = AsyncMock()
         self.session.resolve = AsyncMock(return_value=(self.client, self.bot))
+        self.session.client=self.client
+        self.session.targets["probe"]=self.bot
 
     def downloaded(self, content):
         async def native_download(message, file, **options):
@@ -256,6 +258,7 @@ class NativeMediaTests(unittest.IsolatedAsyncioTestCase):
         native = message(media)
         with patch.object(client, "get_messages", AsyncMock(return_value=native)):
             self.session.resolve.return_value = (client, self.bot)
+            self.session.client=client
             for include_content in (True, False):
                 result = await self.session.download_media("probe", 71, include_content)
                 self.assertEqual(result["content_sha256"], hashlib.sha256(CONTENT).hexdigest())
