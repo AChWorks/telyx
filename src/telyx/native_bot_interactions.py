@@ -97,14 +97,19 @@ async def prepare_start(client,entity,bot,actor,req,check,authorize,progress):
              "destination_marked_id":marked,
              "start_param_sha256":hashlib.sha256(req.start_param.encode()).hexdigest()}
     if marked==bot_id:
-        expected="/start "+req.start_param
+        command="/start"
     else:
         if not username:
             raise TelyxError("bot_start_username_unavailable")
-        expected="/start@"+username+" "+req.start_param
+        command="/start@"+username
+    expected=command+" "+req.start_param
 
     def match(message):
-        return same_outgoing(message,marked,actor,types.Message) and message.message==expected
+        # Telegram may expose only the command in the sender's history.
+        # For the exact native request, correlate the acknowledgement and
+        # readback; do not conflate command identity with the bot receiving
+        # the parameter. A different parameter is still a mismatch.
+        return same_outgoing(message,marked,actor,types.Message) and message.message in (command,expected)
 
     async def invoke():
         check()
@@ -121,7 +126,10 @@ async def prepare_start(client,entity,bot,actor,req,check,authorize,progress):
             if not match(message) or message.id!=mid:
                 raise TelyxError("bot_start_message_unconfirmed")
             # A deep-link parameter can be a credential; keep only digest.
-            return {"message_id":mid,"outgoing":True,**context,"basis":"native_bot_start_readback"}
+            echoed=message.message==expected
+            return {"message_id":mid,"outgoing":True,**context,"parameter_echoed":echoed,
+                    "parameter_verification":"sender_history_echo" if echoed else "provider_omitted_parameter",
+                    "bot_receipt_verified":False,"basis":"native_bot_start_readback"}
         except Exception as exc:
             raise native_readback_error("bot_start_readback_unconfirmed",exc) from None
     return invoke,context

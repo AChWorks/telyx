@@ -8,13 +8,11 @@ import hashlib
 import unittest
 from datetime import datetime,timezone
 
-from telethon import functions,types,errors
+from telethon import functions,types
 from telyx.config import AccountAccess
-from telyx.models import BotActorReplyMarkup
 from telyx.native_bot_interactions import shared_peer_fields
 from telyx.native_updates import normalize
 from telyx.peers import peer_id
-from telyx.telegram import serialize_message
 from test_peer_contexts import ContextTests,BOT,HUMAN,SUPERGROUP,CHANNEL,native_message
 from test_core import SCOPE
 from test_scenario import ref,step
@@ -56,6 +54,8 @@ class NativeBotInteractionTests(unittest.IsolatedAsyncioTestCase):
             result=await self.call(alias,"bot_start",**args)
             self.assertTrue(result["ok"],result)
             self.assertEqual(result["result"]["message_id"],message.id)
+            self.assertTrue(result["result"]["parameter_echoed"])
+            self.assertFalse(result["result"]["bot_receipt_verified"])
             self.assertEqual(result["result"]["start_param_sha256"],hashlib.sha256(payload.encode()).hexdigest())
             self.assertNotIn(payload,str(result))
             self.assertEqual(result["intent"]["source_marked_id"],BOT.id)
@@ -68,6 +68,22 @@ class NativeBotInteractionTests(unittest.IsolatedAsyncioTestCase):
         for method,extra in (("bot_start",{"start_param":"fixture_supergroup","source_target":"probe"}),("operation",{})):
             denied=await self.call("supergroup",method,operation_id="supergroup-start",**extra)
             self.assertEqual(denied["error"]["kind"],"authority_peer_denied",denied)
+
+    async def test_start_native_sender_history_can_omit_parameter(self):
+        self.fixture()
+        args={"operation_id":"opaque-start","start_param":"fixture_parameter"}
+        self.client.get_messages.return_value=native_message(self.bot,text="/start")
+        async def send(req):
+            self.assertEqual(req.start_param,args["start_param"])
+            return types.Updates([types.UpdateMessageID(71,req.random_id)],[],[],NOW,0)
+        self.client.side_effect=send
+        r=await self.call("probe","bot_start",**args)
+        self.assertTrue(r["ok"],r)
+        self.assertFalse(r["result"]["parameter_echoed"])
+        self.assertEqual(r["result"]["parameter_verification"],"provider_omitted_parameter")
+        self.assertFalse(r["result"]["bot_receipt_verified"])
+        self.assertEqual(await self.call("probe","bot_start",**args),r)
+        self.assertEqual(self.client.await_count,1)
 
     async def test_start_unknown_ack_never_repeats(self):
         self.fixture()

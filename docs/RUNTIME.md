@@ -313,8 +313,11 @@ the ordinary history path does not apply to a Community.
 Native bot deep links use Telegram's StartBot operation rather than
 simulating a typed command. For a group, select the group and an explicit
 configured source bot (the ordinary membership workflow is separate).
-Only the native command and its exact message readback prove delivery;
-do not assume that the bot handled the parameter. Use synthetic start
+The native acknowledgement and exact sender message readback establish the
+command. Telegram may return only /start without echoing the parameter;
+parameter_echoed and parameter_verification distinguish the actual
+sender-side evidence. bot_receipt_verified is false unless a separate
+bot-side observation is obtained; no claim about the bot's handling. Use synthetic start
 parameters for testing: ordinary message history and scenario fixtures
 can contain the actual command even though operation evidence uses its digest.
 
