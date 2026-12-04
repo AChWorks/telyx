@@ -5,6 +5,7 @@
 
 """Public method discovery and exact local runtime source identity."""
 import hashlib
+import re
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
@@ -57,25 +58,65 @@ def runtime_identity():
             "telethon_version": installed_version("Telethon"), "mcp_version": installed_version("mcp")}
 
 
+def _words(value):
+    return re.findall(r"[^\W_]+", value.casefold())
+
+
+def _term_matches(term, words):
+    # Match whole words and ordinary singular/plural forms, not unrelated
+    # substrings (e.g. "send" must not match "sender").
+    return any(term == word or term + "s" == word or term + "es" == word
+               or word + "s" == term or word + "es" == term for word in words)
+
+
+def _search_rank(terms, name, description=""):
+    """Prefer exact names and concise action names over incidental mentions."""
+    name_words = set(_words(name))
+    description_words = _words(description)
+    searchable = name_words | set(description_words)
+    if not terms or not all(_term_matches(term, searchable) for term in terms):
+        return None
+    task_prefix = len(terms) <= len(description_words) and all(
+        _term_matches(term, [word]) for term, word in zip(terms, description_words))
+    return (set(terms) != name_words, not task_prefix,
+            -sum(_term_matches(term, name_words) for term in terms),
+            len(name_words), name)
+
+
 def describe_methods(req, runtime, *, token_reference=None, target_kind=None):
     if req.method is not None and req.method not in PUBLIC_METHODS:
         raise TelyxError("unknown_method")
+    selected = ([(req.method, PUBLIC_METHODS[req.method])] if req.method is not None
+                else list(PUBLIC_METHODS.items()))
+    if req.query is not None:
+        terms = _words(req.query)
+        matches = [(_search_rank(terms, name, spec.description), name, spec)
+                   for name, spec in selected]
+        selected = [(name, spec) for rank, name, spec in sorted(
+            (row for row in matches if row[0] is not None), key=lambda row: row[0])]
+    filtered = req.method is not None or req.query is not None
+    names = {name for name, _ in selected}
     actions = []
-    for name, spec in PUBLIC_METHODS.items():
-        if req.method is not None and req.method != name:
-            continue
+    for name, spec in selected:
         item = {"method": name, "effect": spec.effect, "scenario": spec.scenario,
                 "requires_token_reference": spec.token_reference}
-        if req.method is not None:
+        if filtered:
             item["description"] = spec.description
         if req.include_schema:
             item["input_schema"] = method_schema(spec)
         actions.append(item)
+    scenario_actions = SCENARIO_ACTIONS
+    if filtered:
+        scenario_actions = SCENARIO_ACTIONS & names
+        if req.method is None:
+            # Scenario-only actions have no public MCP/REST method.
+            scenario_actions |= {name for name in SCENARIO_ACTIONS - PUBLIC_METHODS.keys()
+                                 if _search_rank(terms, name) is not None}
     result = {"runtime": runtime, "basis": "local_contract_not_provider_verification",
-              "actions": actions, "scenario_actions": sorted(SCENARIO_ACTIONS)}
+              "actions": actions, "scenario_actions": sorted(scenario_actions)}
     if req.provider_types is not None:
         result["provider_schema"] = native_type_catalog(req.provider_types, typed_entities=TYPED_ENTITIES)
-    if req.include_schema and req.method in (None, "bot_configure", "bot_inspect"):
+    if req.include_schema and (not filtered or names & {"bot_configure", "bot_inspect"}):
         result["bot_settings"] = {name: {"selectors": list(spec.selectors),
             "value_schema": TypeAdapter(spec.value_type).json_schema(),
             "native_getter": spec.getter, "native_setter": spec.setter}

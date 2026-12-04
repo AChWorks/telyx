@@ -174,7 +174,7 @@ JSON request/result. CLI and API operations:
 
 | Method | Additional arguments (all scoped calls require network/account/target) |
 | --- | --- |
-| capabilities | optional scope object, method name, include_schema (default false), provider_types category; installed runtime, typed contracts and SDK discovery without a Telegram request |
+| capabilities | optional scope object, exact method name, task-word query, include_schema (default false), provider_types category; installed runtime, typed contracts and SDK discovery without a Telegram request |
 | account_profile | network/account; verified native own profile and Premium flag, without phone or credentials |
 | account_profile_update | network/account, operation_id and explicit first_name, last_name and/or about; omitted fields preserved |
 | profile_color_catalog, profile_background_emojis | network/account; catalog adds kind (message/profile); provider palette IDs, optional light/dark colors, hidden status, boost metadata and suggested custom emoji IDs |
@@ -1134,8 +1134,14 @@ printf '%s\n' '{"method":"send","include_schema":true}' |
   telyx --state /private/telyx call capabilities
 ```
 
-Without a method selector this lists the available method contracts and
-scenario action names. An optional nested `scope` validates configured aliases
+Use `{"query":"create bot"}` to find matching public methods by name and
+description, with exact name words ranked first; then request the schema of
+the selected method. Schemas are optional. A filtered lookup returns only
+matching scenario actions, not the entire unrelated action list; scenario-only
+actions are separate from callable public methods. Without either selector,
+the full local method and scenario inventory remains available. This search
+does not add any execution path or replace effective Core authorization.
+An optional nested `scope` validates configured aliases
 and network and reports whether a token reference is configured, not its
 value or validity. Runtime identity includes the package version, dependencies
 and SHA-256 of the actual Python package source captured at startup; this

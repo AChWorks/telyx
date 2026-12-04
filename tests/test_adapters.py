@@ -389,9 +389,18 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue(discovered["configured_token_reference"])
                     self.assertRegex(discovered["runtime"]["source_sha256"], r"^[a-f0-9]{64}$")
                     self.assertIn("predicate", discovered["actions"][0]["input_schema"]["properties"])
-                    self.assertIn("delete_message", discovered["scenario_actions"])
-                    self.assertIn("send_album", discovered["scenario_actions"])
-                    self.assertIn("fixture", discovered["scenario_actions"])
+                    self.assertEqual(discovered["scenario_actions"], ["wait_event"])
+                    full = (await core.dispatch("capabilities", {}))["result"]
+                    self.assertIn("delete_message", full["scenario_actions"])
+                    self.assertIn("send_album", full["scenario_actions"])
+                    self.assertIn("fixture", full["scenario_actions"])
+                    search_args = {"scope": SCOPE, "query": "bot create"}
+                    search_result = await core.dispatch("capabilities", search_args)
+                    self.assertTrue(search_result["ok"], search_result)
+                    self.assertEqual(search_result["result"]["actions"][0]["method"], "bot_create")
+                    self.assertNotIn("input_schema", search_result["result"]["actions"][0])
+                    self.assertEqual((await local.post("/v1/capabilities", json=search_args)).json(),
+                                     search_result)
                     self.assertTrue(discovered["provider_schema"]["types"])
                     self.assertEqual((await local.post("/v1/capabilities", json=cap_args)).json(), capabilities)
                     typed_plan = {"run_id": "typed-assertion", "steps": [
@@ -414,6 +423,7 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual((await local.post("/v1/scenario_list", json=list_args)).json(), list_result)
                     for method, payload, expected_result in (
                         ("capabilities", setting_args, setting_result),
+                        ("capabilities", search_args, search_result),
                         ("scenario_list", list_args, list_result),
                         ("capabilities", cap_args, capabilities),
                         ("scenario_run", typed_plan, typed_result),
@@ -494,6 +504,7 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                     async def check_mcp(session, transport):
                         for method, payload, expected_result in (
                             ("capabilities", setting_args, setting_result),
+                            ("capabilities", search_args, search_result),
                             ("scenario_list", list_args, await core.dispatch("scenario_list", list_args)),
                             ("capabilities", cap_args, capabilities),
                             ("scenario_run", typed_plan, typed_result),

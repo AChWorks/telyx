@@ -95,7 +95,8 @@ class Scope(AccountScope):
 
 class Capabilities(StrictModel):
     scope: Scope | None = None
-    method: str | None = Field(default=None, min_length=1)
+    method: str | None = Field(default=None, min_length=1, description="Exact public method name.")
+    query: str | None = Field(default=None, min_length=1, description="Search method names and descriptions by task-related words. Omit for the full inventory.")
     include_schema: bool = False
     provider_types: Literal["entities", "buttons", "media", "document_attributes"] | None = None
 
@@ -3759,7 +3760,7 @@ class MethodContract:
 # An action is registered once here; Core, API/CLI/MCP discovery, operation
 # reconciliation and scenario eligibility consume the same explicit contract.
 CORE_METHODS = {
-    "capabilities": MethodContract(Capabilities, "Discover local runtime identity and supported method contracts; optional selected scope or schema, no Telegram call."),
+    "capabilities": MethodContract(Capabilities, "Discover local runtime and public method contracts. Search by task words or request an exact method schema; omit filters for the full inventory. No Telegram call."),
     "account_message_effects_list": MethodContract(AccountScope, "Read native animated message effects and their actual Premium requirements.", scenario=True, account_wide=True),
     "account_entitlements_read": MethodContract(AccountScope, "Read verified own Premium flag and native purchase eligibility, feature order and applicable free/Premium limits.", scenario=True, account_wide=True),
     "account_premium_options": MethodContract(AccountScope, "Read actual native Premium subscription options without opening checkout or exposing payment URLs.", scenario=True, account_wide=True),
@@ -3935,7 +3936,7 @@ CORE_METHODS = {
     "account_operation": MethodContract(AccountOperation, "Inspect durable account-scoped operation evidence by original operation ID; no remote request.", account_wide=True),
     "account_operation_list": MethodContract(AccountOperationList, "List retained account-scoped operation summaries without Telegram access.", account_wide=True),
     "peer_history": MethodContract(PeerHistory, "Read history of an exact native marked peer ID without creating a local association; no local observation journal write.", scenario=True, account_wide=True),
-    "peer_discover": MethodContract(PeerDiscovery, "Enumerate native dialogs of the selected account; optional folder, search, result limit and marked-peer continuation. Actual provider identity, no implicit registration or membership.", scenario=True, account_wide=True),
+    "peer_discover": MethodContract(PeerDiscovery, "List chats and native dialogs of the selected account; search, optional folder, limit and marked-peer continuation. Actual provider identity, no implicit registration or membership.", scenario=True, account_wide=True),
     "peer_resolve": MethodContract(PeerSelector, "Resolve one exact marked peer ID or public username on the selected account; no local association.", scenario=True, account_wide=True),
     "peer_associate": MethodContract(PeerAssociation, "Verify the exact marked peer ID and reuse or create its stable local association for subsequent scoped operations; no remote mutation. Safe to repeat.", "local_write", scenario=True, account_wide=True),
     "target_list": MethodContract(AccountScope, "List configured target identities and effective account authority; no credential paths or contents."),
@@ -4005,7 +4006,7 @@ CORE_METHODS = {
     "managed_bot_access_set": MethodContract(ManagedBotAccessSet, "Explicitly replace the selected managed bot's native access settings; verify actual readback.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
     "bot_inspect": MethodContract(BotInspect, "Verify the dedicated bot identity and read legacy or selected native settings.", token_reference=True),
     "bot_create": MethodContract(BotCreate, "Create the configured dedicated bot via BotFather or native Managed Bots; retain its token privately.", "bot_mutation", token_reference=True),
-    "bot_configure": MethodContract(BotConfigure, "Change one typed dedicated-bot setting and verify actual readback; webhook effects are explicit.", "bot_mutation", token_reference=True),
+    "bot_configure": MethodContract(BotConfigure, "Configure one typed dedicated-bot setting (including webhook) and verify actual readback; webhook effects are explicit.", "bot_mutation", token_reference=True),
     "bot_rotate": MethodContract(BotRotate, "Rotate an authorized dedicated bot token via BotFather or native Managed Bots, verify the same bot and old-token rejection.", "bot_mutation", token_reference=True),
     "bot_delete": MethodContract(BotOperation, "Irreversibly delete only the explicitly authorized dedicated bot after exact target confirmation.", "bot_mutation", token_reference=True),
     "identity": MethodContract(Scope, "Connect/reuse the selected session and verify the actual user and configured bot/group/channel identity.", scenario=True),
@@ -4076,7 +4077,7 @@ CORE_METHODS = {
     "invite_admin_delete": MethodContract(InviteAdminDelete, "Delete one exact revoked invite and verify its absence in the native revoked inventory.", "membership_mutation", scenario=True, account_wide=True),
     "invite_admin_clear_revoked": MethodContract(InviteAdminClearRevoked, "Delete all revoked invites of the selected administrator and verify the native revoked inventory is empty.", "membership_mutation", scenario=True, account_wide=True),
     "participant_read": MethodContract(ParticipantRead, "Read one exact native member or channel participant's role and actual rights; distinguish unavailable evidence from absence.", scenario=True, account_wide=True),
-    "participant_list": MethodContract(ParticipantList, "Read a native paged participant or administrator list; native filter and explicit partial result, scoped by the selected account grant.", scenario=True, account_wide=True),
+    "participant_list": MethodContract(ParticipantList, "List group or channel members, participants or administrators; native filter, pagination and explicit partial result, scoped by the selected account grant.", scenario=True, account_wide=True),
     "participant_request_list": MethodContract(ParticipantRequestList, "List native pending join requests with provider pagination and explicit partial evidence.", scenario=True, account_wide=True),
     "participant_request_decide": MethodContract(ParticipantRequestDecision, "Approve or decline one exact pending join request; verify request absence and resulting membership.", "membership_mutation", scenario=True, account_wide=True),
     "participant_admin_set": MethodContract(ParticipantAdmin, "Set or remove administrator role for one exact user; native rights patch and rank with actual readback; no ownership transfer.", "membership_mutation", scenario=True, account_wide=True),
@@ -4094,11 +4095,11 @@ CORE_METHODS = {
     "account_diagnostics": MethodContract(AccountScope, "Inspect account-scoped local connection, event cursor and observation failures.", account_wide=True),
     "observation_recover": MethodContract(Scope, "Request SDK difference catch-up after verifying the selected peer; not proof of complete delivery.", scenario=True),
     "events": MethodContract(Events, "Read locally retained message/edit/delete and normalized native peer updates after the event cursor."),
-    "operation": MethodContract(Operation, "Inspect a durable operation outcome without performing a remote mutation."),
+    "operation": MethodContract(Operation, "Inspect or recover a durable operation outcome by its original operation ID without repeating the remote effect."),
     "checkpoint": MethodContract(Scope, "Resolve the bot and capture an event cursor before interactive test actions.", scenario=True),
     "wait_event": MethodContract(WaitEvent, "Wait for a scoped exact field match and/or typed JSON predicate; inspect timeout diagnostics.", scenario=True),
     "diagnostics": MethodContract(Scope, "Inspect local connection/cache, historical association, cursor and observation failures."),
-    "send": MethodContract(Send, "Send text with optional native UTF-16 entities or a reply to an exact message in the selected peer. Reuse the operation ID.", "message_mutation", scenario=True),
+    "send": MethodContract(Send, "Send a text message to the selected peer, optionally with native UTF-16 formatting or a reply. Reuse the operation ID.", "message_mutation", scenario=True),
     "forward_messages": MethodContract(ForwardMessages, "Native forward or copy exact messages from another configured peer of the selected account; correlate provider acknowledgement and destination readback. Reuse the operation ID.", "message_mutation", scenario=True),
     "edit_message": MethodContract(EditMessage, "Edit text/entities of an exact owned outgoing message in the selected peer; verify the returned message.", "message_mutation", scenario=True),
     "delete_message": MethodContract(DeleteMessage, "Delete an exact outgoing message with explicit revoke choice; verify acknowledgement and local absence.", "message_mutation", scenario=True),

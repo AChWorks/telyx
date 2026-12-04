@@ -40,31 +40,34 @@ supports Main/Test phone-code and QR sign-in and adoption, manages API applicati
 private credentials, and provides guided target, interaction, scenario and
 evidence workflows. AI-assisted dedicated bot provisioning uses the unified account authority
 (Full Management includes provisioning) and the same Core as the terminal. See
-[account and bot lifecycle](docs/LIFECYCLE.md). The comprehensive development
-candidate extends native peer discovery and stable association, ordinary
-channel/group membership workflows, private invitation inspection and join,
-account profile, native account/channel appearance and profile tabs, ordered profile music, ordered privacy rules, global privacy/preferences, native notification defaults, editable/collectible usernames, Close Friends, native session/Web Login/passkey inventory and exact authorization management, two-step verification and consent/content-policy metadata, native contact admission and presence, private-dialog protection/TTL and translation preferences, known-user contacts and main/Stories blocklists, native group/channel/forum
-creation and one-way conversion, extended chat settings, reaction policies,
-discussion links, native Community configuration, administration, moderation and link-request management, direct-message channel/monoforum
-configuration and scoped user-thread reads, topic lifecycle, scoped media/album
-and account-specific topic interactions, custom and shared dialog folders with
-invite administration, selected import/update/leave and cross-account reference
-joins, archive/read/notification/draft management, native Saved Messages source buckets and tags, participant/administrator
-rights, join-request decisions, private invite administration/importer history/revoked-link cleanup and automatic
-cross-account invite-reference joins, native Forward/Copy, normalized account and peer updates, explicit SDK catch-up and durable scoped observations,
-exact topic and user-thread attachment and callback context, native search/polls/scheduled text, files and contact/location messages,
-free text/file/contact/location suggested posts and native price observations, Business connection, owned chat links and peer-state management, native Premium/Stars inspection, media autosave and scoped unread-alert actions,
-text/file/contact/location Quick Replies, native Managed Bot provisioning and recovery, explicit Bot API actor text/contact/location/media operations, durable update capture, long polling, explicit queue acknowledgement and private authenticated webhook ingress, Business connection sends/edits, configurable AI access and
-verified resource references, conditional phases, parallel groups, parameterized matrices, explicit compensation/teardown and cooperative cancellation in scenarios. Native Bot API actor forwarding/copying, poll/quiz, caption/keyboard editing, message actions, typed inline results and edits, guest answers and correlated inline edits, native venue/dice/live-location workflows, structured rich messages with embedded media, temporary drafts, recipient-scoped ephemeral messages, live photos, HTML/inline widgets, bot forum topic lifecycle, Business message operations and manager-side credential replacement extend the same Core. See the
-[terminal guide](docs/TERMINAL.md#use-the-menu) and
-[runtime guide](docs/RUNTIME.md#configured-authority-development-candidate)
-for implemented contracts and [Issue #22](https://github.com/AChWorks/telyx/issues/22)
-for the remaining comprehensive development and qualification.
+[account and bot lifecycle](docs/LIFECYCLE.md). The candidate also supports broader account, peer, chat, Business and native
+interaction workflows. See the [runtime guide](docs/RUNTIME.md) for actual
+contracts and [current development scope](https://github.com/AChWorks/telyx/issues/22)
+for implementation and qualification boundaries.
 The local installation owner can create, verify and recover private offline
 state snapshots using the [backup and restore commands](docs/RUNTIME.md#private-state-backup-and-restore).
 Python 3.11+ with venv/ensurepip
 is required; see [installer prerequisites and recovery](docs/TERMINAL.md#install-or-update)
 for details. A complete local source checkout can still run `bash install.sh`.
+
+## Your first test
+
+1. Open `telyx`. In **Accounts & sessions > Add account**, select Main or
+   Test Network and privately sign in to or adopt your dedicated test account.
+   Follow the [account setup guide](docs/TERMINAL.md#use-the-menu).
+2. Start or reuse the **Core service**. In **Targets & bot lifecycle**, register
+   your test bot or prepare and create a dedicated bot with the authorized
+   account; see [bot lifecycle](docs/LIFECYCLE.md).
+3. Select the active target and open **Interactive chat**. Send a test message,
+   inspect the response and use the available keyboard actions. The same
+   selected account/network/peer works for later tests.
+4. Open **Scenarios** to build, import and run a reusable test plan. Inspect
+   the actual result and retained evidence; see [scenario execution](docs/SCENARIOS.md)
+   and [interactive test and diagnostics](docs/RUNTIME.md#interactive-test-and-diagnostics).
+5. For automation, use the CLI/private API, connect the standalone MCP server,
+   or use the existing AI Server Agent without another Telegram session.
+   See [MCP paths](docs/RUNTIME.md#mcp-paths). Discover only the relevant
+   contract when needed, e.g. `printf '%s\n' '{"query":"create bot"}' | telyx call capabilities`.
 
 ## Documentation
 

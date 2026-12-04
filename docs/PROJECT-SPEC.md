@@ -27,13 +27,39 @@ The initial published baseline establishes shared account/session ownership, nat
 - Extend media fidelity, album and voice/video support, efficient artifact handling, integrity checks, evidence search/export and operator-controlled retention. Keep private data protected and preserve necessary unfinished/uncertain recovery evidence. Permanent test history is not required: use configurable lifetimes, explicit maintenance, bounded replay/cursor semantics and storage reclamation without silently repeating a retired effect or imposing runtime action quotas. Preserve minimal active identity and ownership state; no implicit destructive cleanup or mandatory permanent tombstones.
 - Support complementary visual/Mini App and browser workflows, project-owned workload and fault/reconciliation qualification, and appropriately scoped group/channel/account test contexts. Cover concrete initial needs with reusable fixtures and the existing scenario/core contracts; extend only for demonstrated needs. Distinguish real network, synthetic provider-boundary and visual evidence. No unofficial standalone Telegram test-tool dependency, full Telegram simulator or unrestricted provider proxy. Established SDKs and standard browser/execution infrastructure remain suitable.
 
-## Comprehensive management scope
+## Practical management scope and delivery
 
-Owner-approved direction (2026-12-03): extend the existing toolkit comprehensively across the supported Telegram user-account, identity/authentication, contacts/dialogs, groups/channels/forums/membership, bot administration and integrations, native content and updates, Business/Premium, Mini Apps and entitled/financial/client workflows, scenarios, observability and operational management. The complete evolving capability and qualification matrix is owned by [Issue #22](https://github.com/AChWorks/telyx/issues/22); do not treat this summary as a smaller MVP. Assess actual SDK, actor, network, entitlement and client availability; explicit Owner disposition is required for material unavailable capabilities. Use the appropriate supported real client/SDK for features that require it; do not pretend the presence of a TL type proves a working feature. Keep ordinary authorized management usable without repetitive manual configuration. Model stable provider peer identity, verified actor/network, membership, topic/thread and optional business connection independently of local alias; distinguish discovery, local registration and actual provider state. Preserve actual installed account/session/registry/evidence and required existing consumer contracts. Capability availability is not an authorization grant. Resolve material public/access contract, UI/UX, new restrictions and consequential effects before activating them; do not silently expose unrelated resources or narrow existing legitimate use.
+Owner-approved direction (2026-12-04): maintain broad Telegram management,
+testing and automation capability for operators and AI. Prioritize successful
+end-to-end bot, account, chat and membership management, interaction, testing,
+automation and recovery rather than exhaustive parity with Telegram's native
+API. Business, Premium, Mini Apps and specialized client/provider workflows
+remain valid product directions; sequence work by actual practical value,
+feasibility, maintainability and release readiness. A new SDK method does not
+by itself require a new public tool, Terminal item or development task.
+Preserve useful implemented behavior and legitimate existing contracts;
+remove evidenced redundancy rather than impose arbitrary tool/feature counts.
+Release coherent, qualified workflow packages without waiting for every
+provider feature. The capability inventory, current priorities and evidence
+are owned by [Issue #22](https://github.com/AChWorks/telyx/issues/22).
+
+Keep human workflows task-oriented, searchable where breadth warrants it,
+and simple to start; retain appropriate advanced access. Make AI tools
+discoverable with concise intent-oriented names, accurate typed schemas and
+relevant results. Prefer supported client-native selective tool loading where
+qualified. Measure actual task success, steps, latency and token/context use
+rather than assume schema size is billed token use. Reuse the same Core and
+method metadata rather than build a second execution or catalog system.
+Capability discovery is not authorization; keep exact method contracts,
+scope, actor identity, effect/replay semantics and private state intact.
+Material public/access contract, UI/UX, new restrictions and consequential
+effects remain subject to Owner decisions. Assess real SDK, actor, network,
+entitlement and client availability; never advertise an unavailable operation
+as working or silently expose unrelated resources.
 
 The Owner approved opt-in Full Management, Custom Access and Read Only for AI on selected enrolled accounts. Preserve existing grants when no new grant is configured; make configured account-wide access practical without per-peer manual registration or repetitive approvals. Custom access can select actions and peer identities. The local operator manages the selected account independently through the same Core. Enforce effective delegated authority on direct requests and nested scenarios, never a role claimed in user-supplied JSON. The application-level grant is not an operating-system sandbox: arbitrary execution as the private state owner is administrative access. Preserve actual provider authentication, permissions, privacy/protected content and consequential-effect gates. No architecture approval activates new access on installed accounts.
 
-Native Forward/Copy must correlate the actual provider acknowledgement to exact destination messages, preserve observed origin/header distinctions including hidden origin, and verify actual readback without inventing fidelity or replaying uncertain effects. Native dialog discovery must handle supported typed dialog unions and report incomplete provider pagination as incomplete. Verify the approved full-screen Terminal workflows through real installed PTY use. Use the Agent-managed browser for official Telegram Web qualification; authenticated interactions and genuine native mobile/Desktop acceptance remain separate from protocol or mobile-sized browser tests. The Owner authorized isolated, enrolled Main and Test Network accounts for actual candidate qualification on 2026-12-03; reuse these accounts and keep network-specific evidence boundaries. No interim release before all accepted development is completed.
+Native Forward/Copy must correlate the actual provider acknowledgement to exact destination messages, preserve observed origin/header distinctions including hidden origin, and verify actual readback without inventing fidelity or replaying uncertain effects. Native dialog discovery must handle supported typed dialog unions and report incomplete provider pagination as incomplete. Verify the approved full-screen Terminal workflows through real installed PTY use. Use the Agent-managed browser for official Telegram Web qualification; authenticated interactions and genuine native mobile/Desktop acceptance remain separate from protocol or mobile-sized browser tests. The Owner authorized isolated, enrolled Main and Test Network accounts for actual candidate qualification on 2026-12-03; reuse these accounts and keep network-specific evidence boundaries.
 
 Use product-local contracts and shared primitives rather than speculative shared packages or services. Future capabilities should reuse the established identity, operation, observation and adapter contracts. Discover installed native SDK types and actual verified provider capabilities; derive compatible typed handling where possible rather than maintaining redundant per-feature adapters. Keep observation, local contract availability, provider-accepted effects and live qualification distinct. Native schema discovery does not authorize arbitrary RPC calls. Qualify comprehensive single-account and same-network multi-account workflows with separately operator-authorized sessions, without requiring one to finish before the other. Qualify actual supported paths, including guided enrollment and direct hosted MCP access.
 The optional native OpenAI Secure MCP Tunnel must be offered during
