@@ -20,6 +20,7 @@ import re
 import shlex
 import shutil
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -51,6 +52,22 @@ def exists(path):
 def connection_rejection(status):
     code = status.get("health", {}).get("control_plane", {}).get("poll_observations", {}).get("http_status")
     return code if code in (401, 403, 404) else None
+
+
+def user_runtime_directory():
+    """Resolve the current user's systemd runtime, not an inherited foreign session."""
+    value = os.environ.get("XDG_RUNTIME_DIR")
+    if value:
+        path = Path(value)
+        if path.is_absolute():
+            try:
+                info = path.stat()
+                if stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid():
+                    return path
+            except OSError:
+                # runuser/su may retain an inaccessible administrator runtime.
+                pass
+    return Path("/run/user") / str(os.getuid())
 
 
 def native_env():
@@ -163,7 +180,7 @@ class TunnelManager:
         self.tunnel_unit = f"telyx-tunnel-{suffix}.service"
         self.runtime_name = f"telyx-tunnel-{suffix}"
         self.unit_dir = Path(unit_dir or Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "systemd/user")
-        self.runtime_dir = Path(runtime_dir or os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
+        self.runtime_dir = Path(runtime_dir) if runtime_dir is not None else user_runtime_directory()
         self.health_socket = self.runtime_dir / self.runtime_name / "health.sock"
 
     def configured(self):
@@ -206,17 +223,15 @@ class TunnelManager:
         # Only the current user's manager. Never run a user-writable service
         # as root on behalf of another account.
         env = os.environ.copy()
-        bus = self.runtime_dir / "bus"
-        private_bus = self.runtime_dir / "systemd/private"
-        if bus.exists() or private_bus.exists():
-            # Headless/system accounts can have a running user manager
-            # without a PAM login shell or the optional session bus.
-            env["XDG_RUNTIME_DIR"] = str(self.runtime_dir)
+        # Never reuse another login's bus address, including while logind
+        # is still creating the selected runtime. systemctl can use the
+        # private manager socket when the optional session bus is absent.
+        env["XDG_RUNTIME_DIR"] = str(self.runtime_dir)
+        env.pop("DBUS_SESSION_BUS_ADDRESS", None)
+        try:
+            bus = self.runtime_dir / "bus"
             if bus.exists():
                 env["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=" + str(bus)
-            else:
-                env.pop("DBUS_SESSION_BUS_ADDRESS", None)
-        try:
             r = subprocess.run(["systemctl", "--user", *args], env=env,
                                capture_output=True, check=False)
         except OSError as exc:

@@ -895,6 +895,55 @@ class TunnelTests(unittest.TestCase):
             self.assertEqual(run.call_args.kwargs["env"]["DBUS_SESSION_BUS_ADDRESS"],
                              "unix:path=" + str(manager.runtime_dir / "bus"))
 
+    def test_foreign_inherited_runtime_is_ignored(self):
+        # Model the inaccessible directory left by root's runuser/su session.
+        foreign = Path("/run/user/0")
+        original_stat = Path.stat
+
+        def denied(path, *args, **kwargs):
+            if path == foreign:
+                raise PermissionError(13, "foreign runtime")
+            return original_stat(path, *args, **kwargs)
+
+        with patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(foreign),
+                                     "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/0/bus"}), \
+             patch.object(Path, "stat", denied):
+            manager = TunnelManager(self.state)
+        self.assertEqual(manager.runtime_dir, Path("/run/user") / str(os.getuid()))
+        self.assertEqual(manager.health_socket.parent.parent, manager.runtime_dir)
+
+    def test_runtime_selection_preserves_owned_directory_and_rejects_foreign_owner(self):
+        owned = self.state / "custom-runtime"
+        owned.mkdir(mode=0o700)
+        with patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(owned)}):
+            self.assertEqual(TunnelManager(self.state).runtime_dir, owned)
+            with patch("telyx.tunnel.os.getuid", return_value=owned.stat().st_uid + 1):
+                self.assertEqual(TunnelManager(self.state).runtime_dir,
+                                 Path("/run/user") / str(owned.stat().st_uid + 1))
+        with patch.dict(os.environ, {"XDG_RUNTIME_DIR": "relative-runtime"}):
+            self.assertEqual(TunnelManager(self.state).runtime_dir, Path("/run/user") / str(os.getuid()))
+
+    def test_no_manager_socket_does_not_reuse_inherited_bus(self):
+        manager = TunnelManager(self.state, runtime_dir=self.state / "not-created")
+        with patch.dict(os.environ, {"XDG_RUNTIME_DIR": "/foreign",
+                                     "DBUS_SESSION_BUS_ADDRESS": "unix:path=/foreign/bus"}), \
+             patch("telyx.tunnel.subprocess.run", return_value=subprocess.CompletedProcess([], 1, b"", b"")) as run:
+            manager.ctl("show-environment", check=False)
+        env = run.call_args.kwargs["env"]
+        self.assertEqual(env["XDG_RUNTIME_DIR"], str(manager.runtime_dir))
+        self.assertNotIn("DBUS_SESSION_BUS_ADDRESS", env)
+
+    def test_runtime_socket_probe_permission_error_is_typed(self):
+        manager = TunnelManager(self.state, runtime_dir=self.state / "denied")
+        with patch.object(Path, "exists", side_effect=PermissionError(13, "private path")), \
+             patch("telyx.tunnel.subprocess.run") as run:
+            with self.assertRaises(TelyxError) as failure:
+                manager.ctl("show-environment")
+        self.assertEqual(failure.exception.details["kind"], "tunnel_supervisor_unavailable")
+        self.assertEqual(failure.exception.details["stage"], "systemd")
+        self.assertEqual(failure.exception.details["errno"], 13)
+        run.assert_not_called()
+
     def test_native_env_removes_ambient_configuration_and_key(self):
         with patch.dict(os.environ, {"CONTROL_PLANE_API_KEY": "synthetic-secret",
                                     "OPENAI_API_KEY": "another-secret",
