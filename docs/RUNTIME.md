@@ -1474,7 +1474,12 @@ MCP call do not prove deferred model loading, client flag support or token
 savings. Do not create another MCP adapter solely to emulate these features.
 
 Discover only the relevant method and schema when using the machine CLI,
-a local MCP client or an existing Agent/Gateway. Native programmatic calls
+a local MCP client or an existing Agent/Gateway. The same task-word search
+ranks exact method names and ordered task/actor phrases before incidental
+mentions. When no literal match exists, common read/discovery verb synonyms
+can find existing read contracts; this fallback never substitutes a
+mutation for a read. Search is discovery, not an authority decision;
+Core validates the exact requested operation. Native programmatic calls
 are useful for combining predictable reads and projecting the specific
 fields a task needs. Load the needed tools before composing a program;
 return actual application status, errors and correlation IDs, not a

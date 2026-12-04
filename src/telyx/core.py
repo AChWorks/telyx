@@ -1043,8 +1043,6 @@ class Core:
             if method == "operation_list":
                 self.guard_evidence(req)
                 def visible_record(intent,response):
-                    if not self.authority.intent_visible(req,intent,method):
-                        return False
                     try:
                         self.authority.check_related_evidence(req,method,intent["action"],
                             response.get("result"),intent,response.get("progress"))
@@ -1233,16 +1231,9 @@ class Core:
                                                   record.get("result"), intent,record.get("progress"))
             return self.settle_operation_record(op_id, record)
         self.guard_evidence(req)
-        if intent.get("manager_bot_id") is not None or intent.get("action") in PARTICIPANT_MUTATIONS | CHAT_MUTATIONS | INTERACTION_MUTATIONS | BOT_ACTOR_MUTATIONS | {"click"} or has_related_route_evidence(intent,record.get("result"),record.get("progress")):
+        if intent.get("manager_bot_id") is not None or intent.get("action") in PARTICIPANT_MUTATIONS | CHAT_MUTATIONS | INTERACTION_MUTATIONS | BOT_ACTOR_MUTATIONS | {"click","forward_messages"} or has_related_route_evidence(intent,record.get("result"),record.get("progress")):
             self.authority.check_related_evidence(req,access_method,intent["action"],
                                                   record.get("result"),intent,record.get("progress"))
-        if intent.get("action") == "forward_messages":
-            source = Scope(network=req.network, account=req.account, target=intent["source_target"])
-            self.authority.check(source, access_method)
-            _, source_key = self.select(source)
-            self.guard_evidence(source)
-            if self.journal.recorded_identity(source_key, verified=True) != intent.get("source_identity"):
-                raise TelyxError("identity_configuration_changed")
         if intent.get("action") in LIFECYCLE_MUTATIONS:
             target = self.accounts[req.account].targets[req.target]
             if target.kind != "bot" or intent["username"] != username_key(target.username):

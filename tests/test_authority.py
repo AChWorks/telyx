@@ -211,6 +211,27 @@ class ForwardAuthorityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.call("channel","operation",operation_id="forward"))["error"]["kind"],"authority_peer_denied")
         self.assertEqual((await self.call("channel","operation_list"))["result"]["operations"],[])
 
+    async def test_forward_retained_results_recheck_source_association(self):
+        from telyx.store import binding_scope
+        self.configure_forward()
+        scope={**SCOPE,"target":"channel"}
+        plan={"run_id":"source-evidence","steps":[{"id":"forward","action":"forward_messages",
+              "scope":scope,"args":{"source_target":"human","message_ids":[71,72]}}]}
+        result=await self.core.dispatch("scenario_run",plan)
+        self.assertTrue(result["ok"],result)
+        operation_id=result["steps"][0]["response"]["operation_id"]
+        count=self.client.await_count
+        self.core.journal.invalidate(binding_scope("main","alice",("target","human")))
+        direct=await self.core.dispatch("operation",{**scope,"operation_id":operation_id})
+        self.assertEqual(direct["error"]["kind"],"identity_verification_required",direct)
+        self.assertEqual((await self.core.dispatch("operation_list",scope))["result"]["operations"],[])
+        self.assertEqual((await self.core.dispatch("scenario_list",{}))["result"]["runs"],[])
+        for method,payload in (("scenario_status",{"run_id":plan["run_id"]}),("scenario_run",plan)):
+            denied=await self.core.dispatch(method,payload)
+            self.assertEqual(denied["error"]["kind"],"identity_verification_required",denied)
+            self.assertNotIn("steps",denied)
+        self.assertEqual(self.client.await_count,count)
+
 del NativeFixture
 
 

@@ -319,7 +319,8 @@ class TaskMenu:
             return search_entries(query, (
                 (index, action if isinstance(action, str) else label,
                  label + (" " + CORE_METHODS[action].description
-                          if isinstance(action, str) else ""))
+                          if isinstance(action, str) else ""),
+                 isinstance(action, str) and CORE_METHODS[action].effect == "read")
                 for index, (label, action) in enumerate(entries)))
         while True:
             self.heading(title,scope)

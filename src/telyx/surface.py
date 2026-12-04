@@ -25,11 +25,11 @@ from .scenario import ScenarioRun, ScenarioStatus, ScenarioList, ScenarioMatrix,
 PUBLIC_METHODS = {
     "status": MethodContract(None, "Discover configured account aliases, networks and bot targets."),
     **CORE_METHODS,
-    "scenario_run": MethodContract(ScenarioRun, "Execute or recover an exact declarative scenario with a stable run ID.", "scenario"),
+    "scenario_run": MethodContract(ScenarioRun, "Run reusable bot tests or execute and recover an interrupted declarative scenario using its stable run ID.", "scenario"),
     "scenario_matrix_run": MethodContract(ScenarioMatrix, "Run explicit fixture/scope cases through the ordinary scenario journal; recover each original run ID.", "scenario"),
     "scenario_cancel": MethodContract(ScenarioStatus,"Cancel a running scenario cooperatively by exact run ID; drain in-flight effects and run explicitly declared cleanup.", "local_write"),
     "scenario_status": MethodContract(ScenarioStatus, "Inspect failed test or current scenario status by run ID, with durable step results; no execution."),
-    "scenario_list": MethodContract(ScenarioList, "Discover recorded scenario summaries with status, scope and pagination; no Telegram call."),
+    "scenario_list": MethodContract(ScenarioList, "List recorded scenarios, including active runs, with status, scope and pagination; no Telegram call."),
 }
 
 
@@ -91,62 +91,99 @@ _SEARCH_NOISE = frozenset("a an the please i want can could would you how do me 
 _SEARCH_CONNECTORS = frozenset("to from as of for in on with by and".split())
 
 
-def _term_matches(term, words):
-    # Match whole words and ordinary singular/plural forms, not unrelated
-    # substrings (e.g. "send" must not match "sender").
-    return any(term == word or term + "s" == word or term + "es" == word
-               or word + "s" == term or word + "es" == term for word in words)
+def _word_forms(term):
+    # Whole words and ordinary plural forms, not arbitrary substrings.
+    forms = {term, term + "s", term + "es"}
+    for suffix in ("s", "es"):
+        if term.endswith(suffix) and len(term) > len(suffix):
+            forms.add(term[:-len(suffix)])
+    return forms
 
 
-def _search_rank(query_words, name, description=""):
-    """Rank exact names and task phrases before incidental mentions."""
-    phrase = [word for word in query_words if word not in _SEARCH_NOISE]
-    terms = [word for word in phrase if word not in _SEARCH_CONNECTORS]
+# Read/discovery verb synonyms are fallback evidence only; never blur
+# mutation verbs or identities.
+_READ_WORDS = frozenset({"read", "get", "show", "list", "inspect", "check"})
+
+
+def _search_rank(query_words, phrase, terms, forms, name, description, read_fallback):
+    """Rank literal matches first; allow a read synonym only as fallback."""
     name_words = _words(name)
     description_words = [word for word in _words(description) if word not in _SEARCH_NOISE]
-    searchable = set(name_words) | set(description_words)
-    if not terms or not all(_term_matches(term, searchable) for term in terms):
+    name_terms = set(name_words)
+    searchable = name_terms | set(description_words)
+    missing = {term for term in terms if forms[term].isdisjoint(searchable)}
+    if missing and (not read_fallback or not missing <= _READ_WORDS or
+                    (name_terms | set(description_words[:1])).isdisjoint(_READ_WORDS)):
         return None
 
-    def phrase_at(words, offset):
-        return len(words) >= offset + len(phrase) and all(
-            _term_matches(term, [words[offset+i]]) for i, term in enumerate(phrase))
+    def phrase_at(offset):
+        return len(description_words) >= offset + len(phrase) and all(
+            description_words[offset+i] in forms[term] for i,term in enumerate(phrase))
 
-    return (name_words != query_words,
-            set(terms) != set(name_words),
-            not phrase_at(description_words, 0),
-            not any(phrase_at(description_words, i) for i in range(len(description_words))),
-            -sum(_term_matches(term, name_words) for term in terms),
+    # Prefer ordered task words and directional phrases such as "as bot"
+    # versus "to bot". Extra words in a specialized tool name are not
+    # evidence of the more general request.
+    prefix = 0
+    for term, word in zip(phrase, description_words):
+        if word not in forms[term]:
+            break
+        prefix += 1
+    pairs = sum(any(x in forms[a] and y in forms[b]
+                    for x,y in zip(description_words,description_words[1:]))
+                for a,b in zip(phrase,phrase[1:]))
+
+    return (bool(missing),
+            name_words != query_words,
+            terms != name_terms,
+            not phrase_at(0),
+            not any(phrase_at(i) for i in range(len(description_words))),
+            -pairs, -prefix,
+            -sum(not forms[term].isdisjoint(name_terms) for term in terms),
             len(name_words), name)
 
 
 def search_entries(query, entries):
-    """Rank (key, name, description) records without a separate search index."""
+    """Rank (key, name, description, read_fallback) from canonical contracts."""
     query = query.strip()
     if query.casefold().startswith("telyx_"):
         query = query[6:]
     words = _words(query)
+    phrase = [word for word in words if word not in _SEARCH_NOISE]
+    terms = set(phrase) - _SEARCH_CONNECTORS
+    if not terms:
+        return []
+    # Build query forms once, rather than recomputing plural and synonym
+    # comparisons for every word of every method. Do not cache user queries.
+    forms = {word: _word_forms(word) for word in phrase}
     ranked = []
-    for key, name, description in entries:
-        rank = _search_rank(words, name, description)
+    for key, name, description, read_fallback in entries:
+        rank = _search_rank(words, phrase, terms, forms, name, description, read_fallback)
         if rank is not None:
             ranked.append((rank, key))
-    return [key for _, key in sorted(ranked, key=lambda item: item[0])]
+    if not ranked:
+        return []
+    ranked.sort(key=lambda item:item[0])
+    relaxed = ranked[0][0][0]
+    return [key for rank,key in ranked if rank[0]==relaxed]
+
+
+# These three scenario primitives have no corresponding public tool.
+# Their search text describes the existing runner contract.
+_SCENARIO_PRIMITIVES = {
+    "assert": "Assert an expected value against actual evidence.",
+    "backend_assert": "Check backend state through a configured assertion hook.",
+    "fixture": "Provide literal fixture data for later steps.",
+}
 
 
 def search_methods(query, *, scenario=False):
     """Search existing names and descriptions; no extra executable registry."""
     names = SCENARIO_ACTIONS if scenario else PUBLIC_METHODS.keys()
-    # Scenario-only primitives already have a dedicated typed runner; their
-    # short explanations describe their actual behavior rather than new tools.
-    primitives = {
-        "assert": "Assert an expected value against actual evidence.",
-        "backend_assert": "Check backend state through a configured assertion hook.",
-        "fixture": "Provide literal fixture data for later steps.",
-    }
     return search_entries(query, (
         (name, name, PUBLIC_METHODS[name].description if name in PUBLIC_METHODS
-         else primitives.get(name, "")) for name in sorted(names)))
+         else _SCENARIO_PRIMITIVES.get(name, ""),
+         PUBLIC_METHODS[name].effect == "read" if name in PUBLIC_METHODS else True)
+        for name in sorted(names)))
 
 
 def describe_methods(req, runtime, *, token_reference=None, target_kind=None):

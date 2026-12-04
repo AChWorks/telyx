@@ -3,6 +3,7 @@
 # Original project: https://github.com/AChWorks/telyx
 # Additional attribution terms: see NOTICE.
 
+import asyncio
 import json
 import tempfile
 import unittest
@@ -106,6 +107,56 @@ class InviteReferenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(HASH,json.dumps(r))
         for path in self.state.glob("*.sqlite3*"):
             self.assertNotIn(HASH.encode(),path.read_bytes())
+
+    async def test_pre_submission_failure_and_skipped_step_remain_recoverable(self):
+        row,state=self.fixture("wrong_before")
+        self.assertTrue((await self.core.dispatch("identity",SOURCE))["ok"])
+        self.assertTrue((await self.core.dispatch("account_identity",ACCOUNT))["ok"])
+        join={"id":"join","action":"invite_join_reference","scope":ACCOUNT,
+              "args":{"source_account":"alice","source_target":"channel","invite_ref":invite_ref(row)}}
+        for name,step,expected_status,expected_kind in (
+                ("rejected",join,"failed","invite_identity_changed"),
+                ("negative",dict(join,expect_error={"kind":"invite_identity_changed"}),"passed","invite_identity_changed"),
+                ("skipped",dict(join,when={"actual":False,"equals":True}),"passed","step_skipped")):
+            with self.subTest(name=name):
+                plan={"run_id":"invite-"+name,"steps":[step]}
+                result=await self.core.dispatch("scenario_run",plan)
+                self.assertEqual(result["status"],expected_status,result)
+                self.assertEqual(result["steps"][0]["response"]["error"]["kind"],expected_kind)
+                self.assertEqual(await self.core.dispatch("scenario_status",{"run_id":plan["run_id"]}),result)
+                self.assertEqual(await self.core.dispatch("scenario_run",plan),result)
+                listing=await self.core.dispatch("scenario_list",{})
+                self.assertTrue(listing["ok"],listing)
+                self.assertIn(plan["run_id"],[item["run_id"] for item in listing["result"]["runs"]])
+        self.assertFalse(any(isinstance(x,functions.messages.ImportChatInviteRequest) for x in state["dest_calls"]))
+
+    async def test_running_invite_can_be_listed_before_intent_is_recorded(self):
+        row,state=self.fixture("wrong_before")
+        self.assertTrue((await self.core.dispatch("identity",SOURCE))["ok"])
+        self.assertTrue((await self.core.dispatch("account_identity",ACCOUNT))["ok"])
+        entered,release=asyncio.Event(),asyncio.Event()
+        original=self.source.side_effect
+        async def paused(req):
+            entered.set()
+            await release.wait()
+            return await original(req)
+        self.source.side_effect=paused
+        plan={"run_id":"invite-running","steps":[{"id":"join","action":"invite_join_reference","scope":ACCOUNT,
+            "args":{"source_account":"alice","source_target":"channel","invite_ref":invite_ref(row)}}]}
+        task=asyncio.create_task(self.core.dispatch("scenario_run",plan))
+        try:
+            await asyncio.wait_for(entered.wait(),2)
+            listing=await self.core.dispatch("scenario_list",{})
+            self.assertTrue(listing["ok"],listing)
+            self.assertEqual(listing["result"]["runs"][0]["status"],"running")
+            status=await self.core.dispatch("scenario_status",{"run_id":plan["run_id"]})
+            self.assertEqual(status["status"],"running")
+            self.assertIsNone(status["steps"][0]["response"])
+        finally:
+            release.set()
+            result=await task
+        self.assertEqual(result["status"],"failed",result)
+        self.assertEqual(result["steps"][0]["response"]["error"]["kind"],"invite_identity_changed")
 
     async def test_existing_custom_permissions_are_sufficient_even_without_preview_peer_id(self):
         row,state=self.fixture()

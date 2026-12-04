@@ -14,7 +14,11 @@ shortcuts and task-word search do not remove access to the full action
 inventory. Quick bot test builds a normal checkpoint/send/wait scenario,
 optionally with exact reply-to correlation and button-text evidence.
 Reusable and one-time tests use the same run-ID and recovery machinery.
-Advanced JSON plans use the same runner. See [terminal workflows](TERMINAL.md#use-the-menu).
+A running, skipped or pre-submission failed step does not invent a durable
+operation intent. Status and listing preserve that distinction. Retained
+provider evidence is rechecked against current configured authority,
+including the verified source association of a Forward/Copy, before
+disclosure or replay. Advanced JSON plans use the same runner. See [terminal workflows](TERMINAL.md#use-the-menu).
 
 Submit a JSON object with a stable, caller-chosen `run_id` and an ordered
 `steps` array. Each step has a unique `id`, an `action`, and `args`.

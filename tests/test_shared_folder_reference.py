@@ -128,6 +128,26 @@ class SharedFolderReferenceTests(unittest.IsolatedAsyncioTestCase):
         for path in self.state.glob("*.sqlite3*"):
             self.assertNotIn(SLUG.encode(),path.read_bytes())
 
+    async def test_rejected_reference_has_no_durable_intent_and_remains_visible(self):
+        state=self.fixture()
+        state["exported"]=True
+        self.assertTrue((await self.core.dispatch("account_identity",ALICE))["ok"])
+        self.assertTrue((await self.core.dispatch("account_identity",BOB))["ok"])
+        plan={"run_id":"wrong-folder-ref","steps":[{"id":"join","action":"folder_invite_join_reference",
+            "scope":BOB,"args":{"source_account":"alice","source_folder_id":3,
+                "invite_ref":"0"*64,"peer_ids":[MID]}}]}
+        result=await self.core.dispatch("scenario_run",plan)
+        self.assertEqual(result["status"],"failed",result)
+        step=result["steps"][0]["response"]
+        self.assertFalse(step["ok"])
+        self.assertNotIn("intent",step)
+        self.assertEqual(await self.core.dispatch("scenario_status",{"run_id":plan["run_id"]}),result)
+        self.assertEqual(await self.core.dispatch("scenario_run",plan),result)
+        listing=await self.core.dispatch("scenario_list",{})
+        self.assertTrue(listing["ok"],listing)
+        self.assertEqual(listing["result"]["runs"][0]["run_id"],plan["run_id"])
+        self.assertEqual(state["writes"],0)
+
     async def test_source_destination_and_existing_custom_grants(self):
         state=self.fixture()
         state["exported"]=True

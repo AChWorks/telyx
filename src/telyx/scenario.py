@@ -857,9 +857,15 @@ class ScenarioRunner:
         return encode([scope.network, scope.account, None])
 
     def check_related_result(self, scope, action, record, method):
-        if scope is None:
+        if scope is None or record is None:
             return
-        response = json.loads(record).get("response", {}) if record else {}
+        response = json.loads(record).get("response", {})
+        # Pre-submission failures and explicitly skipped steps have no
+        # provider result or durable intent. Preserve the original failure;
+        # never try to recover a source identity that was not recorded.
+        if response.get("ok") is False and all(response.get(field) is None
+                for field in ("result","intent","progress")):
+            return
         if action in ("wait_event","account_wait_event"):
             if response.get("ok") is True and isinstance(response.get("result"),dict):
                 self.core.authority.check_event(scope,method,response["result"])
@@ -873,7 +879,7 @@ class ScenarioRunner:
                     self.core.authority.check_event(scope,method,event)
             return
         if (isinstance(scope,Scope)
-                and action not in PARTICIPANT_ACTIONS | CHAT_ACTIONS | INTERACTION_ACTIONS | BOT_ACTOR_METHODS | {"click","download_media","download_artifact"}
+                and action not in PARTICIPANT_ACTIONS | CHAT_ACTIONS | INTERACTION_ACTIONS | BOT_ACTOR_METHODS | {"click","download_media","download_artifact","forward_messages"}
                 and not has_related_route_evidence(response.get("result"),response.get("intent"),response.get("progress"))):
             return
         self.core.authority.check_related_evidence(scope, method, action, response.get("result"),
@@ -894,17 +900,6 @@ class ScenarioRunner:
             raise TelyxError("scenario_peer_reference_changed")
         return actual
 
-    def check_forward_scope(self, scope, action, record, method):
-        if scope is None or action != "forward_messages":
-            return
-        # Completed evidence includes its verified source peer; do not disclose
-        # it through a destination-only grant.
-        response = json.loads(record).get("response", {}) if record else {}
-        intent = response.get("intent") or {}
-        if intent.get("source_target"):
-            self.checked_scope(Scope(network=scope.network, account=scope.account,
-                                     target=intent["source_target"]), method)
-
     def list_runs(self, req):
         if req.scope is not None:
             self.checked_scope(req.scope, "scenario_list")
@@ -917,7 +912,6 @@ class ScenarioRunner:
                     self.checked_scope(scope, "scenario_list")
                 for _, _, action, scope_json, _, record in self.store.rows(run_id):
                     scope = stored_scope(scope_json)
-                    self.check_forward_scope(scope, action, record, "scenario_list")
                     self.check_related_result(scope, action, record, "scenario_list")
             except TelyxError:
                 # Don't expose a reconfigured/removed identity's run ID or
@@ -955,7 +949,6 @@ class ScenarioRunner:
                 steps.append(item)
             else:
                 item = json.loads(record)
-                self.check_forward_scope(scope, action, record, method)
                 self.check_related_result(scope, action, record, method)
                 steps.append(item)
         result = {"ok": row[2] == "passed", "run_id": run_id,

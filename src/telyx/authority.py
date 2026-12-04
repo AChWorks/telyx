@@ -192,6 +192,13 @@ class EffectiveAuthority:
             _,key=self.core.select(source)
             if self.core.artifact_namespace(source,key)!=intent["source_namespace"]:
                 raise TelyxError("identity_configuration_changed")
+        if action == "forward_messages" and intent:
+            source = Scope(network=req.network, account=req.account, target=intent["source_target"])
+            self.check(source, method)
+            _, key = self.core.select(source)
+            self.core.guard_evidence(source)
+            if self.core.journal.recorded_identity(key, verified=True) != intent.get("source_identity"):
+                raise TelyxError("identity_configuration_changed")
         if action in ("inline_query_read","inline_result_send","bot_start"):
             evidence=intent if "source_identity" in intent else result
             # A failed read/preflight has no source observation to reveal.
@@ -423,15 +430,6 @@ class EffectiveAuthority:
             else:
                 visible.append(row)
         return visible
-
-    def intent_visible(self, req, intent, method):
-        try:
-            if intent.get("action") == "forward_messages":
-                self.check(req, method, target=intent["source_target"])
-            self.check_related_evidence(req,method,intent.get("action"),None,intent)
-            return True
-        except TelyxError:
-            return False
 
     def permits(self, req, method):
         try:

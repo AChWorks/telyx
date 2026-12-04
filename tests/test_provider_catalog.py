@@ -11,7 +11,7 @@ from telethon.tl.alltlobjects import LAYER
 from telyx.message_content import TextContent, native_entities, projected_entities, TYPED_ENTITIES
 from telyx.provider_catalog import span_entity_kinds, native_type_catalog
 from telyx.models import Capabilities
-from telyx.surface import PUBLIC_METHODS, CompactSchema, describe_methods, method_schema, runtime_identity, search_methods
+from telyx.surface import PUBLIC_METHODS, CompactSchema, describe_methods, method_schema, runtime_identity, search_methods, search_entries
 from pydantic import BaseModel, Field, TypeAdapter
 from telyx.bot_settings import SETTINGS
 from telyx.scenario import SCENARIO_ACTIONS
@@ -123,6 +123,18 @@ class CatalogTests(unittest.TestCase):
             ("edit bot commands", "bot_configure"), ("set webhook", "bot_configure"),
             ("send a message to a group", "send"), ("read history of a chat", "history"),
             ("reply to a message", "send"),
+            ("send a photo as a bot", "bot_actor_send_media"),
+            ("send a live photo as a bot", "bot_actor_live_photo_send"),
+            ("reply with media as bot", "bot_actor_send_media"),
+            ("check session security", "account_security_read"),
+            ("find a chat by username", "peer_resolve"),
+            ("show devices", "account_authorizations_list"),
+            ("get recent messages", "history"),
+            ("inspect security status", "account_security_read"),
+            ("configure account privacy", "account_privacy_set"),
+            ("search messages by text", "message_search"),
+            ("recover interrupted scenario", "scenario_run"),
+            ("run bot test", "scenario_run"),
         ):
             with self.subTest(query=query):
                 result = describe_methods(Capabilities(query=query), runtime)
@@ -144,6 +156,13 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(search_methods("check backend state", scenario=True)[0], "backend_assert")
         self.assertNotIn("fixture", search_methods("fixture"))
         self.assertEqual(set(search_methods("send", scenario=True)) - SCENARIO_ACTIONS, set())
+
+    def test_read_synonym_fallback_uses_effect_not_incidental_mutation_text(self):
+        entries=[("reader","inventory_read","List devices",True),
+                 ("writer","device_read_state","Mark device state as read",False)]
+        self.assertEqual(search_entries("show devices",entries),["reader"])
+        self.assertEqual(search_entries("device_read_state",entries),["writer"])
+        self.assertEqual(search_entries("unrelated xyz",entries),[])
 
     def test_discovery_schema_cache_preserves_independent_results(self):
         request=Capabilities(method="send",include_schema=True)
