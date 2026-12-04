@@ -427,7 +427,8 @@ class EnrollmentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.client.await_count, 2)
         [(path, record)], invalid = Recovery(self.state).records("enrollment")
         self.assertEqual(invalid, 0)
-        self.assertEqual(record, {"kind": "enrollment", "network": "test", "session": session})
+        self.assertEqual(record, {"kind": "enrollment", "network": "test", "session": session,
+                                  "api_file": str(Path(self.api).resolve())})
 
     async def test_test_network_mismatch_before_and_after_auth(self):
         for after in (False, True):
