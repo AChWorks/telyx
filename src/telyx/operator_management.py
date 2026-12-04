@@ -111,10 +111,8 @@ class ManagementMenu:
                 affected = refs.get(str(path), [])
                 if affected and t.choice(["Use new application for " + ", ".join(affected),
                                           "Keep both applications without changing accounts"]) == 0:
-                    def mutate(data):
-                        for alias in affected:
-                            data["accounts"][alias]["api_file"] = replacement
-                    op.edit_credential_registry(mutate, baseline=baseline, retained_path=replacement)
+                    op.reassign_applications({alias:replacement for alias in affected},
+                                             baseline=baseline,retained_path=replacement)
                 t.line("Previous credentials retained; the old application can be removed when unused.", "success")
                 t.pause()
             elif selected == 1:
@@ -187,8 +185,11 @@ class ManagementMenu:
             return
         if t.choice(["Save account changes", "Cancel"]) != 0:
             return
-        op.edit_registry(lambda data: data["accounts"][alias].update(updates), baseline=baseline,
-                         verify=self.verify_registration(alias) if action == 1 else None)
+        if action==0:
+            op.reassign_applications({alias:updates["api_file"]},baseline=baseline)
+        else:
+            op.replace_account_session(alias,updates["session_file"],baseline=baseline,
+                                       verify=self.verify_registration(alias))
 
     def access(self, alias, account, baseline):
         from .surface import PUBLIC_METHODS

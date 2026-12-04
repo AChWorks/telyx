@@ -12,6 +12,27 @@ The existing private configuration is the single registry. The operator
 menu provides Add account (login/adoption with optional reuse of an
 existing API application) and Remove account (local registration and
 dependent registry references only, without deleting sessions or evidence).
+While Core is running, removing a local account disconnects only its idle
+native owner before publishing the registry and releasing that session's
+lease; it does not log out of Telegram. In-flight requests, scenarios and
+shielded effects retain their owner until completion. Changing the API
+application of one or several selected accounts also uses the live registry:
+unchanged credentials retain the adapter; changed credentials retire only
+the affected idle adapters and reuse their existing session leases. Grants,
+targets, other accounts, backend references and evidence remain unchanged
+(except the removed account's registry references). Local changes are bound
+to exact before/after registry snapshots; uncertain publication is reconciled
+only against the exact desired state. Re-adopt a retained session with the
+original alias only for the same native identity. Replacing an authorized
+session verifies the candidate on the selected network before retiring the
+prior owner, with a separate lease for a distinct physical file and no
+changes to the registered identity on verification failure. The historical
+or configured actor must match; if neither exists, verification establishes
+the first pin as in offline adoption. The previous session file is retained.
+A failed provisional disconnect retains ownership for retry or shutdown.
+After adoption, native verification of the same actor under the new session
+association restores normal access to historical evidence. These private
+operator actions do not change grants or log out of Telegram.
 For machine-oriented changes, prepare a
 mode-0600 JSON candidate using the [runtime configuration format](RUNTIME.md).
 An account may have an empty targets object. Add/remove aliases or update

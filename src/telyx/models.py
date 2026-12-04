@@ -50,6 +50,37 @@ class OperatorAccountAdd(AccountScope):
     user_id: int | None = Field(default=None,gt=0)
 
 
+class OperatorAccountRemove(AccountScope):
+    """Exact private local removal; never a provider logout."""
+    expected_registry_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    desired_registry_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class OperatorSessionReplace(AccountScope):
+    """Adopt an already authorized session for the same account/network."""
+    expected_registry_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    desired_registry_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    expected_user_id: int | None = Field(gt=0)
+    session_file: str = Field(min_length=1)
+
+
+class ApplicationAssignment(AccountScope):
+    api_file: str = Field(min_length=1)
+
+
+class OperatorApplicationsReassign(StrictModel):
+    """Atomically reassign explicitly selected local application references."""
+    expected_registry_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    desired_registry_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    assignments: list[ApplicationAssignment] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def distinct_accounts(self):
+        if len({item.account for item in self.assignments}) != len(self.assignments):
+            raise ValueError("provide distinct account aliases")
+        return self
+
+
 class Scope(AccountScope):
     target: str = Field(min_length=1)
 

@@ -33,8 +33,11 @@ operator transport, using the exact registry snapshot and a newly acquired
 session lease. This does not sign in, stop Core, grant account-wide AI access,
 or replace any existing session owner. Local registration is distinct from
 native identity verification. Exact committed registrations can be
-reconciled after a lost local response without another login; unrelated
-registry edits remain subject to their existing ownership workflow.
+reconciled after a lost local response without another login. Local
+account removal, application reassignment and verified session replacement
+also preserve the running Core and unrelated session owners. See the
+[lifecycle guide](LIFECYCLE.md) for the ownership and recovery contract.
+Other registry edits remain subject to their existing ownership workflow.
 QR login uses the official native export/update/import protocol with a
 provider-derived expiry, network-verified DC migration, shared private
 password entry and the same session lease and recovery locator as phone login.
@@ -76,8 +79,8 @@ identity. The journal associates each verified binding with the local session
 path/file identity or normalized bot username. Changed configurations or
 conflicting pins cannot retrieve/replay evidence under the old alias until
 the same remote identity is verified again; detected identity mismatches
-remain invalid across restarts. A session-file replacement while the core
-is running requires restarting the owner. Local association checks are not
+remain invalid across restarts. A verified operator session-file replacement retires only the affected
+native owner; Core and unrelated accounts remain running. Local association checks are not
 proof of current remote identity, and routine historical reconciliation
 does not contact Telegram. Each account explicitly selects main or test and uses a separate
 session. Both networks need the application API ID/hash for Telethon;

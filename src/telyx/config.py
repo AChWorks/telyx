@@ -341,6 +341,20 @@ def registry_bytes(config):
     return (json.dumps(config.registry_data(), indent=2, ensure_ascii=False) + "\n").encode()
 
 
+def session_replacement_matches(config, alias, network, session_file,
+                                expected_user_id, desired_registry_sha256):
+    """Match a committed replacement allowing only the verified actor pin."""
+    account=config.accounts.get(alias)
+    if (account is None or account.network!=network or account.session_file!=session_file
+            or account.user_id is None
+            or (expected_user_id is not None and account.user_id!=expected_user_id)):
+        return False
+    intended=config.model_copy(deep=True)
+    intended.accounts[alias].user_id=expected_user_id
+    import hashlib
+    return hashlib.sha256(registry_bytes(intended)).hexdigest()==desired_registry_sha256
+
+
 def publish_registry(state, config):
     atomic_write(state / "config.json", registry_bytes(config))
     directory = os.open(state, os.O_DIRECTORY | os.O_RDONLY)

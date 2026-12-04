@@ -1143,8 +1143,9 @@ class ScenarioRunner:
         # Bind all unfinished source selections before executing any effect.
         self.store.reserve(plan, bindings, checked=checked)
         self.store.running(plan.run_id)
-        keys = {encode([step.scope.network, step.scope.account, step.scope.target])
-                for step in plan.steps if isinstance(step.scope, Scope)}
+        keys = {encode([step.scope.network, step.scope.account,
+                        getattr(step.scope,"target",None)])
+                for step in plan.steps if isinstance(step.scope, AccountScope)}
         keys.update(encode([step.scope.network, step.scope.account, step.args["source_target"]])
                     for step in plan.steps if step.action in ("forward_messages","inline_query_read","inline_result_send","bot_start")
                     and isinstance(step.args.get("source_target"), str))
@@ -1153,7 +1154,7 @@ class ScenarioRunner:
                     and isinstance(step.args.get("artifact_source"),dict)
                     and isinstance(step.args["artifact_source"].get("target"),str))
         keys.update(encode([step.scope.network,step.args["source_account"],None])
-                    for step in plan.steps if step.action=="folder_invite_join_reference"
+                    for step in plan.steps if step.action in ("folder_invite_join_reference","invite_join_reference")
                     and isinstance(step.args.get("source_account"),str))
         for key in keys:
             self.core.hold_scope(key)

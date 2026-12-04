@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import base64
 from collections import Counter
+from copy import deepcopy
 from contextlib import contextmanager
 import stat
 from importlib.metadata import version
@@ -27,7 +28,7 @@ from uuid import uuid4
 
 from .artifacts import BUFFER, hash_stream
 from .bot_api import redact_json
-from .config import TelyxError, configure, private_stat, state_directory
+from .config import TelyxError, configure, private_stat, state_directory, registry_bytes, validate_registry, session_replacement_matches
 from .local_api import request
 from .operator_credentials import CredentialFiles, hidden_value, secret_entry
 from .recovery import Recovery
@@ -56,6 +57,7 @@ ERRORS = {
     "target_provisioning_pending": "This target is a preparation intent, not a verified bot. Complete bot creation or reconcile the original creation operation.",
     "target_registration_changed": "The selected registration has changed. Refresh target details before removing it.",
     "target_busy": "An operation or scenario is still using this target. Inspect its result, then retry the local change.",
+    "account_busy": "An operation, scenario or local lifecycle change is still using this account. Let it finish and retry the selected change.",
     "target_has_backend_hooks": "This target has operator-configured backend hooks. Use local target management to review and remove the registration and its hooks.",
     "creation_requires_reconciliation": "A previous creation is uncertain. Inspect its operation ID and reconcile retained credentials instead of creating again.",
     "credential_operation_required": "Use the original bot_create or bot_rotate operation ID to reconcile its private credentials.",
@@ -951,6 +953,72 @@ class Operator:
             self.report({"ok": False, "error": {**details, "retained_session": session}},
                         "Login complete; registration not confirmed")
 
+    def live_registry_transition(self, method, payload, desired, *, matches=None):
+        response=self.call(method,payload)
+        if response.get("outcome")=="local_effect_unknown":
+            # Only an exact durable desired state permits response recovery.
+            # Never fall back to stopping Core or replay an uncommitted change.
+            try:
+                current=self.registry_bytes()
+                committed=(current==desired if matches is None else matches(current))
+            except (OSError,TelyxError,ValueError):
+                committed=False
+            if committed:
+                response=self.call(method,payload)
+        if not response.get("ok"):
+            error=dict(response.get("error") or {"kind":"registry_commit_unconfirmed"})
+            kind=error.pop("kind")
+            raise TelyxError(kind,**error)
+        self.notice=("Registry saved. Existing session and evidence files were preserved.","success")
+        self.snapshot()
+
+    def reassign_applications(self, assignments, *, baseline, retained_path=None):
+        def mutate(data):
+            for alias,api in assignments.items():
+                data["accounts"][alias]["api_file"]=api
+        self.snapshot()
+        if self.running and baseline[1] is not None:
+            candidate=deepcopy(baseline[0])
+            mutate(candidate)
+            desired=registry_bytes(validate_registry(candidate))
+            payload={"assignments":[{"network":baseline[0]["accounts"][alias]["network"],
+                                     "account":alias,"api_file":api}
+                                    for alias,api in assignments.items()],
+                     "expected_registry_sha256":hashlib.sha256(baseline[1]).hexdigest(),
+                     "desired_registry_sha256":hashlib.sha256(desired).hexdigest()}
+            try:
+                self.live_registry_transition("operator_applications_reassign",payload,desired)
+            except TelyxError as exc:
+                if retained_path is None:
+                    raise
+                details=dict(exc.details)
+                kind=details.pop("kind")
+                raise TelyxError(kind,**details,retained_credential_path=retained_path) from None
+        elif retained_path is not None:
+            self.edit_credential_registry(mutate,baseline=baseline,retained_path=retained_path)
+        else:
+            self.edit_registry(mutate,baseline=baseline)
+
+    def replace_account_session(self, alias, session_file, *, baseline, verify):
+        self.snapshot()
+        if self.running and baseline[1] is not None:
+            candidate=deepcopy(baseline[0])
+            account=candidate["accounts"][alias]
+            account["session_file"]=session_file
+            desired=registry_bytes(validate_registry(candidate))
+            payload={"network":account["network"],"account":alias,
+                     "session_file":session_file,"expected_user_id":account.get("user_id"),
+                     "expected_registry_sha256":hashlib.sha256(baseline[1]).hexdigest(),
+                     "desired_registry_sha256":hashlib.sha256(desired).hexdigest()}
+            def matches(raw):
+                return raw is not None and session_replacement_matches(
+                    validate_registry(json.loads(raw)),alias,account["network"],session_file,
+                    payload["expected_user_id"],payload["desired_registry_sha256"])
+            self.live_registry_transition("operator_account_replace_session",payload,desired,matches=matches)
+        else:
+            self.edit_registry(lambda data: data["accounts"][alias].update(session_file=session_file),
+                               baseline=baseline,verify=verify)
+
     def remove_account(self):
         baseline = self.read_registry()
         data = baseline[0]
@@ -976,8 +1044,18 @@ class Operator:
                 del registry["backend_hooks"][name]
             if not registry.get("backend_hooks"):
                 registry.pop("backend_hooks", None)
-        self.edit_registry(mutate, baseline=baseline)
         self.snapshot()
+        if self.running and baseline[1] is not None:
+            candidate=deepcopy(data)
+            mutate(candidate)
+            desired=registry_bytes(validate_registry(candidate))
+            self.live_registry_transition("operator_account_remove",
+                {"network":account["network"],"account":alias,
+                 "expected_registry_sha256":hashlib.sha256(baseline[1]).hexdigest(),
+                 "desired_registry_sha256":hashlib.sha256(desired).hexdigest()},desired)
+        else:
+            self.edit_registry(mutate, baseline=baseline)
+            self.snapshot()
 
     def add_target(self):
         baseline = self.read_registry()

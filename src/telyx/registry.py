@@ -4,14 +4,16 @@
 # Additional attribution terms: see NOTICE.
 
 """Live, narrowly scoped target provisioning by the existing Core owner."""
+import asyncio
 import hashlib
 import os
 import re
 import sqlite3
+from dataclasses import replace
 from pathlib import Path
 
 from .config import (TelyxError, TargetConfig, AccountConfig, Config, FileLease, load_accounts, load_backend_hooks,
-                     publish_registry, registry_bytes, private_stat, validate_registry)
+                     publish_registry, registry_bytes, private_stat, validate_registry, load_api_config, session_replacement_matches)
 from .bot_api import read_token, sync_directory
 from .lifecycle import username_key, token_stage_path, absent
 from .operator_credentials import CredentialFiles
@@ -29,6 +31,7 @@ class TargetRegistry:
         self.config = config
         self.path = core.state / "config.json"
         self.expected = self.path.read_bytes()
+        self.pending_probes = {}
 
     def list(self, req):
         account = self.core.accounts[req.account]
@@ -116,6 +119,9 @@ class TargetRegistry:
             return result(False)
         if self.registry_digest(self.expected)!=req.expected_registry_sha256:
             raise TelyxError("registry_changed")
+        history=self.core.journal.binding(binding_scope(req.network,req.account,"user"))
+        if history is not None and req.user_id is not None and history[0]!=req.user_id:
+            raise TelyxError("identity_changed")
         candidate=self.config.model_copy(deep=True)
         candidate.accounts[req.account]=entry
         candidate=validate_registry(candidate.registry_data())
@@ -144,19 +150,300 @@ class TargetRegistry:
                 self.core.accounts[req.account]=account
                 self.core.session_files[req.account]=identity
                 self.core.leases.append(lease)
+                self.core.session_leases[req.account]=lease
                 self.core.sessions[req.account]=adapter
                 adopted=True
-            try:
-                publish_registry(self.core.state,candidate)
-            except OSError:
-                if self.path.read_bytes()==registry_bytes(candidate):
-                    install()
-                raise
-            install()
+            self.commit_account_change(candidate,install)
             return result(True)
         finally:
             if not adopted:
                 lease.close()
+
+    def account_change_candidate(self, req, candidate):
+        """Check both ends of an exact local registry transition."""
+        self.assert_current()
+        if (self.registry_digest(self.expected)!=req.expected_registry_sha256
+                or self.registry_digest(registry_bytes(candidate))!=req.desired_registry_sha256):
+            raise TelyxError("registry_changed")
+
+    def commit_account_change(self, candidate, install):
+        # No await between publication and installation. An fsync failure
+        # after replace cannot leave the live owner on the old registry.
+        try:
+            publish_registry(self.core.state,candidate)
+        except OSError:
+            if self.path.read_bytes()==registry_bytes(candidate):
+                install()
+            raise
+        install()
+
+    async def remove_account(self, req):
+        """Retire exactly one idle local owner; keep all private files/evidence."""
+        self.assert_current()
+        alias=req.account
+        def result(changed):
+            return {"ok":True,"result":{"network":req.network,"account":alias,
+                    "changed":changed,"basis":"local_registry","remote_logout":False}}
+        account=self.config.accounts.get(alias)
+        if account is None:
+            if (self.registry_digest(self.expected)!=req.desired_registry_sha256
+                    or alias in self.core.accounts or alias in self.core.sessions
+                    or alias in self.core.session_leases):
+                raise TelyxError("registry_changed")
+            sync_directory(self.path.parent)
+            return result(False)
+        if account.network!=req.network:
+            raise TelyxError("account_network_mismatch")
+        candidate=self.config.model_copy(deep=True)
+        del candidate.accounts[alias]
+        hooks={name for name,hook in candidate.backend_hooks.items() if hook.account==alias}
+        for name in hooks:
+            del candidate.backend_hooks[name]
+        candidate=validate_registry(candidate.registry_data())
+        self.account_change_candidate(req,candidate)
+        self.core.require_idle_accounts({alias})
+        self.core.changing_accounts.add(alias)
+        try:
+            # The old lease remains held if native disconnect fails or the
+            # request is cancelled. No unrelated session is closed.
+            await self.finish_probe(alias)
+            await self.core.sessions[alias].close()
+            if not self.core.accepting:
+                raise TelyxError("core_stopping")
+            self.account_change_candidate(req,candidate)
+            def install():
+                self.config=candidate
+                self.expected=registry_bytes(candidate)
+                self.core.accounts.pop(alias)
+                self.core.sessions.pop(alias)
+                self.core.session_files.pop(alias)
+                for name in hooks:
+                    self.core.backend_hooks.pop(name)
+                lease=self.core.session_leases.pop(alias)
+                lease.close()
+                self.core.leases.remove(lease)
+            self.commit_account_change(candidate,install)
+            return result(True)
+        finally:
+            self.core.changing_accounts.discard(alias)
+
+    async def finish_probe(self, alias, *, retain_lease=False):
+        """Retain ownership while a provisional disconnect is uncertain."""
+        pending = self.pending_probes.get(alias)
+        if pending is None:
+            return None
+        probe, lease = pending
+        try:
+            await probe.close()
+        except Exception as exc:
+            details = (dict(exc.details) if isinstance(exc, TelyxError) else
+                       {"kind": "session_close_failed", **exception_details(exc)})
+            kind = details.pop("kind")
+            details["replacement_probe_retained"] = True
+            raise TelyxError(kind, **details) from None
+        if not retain_lease:
+            lease.close()
+        self.pending_probes.pop(alias)
+        return lease if retain_lease else None
+
+    @staticmethod
+    def session_identity(path):
+        info = private_stat(path)
+        return info.st_dev, info.st_ino
+
+    def check_replacement_lease(self, path, identity, lease):
+        held = os.fstat(lease.fd)
+        if (self.session_identity(path) != identity or
+                (held.st_dev, held.st_ino) != identity):
+            raise TelyxError("identity_configuration_changed")
+
+    async def verify_replacement(self, alias, account, identity, history):
+        """Verify a distinct candidate without writing the registered identity."""
+        from .telegram import provider_error
+        lease = FileLease(account.session)
+        transferred = False
+        try:
+            self.check_replacement_lease(account.session, identity, lease)
+            actual = None
+            def bind(kind, remote_id):
+                nonlocal actual
+                self.check_replacement_lease(account.session, identity, lease)
+                if (kind != "user" or type(remote_id) is not int or remote_id <= 0 or
+                        (account.user_id is not None and account.user_id != remote_id) or
+                        (history is not None and history[0] != remote_id)):
+                    raise TelyxError("identity_changed")
+                actual = remote_id
+            probe = self.core.adapter(account, bind, lambda *a: None,
+                                      lambda *a: None, lambda *a: None)
+            self.pending_probes[alias] = (probe, lease)
+            try:
+                result = await probe.account_identity()
+                if actual is None or result.get("user_id") != actual:
+                    raise TelyxError("identity_verification_required")
+            except (Exception, asyncio.CancelledError) as primary:
+                try:
+                    await self.finish_probe(alias)
+                except (Exception, asyncio.CancelledError) as cleanup:
+                    if isinstance(primary, TelyxError):
+                        primary.details["cleanup_error"] = (
+                            cleanup.details if isinstance(cleanup, TelyxError) else
+                            {"kind": "session_cleanup_interrupted",
+                             "replacement_probe_retained": True})
+                if isinstance(primary, (TelyxError, asyncio.CancelledError)):
+                    raise
+                details = provider_error(primary)
+                details.pop("kind", None)
+                details["replacement_probe_retained"] = alias in self.pending_probes
+                raise TelyxError("registration_verification_failed", **details) from None
+            await self.finish_probe(alias, retain_lease=True)
+            transferred = True
+            return actual, lease
+        finally:
+            if not transferred and alias not in self.pending_probes:
+                lease.close()
+
+    async def replace_session(self, req):
+        """Adopt an authorized same-identity session without stopping Core."""
+        self.assert_current()
+        alias = req.account
+        registered = self.config.accounts.get(alias)
+        if registered is None or registered.network != req.network:
+            raise TelyxError("account_network_mismatch")
+        history = self.core.journal.binding(binding_scope(req.network, alias, "user"))
+        def result(changed):
+            return {"ok": True, "result": {"network": req.network, "account": alias,
+                    "changed": changed, "basis": "local_registry",
+                    "native_identity_verified": changed}}
+        if session_replacement_matches(self.config, alias, req.network, req.session_file,
+                                       req.expected_user_id, req.desired_registry_sha256):
+            self.core.check_session_file(alias)
+            if history is not None and history[0] != registered.user_id:
+                raise TelyxError("identity_changed")
+            sync_directory(self.path.parent)
+            return result(False)
+        if registered.user_id != req.expected_user_id:
+            raise TelyxError("registry_changed")
+        intended = self.config.model_copy(deep=True)
+        intended.accounts[alias].session_file = req.session_file
+        intended = validate_registry(intended.registry_data())
+        self.account_change_candidate(req, intended)
+        old = self.core.accounts[alias]
+        path = (self.core.state / Path(req.session_file).expanduser()).absolute()
+        if path.suffix != ".session":
+            raise TelyxError("session_file_extension")
+        identity = self.session_identity(path)
+        path = path.resolve()
+        if any(identity == value for name, value in self.core.session_files.items() if name != alias):
+            raise TelyxError("duplicate_session")
+        prior_lease = self.core.session_leases[alias]
+        same_file = identity == self.core.session_files[alias]
+        self.core.require_idle_accounts({alias})
+        self.core.changing_accounts.add(alias)
+        lease = None
+        adopted = False
+        try:
+            await self.finish_probe(alias)
+            if same_file:
+                self.core.check_session_file(alias)
+                verified = (await self.core.sessions[alias].account_identity()).get("user_id")
+                if (type(verified) is not int or verified <= 0 or
+                        (old.user_id is not None and old.user_id != verified) or
+                        (history is not None and history[0] != verified)):
+                    raise TelyxError("identity_changed")
+            else:
+                verified, lease = await self.verify_replacement(
+                    alias, replace(old, session=path), identity, history)
+            candidate = intended.model_copy(deep=True)
+            candidate.accounts[alias].user_id = verified
+            account = replace(old, session=path, user_id=verified)
+            adapter = self.core.make_session_adapter(alias, account)
+            await self.core.sessions[alias].close()
+            if not self.core.accepting:
+                raise TelyxError("core_stopping")
+            self.account_change_candidate(req, intended)
+            self.check_replacement_lease(path, identity, prior_lease if same_file else lease)
+            def install():
+                nonlocal adopted
+                self.config = candidate
+                self.expected = registry_bytes(candidate)
+                self.core.accounts[alias] = account
+                self.core.sessions[alias] = adapter
+                self.core.session_files[alias] = identity
+                if not same_file:
+                    self.core.session_leases[alias] = lease
+                    self.core.leases.append(lease)
+                    adopted = True
+                    prior_lease.close()
+                    self.core.leases.remove(prior_lease)
+            self.commit_account_change(candidate, install)
+            return result(True)
+        finally:
+            if lease is not None and not adopted:
+                lease.close()
+            self.core.changing_accounts.discard(alias)
+
+    async def reassign_applications(self, req):
+        """Change local API application references without replacing Core.
+
+        Reuse the exact session leases, targets, grants and journal. A change
+        of credentials retires only the affected native adapter. No native
+        authentication or provider mutation is performed by this operation.
+        """
+        self.assert_current()
+        aliases={item.account for item in req.assignments}
+        selected=[{"network":item.network,"account":item.account} for item in req.assignments]
+        def result(changed):
+            return {"ok":True,"result":{"accounts":selected,"changed":changed,
+                    "basis":"local_registry","native_identity_verified":False}}
+        candidate=self.config.model_copy(deep=True)
+        for item in req.assignments:
+            account=candidate.accounts.get(item.account)
+            if account is None or account.network!=item.network:
+                raise TelyxError("account_network_mismatch")
+            account.api_file=item.api_file
+            self.core.check_session_file(item.account)
+        candidate=validate_registry(candidate.registry_data())
+        desired=registry_bytes(candidate)
+        if (self.expected==desired
+                and self.registry_digest(desired)==req.desired_registry_sha256):
+            sync_directory(self.path.parent)
+            return result(False)
+        self.account_change_candidate(req,candidate)
+        replacements={}
+        selected_api={}
+        for item in req.assignments:
+            old=self.core.accounts[item.account]
+            path=(self.core.state/Path(item.api_file).expanduser()).absolute()
+            api=load_api_config(path)
+            selected_api[path]=api
+            if old.api!=api:
+                new=replace(old,api=api)
+                replacements[item.account]=(new,self.core.make_session_adapter(item.account,new))
+        # Unchanged credentials can reuse the live owner even when a different
+        # private application file now holds them.
+        retiring=set(replacements)
+        self.core.require_idle_accounts(retiring)
+        self.core.changing_accounts.update(retiring)
+        try:
+            for alias in replacements:
+                await self.core.sessions[alias].close()
+            if not self.core.accepting:
+                raise TelyxError("core_stopping")
+            self.account_change_candidate(req,candidate)
+            for alias in aliases:
+                self.core.check_session_file(alias)
+            if any(load_api_config(path)!=api for path,api in selected_api.items()):
+                raise TelyxError("registry_changed")
+            def install():
+                self.config=candidate
+                self.expected=desired
+                for alias,(account,adapter) in replacements.items():
+                    self.core.accounts[alias]=account
+                    self.core.sessions[alias]=adapter
+            self.commit_account_change(candidate,install)
+            return result(True)
+        finally:
+            self.core.changing_accounts.difference_update(retiring)
 
     def set_access(self, req):
         """Operator-only compare-and-set; keep the existing session owner."""
@@ -181,13 +468,7 @@ class TargetRegistry:
             self.config = candidate
             self.expected = registry_bytes(candidate)
             self.core.accounts[req.account].ai_access = candidate.accounts[req.account].ai_access
-        try:
-            publish_registry(self.core.state, candidate)
-        except OSError:
-            if self.path.read_bytes() == registry_bytes(candidate):
-                install()
-            raise
-        install()
+        self.commit_account_change(candidate,install)
         return result(True)
 
     def assert_current(self):

@@ -188,6 +188,26 @@ def verify_response(method, payload, status, value):
                 or result.get("native_identity_verified") is not False
                 or result.get("basis")!="local_registry"):
             raise ResponseMismatch("account_registration_mismatch")
+    if method in ("operator_account_remove","operator_applications_reassign","operator_account_replace_session") and value["ok"]:
+        result=value.get("result")
+        if (not isinstance(result,dict) or type(result.get("changed")) is not bool
+                or result.get("basis")!="local_registry"):
+            raise ResponseMismatch("account_lifecycle_mismatch")
+        if method=="operator_account_remove":
+            if (result.get("account")!=payload.get("account")
+                    or result.get("network")!=payload.get("network")
+                    or result.get("remote_logout") is not False):
+                raise ResponseMismatch("account_lifecycle_mismatch")
+        elif method=="operator_account_replace_session":
+            if (result.get("account")!=payload.get("account")
+                    or result.get("network")!=payload.get("network")
+                    or result.get("native_identity_verified") is not result["changed"]):
+                raise ResponseMismatch("account_lifecycle_mismatch")
+        else:
+            selected=[{key:item.get(key) for key in ("network","account")}
+                      for item in payload.get("assignments",[]) if isinstance(item,dict)]
+            if result.get("accounts")!=selected or result.get("native_identity_verified") is not False:
+                raise ResponseMismatch("account_lifecycle_mismatch")
     if method in DURABLE_OPERATIONS or method in ("operation", "account_operation"):
         recorded = value["ok"] or "outcome" in value or "operation_id" in value
         if recorded:
@@ -278,7 +298,7 @@ async def request(state, method, payload=None, *, operator=False):
         value = {"ok": False, "error": error}
         if unknown:
             value.update(outcome="outcome_unknown", operation_id=fields.get("operation_id"))
-        if not unknown and (method in ("operator_account_add","operator_access_set","scenario_cancel") or
+        if not unknown and (method in ("operator_account_add","operator_account_remove","operator_applications_reassign","operator_account_replace_session","operator_access_set","scenario_cancel") or
                             method in CORE_METHODS and CORE_METHODS[method].effect == "local_write"):
             value.update(outcome="local_effect_unknown")
             if method == "target_reconcile":

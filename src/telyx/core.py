@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import json
 import os
 import sqlite3
 from collections import Counter
@@ -20,7 +21,7 @@ from pydantic import ValidationError
 
 from .config import (FileLease, TelyxError, load_accounts, load_backend_hooks,
                      load_config, state_directory, private_stat)
-from .models import INTERACTION_READS, INTERACTION_MUTATIONS, INTERACTION_ACTIONS, REQUESTS, LIFECYCLE_MUTATIONS, MUTATIONS, ACCOUNT_MUTATIONS, MEMBERSHIP_MUTATIONS, PARTICIPANT_MUTATIONS, CHAT_MUTATIONS, Scope, AccountScope, AccountAccessChange, OperatorAccountAdd, InviteAdminReference, FolderInviteReference, FolderInviteJoin, normalize_folder_invite, normalize_invite, validation_issues
+from .models import INTERACTION_READS, INTERACTION_MUTATIONS, INTERACTION_ACTIONS, REQUESTS, LIFECYCLE_MUTATIONS, MUTATIONS, ACCOUNT_MUTATIONS, MEMBERSHIP_MUTATIONS, PARTICIPANT_MUTATIONS, CHAT_MUTATIONS, Scope, AccountScope, AccountAccessChange, OperatorAccountAdd, OperatorAccountRemove, OperatorApplicationsReassign, OperatorSessionReplace, InviteAdminReference, FolderInviteReference, FolderInviteJoin, normalize_folder_invite, normalize_invite, validation_issues
 from .bot_api import redact, redact_json
 from .bot_actor import BotActor
 from .models import BOT_ACTOR_METHODS, BOT_ACTOR_MUTATIONS, PEER_FILE_MUTATIONS, ACCOUNT_FILE_MUTATIONS, ScopedArtifact
@@ -214,6 +215,8 @@ class Core:
         self.sessions = {}
         self.adapter = adapter
         self.session_files = {}
+        self.session_leases = {}
+        self.changing_accounts = set()
         self.mutations = {}
         self._resource_locks = WeakValueDictionary()
         self.scope_activity = Counter()
@@ -232,6 +235,7 @@ class Core:
                 self.leases.append(lease)
                 info = os.fstat(lease.fd)
                 self.session_files[alias] = (info.st_dev, info.st_ino)
+                self.session_leases[alias] = lease
             old_umask = os.umask(0o077)
             try:
                 self.journal = Journal(self.state / "journal.sqlite3")
@@ -254,9 +258,16 @@ class Core:
 
     def make_session_adapter(self, alias, account):
         """Construct the same lazy native owner for startup and live add."""
+        def current_owner():
+            # A late callback from a disconnected/replaced adapter must
+            # never bind or invalidate the new owner's historical scope.
+            if self.accounts.get(alias) is not account:
+                raise TelyxError("account_identity_changed")
         def invalidate(kind, alias=alias, account=account):
+            current_owner()
             self.journal.invalidate(binding_scope(account.network, alias, kind))
         def bind(kind, remote_id, alias=alias, account=account, invalidate=invalidate):
+            current_owner()
             self.check_session_file(alias)
             key = binding_scope(account.network, alias, kind)
             pin = binding_pin(account, kind)
@@ -272,12 +283,14 @@ class Core:
                 binding_config(account, kind, self.session_files[alias]),
                 peer_kind=peer_kind if peer_kind in ("user", "self") else None)
         def observe(target, payload, alias=alias, account=account):
+            current_owner()
             if target is None:
                 self.guard_account(AccountScope(network=account.network,account=alias))
             else:
                 self.guard_evidence(Scope(network=account.network, account=alias, target=target))
             self.journal.observe(encode([account.network, alias, target]), payload,account_only=target is None)
         def deleted(user_id, targets, message_ids, alias=alias, account=account):
+            current_owner()
             verified = {}
             for target, bot_id in targets.items():
                 req = Scope(network=account.network, account=alias, target=target)
@@ -309,6 +322,8 @@ class Core:
         account = self.accounts.get(req.account)
         if account is None or account.network != req.network:
             raise TelyxError("account_network_mismatch")
+        if req.account in self.changing_accounts:
+            raise TelyxError("account_busy")
         self.check_session_file(req.account)
         return self.sessions[req.account]
 
@@ -347,6 +362,12 @@ class Core:
         # mutation/scenario owners hold their own reference until completion.
         if self.scope_activity[key] > 1:
             raise TelyxError("target_busy")
+
+    def require_idle_accounts(self, aliases):
+        # Includes ordinary requests, shielded mutations, webhook ingress
+        # and every declared account/peer in an active scenario.
+        if any(json.loads(key)[1] in aliases for key in self.scope_activity):
+            raise TelyxError("account_busy")
 
     def guard_evidence(self, req):
         # This is a local association check, not a live identity assertion.
@@ -406,8 +427,11 @@ class Core:
         # model. Nested scenario calls inherit the originating context.
         context = caller.set(trusted_caller) if trusted_caller is not None else None
         keys = set()
-        if isinstance(payload, dict) and all(isinstance(payload.get(k), str) for k in ("network", "account", "target")):
-            keys.add(encode([payload[k] for k in ("network", "account", "target")]))
+        if (method not in ("operator_account_remove","operator_account_replace_session") and isinstance(payload, dict)
+                and all(isinstance(payload.get(k), str) for k in ("network", "account"))):
+            target=payload.get("target")
+            keys.add(encode([payload["network"],payload["account"],
+                             target if isinstance(target,str) else None]))
             if method in ("bot_create","bot_rotate") and isinstance(payload.get("manager_target"),str):
                 keys.add(encode([payload["network"],payload["account"],payload["manager_target"]]))
             if method in ("forward_messages","inline_query_read","inline_result_send","bot_start") and isinstance(payload.get("source_target"), str):
@@ -423,6 +447,10 @@ class Core:
         if (method=="folder_invite_join_reference" and isinstance(payload,dict)
                 and all(isinstance(payload.get(k),str) for k in ("network","source_account"))):
             keys.add(encode([payload["network"],payload["source_account"],None]))
+        if any(json.loads(key)[1] in self.changing_accounts for key in keys):
+            if context is not None:
+                caller.reset(context)
+            return {"ok":False,"error":{"kind":"account_busy","stage":"account_lifecycle"}}
         for key in keys:
             self.hold_scope(key)
         try:
@@ -451,6 +479,28 @@ class Core:
                 stage = "registry_account_add"
                 try:
                     return self.registry.add_account(req)
+                except OSError as exc:
+                    return {"ok": False, "outcome": "local_effect_unknown",
+                            "error": {"kind": "registry_commit_unconfirmed",
+                                      **exception_details(exc)}}
+            if method in ("operator_account_remove","operator_applications_reassign",
+                          "operator_account_replace_session"):
+                if not is_operator():
+                    raise TelyxError("operator_required")
+                model = {"operator_account_remove":OperatorAccountRemove,
+                         "operator_applications_reassign":OperatorApplicationsReassign,
+                         "operator_account_replace_session":OperatorSessionReplace}[method]
+                req = model.model_validate(payload)
+                stage = "registry_account_lifecycle"
+                try:
+                    async with self._close_lock:
+                        if not self.accepting:
+                            raise TelyxError("core_stopping")
+                        if method=="operator_account_remove":
+                            return await self.registry.remove_account(req)
+                        if method=="operator_account_replace_session":
+                            return await self.registry.replace_session(req)
+                        return await self.registry.reassign_applications(req)
                 except OSError as exc:
                     return {"ok": False, "outcome": "local_effect_unknown",
                             "error": {"kind": "registry_commit_unconfirmed",
@@ -1536,6 +1586,14 @@ class Core:
                              {"kind": "session_close_failed", **exception_details(result)})
                     failures[alias] = error
                     failure_log("session_close_failed", error, correlation=alias)
+            for alias in list(self.registry.pending_probes):
+                try:
+                    await self.registry.finish_probe(alias)
+                except Exception as exc:
+                    error=(exc.details if isinstance(exc,TelyxError) else
+                           {"kind":"session_close_failed",**exception_details(exc)})
+                    failures[f"{alias}:replacement_probe"]=error
+                    failure_log("session_close_failed",error,correlation=alias)
             if failures:
                 # Keep ownership until native disconnect succeeds or actual
                 # process termination releases it. Preserve each cause.

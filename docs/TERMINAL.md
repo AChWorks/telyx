@@ -362,14 +362,22 @@ service, Select active target and MCP Tunnel Management.
   **Remove account** to remove only the selected local registry entry. Review
   its target/backend-hook reference counts and confirm. The Telegram account,
   session file, credentials, backend evidence and journal remain intact.
-  Adopt the retained session again if needed; use the original alias only
-  for the same identity. Existing ownership and atomic registry checks apply.
+  A running Core disconnects and releases only the selected idle account;
+  other accounts and their active operations remain available. Adopt the
+  retained session again if needed; use the original alias only for the same
+  identity. Existing ownership and atomic registry checks apply.
   **API applications** lists saved/imported applications and their account
   references, supports new applications, replacement/reassignment, rename,
   and removal of unused managed applications. Existing referenced
-  credentials are preserved. **Edit account / AI access**
+  credentials are preserved. Application reassignment uses the running
+  Core without restarting unrelated accounts; a changed application
+  reconnects only its selected idle session on the next native request.
+  **Edit account / AI access**
   changes the selected account's API application, verifies a replacement
   authorized session before publishing it, and configures unified AI access.
+  Session replacement preserves the previous file, transfers only the selected
+  idle account owner and does not restart Core; verification failure preserves
+  the existing registration.
   **Configure AI access** selects Full Management (including bot creation),
   Custom Access (methods and native marked peer IDs), Read Only
   or existing registered-peer access. Review the selected account and grant
