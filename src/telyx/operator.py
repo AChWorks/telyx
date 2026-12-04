@@ -13,6 +13,7 @@ from contextlib import contextmanager
 import stat
 from importlib.metadata import version
 import json
+import hashlib
 import math
 import os
 from pathlib import Path
@@ -92,7 +93,7 @@ ERRORS = {
     "provider_rejected": "Telegram rejected this request. Review the provider error and any retry-after value.",
     "core_stopping": "The core is shutting down. Reconnect after it is ready.",
     "invalid_recovery_locator": "The private recovery reference is invalid. Check the operation or run ID and local recovery files.",
-    "enrollment_cancelled": "Login was interrupted after submission. A private session was retained for inspection before another attempt.",
+    "enrollment_cancelled": "Login was interrupted. A private session was retained for inspection before another attempt.",
     "session_close_failed": "The native session did not close cleanly. Inspect the retained session and do not start a competing owner.",
     "enrollment_existing_account_required": "Telegram requires an existing registered user. Create the account in the official client for the selected network before signing in.",
     "enrollment_code_expired": "Telegram reports that the login code expired. No new code was requested. Inspect the retained session before starting another login.",
@@ -100,6 +101,9 @@ ERRORS = {
     "enrollment_provider_payment_required": "Telegram returned a payment-required login response. No payment or additional authentication request was made. Inspect the provider requirements.",
     "enrollment_code_unavailable": "Telegram did not return a usable login-code reference. Inspect the retained session and provider outcome.",
     "enrollment_failed": "Telegram login could not start. Check the API credentials, network access and provider error.",
+    "enrollment_recovery_unconfirmed": "The private recovery locator could not be confirmed. No login request was submitted; the session path was retained.",
+    "enrollment_authorization_unconfirmed": "Telegram did not return a usable authorization result. Inspect the retained session before another login.",
+    "enrollment_identity_mismatch": "The returned authorization and actual user differ. Inspect the retained session; it was not registered.",
     "enrollment_unconfirmed": "Login may have changed the new session. Inspect the retained private session; do not request another login blindly.",
     "account_alias_exists": "That account alias is already registered. Choose another alias or reuse the existing account.",
     "target_alias_exists": "That target alias is already registered. Choose another alias or edit the existing private registry.",
@@ -830,8 +834,39 @@ class Operator:
             if user_id is not None:
                 entry["user_id"] = user_id
             data["accounts"][alias] = entry
-        self.edit_registry(mutate, baseline=baseline)
-        # An offline adoption alone does not prove the retained login.
+        baseline=self.read_registry() if baseline is None else baseline
+        self.snapshot()
+        if self.running and baseline[1] is not None:
+            payload={
+                "network":network,"account":alias,"api_file":api,"session_file":session,
+                "user_id":user_id,
+                "expected_registry_sha256":hashlib.sha256(baseline[1]).hexdigest()}
+            response=self.call("operator_account_add",payload)
+            if response.get("outcome")=="local_effect_unknown":
+                # Inspect the durable exact entry before confirming the live
+                # registration. Only a matching committed registration can
+                # be reconciled; never request another login or replace a
+                # conflicting account after a lost local response.
+                try:
+                    current,_=self.read_registry()
+                    expected_entry={"network":network,"api_file":api,
+                                    "session_file":session,"targets":{}}
+                    if user_id is not None:
+                        expected_entry["user_id"]=user_id
+                    matches=current["accounts"].get(alias)==expected_entry
+                except (OSError,TelyxError):
+                    matches=False
+                if matches:
+                    response=self.call("operator_account_add",payload)
+            if not response.get("ok"):
+                error=dict(response.get("error") or {"kind":"registry_commit_unconfirmed"})
+                kind=error.pop("kind")
+                raise TelyxError(kind,**error)
+            self.notice=("Registry saved. Existing session and evidence files were preserved.","success")
+            self.snapshot()
+        else:
+            self.edit_registry(mutate, baseline=baseline)
+        # Adoption alone does not prove the retained login.
         # A fresh login has already verified both actual network and user.
         if user_id is not None:
             self.recovery.forget_session(network, Path(session).resolve())
@@ -876,11 +911,9 @@ class Operator:
         if action == 1:
             self.adopt(network)
             return
-        # Do not begin a login when an external core prevents registry changes.
+        # New sessions have independent private leases. The existing Core
+        # can register one via its operator-only live path after login.
         self.snapshot()
-        if (self.running and (self.owned is None or self.owned.poll() is not None)
-                and not self.tunnel.core_owned()):
-            raise TelyxError("session_owner_active")
         baseline = self.read_registry()
         alias = self.alias_input("New account alias", baseline[0]["accounts"])
         api = self.choose_api_file(baseline[0]["accounts"])
@@ -907,7 +940,7 @@ class Operator:
             # registry during the human login. Never overwrite or remove it.
             details = exc.details if isinstance(exc, TelyxError) else {"kind": "local_failure", "type": type(exc).__name__}
             self.report({"ok": False, "error": {**details, "retained_session": session}},
-                        "Login complete; registration not saved")
+                        "Login complete; registration not confirmed")
 
     def remove_account(self):
         baseline = self.read_registry()

@@ -10,7 +10,7 @@ import re
 import sqlite3
 from pathlib import Path
 
-from .config import (TelyxError, TargetConfig, load_accounts, load_backend_hooks,
+from .config import (TelyxError, TargetConfig, AccountConfig, Config, FileLease, load_accounts, load_backend_hooks,
                      publish_registry, registry_bytes, private_stat, validate_registry)
 from .bot_api import read_token, sync_directory
 from .lifecycle import username_key, token_stage_path, absent
@@ -88,6 +88,75 @@ class TargetRegistry:
         self.publish(scope, entry)
         self.core.sessions[req.account].bind(("target", alias), identity.marked_id)
         return result(alias, True)
+
+    def add_account(self, req):
+        """Register a new private local session without replacing Core.
+
+        No native login, credentials in results, or implicit AI grant. There
+        is no await between acquisition of the new lease, registry publication
+        and installation of the lazy adapter; unrelated owners remain live.
+        """
+        self.assert_current()
+        entry=AccountConfig(network=req.network,api_file=req.api_file,
+                            session_file=req.session_file,user_id=req.user_id,targets={})
+        def result(changed):
+            return {"ok":True,"result":{"network":req.network,"account":req.account,
+                    "changed":changed,"basis":"local_registry",
+                    "native_identity_verified":False}}
+        existing=self.config.accounts.get(req.account)
+        if existing is not None:
+            if existing!=entry:
+                raise TelyxError("account_alias_exists")
+            self.core.check_session_file(req.account)
+            # Exact replay after a lost response: confirm both publication
+            # and the live owner, never replace the existing adapter.
+            if req.account not in self.core.sessions:
+                raise TelyxError("registry_commit_unconfirmed")
+            sync_directory(self.path.parent)
+            return result(False)
+        if self.registry_digest(self.expected)!=req.expected_registry_sha256:
+            raise TelyxError("registry_changed")
+        candidate=self.config.model_copy(deep=True)
+        candidate.accounts[req.account]=entry
+        candidate=validate_registry(candidate.registry_data())
+        # Resolve and validate only the new account. Existing API/token
+        # references belong to their current owners and must not be reloaded.
+        account=load_accounts(self.core.state,Config(accounts={req.account:entry}))[req.account]
+        info=private_stat(account.session)
+        identity=(info.st_dev,info.st_ino)
+        if identity in self.core.session_files.values():
+            raise TelyxError("duplicate_session")
+        lease=FileLease(account.session)
+        adopted=False
+        try:
+            held=os.fstat(lease.fd)
+            current=private_stat(account.session)
+            if (held.st_dev,held.st_ino)!=identity or (current.st_dev,current.st_ino)!=identity:
+                raise TelyxError("identity_configuration_changed")
+            adapter=self.core.make_session_adapter(req.account,account)
+            # Verify again before publishing, including a changed registry
+            # from an independent local editor.
+            self.assert_current()
+            def install():
+                nonlocal adopted
+                self.config=candidate
+                self.expected=registry_bytes(candidate)
+                self.core.accounts[req.account]=account
+                self.core.session_files[req.account]=identity
+                self.core.leases.append(lease)
+                self.core.sessions[req.account]=adapter
+                adopted=True
+            try:
+                publish_registry(self.core.state,candidate)
+            except OSError:
+                if self.path.read_bytes()==registry_bytes(candidate):
+                    install()
+                raise
+            install()
+            return result(True)
+        finally:
+            if not adopted:
+                lease.close()
 
     def set_access(self, req):
         """Operator-only compare-and-set; keep the existing session owner."""

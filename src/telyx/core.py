@@ -20,7 +20,7 @@ from pydantic import ValidationError
 
 from .config import (FileLease, TelyxError, load_accounts, load_backend_hooks,
                      load_config, state_directory, private_stat)
-from .models import INTERACTION_READS, INTERACTION_MUTATIONS, INTERACTION_ACTIONS, REQUESTS, LIFECYCLE_MUTATIONS, MUTATIONS, ACCOUNT_MUTATIONS, MEMBERSHIP_MUTATIONS, PARTICIPANT_MUTATIONS, CHAT_MUTATIONS, Scope, AccountScope, AccountAccessChange, InviteAdminReference, FolderInviteReference, FolderInviteJoin, normalize_folder_invite, normalize_invite, validation_issues
+from .models import INTERACTION_READS, INTERACTION_MUTATIONS, INTERACTION_ACTIONS, REQUESTS, LIFECYCLE_MUTATIONS, MUTATIONS, ACCOUNT_MUTATIONS, MEMBERSHIP_MUTATIONS, PARTICIPANT_MUTATIONS, CHAT_MUTATIONS, Scope, AccountScope, AccountAccessChange, OperatorAccountAdd, InviteAdminReference, FolderInviteReference, FolderInviteJoin, normalize_folder_invite, normalize_invite, validation_issues
 from .bot_api import redact, redact_json
 from .bot_actor import BotActor
 from .models import BOT_ACTOR_METHODS, BOT_ACTOR_MUTATIONS, PEER_FILE_MUTATIONS, ACCOUNT_FILE_MUTATIONS, ScopedArtifact
@@ -212,6 +212,7 @@ class Core:
         self.leases = []
         self.journal = None
         self.sessions = {}
+        self.adapter = adapter
         self.session_files = {}
         self.mutations = {}
         self._resource_locks = WeakValueDictionary()
@@ -237,43 +238,7 @@ class Core:
             finally:
                 os.umask(old_umask)
             for alias, account in self.accounts.items():
-                def invalidate(kind, alias=alias, account=account):
-                    self.journal.invalidate(binding_scope(account.network, alias, kind))
-                def bind(kind, remote_id, alias=alias, account=account, invalidate=invalidate):
-                    self.check_session_file(alias)
-                    key = binding_scope(account.network, alias, kind)
-                    pin = binding_pin(account, kind)
-                    if pin is not None and pin != remote_id:
-                        invalidate(kind)
-                        raise TelyxError("user_identity_mismatch" if kind == "user" else
-                                         "bot_identity_mismatch" if account.targets[kind[1]].kind == "bot" else "peer_identity_mismatch")
-                    # The existing journal projection remains unchanged for
-                    # old bot/group/channel bindings. Persist human/self kind
-                    # only when established by the exact configured peer.
-                    peer_kind = None if kind == "user" else account.targets[kind[1]].kind
-                    self.journal.bind_identity(key, remote_id,
-                        binding_config(account, kind, self.session_files[alias]),
-                        peer_kind=peer_kind if peer_kind in ("user", "self") else None)
-                def observe(target, payload, alias=alias, account=account):
-                    if target is None:
-                        self.guard_account(AccountScope(network=account.network,account=alias))
-                    else:
-                        self.guard_evidence(Scope(network=account.network, account=alias, target=target))
-                    self.journal.observe(encode([account.network, alias, target]), payload,account_only=target is None)
-                def deleted(user_id, targets, message_ids, alias=alias, account=account):
-                    verified = {}
-                    for target, bot_id in targets.items():
-                        req = Scope(network=account.network, account=alias, target=target)
-                        scope = encode([account.network, alias, target])
-                        try:
-                            self.guard_evidence(req)
-                            identity = self.journal.recorded_identity(scope, verified=True)
-                        except TelyxError:
-                            continue
-                        if identity["user_id"] == user_id and identity_peer(identity) == bot_id:
-                            verified[target] = bot_id
-                    self.journal.observe_deletions(account.network, alias, user_id, verified, message_ids)
-                self.sessions[alias] = adapter(account, bind, observe, deleted, invalidate)
+                self.sessions[alias] = self.make_session_adapter(alias,account)
             self.observations = Observations(self)
             self.scenarios = ScenarioRunner(self)
             self.lifecycle = Lifecycle(self)
@@ -286,6 +251,46 @@ class Core:
             for lease in reversed(self.leases):
                 lease.close()
             raise
+
+    def make_session_adapter(self, alias, account):
+        """Construct the same lazy native owner for startup and live add."""
+        def invalidate(kind, alias=alias, account=account):
+            self.journal.invalidate(binding_scope(account.network, alias, kind))
+        def bind(kind, remote_id, alias=alias, account=account, invalidate=invalidate):
+            self.check_session_file(alias)
+            key = binding_scope(account.network, alias, kind)
+            pin = binding_pin(account, kind)
+            if pin is not None and pin != remote_id:
+                invalidate(kind)
+                raise TelyxError("user_identity_mismatch" if kind == "user" else
+                                 "bot_identity_mismatch" if account.targets[kind[1]].kind == "bot" else "peer_identity_mismatch")
+            # The existing journal projection remains unchanged for
+            # old bot/group/channel bindings. Persist human/self kind
+            # only when established by the exact configured peer.
+            peer_kind = None if kind == "user" else account.targets[kind[1]].kind
+            self.journal.bind_identity(key, remote_id,
+                binding_config(account, kind, self.session_files[alias]),
+                peer_kind=peer_kind if peer_kind in ("user", "self") else None)
+        def observe(target, payload, alias=alias, account=account):
+            if target is None:
+                self.guard_account(AccountScope(network=account.network,account=alias))
+            else:
+                self.guard_evidence(Scope(network=account.network, account=alias, target=target))
+            self.journal.observe(encode([account.network, alias, target]), payload,account_only=target is None)
+        def deleted(user_id, targets, message_ids, alias=alias, account=account):
+            verified = {}
+            for target, bot_id in targets.items():
+                req = Scope(network=account.network, account=alias, target=target)
+                scope = encode([account.network, alias, target])
+                try:
+                    self.guard_evidence(req)
+                    identity = self.journal.recorded_identity(scope, verified=True)
+                except TelyxError:
+                    continue
+                if identity["user_id"] == user_id and identity_peer(identity) == bot_id:
+                    verified[target] = bot_id
+            self.journal.observe_deletions(account.network, alias, user_id, verified, message_ids)
+        return self.adapter(account, bind, observe, deleted, invalidate)
 
     def status(self):
         from .models import AccountScope
@@ -438,6 +443,18 @@ class Core:
                 raise TelyxError("core_stopping", stage="shutdown")
             if method == "status":
                 return self.status()
+            if method == "operator_account_add":
+                if not is_operator():
+                    raise TelyxError("operator_required")
+                model = OperatorAccountAdd
+                req = model.model_validate(payload)
+                stage = "registry_account_add"
+                try:
+                    return self.registry.add_account(req)
+                except OSError as exc:
+                    return {"ok": False, "outcome": "local_effect_unknown",
+                            "error": {"kind": "registry_commit_unconfirmed",
+                                      **exception_details(exc)}}
             if method == "operator_access_set":
                 if not is_operator():
                     raise TelyxError("operator_required")

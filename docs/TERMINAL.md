@@ -322,10 +322,18 @@ service, Select active target and MCP Tunnel Management.
   permits the operator to correct the code/password; expired or uncertain
   login is not silently retried. The private session locator is saved
   before the first login-code request and remains available after
-  interruption, including before registry registration. Adopt only after
+  interruption, including before registry registration. A local locator
+  publication failure retains the session and reports that no login was
+  submitted; an inconsistent native authorization/user result is not
+  registered. Adopt only after
   verifying the intended session. A verified fresh login clears its recovery
-  reference after registration. Offline adoption keeps the reference until
+  reference after registration. Adoption keeps the reference until
   **Verify account identity** confirms the selected network and user.
+  When the current Core is running, adding an independent account uses its
+  existing private operator socket and acquires the new session lease
+  without interrupting other accounts. An exact registry version is checked;
+  a lost commit response is reconciled against the exact saved entry,
+  never by requesting a new Telegram login.
   For Test Network, create the account using the official Telegram client
   first; Telyx does not register Telegram accounts. On iOS, tap Settings ten
   times, then Accounts > Login to another account > Test. See the

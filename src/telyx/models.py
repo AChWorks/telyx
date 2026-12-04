@@ -42,6 +42,14 @@ class AccountAccessChange(AccountScope):
     grant: AccountAccess | None
 
 
+class OperatorAccountAdd(AccountScope):
+    """Private operator transport only; never a delegated/scenario action."""
+    expected_registry_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    api_file: str = Field(min_length=1)
+    session_file: str = Field(min_length=1)
+    user_id: int | None = Field(default=None,gt=0)
+
+
 class Scope(AccountScope):
     target: str = Field(min_length=1)
 

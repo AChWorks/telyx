@@ -28,6 +28,13 @@ and [Issue #1](https://github.com/AChWorks/telyx/issues/1). The shared core and 
 using chat-supplied secrets. The optional operator terminal provides
 guided local login to an existing Main or Test Network user account, or
 adoption of an already authorized session on the selected network. Existing authorized sessions can be used in place.
+A running Core can register a new independent account through its private
+operator transport, using the exact registry snapshot and a newly acquired
+session lease. This does not sign in, stop Core, grant account-wide AI access,
+or replace any existing session owner. Local registration is distinct from
+native identity verification. Exact committed registrations can be
+reconciled after a lost local response without another login; unrelated
+registry edits remain subject to their existing ownership workflow.
 Use the [account configuration and bot lifecycle guide](LIFECYCLE.md)
 for atomic registry updates, targetless identity checks and managed bots. Keep configuration,
 API credentials and sessions owner-only (directories 0700, files 0600).

@@ -12,6 +12,7 @@ import tempfile
 from telethon import errors, functions, types, utils
 
 from .config import FileLease, TelyxError, load_api_config
+from .diagnostic import exception_details
 from .telegram import provider_error
 from .native_client import NetworkClient, verify_network
 from .terminal import Back, EndInput
@@ -89,6 +90,7 @@ async def enroll_existing(state, api_file, terminal, *, network, factory=None):
     client = None
     lease = None
     submission_started = False
+    keep_session = False
     verified = False
     try:
         # SQLite file is created only inside a new owner-only directory.
@@ -106,21 +108,34 @@ async def enroll_existing(state, api_file, terminal, *, network, factory=None):
         terminal.line(f"Requesting a login code for this {network.title()} Network account.", "muted")
         # Save the private locator before the first possibly effective
         # authentication request, including a lost response to SendCode.
-        Recovery(state).remember("enrollment", network=network, session=str(session))
+        # A failed directory fsync can follow successful locator publication.
+        # Never delete its session because the local write response was lost.
+        keep_session = True
+        try:
+            Recovery(state).remember("enrollment", network=network, session=str(session))
+        except (OSError,TelyxError) as exc:
+            raise TelyxError("enrollment_recovery_unconfirmed",retained_session=str(session),
+                             login_submitted=False,**exception_details(exc)) from None
         submission_started = True
         sent = await client.send_code_request(phone)
+        acknowledged_user = None
         if isinstance(sent, types.auth.SentCodePaymentRequired):
             raise TelyxError("enrollment_provider_payment_required")
-        if not isinstance(sent, types.auth.SentCodeSuccess):
-            if not getattr(sent, "phone_code_hash", None):
-                raise TelyxError("enrollment_code_unavailable")
+        if isinstance(sent,types.auth.SentCodeSuccess):
+            if isinstance(sent.authorization,types.auth.AuthorizationSignUpRequired):
+                raise TelyxError("enrollment_existing_account_required")
+            if not isinstance(sent.authorization,types.auth.Authorization):
+                raise TelyxError("enrollment_authorization_unconfirmed")
+            acknowledged_user=sent.authorization.user
+        elif not getattr(sent, "phone_code_hash", None):
+            raise TelyxError("enrollment_code_unavailable")
         while not isinstance(sent, types.auth.SentCodeSuccess):
             code = terminal.secret("Telegram login code", echo=True)
             if not code.strip():
                 terminal.line("Enter the login code or cancel.", "error")
                 continue
             try:
-                await client.sign_in(phone=phone, code=code, phone_code_hash=sent.phone_code_hash)
+                acknowledged_user=await client.sign_in(phone=phone, code=code, phone_code_hash=sent.phone_code_hash)
                 break
             except errors.PhoneCodeInvalidError:
                 terminal.line("The code was rejected. Enter the correct code; no new code was requested.", "error")
@@ -128,14 +143,18 @@ async def enroll_existing(state, api_file, terminal, *, network, factory=None):
                 while True:
                     password = terminal.secret("Telegram two-step verification password")
                     try:
-                        await client.sign_in(password=password)
+                        acknowledged_user=await client.sign_in(password=password)
                         break
                     except errors.PasswordHashInvalidError:
                         terminal.line("The password was rejected. Try again or cancel.", "error")
                 break
         me = await client.get_me()
-        if me is None or me.bot:
+        if me is None or me.bot or type(me.id) is not int or me.id<=0:
             raise TelyxError("authorized_user_required")
+        if isinstance(acknowledged_user,(types.User,types.UserEmpty)):
+            if (not isinstance(acknowledged_user,types.User) or acknowledged_user.bot
+                    or acknowledged_user.deleted or acknowledged_user.id!=me.id):
+                raise TelyxError("enrollment_identity_mismatch")
         # Recheck the actual network after login as well.
         await verify_network(client, network)
         verified = True
@@ -144,8 +163,9 @@ async def enroll_existing(state, api_file, terminal, *, network, factory=None):
         # Preserve menu termination; the durable locator survives a lost TTY.
         raise
     except (Back, KeyboardInterrupt, asyncio.CancelledError):
-        if submission_started:
-            raise TelyxError("enrollment_cancelled", retained_session=str(session)) from None
+        if keep_session:
+            raise TelyxError("enrollment_cancelled",retained_session=str(session),
+                             login_submitted=submission_started) from None
         raise
     except TelyxError as exc:
         if submission_started:
@@ -177,10 +197,10 @@ async def enroll_existing(state, api_file, terminal, *, network, factory=None):
                     # If disconnect fails, keep the session and its locator,
                     # even if cancellation arrived before authentication.
                     locator_error = None
-                    if not submission_started:
+                    if not keep_session:
                         # Retain the session even if the recovery directory
                         # cannot be written after an uncertain disconnect.
-                        submission_started = True
+                        keep_session = True
                         try:
                             Recovery(state).remember("enrollment", network=network, session=str(session))
                         except (OSError, TelyxError) as locator:
@@ -195,5 +215,5 @@ async def enroll_existing(state, api_file, terminal, *, network, factory=None):
         finally:
             if lease is not None:
                 lease.close()
-            if not verified and not submission_started:
+            if not verified and not keep_session:
                 shutil.rmtree(directory)
