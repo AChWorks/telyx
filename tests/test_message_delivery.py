@@ -151,3 +151,7 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         denied=await self.call("supergroup","message_moderate_delete",operation_id="no-admin",message_ids=[13])
         self.assertFalse(denied["ok"],denied)
         self.assertEqual(self.client.delete_messages.await_count,1)
+
+
+# The imported fixture is not a second copy of its own test suite.
+del ContextTests

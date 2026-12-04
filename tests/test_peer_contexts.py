@@ -7,6 +7,7 @@ import json
 import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -236,7 +237,7 @@ class ContextTests(unittest.IsolatedAsyncioTestCase):
         self.session.observe("probe", {"kind":"message","message_id":71})
         old = (await self.call("probe","events"))["result"]
         await self.core.close()
-        with sqlite3.connect(self.state / "journal.sqlite3") as db:
+        with closing(sqlite3.connect(self.state / "journal.sqlite3")) as db, db:
             db.execute("ALTER TABLE identities DROP COLUMN peer_kind")
             db.execute("PRAGMA user_version=2")
         self.core = Core(self.state, adapter=NativeContextSession)

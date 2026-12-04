@@ -32,7 +32,34 @@ from test_backend import configure_hook, assertion, plan as backend_plan
 from qualification.probe_bot import publish_evidence
 
 
+async def communicate_cli(process, payload, *, timeout=10):
+    """Drain and reap the test child even if its deadline or caller fails."""
+    task = asyncio.create_task(process.communicate(payload))
+    try:
+        return await asyncio.wait_for(asyncio.shield(task), timeout)
+    except BaseException:
+        if process.returncode is None:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+        await asyncio.gather(task, return_exceptions=True)
+        await process.wait()
+        raise
+
+
 class AdapterTests(unittest.IsolatedAsyncioTestCase):
+    async def test_timed_out_cli_is_reaped(self):
+        process = await asyncio.create_subprocess_exec(
+            sys.executable, "-c", "import time; time.sleep(60)",
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE)
+        with self.assertRaises(TimeoutError):
+            await communicate_cli(process, b"", timeout=.05)
+        self.assertIsNotNone(process.returncode)
+        self.assertTrue(process.stdout.at_eof())
+        self.assertTrue(process.stderr.at_eof())
+
     async def test_local_api_forwarding(self):
         core = AsyncMock()
         core.dispatch.return_value = {"ok": True, "result": [1]}
@@ -99,7 +126,7 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                     sys.executable, "-m", "telyx.cli", "--state", directory, "call", "send",
                     stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE)
-                out, err = await asyncio.wait_for(cli.communicate(json.dumps(first).encode()), 10)
+                out, err = await communicate_cli(cli, json.dumps(first).encode())
                 self.assertEqual(cli.returncode, 1, err)
                 result = json.loads(out)
                 self.assertEqual(result["outcome"], "outcome_unknown")
@@ -377,7 +404,7 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                         process = await asyncio.create_subprocess_exec(
                             sys.executable, "-m", "telyx.cli", "--state", directory, "call", method,
                             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=logs)
-                        output, _ = await asyncio.wait_for(process.communicate(json.dumps(payload).encode()), 10)
+                        output, _ = await communicate_cli(process, json.dumps(payload).encode())
                         self.assertEqual(process.returncode, 1)
                         self.assertEqual(json.loads(output), direct)
 
@@ -431,7 +458,7 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                         process = await asyncio.create_subprocess_exec(
                             sys.executable, "-m", "telyx.cli", "--state", directory, "call", method,
                             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=logs)
-                        output, _ = await asyncio.wait_for(process.communicate(json.dumps(payload).encode()), 10)
+                        output, _ = await communicate_cli(process, json.dumps(payload).encode())
                         self.assertEqual(process.returncode, 0)
                         self.assertEqual(json.loads(output), expected_result)
 
@@ -444,7 +471,7 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                         process = await asyncio.create_subprocess_exec(
                             sys.executable, "-m", "telyx.cli", "--state", directory, "call", "scenario_run",
                             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=logs)
-                        output, _ = await asyncio.wait_for(process.communicate(json.dumps(payload).encode()), 10)
+                        output, _ = await communicate_cli(process, json.dumps(payload).encode())
                         self.assertEqual(process.returncode, 0)
                         result = json.loads(output)
                         self.assertTrue(result["ok"], result)
@@ -457,8 +484,7 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                         process = await asyncio.create_subprocess_exec(
                             sys.executable, "-m", "telyx.cli", "--state", directory, "call", "download_media",
                             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=logs)
-                        output, _ = await asyncio.wait_for(
-                            process.communicate(json.dumps(args).encode()), 10)
+                        output, _ = await communicate_cli(process, json.dumps(args).encode())
                         self.assertEqual(process.returncode, 0)
                         self.assertEqual(json.loads(output), response.json())
 
@@ -484,8 +510,7 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                             process = await asyncio.create_subprocess_exec(
                                 sys.executable, "-m", "telyx.cli", "--state", directory, "call", method,
                                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=logs)
-                            output, _ = await asyncio.wait_for(
-                                process.communicate(json.dumps(payload).encode()), 10)
+                            output, _ = await communicate_cli(process, json.dumps(payload).encode())
                             self.assertEqual(process.returncode, 0 if recorded["ok"] else 1)
                             self.assertEqual(json.loads(output), recorded)
                     create = next(p for m, p, _ in replay_cases if m == "bot_create")
@@ -616,15 +641,22 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                         "SELECT * FROM operations ORDER BY id").fetchall(), historical_rows)
                     self.assertEqual(core.journal.db.execute("SELECT COUNT(*) FROM scenario_runs").fetchone()[0], 8)
             finally:
-                if http_mcp is not None and http_mcp.returncode is None:
-                    http_mcp.terminate()
-                    await asyncio.wait_for(http_mcp.wait(), 10)
-                server.should_exit = True
                 try:
-                    await asyncio.wait_for(api_task, 10)
+                    if http_mcp is not None and http_mcp.returncode is None:
+                        try:
+                            http_mcp.terminate()
+                            await asyncio.wait_for(http_mcp.wait(), 10)
+                        finally:
+                            if http_mcp.returncode is None:
+                                http_mcp.kill()
+                                await http_mcp.wait()
                 finally:
-                    listener.close()
-                    await core.close()
+                    server.should_exit = True
+                    try:
+                        await asyncio.wait_for(api_task, 10)
+                    finally:
+                        listener.close()
+                        await core.close()
             logs.seek(0)
             self.assertNotIn(marker, logs.read())
 
