@@ -68,14 +68,37 @@ cases it reports what must be installed rather than guessing or elevating.
 
 For Python packages it uses the declared requirements and pip's normal
 only-if-needed strategy, not forced dependency reinstall/upgrade. Missing
-pip in an existing environment is bootstrapped locally if possible. A
-matching source fingerprint, installed source parity, dependency check
+pip in an existing environment is bootstrapped locally if possible. Before
+an actual package install, the installer asks pip to satisfy the advisory
+remediation recommendation (pip >= 26.2) in the selected virtual environment,
+without upgrading already sufficient pip or any runtime dependency for this
+check. This covers the reviewed installation-tool advisories, including
+[CVE-2026-8643](https://github.com/advisories/GHSA-wf93-45jw-7689) and
+[CVE-2026-13346](https://github.com/advisories/GHSA-qwm4-qh6w-59xr).
+The check uses the existing configured index, wheelhouse and constraints;
+it does not bypass offline or private sources. If the recommended pip
+wheel is unavailable, the installer warns and may continue with the
+existing functional pip. The operator can install a reviewed pip wheel
+using the selected environment's Python and existing trusted sources,
+or prepopulate the offline wheelhouse before retrying. This is not a
+minimum runtime version or a guarantee that arbitrary packages/indexes
+are trustworthy. Use trusted source and package repositories; pip can
+execute package build/install code. A no-op installation performs no
+tooling upgrade. A matching source fingerprint, installed source parity, dependency check
 and CLI smoke test skip package installation entirely. A changed checkout
 updates Telyx and only the dependencies needed to meet its requirements.
 An incompatible or damaged existing environment is not deleted; choose
 another path with --venv or repair it. A failed package update is reported;
 private account state is not reset and a failed environment is not claimed
 ready. Build isolation may fetch the declared build requirements when needed.
+The installer holds an OS-released exclusive lease on the selected venv
+directory across package installation, recovery and launcher registration.
+Concurrent installers for that same environment must finish separately;
+a failure or normal exit releases the lease without stale lock files.
+It is released before the interactive menu. A failed install may leave
+partially updated packages; correct the reported failure and rerun the
+verified installer. The existing managed-service recovery record is
+retained until package verification and service restoration succeed.
 
 On a capable TTY, successful installation/update (including an already-ready
 environment) opens the full-screen menu, clearing the visible screen and

@@ -195,16 +195,39 @@ export XDG_CONFIG_HOME="${selected_paths[2]}"
 export XDG_RUNTIME_DIR="${selected_paths[3]}"
 # Old installed versions also need a clean current-owner service environment.
 unset DBUS_SESSION_BUS_ADDRESS
+# One installer owns a selected environment through package replacement,
+# managed-service recovery and registration. Lock the directory inode, not
+# a disposable checkout or a lock file that another process could unlink.
+fresh=false
 if [[ -e "$env_dir" || -L "$env_dir" ]]; then
-    [[ -d "$env_dir" && ! -L "$env_dir" && -f "$env_dir/pyvenv.cfg" ]] || fail "The selected path is not a normal virtual environment. It was left untouched. Choose another path with --venv."
+    [[ -d "$env_dir" && ! -L "$env_dir" ]] || fail "The selected path is not a normal virtual environment. It was left untouched. Choose another path with --venv."
+else
+    if ! python=$(find_python); then
+        provision_python
+    fi
+    mkdir -p -- "$(dirname -- "$env_dir")" || fail "Could not create the environment parent directory."
+    mkdir -- "$env_dir" || fail "Environment creation could not start. Check the path or retry after another installer finishes."
+    fresh=true
+fi
+exec {install_fd}<"$env_dir" || fail "Could not open the selected environment for installation."
+"$selection_python" -I - "$install_fd" <<'PY_LEASE' || fail "Could not acquire the installation lock. If another installer is active, retry after it finishes."
+import fcntl, sys
+try:
+    fcntl.flock(int(sys.argv[1]), fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    print("Another installer is using the selected environment.", file=sys.stderr)
+    raise SystemExit(1)
+except OSError as exc:
+    print(f"Installation lock unavailable (errno {exc.errno}).", file=sys.stderr)
+    raise SystemExit(1)
+PY_LEASE
+if ! $fresh; then
+    [[ -f "$env_dir/pyvenv.cfg" ]] || fail "The selected path is not a normal virtual environment. It was left untouched. Choose another path with --venv."
     python="$env_dir/bin/python"
     usable_python "$python" || fail "Existing environment is incompatible or damaged (Python 3.11+ required). It was preserved; choose another path with --venv."
     "$python" -I -c 'import sys; assert sys.prefix != sys.base_prefix' || fail "Existing environment does not isolate Python packages."
     info "Reusing existing virtual environment."
 else
-    if ! python=$(find_python); then
-        provision_python
-    fi
     info "Using $("$python" --version). Creating a private project environment."
     "$python" -m venv "$env_dir" || fail "Virtual environment creation failed. Check disk space and Python venv support."
     python="$env_dir/bin/python"
@@ -261,14 +284,24 @@ if [[ -f "$stamp" && "$(cat "$stamp")" == "$fingerprint" ]] &&
     info "Telyx and its dependencies are already ready. Nothing to install."
 else
     printf 'Installing/updating Telyx from this checkout (reuse satisfied dependencies)...\n'
+    # Advisory remediation is scoped to the selected venv and only to actual
+    # package installs. No forced upgrade of already sufficient tooling.
+    # Keep the operator's index/wheelhouse/constraints and offline choices.
+    # The last fixed version among the reviewed pip advisories is 26.2
+    # (CVE-2026-13346); see docs/TERMINAL.md. This is not a runtime minimum.
+    if ! "$python" -I -m pip install --disable-pip-version-check --no-deps --only-binary=pip 'pip>=26.2'; then
+        warn "Could not obtain the advisory-remediated pip version from the configured package sources. Continuing with the existing usable pip; review the installer security guidance in docs/TERMINAL.md."
+    fi
+    "$python" -I -m pip --version >/dev/null 2>&1 ||
+        fail "pip could not start after the tooling check. Repair the selected environment before retrying; no managed services were paused by this attempt."
     if $managed; then
         "$python" -I -m telyx.cli "${args[@]}" tunnel update-pause ||
-            fail "Could not safely stop the selected Telyx-managed services. Existing package was not changed."
+            fail "Could not safely stop the selected Telyx-managed services. The Telyx package was not changed."
     fi
     # No --upgrade or force-reinstall for dependencies. pip's resolver installs
     # only packages needed to satisfy this source's declared requirements.
     "$python" -I -m pip install --disable-pip-version-check --upgrade-strategy only-if-needed . ||
-        fail "Package installation failed. Review the pip output above; existing account state was not modified."
+        fail "Package installation failed. Review the pip output above; the environment may be partly updated. Private account state is retained. Rerun the installer after correcting the failure to complete any pending service recovery."
     "$python" -I -m pip check || fail "Installed package requirements are inconsistent. Resolve the dependency errors above."
     package_ready || fail "Installed package does not match this checkout. Check the virtual environment."
     "$python" -I -m telyx.cli --help >/dev/null || fail "Installed Telyx could not start."
@@ -291,6 +324,8 @@ if $register_local; then
         fail "Package is installed, but native launcher registration failed. Resolve the reported collision and rerun."
 fi
 if $ready_message; then info "Telyx is ready."; fi
+# Do not hold the installer lease while the operator uses the menu.
+exec {install_fd}<&-
 if $menu && [[ -t 0 && -t 1 ]]; then
     exec "$python" -I -m telyx.cli "${args[@]}" interactive --offer-tunnel
 fi
