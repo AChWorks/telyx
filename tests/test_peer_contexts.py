@@ -329,6 +329,39 @@ class ContextTests(unittest.IsolatedAsyncioTestCase):
         conflict = await self.call("channel", "forward_messages", **dict(args, mode="copy"))
         self.assertEqual(conflict["error"]["kind"], "operation_identity_conflict")
 
+    async def test_saved_forward_uses_exact_native_origin_not_outgoing_flag(self):
+        original = native_message(HUMAN, mid=71, text="Synthetic saved source")
+        delivered = native_message(SELF, mid=81, text=original.raw_text, outgoing=False)
+        delivered.saved_peer_id=types.PeerUser(HUMAN.id)
+        delivered.fwd_from=types.MessageFwdHeader(None, from_id=types.PeerUser(101),
+            saved_from_peer=types.PeerUser(HUMAN.id), saved_from_msg_id=71)
+        self.client.get_input_entity.side_effect=utils.get_input_peer
+
+        async def read(entity, *, ids):
+            if entity is HUMAN:
+                self.assertEqual(ids,[71])
+                return [original]
+            self.assertIs(entity,SELF)
+            self.assertEqual(ids,[81])
+            return [delivered]
+
+        async def native(request):
+            self.assertIsInstance(request,functions.messages.ForwardMessagesRequest)
+            return types.Updates([types.UpdateMessageID(81,request.random_id[0])],[],[],None,1)
+
+        self.client.get_messages.side_effect=read
+        self.client.side_effect=native
+        args=dict(operation_id="saved-forward-native",source_target="human",message_ids=[71])
+        first=await self.call("saved","forward_messages",**args)
+        self.assertTrue(first["ok"],first)
+        self.assertFalse(first["result"]["messages"][0]["outgoing"])
+        self.assertEqual(await self.call("saved","forward_messages",**args),first)
+        delivered.fwd_from.saved_from_msg_id=72
+        bad=await self.call("saved","forward_messages",**dict(args,operation_id="saved-forward-mismatch"))
+        self.assertFalse(bad["ok"],bad)
+        self.assertEqual(bad["error"]["kind"],"forward_readback_mismatch")
+        self.assertEqual(bad["outcome"],"outcome_unknown")
+
     async def test_copy_actual_native_readback(self):
         self.configure_forward(copy=True)
         result = await self.call("channel","forward_messages", operation_id="native-copy",

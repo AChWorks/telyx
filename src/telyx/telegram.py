@@ -1509,11 +1509,27 @@ class TelegramAccount:
             source_groups = {}
             destination_groups = {}
             for pair, original, message in zip(pairs, originals, delivered):
+                # Telegram marks forwarded Saved Messages as out=False.
+                # The random-ID acknowledgement and exact saved origin
+                # prove this effect without relaxing ordinary send checks.
+                saved_forward = False
+                if (isinstance(message, types.Message) and req.mode == "forward"
+                        and destination_id == actor and source_id != actor):
+                    header = message.fwd_from
+                    saved_forward = (
+                        isinstance(header, types.MessageFwdHeader)
+                        and header.saved_from_peer is not None
+                        and peer_id(header.saved_from_peer) == source_id
+                        and header.saved_from_msg_id == pair["source_message_id"]
+                        and getattr(message, "saved_peer_id", None) is not None
+                        and peer_id(message.saved_peer_id) == source_id
+                        and (destination_route is None or destination_route.belongs(message))
+                    )
                 if (not isinstance(message, types.Message)
                         or message.id != pair["destination_message_id"]
                         or message.chat_id != destination_id
-                        or not (destination_route.outgoing(message) if destination_route is not None
-                                else sent_by_actor(message,actor,destination_id))):
+                        or not (saved_forward or (destination_route.outgoing(message) if destination_route is not None
+                                else sent_by_actor(message,actor,destination_id)))):
                     raise TelyxError("forward_readback_mismatch", acknowledged_pairs=pairs)
                 if req.topic_id is not None and message_topic(message,destination_id)!=req.topic_id:
                     raise TelyxError("forward_destination_topic_mismatch",acknowledged_pairs=pairs)

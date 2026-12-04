@@ -132,6 +132,10 @@ class SavedMessagesTests(unittest.IsolatedAsyncioTestCase):
                 page=rows[:min(req.limit,state["page_size"])]
                 return messages_result(page,count=len(rows)) if len(page)<len(rows) else messages_result(page)
             if isinstance(req,functions.messages.GetSavedReactionTagsRequest):
+                if state["fault"]=="tag_not_modified" and req.hash==0:
+                    return types.messages.SavedReactionTagsNotModified()
+                if state["fault"]=="tag_no_snapshot":
+                    return types.messages.SavedReactionTagsNotModified()
                 return types.messages.SavedReactionTags(copy.deepcopy(state["tags"]),5)
             if isinstance(req,functions.messages.GetDefaultTagReactionsRequest):
                 return types.messages.Reactions(6,[types.ReactionEmoji("x"),types.ReactionCustomEmoji(9)])
@@ -329,6 +333,21 @@ class SavedMessagesTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(r["progress"]["max_id"],80)
         self.assertEqual(await self.call("saved_dialog_clear",**args),r)
         self.assertEqual(len(writes),2)
+
+    async def test_tag_hash_zero_collision_requires_explicit_snapshot(self):
+        state,calls,writes=self.fixture()
+        state["tags"]=[]
+        state["fault"]="tag_not_modified"
+        r=await self.call("saved_tags_read")
+        self.assertTrue(r["ok"],r)
+        self.assertEqual(r["result"]["tags"],[])
+        self.assertTrue(r["result"]["complete"])
+        self.assertEqual([req.hash for req in calls if isinstance(req,functions.messages.GetSavedReactionTagsRequest)],[0,1])
+        state["fault"]="tag_no_snapshot"
+        r=await self.call("saved_tags_read")
+        self.assertFalse(r["ok"],r)
+        self.assertEqual(r["error"]["kind"],"saved_tag_inventory_unavailable")
+        self.assertFalse(writes)
 
     async def test_tags_titles_and_exact_message_tag_mutation(self):
         state,calls,writes=self.fixture()

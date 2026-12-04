@@ -258,6 +258,11 @@ async def history(client,actor,req,subject,method,check,project):
 async def read_tags(client,subject,check):
     response=await client(functions.messages.GetSavedReactionTagsRequest(0,peer=subject))
     check()
+    if isinstance(response,types.messages.SavedReactionTagsNotModified):
+        # An empty server inventory may itself have hash zero. We have no
+        # cached snapshot; ask with a different hash, never infer emptiness.
+        response=await client(functions.messages.GetSavedReactionTagsRequest(1,peer=subject))
+        check()
     if not isinstance(response,types.messages.SavedReactionTags):
         raise TelyxError("saved_tag_inventory_unavailable")
     seen=set()
