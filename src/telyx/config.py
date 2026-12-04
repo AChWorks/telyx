@@ -46,9 +46,15 @@ def _owner_base(value, fallback, uid):
 
 def xdg_base_directory(name, relative_default):
     """Retain usable owner HOME/XDG paths, not an inaccessible foreign login."""
-    account = pwd.getpwuid(os.getuid())
-    home = _owner_base(os.environ.get("HOME"), Path(account.pw_dir), account.pw_uid)
-    return _owner_base(os.environ.get(name), home / relative_default, account.pw_uid)
+    uid = os.getuid()
+    try:
+        default_home = Path(pwd.getpwuid(uid).pw_dir)
+    except KeyError:
+        # A process may legitimately run under a numeric UID without an
+        # NSS/passwd record. Preserve the existing HOME-based selection.
+        default_home = Path.home()
+    home = _owner_base(os.environ.get("HOME"), default_home, uid)
+    return _owner_base(os.environ.get(name), home / relative_default, uid)
 
 
 def private_stat(path: Path, *, directory=False):

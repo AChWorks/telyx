@@ -161,6 +161,16 @@ class LauncherTests(unittest.TestCase):
         with patch.dict(os.environ, {"HOME":str(custom),"XDG_CONFIG_HOME":""}):
             self.assertEqual(xdg_base_directory("XDG_CONFIG_HOME",".config"), custom/".config")
 
+    def test_xdg_runtime_with_numeric_uid_without_passwd_record(self):
+        from telyx.config import xdg_base_directory
+        home = self.root / "numeric home"
+        home.mkdir()
+        with patch("telyx.config.pwd.getpwuid", side_effect=KeyError("no passwd record")), \
+                patch.dict(os.environ, {"HOME":str(home),"XDG_CONFIG_HOME":""}):
+            self.assertEqual(xdg_base_directory("XDG_CONFIG_HOME",".config"), home/".config")
+            with patch.dict(os.environ, {"XDG_CONFIG_HOME":str(home/"custom")}):
+                self.assertEqual(xdg_base_directory("XDG_CONFIG_HOME",".config"), home/"custom")
+
     def test_valid_custom_config_and_runtime_survive_foreign_caller_bus(self):
         self.register()
         with patch.dict(os.environ, {"DBUS_SESSION_BUS_ADDRESS": "unix:path=/foreign/bus",
