@@ -641,6 +641,11 @@ returned. ID-only bot associations are unmanaged and have no Bot API token.
 Account settings use the authenticated selected actor and exact native readback.
 Session, Web Login and passkey inventories expose scoped authorization_ref
 values derived from native selectors in the selected account/network context.
+The current session can use a zero selector on different authorizations;
+its opaque reference also binds the actual native authorization identifier
+and owned physical session file. Refresh the inventory after replacement
+or relocation; a reference to a previous current session must not address
+the new session. The raw native identifier/key material is never returned.
 These references are selectors, not credentials or authority. A mutation
 resolves the reference again against the complete current native inventory.
 Session confirmation and call/encrypted-chat flags patch only requested fields.
@@ -655,8 +660,11 @@ date only, never password/SRP challenge data, hint or email pattern. Passkey
 enrollment/authentication requires an official Telegram client; the provider
 currently requires the telegram.org relying-party identity and does not
 support unofficial app passkeys ([provider documentation](https://core.telegram.org/api/passkeys)).
-Password/recovery change and current-session logout are separate remaining
-workflows; the provider's native restrictions apply.
+The private Core current-session logout lifecycle is documented in
+[LIFECYCLE.md](LIFECYCLE.md#current-session-logout). It is not a delegated
+MCP/CLI/scenario action, and guided Terminal integration is not yet enabled.
+Password/recovery change and other human authentication journeys remain
+separate workflows; the provider's native restrictions apply.
 Privacy rules preserve rule-vector order; user exceptions use positive IDs and
 chat-participant exceptions use exact marked chat/channel IDs. Supported keys
 are status_timestamp, chat_invite, phone_call, phone_p2p, forwards,

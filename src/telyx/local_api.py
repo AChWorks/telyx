@@ -25,7 +25,7 @@ from starlette.routing import Route
 from .config import TelyxError, state_directory, load_config
 from .core import Core
 from .diagnostic import exception_details
-from .models import DURABLE_OPERATIONS, CORE_METHODS
+from .models import DURABLE_OPERATIONS, PRIVATE_DURABLE_OPERATIONS, CORE_METHODS
 
 API_SOCKET = "api.sock"
 OPERATOR_SOCKET = "operator.sock"
@@ -213,13 +213,24 @@ def verify_response(method, payload, status, value):
                       for item in payload.get("assignments",[]) if isinstance(item,dict)]
             if result.get("accounts")!=selected or result.get("native_identity_verified") is not False:
                 raise ResponseMismatch("account_lifecycle_mismatch")
-    if method in DURABLE_OPERATIONS or method in ("operation", "account_operation"):
+    if method in DURABLE_OPERATIONS | PRIVATE_DURABLE_OPERATIONS or method in ("operation", "account_operation"):
         recorded = value["ok"] or "outcome" in value or "operation_id" in value
         if recorded:
             if value.get("operation_id") != payload.get("operation_id") or not isinstance(value.get("operation_id"), str):
                 raise ResponseMismatch("operation_id_mismatch")
             if value["ok"] != (value.get("outcome") == "confirmed"):
                 raise ResponseMismatch("operation_outcome_mismatch")
+    if method=="operator_session_logout" and value["ok"]:
+        result=value.get("result")
+        if (not isinstance(result,dict)
+                or result.get("authorization_ref")!=payload.get("authorization_ref")
+                or result.get("remote_logout_acknowledged") is not True
+                or result.get("session_file_retained") is not True
+                or result.get("registry_retained") is not True
+                or type(result.get("local_disconnect_confirmed")) is not bool
+                or type(result.get("identity_invalidated")) is not bool
+                or result.get("basis")!="native_logout_acknowledgement"):
+            raise ResponseMismatch("session_logout_mismatch")
     if method == "target_reconcile" and (value["ok"] or "operation_id" in value):
         if value.get("operation_id") != payload.get("operation_id") or not isinstance(value.get("operation_id"), str):
             raise ResponseMismatch("operation_id_mismatch")
@@ -263,7 +274,7 @@ async def request(state, method, payload=None, *, operator=False):
     payload = payload if payload is not None else {}
     fields = payload if isinstance(payload, dict) else {}
     # No retries across transport uncertainty. Mutations must retain their operation ID.
-    unknown = method in DURABLE_OPERATIONS
+    unknown = method in DURABLE_OPERATIONS | PRIVATE_DURABLE_OPERATIONS
     phase = "request"
     status = None
     socket_name = OPERATOR_SOCKET if operator else API_SOCKET

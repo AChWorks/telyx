@@ -15,11 +15,11 @@ from types import SimpleNamespace
 
 from telethon import events, errors, functions, types, utils
 
-from .config import TelyxError
+from .config import TelyxError, private_stat
 from .native_client import native_client, verify_network
 from .diagnostic import exception_details, failure_log
 from .bot_api import redact, redact_json
-from .store import encode, now
+from .store import encode, now, digest
 from .native_payload import native_media, verify_payload
 from .native_file_content import media_metadata as _media_metadata, media_summary, verify_file_content, prepare_file, native_audio_attributes
 from .peers import (peer_id, peer_fields, peer_namespace, matches_context,
@@ -30,6 +30,7 @@ from .native_business import deliver_shortcut,quick_reply_selection
 from .native_saved import SAVED_READS,read_saved
 from .native_privacy import DIALOG_PRIVACY_MUTATIONS,read_peer_settings,change_dialog_privacy,verify_transfer_allowed
 from .native_profile import CHAT_PROFILE_MUTATIONS,chat_appearance,change_chat_profile
+from .native_authorizations import prepare_current_logout
 from .native_account_settings import (read_account_setting, change_account_setting,
                                       SETTINGS_MUTATIONS, setting_peer_ids)
 from .native_participants import read_participant, list_participants, subject_reference, change_admin, change_participant
@@ -1207,12 +1208,30 @@ class TelegramAccount:
         client,actor,check=await self.account_context()
         return await list_communities(client,actor,check)
 
+    def current_authorization_key(self,client):
+        # Telegram associates authorization with auth_key_id. Consume only
+        # the SDK's non-secret key identifier, never the key bytes. Combine
+        # it with the owned physical file; expose only a scoped opaque ref.
+        info=private_stat(self.account.session)
+        key_id=getattr(getattr(client.session,"auth_key",None),"key_id",None)
+        if type(key_id) is not int:
+            raise TelyxError("authorization_current_session_unconfirmed")
+        return digest(["current_native_session",str(self.account.session),
+                       info.st_dev,info.st_ino,key_id])
+
+    async def prepare_session_logout(self,req,guard,progress):
+        client,actor,check=await self.account_context()
+        return await prepare_current_logout(client,actor,req,check,guard,progress,
+            current_key=lambda:self.current_authorization_key(client),
+            invalidate=lambda:self.invalidate("user"),retire=self.close)
+
     async def account_setting(self,method,req):
         client,actor,check=await self.account_context()
         if method in SAVED_READS:
             return await read_saved(client,actor,req,method,check,
                 lambda m:serialize_message(m,self.account.network,actor,actor,peer_kind='self'))
-        return await read_account_setting(client,actor,req,method,check)
+        return await read_account_setting(client,actor,req,method,check,
+            current_key=lambda:self.current_authorization_key(client))
 
     async def account_profile(self):
         client, actor, check = await self.account_context()
@@ -1235,7 +1254,8 @@ class TelegramAccount:
             for mid in ids:
                 check_authority(mid)
             async def invoke():
-                return await change_account_setting(client,actor,req,method,check,check_authority,progress)
+                return await change_account_setting(client,actor,req,method,check,check_authority,progress,
+                    current_key=lambda:self.current_authorization_key(client))
             return invoke,{"action":method,"affected_peer_ids":ids,
                            "field":getattr(req,"field",None),"key":getattr(req,"key",None),
                            "parameters_sha256":hashlib.sha256(encode(req.model_dump(exclude={"operation_id"})).encode()).hexdigest()}

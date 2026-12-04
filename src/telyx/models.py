@@ -730,6 +730,12 @@ class AuthorizationRevoke(AccountOperation):
     authorization_ref: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
+class OperatorSessionLogout(AccountOperation):
+    """Private owner transport; not part of delegated or scenario actions."""
+    authorization_ref: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+
 class AuthorizationSet(AccountOperation):
     authorization_ref: str = Field(pattern=r"^[0-9a-f]{64}$")
     confirmed: Literal[True] | None = None
@@ -4139,3 +4145,4 @@ MUTATIONS = LIFECYCLE_MUTATIONS | MESSAGE_MUTATIONS | MEMBERSHIP_MUTATIONS | ACC
 
 REGISTRY_OPERATIONS = frozenset({"target_prepare", "target_update", "target_remove"})
 DURABLE_OPERATIONS = MUTATIONS | REGISTRY_OPERATIONS
+PRIVATE_DURABLE_OPERATIONS = frozenset({"operator_session_logout"})

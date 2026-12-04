@@ -7,6 +7,7 @@
 import copy
 import unittest
 from datetime import datetime,timezone
+from types import SimpleNamespace
 
 from telethon import errors,functions,types
 
@@ -35,6 +36,7 @@ class NativeAuthorizationTests(unittest.IsolatedAsyncioTestCase):
 
     def fixture(self,mode="normal"):
         self.grant()
+        self.client.session.auth_key=SimpleNamespace(key_id=123456789)
         def device(hash_,current=False,unconfirmed=False):
             return types.Authorization(hash_,"Fixture device","Linux","13",111,"Fixture","1",
                 NOW,NOW,"192.0.2.251","Private country","Private region",

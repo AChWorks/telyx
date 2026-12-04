@@ -167,6 +167,8 @@ class EffectiveAuthority:
         return result
 
     def check_related_evidence(self, req, method, action, result, intent=None, progress=None):
+        if action=="operator_session_logout" and not is_operator():
+            raise TelyxError("operator_required")
         spec = CORE_METHODS.get(action)
         if spec is not None and spec.account_wide and self.account(req).ai_access is None:
             self.check(req, action)

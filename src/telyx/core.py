@@ -21,12 +21,13 @@ from pydantic import ValidationError
 
 from .config import (FileLease, TelyxError, load_accounts, load_backend_hooks,
                      load_config, state_directory, private_stat)
-from .models import INTERACTION_READS, INTERACTION_MUTATIONS, INTERACTION_ACTIONS, REQUESTS, LIFECYCLE_MUTATIONS, MUTATIONS, ACCOUNT_MUTATIONS, MEMBERSHIP_MUTATIONS, PARTICIPANT_MUTATIONS, CHAT_MUTATIONS, Scope, AccountScope, AccountAccessChange, OperatorAccountAdd, OperatorAccountRemove, OperatorApplicationsReassign, OperatorApplicationRemove, OperatorSessionReplace, InviteAdminReference, FolderInviteReference, FolderInviteJoin, normalize_folder_invite, normalize_invite, validation_issues
+from .models import INTERACTION_READS, INTERACTION_MUTATIONS, INTERACTION_ACTIONS, REQUESTS, LIFECYCLE_MUTATIONS, MUTATIONS, ACCOUNT_MUTATIONS, MEMBERSHIP_MUTATIONS, PARTICIPANT_MUTATIONS, CHAT_MUTATIONS, Scope, AccountScope, AccountAccessChange, OperatorAccountAdd, OperatorAccountRemove, OperatorApplicationsReassign, OperatorApplicationRemove, OperatorSessionReplace, OperatorSessionLogout, InviteAdminReference, FolderInviteReference, FolderInviteJoin, normalize_folder_invite, normalize_invite, validation_issues
 from .bot_api import redact, redact_json
 from .bot_actor import BotActor
 from .models import BOT_ACTOR_METHODS, BOT_ACTOR_MUTATIONS, PEER_FILE_MUTATIONS, ACCOUNT_FILE_MUTATIONS, ScopedArtifact
 from .native_folders import visible_folders, PEER_LISTS
 from .native_account_settings import SETTINGS_READS
+from .native_authorizations import is_logout_acknowledgement, logout_acknowledgement_result
 from .diagnostic import exception_details, failure_log
 from .artifacts import ArtifactStore, ArtifactRef, disk_io
 from .native_payload import comparable_payload
@@ -427,7 +428,7 @@ class Core:
         # model. Nested scenario calls inherit the originating context.
         context = caller.set(trusted_caller) if trusted_caller is not None else None
         keys = set()
-        if (method not in ("operator_account_remove","operator_account_replace_session") and isinstance(payload, dict)
+        if (method not in ("operator_account_remove","operator_account_replace_session","operator_session_logout") and isinstance(payload, dict)
                 and all(isinstance(payload.get(k), str) for k in ("network", "account"))):
             target=payload.get("target")
             keys.add(encode([payload["network"],payload["account"],
@@ -508,6 +509,13 @@ class Core:
                     return {"ok": False, "outcome": "local_effect_unknown",
                             "error": {"kind": "registry_commit_unconfirmed",
                                       **exception_details(exc)}}
+            if method == "operator_session_logout":
+                if not is_operator():
+                    raise TelyxError("operator_required")
+                model=OperatorSessionLogout
+                req=model.model_validate(payload)
+                stage="session_logout"
+                return await self.logout_session(req)
             if method == "operator_access_set":
                 if not is_operator():
                     raise TelyxError("operator_required")
@@ -1098,9 +1106,111 @@ class Core:
             unknown = {"ok": False, "operation_id": op_id, "outcome": "outcome_unknown",
                        "error": {"kind": "journal_write_failed", "stage": "journal_finalize",
                                  **exception_details(exc)}}
-            self.unfinalized[op_id] = unknown
+            intent=record.get("intent") or {}
+            # The private logout receipt proves an effect that no longer
+            # has an authenticated connection for readback. Retain its
+            # sanitized result in the existing volatile recovery record;
+            # still report unknown until the journal confirms durability.
+            if (intent.get("action")=="operator_session_logout"
+                    and response.get("outcome")=="confirmed"
+                    and is_logout_acknowledgement(response.get("result"),intent.get("authorization_ref"))):
+                self.unfinalized[op_id]={**unknown,"logout_receipt":response["result"]}
+            else:
+                self.unfinalized[op_id] = unknown
             failure_log("operation_finalize_failed", unknown["error"], correlation=op_id)
             return self._terminal(record, unknown)
+
+    async def logout_session(self,req):
+        """Own-session effect under the private operator and exact journal."""
+        scope=encode([req.network,req.account,None])
+        method="operator_session_logout"
+        fingerprint,_=operation_fingerprints(method,req)
+        # Exact private replay is historical evidence, not a claim that the
+        # retired session remains authorized. It also works after removal.
+        existing=self.journal.lookup(req.operation_id,scope,fingerprint)
+        if existing is not None:
+            return self.settle_logout_record(req.operation_id,existing)
+        async with self._close_lock:
+            if not self.accepting:
+                raise TelyxError("core_stopping")
+            existing=self.journal.lookup(req.operation_id,scope,fingerprint)
+            if existing is not None:
+                return self.settle_logout_record(req.operation_id,existing)
+            self.journal.require_new_id(req.operation_id)
+            session=self.select_account(req)
+            alias=req.account
+            self.require_idle_accounts({alias})
+            self.changing_accounts.add(alias)
+            started=False
+            try:
+                def guard():
+                    self.registry.assert_current()
+                    if self.sessions.get(alias) is not session:
+                        raise TelyxError("account_identity_changed")
+                    self.guard_account(req)
+                invoke,intent=await session.prepare_session_logout(req,guard,
+                    lambda value:self.journal.progress(req.operation_id,value))
+                guard()
+                if not self.accepting:
+                    raise TelyxError("core_stopping")
+                created,record=self.journal.begin(req.operation_id,scope,fingerprint,
+                                                 intent,account_only=True)
+                if not created:
+                    return self.settle_logout_record(req.operation_id,record)
+                self.hold_scope(scope)
+                task=asyncio.create_task(self._run_mutation(req.operation_id,record,invoke,method))
+                self.mutations[req.operation_id]=task
+                started=True
+                def done(_):
+                    self.mutations.pop(req.operation_id,None)
+                    self.release_scope(scope)
+                    self.changing_accounts.discard(alias)
+                task.add_done_callback(done)
+            finally:
+                if not started:
+                    self.changing_accounts.discard(alias)
+        # Do not hold the shutdown lock while waiting for the shielded
+        # effect. Core.close drains mutations; scope ownership remains
+        # held until completion even if the transport caller disconnects.
+        return await asyncio.shield(task)
+
+    def settle_logout_record(self,op_id,record):
+        # Reconcile only an exact native ack from this private operation,
+        # retained durably or in this process's unfinalized receipt.
+        # A submitted intent, disconnect, invalid session or
+        # missing authorization is not itself proof of logout.
+        task=self.mutations.get(op_id)
+        if task is not None and not task.done():
+            return record
+        if record["outcome"]=="confirmed" and op_id not in self.unfinalized:
+            return record
+        progress=record.get("progress") or {}
+        intent=record.get("intent") or {}
+        ref=intent.get("authorization_ref")
+        committed=record.get("result") if record["outcome"]=="confirmed" else None
+        volatile=self.unfinalized.get(op_id,{}).get("logout_receipt")
+        committed_ack=is_logout_acknowledgement(committed,ref)
+        volatile_ack=is_logout_acknowledgement(volatile,ref)
+        durable_ack=(progress.get("stage")=="native_logout_acknowledged"
+                     and progress.get("authorization_ref")==ref)
+        if (intent.get("action")=="operator_session_logout" and isinstance(ref,str)
+                and record["outcome"] in ("pending","outcome_unknown","confirmed")
+                and (durable_ack or committed_ack or volatile_ack)):
+            # The retired connection may no longer exist; never infer its
+            # cleanup state from the current/replacement session. Preserve a
+            # complete committed result when available, otherwise only ack.
+            result=committed if committed_ack else volatile if volatile_ack else None
+            if result is None:
+                result=logout_acknowledgement_result(ref)
+                result["recovered_from"]="durable_native_ack"
+                result["local_cleanup_requires_inspection"]=True
+            original={k:v for k,v in record.items() if k not in ("error","result")}
+            response={"ok":True,"operation_id":op_id,"outcome":"confirmed","result":result}
+            settled=self._finalize(op_id,original,response)
+            if settled["ok"]:
+                self.unfinalized.pop(op_id,None)
+            return settled
+        return self.settle_operation_record(op_id,record)
 
     def operation_result(self, req, scope, fingerprint=None, *, equivalent_fingerprint=None, access_method="operation"):
         op_id = req.operation_id
@@ -1109,6 +1219,12 @@ class Core:
         if record is None:
             return None
         intent = record.get("intent") or {}
+        if intent.get("action")=="operator_session_logout":
+            if not is_operator() or isinstance(req,Scope):
+                raise TelyxError("operator_required")
+            # Logout can invalidate the very binding normally used by
+            # account_operation. The private historical record is exact.
+            return self.settle_logout_record(op_id,record)
         if not isinstance(req, Scope):
             self.guard_account(req)
             if self.journal.recorded_identity(scope, verified=True, account_only=True) != record.get("identity"):
@@ -1577,6 +1693,16 @@ class Core:
             # records are conservatively recovered at the next startup.
             for op_id, unknown in list(self.unfinalized.items()):
                 try:
+                    # A durable private logout receipt may already exist
+                    # even when its final write response failed. Do not
+                    # overwrite that exact native acknowledgement at shutdown.
+                    row=self.journal.db.execute(
+                        "SELECT scope FROM operations WHERE id=? AND json_extract(intent,'$.action')='operator_session_logout'",
+                        (op_id,)).fetchone()
+                    if row is not None:
+                        record=self.journal.lookup(op_id,row[0])
+                        self.settle_logout_record(op_id,record)
+                        continue
                     self.journal.finish(op_id, unknown)
                 except Exception:
                     pass

@@ -85,6 +85,51 @@ exclusive offline configuration transaction. Dedicated target provisioning
 uses the live Core registry transaction below. Do not edit active sessions
 or credentials concurrently from another client.
 
+
+## Current-session logout
+
+The private Core has a separate owner-only lifecycle for explicitly approved
+logout of its selected current native session. The ordinary
+`account_authorization_revoke` action continues to handle other authorizations
+and must not silently log out the acting session. Guided Terminal integration
+of the current-session lifecycle is not enabled yet.
+
+The private owner socket accepts `operator_session_logout` with `network`,
+`account`, `operation_id` and the freshly observed current
+`authorization_ref` from `account_authorizations_list`. It is not registered
+in public capabilities, the delegated API/MCP/CLI or scenario actions.
+The caller must select the exact enrolled actor and session and explicitly
+authorize the consequential native effect before invoking it. The selected
+idle account is reserved during submission and retirement; unrelated accounts
+remain available. The intent and native acknowledgement use the existing
+durable operation journal.
+
+The lifecycle uses [auth.logOut](https://core.telegram.org/method/auth.logOut)
+and requires the native `auth.LoggedOut` response. The Telethon high-level
+logout helper deletes the local SQLite file, so this lifecycle instead retires
+the native connection using the ordinary adapter retirement mechanism.
+Local registration, grants, session file, and historical evidence are retained.
+The result separates positive remote acknowledgement from confirmation of
+local identity invalidation and disconnect; a failed disconnect retains
+native ownership for recovery. Returned future-auth tokens are not retained,
+exposed or used to bypass the existing private human enrollment flows.
+
+An ambiguous provider outcome is not proof of logout. The original operation
+ID can be replayed on the private socket, or inspected via private
+`account_operation` while the account is registered. A durable exact native
+acknowledgement permits journal-only recovery even after an interrupted
+final write or layout restore. If both acknowledgement and final writes fail,
+the still-running Core retains its sanitized receipt in the existing
+unfinalized recovery state until a successful journal write; after process
+loss without durable evidence, the outcome remains unknown.
+If the cleanup result was not retained, it
+remains unconfirmed; the evidence does not describe the authorization state
+of a later replacement session. Do not repeat the native request for recovery.
+To resume native work, use the existing verified same-actor session replacement
+or private enrollment/adoption flow. Actual logout on an authorized live
+account and authenticated recovery must be qualified separately.
+
+
 ## AI-assisted dedicated target provisioning
 
 In the trusted terminal, configure the selected account under

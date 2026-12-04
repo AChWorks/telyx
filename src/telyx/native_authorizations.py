@@ -4,12 +4,15 @@
 # Additional attribution terms: see NOTICE.
 
 """Native authorization inventory and exact-reference lifecycle operations."""
+import asyncio
 from hashlib import sha256
 
 from telethon import functions,types
 
 from .bot_api import redact_json
 from .config import TelyxError
+from .diagnostic import exception_details, failure_log
+from .native_account import verify_self
 from .store import encode
 
 _GETTERS={
@@ -28,22 +31,28 @@ def timestamp(value):
     return value.isoformat() if value is not None else None
 
 
-def authorization_ref(req,actor,kind,identifier):
-    # The provider's selector stays in memory. References are scoped to the
-    # actual enrolled actor, network and local session alias; the current
-    # session may be represented by hash zero for different devices.
-    return sha256(encode(["native_authorization_v1",req.network,req.account,actor,
-                          kind,identifier]).encode()).hexdigest()
+def authorization_ref(req,actor,kind,identifier,*,current_key=None):
+    # Other native selectors are stable for the verified actor. The current
+    # session may instead have hash zero for multiple distinct devices.
+    parts=["native_authorization_v1",req.network,req.account,actor,kind,identifier]
+    if current_key is not None:
+        parts=["native_current_authorization_v2",*parts[1:],current_key]
+    return sha256(encode(parts).encode()).hexdigest()
 
 
-def project(req,actor,kind,row):
+def project(req,actor,kind,row,*,current_key=None):
     identifier=row.id if kind=="passkey" else row.hash
     if kind=="passkey":
         if not isinstance(identifier,str) or not identifier:
             raise TelyxError("authorization_identity_unconfirmed")
     elif type(identifier) is not int:
         raise TelyxError("authorization_identity_unconfirmed")
-    value={"authorization_ref":authorization_ref(req,actor,kind,identifier)}
+    if kind=="session" and row.current:
+        if current_key is None:
+            raise TelyxError("authorization_current_session_unconfirmed")
+    else:
+        current_key=None
+    value={"authorization_ref":authorization_ref(req,actor,kind,identifier,current_key=current_key)}
     if kind=="session":
         value.update({field:bool(getattr(row,field)) for field in _FLAGS})
         value.update({field:getattr(row,field) for field in
@@ -63,20 +72,28 @@ def project(req,actor,kind,row):
     return redact_json(value)
 
 
-async def snapshot(client,actor,req,kind,check):
+async def snapshot(client,actor,req,kind,check,*,current_key=None):
     getter,response_type,field,row_type=_GETTERS[kind]
+    # A native call may reconnect or migrate a DC. Bind current-session
+    # selectors to the authorization that actually owned the whole read.
+    key=current_key() if kind=="session" and current_key is not None else None
     response=await client(getter())
     check()
+    if kind=="session" and current_key is not None and current_key()!=key:
+        raise TelyxError("authorization_reference_changed")
     if not isinstance(response,response_type):
         raise TelyxError("authorization_snapshot_unavailable")
     rows={}
+    selectors=set()
     for row in getattr(response,field):
         if not isinstance(row,row_type):
             raise TelyxError("authorization_snapshot_incomplete")
-        value=project(req,actor,kind,row)
+        value=project(req,actor,kind,row,current_key=key)
         ref=value["authorization_ref"]
-        if ref in rows:
+        selector=row.id if kind=="passkey" else row.hash
+        if ref in rows or selector in selectors:
             raise TelyxError("authorization_identity_unconfirmed")
+        selectors.add(selector)
         rows[ref]=(row,value)
     if kind=="session":
         if sum(row[1]["current"] for row in rows.values())!=1:
@@ -84,8 +101,8 @@ async def snapshot(client,actor,req,kind,check):
     return rows,response
 
 
-async def read_authorizations(client,actor,req,check):
-    rows,native=await snapshot(client,actor,req,req.kind,check)
+async def read_authorizations(client,actor,req,check,*,current_key=None):
+    rows,native=await snapshot(client,actor,req,req.kind,check,current_key=current_key)
     result={"kind":req.kind,"authorizations":[value for _,value in rows.values()],
             "complete":True,"basis":"native_authorizations"}
     if req.kind=="session":
@@ -107,9 +124,9 @@ async def read_security(client,check):
             "basis":"native_password_configuration"}
 
 
-async def change_authorization(client,actor,req,method,check,authorize,progress):
+async def change_authorization(client,actor,req,method,check,authorize,progress,*,current_key=None):
     kind="session" if method=="account_authorization_set" else req.kind
-    rows,_=await snapshot(client,actor,req,kind,check)
+    rows,_=await snapshot(client,actor,req,kind,check,current_key=current_key)
     selected=rows.get(req.authorization_ref)
     if selected is None:
         # An absent reference is not proof that it ever belonged to this
@@ -145,12 +162,17 @@ async def change_authorization(client,actor,req,method,check,authorize,progress)
                  functions.account.ResetWebAuthorizationRequest(native.hash) if kind=="web" else
                  functions.account.DeletePasskeyRequest(native.id))
     progress({**result,"stage":"authorization_effect_intent"})
+    # Never apply a reference to the current device after its authorization
+    # key changed, even when the native selector remains zero.
+    if kind=="session" and before["current"]:
+        if authorization_ref(req,actor,kind,native.hash,current_key=current_key())!=req.authorization_ref:
+            raise TelyxError("authorization_reference_changed")
     ack=await client(request)
     try:
         check()
         if ack is not True:
             raise TelyxError("authorization_acknowledgement_unconfirmed")
-        after,_=await snapshot(client,actor,req,kind,check)
+        after,_=await snapshot(client,actor,req,kind,check,current_key=current_key)
         actual=after.get(req.authorization_ref)
         for mid in affected:
             authorize(mid)
@@ -168,3 +190,93 @@ async def change_authorization(client,actor,req,method,check,authorize,progress)
     except Exception as exc:
         raise TelyxError("authorization_readback_unconfirmed",error_type=type(exc).__name__,
                          reason=exc.details["kind"] if isinstance(exc,TelyxError) else "native_readback_failed") from None
+
+def is_logout_acknowledgement(result,ref):
+    return (isinstance(ref,str) and isinstance(result,dict)
+            and result.get("authorization_ref")==ref
+            and result.get("remote_logout_acknowledged") is True
+            and result.get("basis")=="native_logout_acknowledgement")
+
+
+def logout_acknowledgement_result(ref):
+    # Native acknowledgement and local cleanup are distinct evidence. False
+    # local flags mean unconfirmed, not proof that cleanup did not occur.
+    return {"authorization_ref":ref,"remote_logout_acknowledged":True,
+            "session_file_retained":True,"registry_retained":True,
+            "local_disconnect_confirmed":False,"identity_invalidated":False,
+            "basis":"native_logout_acknowledgement"}
+
+
+async def prepare_current_logout(client,actor,req,check,guard,progress,*,
+                                 current_key,invalidate,retire):
+    """Select the exact current authorization and submit a single effect.
+
+    The adapter owns native retirement and its physical file. Do not use
+    Telethon.log_out(), which deletes the session file, or serialize a
+    returned future-auth token.
+    """
+    verify_self(await client.get_me(),actor)
+    check()
+    guard()
+    rows,_=await snapshot(client,actor,req,"session",check,current_key=current_key)
+    selected=rows.get(req.authorization_ref)
+    if selected is None:
+        raise TelyxError("authorization_reference_not_found")
+    if not selected[1]["current"]:
+        raise TelyxError("current_session_required")
+    expected_key=current_key()
+    if authorization_ref(req,actor,"session",selected[0].hash,current_key=expected_key)!=req.authorization_ref:
+        raise TelyxError("authorization_reference_changed")
+    guard()
+    intent={"action":"operator_session_logout","authorization_ref":req.authorization_ref}
+
+    async def invoke():
+        check()
+        guard()
+        if current_key()!=expected_key:
+            raise TelyxError("authorization_reference_changed")
+        try:
+            progress({"stage":"native_logout_intent","authorization_ref":req.authorization_ref})
+        except Exception as exc:
+            raise TelyxError("logout_intent_unconfirmed",logout_submitted=False,
+                             **exception_details(exc)) from None
+        try:
+            ack=await client(functions.auth.LogOutRequest())
+            if not isinstance(ack,types.auth.LoggedOut):
+                raise TelyxError("logout_acknowledgement_unconfirmed")
+        except BaseException as primary:
+            # Transport failure can follow an accepted effect. Retire this
+            # client so later requests verify authorization; never retry RPC.
+            try:
+                await retire()
+            except (Exception,asyncio.CancelledError) as cleanup:
+                detail=(cleanup.details if isinstance(cleanup,TelyxError)
+                        else {"kind":"session_close_failed",**exception_details(cleanup)})
+                if isinstance(primary,TelyxError):
+                    primary.details["cleanup_error"]=detail
+                elif isinstance(primary,Exception):
+                    failure_log("session_close_failed",detail,correlation=req.operation_id)
+            raise
+
+        # A typed native acknowledgement is positive remote evidence. Local
+        # journal/retirement errors cannot undo it. Persist the milestone
+        # before disconnect; original-operation recovery can use it after
+        # interruption without another provider request.
+        result=logout_acknowledgement_result(req.authorization_ref)
+        try:
+            progress({"stage":"native_logout_acknowledged","authorization_ref":req.authorization_ref})
+        except Exception as exc:
+            result["local_evidence_error"]={"kind":"journal_write_failed",**exception_details(exc)}
+        try:
+            invalidate()
+            result["identity_invalidated"]=True
+        except Exception as exc:
+            result["identity_error"]={"kind":"identity_invalidation_failed",**exception_details(exc)}
+        try:
+            await retire()
+            result["local_disconnect_confirmed"]=True
+        except Exception as exc:
+            result["cleanup_error"]=(exc.details if isinstance(exc,TelyxError)
+                else {"kind":"session_close_failed",**exception_details(exc)})
+        return result
+    return invoke,intent

@@ -413,7 +413,7 @@ def setting_peer_ids(method,req):
     return business_related_ids(method,req)
 
 
-async def read_account_setting(client,actor,req,method,check):
+async def read_account_setting(client,actor,req,method,check,*,current_key=None):
     if method in PRIVACY_READS:
         return await read_privacy_state(client,actor,req,method,check)
     if method in PROFILE_READS:
@@ -429,7 +429,7 @@ async def read_account_setting(client,actor,req,method,check):
     if method in BUSINESS_READS:
         return await read_business(client,actor,req,method,check)
     if method=="account_authorizations_list":
-        return await read_authorizations(client,actor,req,check)
+        return await read_authorizations(client,actor,req,check,current_key=current_key)
     if method=="account_security_read":
         return await read_security(client,check)
     if method=="account_privacy_read":
@@ -455,7 +455,7 @@ async def read_account_setting(client,actor,req,method,check):
     raise TelyxError("unknown_account_setting")
 
 
-async def change_account_setting(client,actor,req,method,check,authorize,progress):
+async def change_account_setting(client,actor,req,method,check,authorize,progress,*,current_key=None):
     if method in PROFILE_MUTATIONS:
         return await change_profile_setting(client,actor,req,method,check,authorize,progress)
     if method in SAVED_MUTATIONS:
@@ -469,7 +469,7 @@ async def change_account_setting(client,actor,req,method,check,authorize,progres
     if method in BUSINESS_MUTATIONS:
         return await change_business(client,actor,req,method,check,authorize,progress)
     if method in ("account_authorization_set","account_authorization_revoke"):
-        return await change_authorization(client,actor,req,method,check,authorize,progress)
+        return await change_authorization(client,actor,req,method,check,authorize,progress,current_key=current_key)
     if method=="account_privacy_set":
         return await change_privacy(client,actor,req,check,authorize,progress)
     if method=="account_global_privacy_set":
