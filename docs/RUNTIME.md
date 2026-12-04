@@ -453,9 +453,14 @@ The source peer and, when applicable, Saved Messages/Monoforum context
 must match and satisfy the existing peer grant. Native InputDocument
 credentials are resolved inside the enrolled session, never returned.
 An explicit after_document_id must already be in the profile inventory;
-omitting it places the song first. The operation verifies the complete
-requested order, preserves unrelated songs and never deletes the original
-message. Provider acknowledgements alone do not establish effect.
+omitting it places the song first. Both Main and Test acknowledged a
+new song with a native after_id without inserting it. For a new anchored
+song the operation first adds it at the top, verifies the complete
+intermediate order, then moves that existing song after the anchor and
+verifies the final order. Both transitions share one operation ID and
+retain phase evidence; a later rejection cannot undo the verified first
+effect or trigger blind replay. The operation preserves unrelated songs
+and never deletes the original message. Provider acknowledgements alone do not establish effect.
 An incomplete or moving native inventory is not used as proof of order.
 Profile visibility continues to follow the existing saved_music native
 privacy rules. A source song can be made available to people who can view

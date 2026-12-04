@@ -123,6 +123,12 @@ class AppearanceMusicTests(unittest.IsolatedAsyncioTestCase):
             if isinstance(req,functions.account.SaveMusicRequest):
                 target=req.id.id
                 self.assertEqual(req.id.file_reference,b"private-file-reference")
+                # Observed on Main and Test: an anchor on an unsaved
+                # document is acknowledged without insertion.
+                if req.after_id is not None and not any(d.id==target for d in state["songs"]):
+                    return True
+                if fault=="move_rejected" and req.after_id is not None:
+                    raise errors.DocumentInvalidError(req)
                 if fault!="unchanged":
                     doc=next((d for d in state["songs"] if d.id==target),state["source"].media.document)
                     rows=[d for d in state["songs"] if d.id!=target]
@@ -278,13 +284,41 @@ class AppearanceMusicTests(unittest.IsolatedAsyncioTestCase):
         r=await self.call("account_profile_music_set",**args)
         self.assertTrue(r["ok"],r)
         self.assertEqual(r["result"]["document_ids"],[41,43,42])
+        self.assertEqual(r["result"]["native_phases"],2)
+        self.assertEqual([p["phase"] for p in r["progress"]["phases"]],["add_first","move_after"])
+        self.assertTrue(all(p["verified"] for p in r["progress"]["phases"]))
+        self.assertIsNone(writes[0].after_id)
+        self.assertEqual(writes[1].after_id.id,41)
         self.assertEqual(await self.call("account_profile_music_set",**args),r)
         r=await self.call("account_profile_music_set",operation_id="move",document_id=42,present=True)
         self.assertEqual(r["result"]["document_ids"],[42,41,43])
         r=await self.call("account_profile_music_set",operation_id="remove",document_id=43,present=False)
         self.assertEqual(r["result"]["document_ids"],[42,41])
         self.assertNotIn("private-file-reference",str(r))
-        self.assertEqual(len(writes),3)
+        self.assertEqual(len(writes),4)
+
+    async def test_anchored_add_partial_effect_retains_first_readback(self):
+        state,calls,writes=self.fixture()
+        state["fault"]="move_rejected"
+        args={"operation_id":"partial-add","document_id":43,"present":True,
+              "source":{"marked_id":MID,"message_id":9},"after_document_id":41}
+        r=await self.call("account_profile_music_set",**args)
+        self.assertFalse(r["ok"],r)
+        self.assertEqual(r["outcome"],"outcome_unknown")
+        self.assertEqual(r["error"]["kind"],"profile_music_partial_effect")
+        self.assertEqual(r["error"]["provider_error"],"DocumentInvalidError")
+        self.assertEqual(r["progress"]["prior_order"],[41,42])
+        self.assertEqual(r["progress"]["requested_order"],[41,43,42])
+        self.assertEqual(r["progress"]["phases"],[{"phase":"add_first","acknowledged":True,
+            "observed_order":[43,41,42],"complete":True,"verified":True}])
+        self.assertEqual([d.id for d in state["songs"]],[43,41,42])
+        self.assertEqual(await self.call("account_profile_music_set",**args),r)
+        self.assertEqual(len(writes),2)
+        state["fault"]=None
+        recovery=await self.call("account_profile_music_set",operation_id="explicit-move",
+                                 document_id=43,present=True,after_document_id=41)
+        self.assertTrue(recovery["ok"],recovery)
+        self.assertEqual(recovery["result"]["document_ids"],[41,43,42])
 
     async def test_music_missing_anchor_bad_source_and_partial_inventory(self):
         state,calls,writes=self.fixture()

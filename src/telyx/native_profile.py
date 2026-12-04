@@ -290,30 +290,56 @@ async def change_music(client,actor,req,check,authorize,progress):
         return {**result,"document_ids":order,"transition":"already_in_requested_state"}
     if doc is None:
         raise TelyxError("profile_music_source_required")
-    # Raw document credentials stay in this enrolled session and never enter
-    # returned results or journal progress.
-    ref=utils.get_input_document(doc)
-    anchor=utils.get_input_document(docs[req.after_document_id]) if req.after_document_id is not None else None
-    for mid in affected:
-        authorize(mid)
-    authorize(None)
-    check()
-    ack=await client(functions.account.SaveMusicRequest(ref,unsave=not req.present,after_id=anchor))
-    try:
-        check()
-        if ack is not True:
-            raise TelyxError("profile_music_ack_unconfirmed")
-        progress({"stage":"native_profile_music_ack","document_id":target,
-                  "affected_peer_ids":affected,"requested_order":desired})
-        after,after_docs=await music_inventory(client,check)
-        if not after["complete"] or list(after_docs)!=desired:
-            raise TelyxError("profile_music_order_unconfirmed")
+    # Both Main and Test accepted a new document with after_id but did not
+    # insert it. Adding at the top and moving the existing song each worked.
+    # Use those two verified native transitions for a new anchored song.
+    # This is one logical operation, not a retry after an uncertain write.
+    anchor_id=req.after_document_id
+    staged=req.present and target not in docs and anchor_id is not None
+    phases=[]
+    evidence={"document_id":target,"affected_peer_ids":affected,
+              "prior_order":order,"requested_order":desired}
+    def authorize_all():
         for mid in affected:
             authorize(mid)
         authorize(None)
-    except Exception as exc:
-        raise native_readback_error("profile_music_readback_unconfirmed",exc) from None
-    return {**result,"document_ids":desired,"transition":"requested_state_verified"}
+        check()
+    async def transition(phase,document,anchor,expected):
+        authorize_all()
+        # Resolve fresh native document references only inside the session.
+        ref=utils.get_input_document(document)
+        after_ref=utils.get_input_document(anchor) if anchor is not None else None
+        ack=await client(functions.account.SaveMusicRequest(ref,unsave=not req.present,after_id=after_ref))
+        try:
+            check()
+            if ack is not True:
+                raise TelyxError("profile_music_ack_unconfirmed")
+            phases.append({"phase":phase,"acknowledged":True})
+            progress({**evidence,"stage":"native_profile_music_ack","phases":phases})
+            snapshot,actual=await music_inventory(client,check)
+            phases[-1].update(observed_order=list(actual),complete=snapshot["complete"])
+            if not snapshot["complete"] or list(actual)!=expected:
+                progress({**evidence,"stage":"native_profile_music_partial","phases":phases})
+                raise TelyxError("profile_music_order_unconfirmed")
+            authorize_all()
+            phases[-1]["verified"]=True
+            progress({**evidence,"stage":"native_profile_music_verified","phases":phases})
+            return actual
+        except Exception as exc:
+            raise native_readback_error("profile_music_readback_unconfirmed",exc) from None
+    if staged:
+        docs=await transition("add_first",doc,None,[target]+order)
+        try:
+            # A second phase rejection cannot erase the confirmed addition.
+            # Preserve its readback and never replay this logical operation.
+            await transition("move_after",docs[target],docs[anchor_id],desired)
+        except Exception as exc:
+            raise native_readback_error("profile_music_partial_effect",exc) from None
+    else:
+        await transition("remove" if not req.present else "save_or_move",doc,
+                         docs.get(anchor_id),desired)
+    return {**result,"document_ids":desired,"transition":"requested_state_verified",
+            "native_phases":len(phases)}
 
 
 async def read_profile_setting(client,actor,req,method,check):
