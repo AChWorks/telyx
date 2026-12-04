@@ -1434,7 +1434,8 @@ class Operator:
         t = self.terminal
         action = t.choice(["Execute or recover plan from JSON file", "Inspect saved run",
                            "Build reusable scenario", "Saved scenario definitions",
-                           "Browse recorded runs", "Recover exact saved plan", "Request cooperative cancellation"])
+                           "Browse recorded runs", "Recover exact saved plan", "Request cooperative cancellation",
+                           "Quick bot test"])
         if action == 0:
             self.ready()
             path = Path(t.ask("Scenario JSON path")).expanduser()
@@ -1454,6 +1455,8 @@ class Operator:
                 self.inspect_recovery(entry)
             else:
                 self.report(self.call("scenario_status", {"run_id": t.ask("Run ID")}))
+        elif action == 7:
+            menu.quick_test()
         elif action==6:
             self.ready()
             run_id=t.ask("Exact run ID")

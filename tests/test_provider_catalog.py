@@ -11,7 +11,9 @@ from telethon.tl.alltlobjects import LAYER
 from telyx.message_content import TextContent, native_entities, projected_entities, TYPED_ENTITIES
 from telyx.provider_catalog import span_entity_kinds, native_type_catalog
 from telyx.models import Capabilities
-from telyx.surface import PUBLIC_METHODS, describe_methods, method_schema, runtime_identity
+from telyx.surface import PUBLIC_METHODS, CompactSchema, describe_methods, method_schema, runtime_identity, search_methods
+from pydantic import BaseModel, Field, TypeAdapter
+from telyx.bot_settings import SETTINGS
 from telyx.scenario import SCENARIO_ACTIONS
 
 
@@ -49,6 +51,43 @@ class CatalogTests(unittest.TestCase):
         self.assertTrue(all(native_type_catalog(category,typed_entities=TYPED_ENTITIES)["types"]
                             for category in ("entities","buttons","media","document_attributes")))
 
+    def test_schema_compaction_removes_only_automatic_annotations(self):
+        def compare(original, compact):
+            if isinstance(original, dict):
+                self.assertIsInstance(compact, dict)
+                self.assertFalse(compact.keys() - original.keys())
+                for key, value in original.items():
+                    if key not in compact:
+                        self.assertEqual(key, "title")
+                        self.assertIsInstance(value, str)
+                    else:
+                        compare(value, compact[key])
+            elif isinstance(original, list):
+                self.assertIsInstance(compact, list)
+                self.assertEqual(len(original), len(compact))
+                for a, b in zip(original, compact):
+                    compare(a, b)
+            else:
+                self.assertEqual(original, compact)
+
+        for name, spec in PUBLIC_METHODS.items():
+            if spec.model is not None:
+                with self.subTest(method=name):
+                    compare(spec.model.model_json_schema(), method_schema(spec))
+        for name, spec in SETTINGS.items():
+            with self.subTest(setting=name):
+                adapter = TypeAdapter(spec.value_type)
+                compare(adapter.json_schema(), adapter.json_schema(schema_generator=CompactSchema))
+
+        class ExplicitTitle(BaseModel):
+            title: str = Field(title="Useful explicit label")
+            plain: int
+
+        schema = ExplicitTitle.model_json_schema(schema_generator=CompactSchema)
+        self.assertEqual(schema["properties"]["title"]["title"], "Useful explicit label")
+        self.assertNotIn("title", schema["properties"]["plain"])
+        self.assertEqual(schema["required"], ["title", "plain"])
+
     def test_task_search_and_exact_schema_are_compact(self):
         runtime = {}
         full = describe_methods(Capabilities(), runtime)
@@ -64,6 +103,20 @@ class CatalogTests(unittest.TestCase):
             ("recover operation", "operation"), ("list chats", "peer_discover"),
             ("wait event", "wait_event"), ("run scenario", "scenario_run"),
             ("group members", "participant_list"), ("webhook", "bot_configure"),
+            ("send a message to a bot", "send"), ("send message to bot", "send"),
+            ("send as bot", "bot_actor_send"), ("show recent messages", "history"),
+            ("create an invite link", "invite_admin_create"), ("download photo", "download_media"),
+            ("change bot commands", "bot_configure"), ("inspect failed test", "scenario_status"),
+            ("telyx_send", "send"), ("read message history", "history"),
+            ("list pending join requests", "participant_request_list"),
+            ("please list my chats", "peer_discover"),
+            ("send message as bot", "bot_actor_send"), ("send message from bot", "bot_actor_send"),
+            ("read bot commands", "bot_inspect"), ("read history", "history"),
+            ("list owned bots", "account_owned_bots_list"),
+            ("list native sessions", "account_authorizations_list"),
+            ("wait for response", "wait_event"), ("find media", "message_search"),
+            ("create group", "chat_create"), ("inspect scenario run", "scenario_status"),
+            ("download artifact", "download_artifact"),
         ):
             with self.subTest(query=query):
                 result = describe_methods(Capabilities(query=query), runtime)
@@ -76,11 +129,15 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(settings["actions"][0]["method"], "bot_configure")
         self.assertIn("bot_settings", settings)
         self.assertIn("fixture", describe_methods(Capabilities(query="fixture"), runtime)["scenario_actions"])
-        for query in ("operator_session_logout", "not-a-real-method-xyz", "___"):
+        for query in ("operator_session_logout", "not-a-real-method-xyz", "___", "please can you"):
             miss = describe_methods(Capabilities(query=query), runtime)
             self.assertEqual(miss["actions"], [])
             self.assertEqual(miss["scenario_actions"], [])
         self.assertEqual(describe_methods(Capabilities(method="status"), runtime)["scenario_actions"], [])
+        self.assertEqual(search_methods("fixture", scenario=True)[0], "fixture")
+        self.assertEqual(search_methods("check backend state", scenario=True)[0], "backend_assert")
+        self.assertNotIn("fixture", search_methods("fixture"))
+        self.assertEqual(set(search_methods("send", scenario=True)) - SCENARIO_ACTIONS, set())
 
     def test_native_date_normalization(self):
         req = TextContent(text="x",entities=[{"kind":"MessageEntityFormattedDate","offset":0,

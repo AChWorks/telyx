@@ -40,7 +40,7 @@ def make_mcp(state):
         # validation result. No SDK-generated models, coercion or error formatting.
         result = await request(state, params.name.removeprefix("telyx_"), params.arguments or {})
         return CallToolResult(
-            content=[TextContent(type="text", text=json.dumps(result, ensure_ascii=False))],
+            content=[TextContent(type="text", text=json.dumps(result, ensure_ascii=False, separators=(",", ":")))],
             structured_content=result,
         )
 

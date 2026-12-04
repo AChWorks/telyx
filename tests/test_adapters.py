@@ -23,7 +23,7 @@ from telyx.mcp_adapter import make_mcp
 from telyx.config import TelyxError
 from telyx.core import Core
 from telyx.models import REQUESTS
-from telyx.surface import PUBLIC_METHODS
+from telyx.surface import PUBLIC_METHODS, method_schema
 from telyx.lifecycle import lifecycle_intent
 from telyx.store import binding_scope, digest, encode
 from telyx.scenario import ScenarioRun, ScenarioStatus, ScenarioList, ScenarioMatrix
@@ -205,7 +205,7 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                     method = tool.name.removeprefix("telyx_")
                     self.assertEqual(tool.output_schema, {"type": "object", "additionalProperties": True})
                     if method in models:
-                        self.assertEqual(tool.input_schema, models[method].model_json_schema())
+                        self.assertEqual(tool.input_schema, method_schema(PUBLIC_METHODS[method]))
                 scope = {"network": "main", "account": "a", "target": "b"}
                 for method in ("checkpoint", "diagnostics"):
                     result = await client.call_tool("telyx_" + method, scope)
@@ -532,6 +532,8 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                                 self.assertFalse(result.is_error)
                                 self.assertEqual(result.structured_content, direct)
                                 self.assertEqual(json.loads(result.content[0].text), direct)
+                                self.assertEqual(result.content[0].text,
+                                                 json.dumps(direct, ensure_ascii=False, separators=(",", ":")))
                                 self.assertNotIn(marker, result.model_dump_json())
                         for method, payload, recorded in replay_cases:
                             for args in (payload, {**payload, "timeout_seconds": 30},

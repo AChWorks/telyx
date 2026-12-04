@@ -9,8 +9,12 @@ evidence is asserted only through explicitly configured read-only hooks.
 
 The terminal **Scenarios** menu authors reusable definitions from the same
 typed contracts, selects explicit scopes and earlier-step references, and
-saves original run inputs privately for exact recovery. Advanced JSON
-plans use the same runner. See [terminal workflows](TERMINAL.md#use-the-menu).
+saves original run inputs privately for exact recovery. Common step
+shortcuts and task-word search do not remove access to the full action
+inventory. Quick bot test builds a normal checkpoint/send/wait scenario,
+optionally with exact reply-to correlation and button-text evidence.
+Reusable and one-time tests use the same run-ID and recovery machinery.
+Advanced JSON plans use the same runner. See [terminal workflows](TERMINAL.md#use-the-menu).
 
 Submit a JSON object with a stable, caller-chosen `run_id` and an ordered
 `steps` array. Each step has a unique `id`, an `action`, and `args`.

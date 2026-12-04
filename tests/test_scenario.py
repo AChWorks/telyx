@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 from telyx.core import Core
 from telyx.scenario import ScenarioRun, operation_id
+from telyx.operator_scenarios import quick_bot_plan
 from telyx.bot_api import contains_token
 from telyx.store import encode
 from test_core import config, private_write, FakeSession, SCOPE
@@ -102,6 +103,25 @@ class ScenarioTests(unittest.IsolatedAsyncioTestCase):
 
     async def run_plan(self, plan):
         return await self.core.dispatch("scenario_run", plan)
+
+    async def test_quick_bot_plan_executes_and_recovers_on_the_same_runner(self):
+        plan = {"run_id": "quick-bot", **quick_bot_plan(
+            SCOPE, "synthetic challenge", "ready", 1, reply=True,
+            button=(0, 0, "Confirm"))}
+        result = await self.run_plan(plan)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["status"], "passed")
+        self.assertEqual(len(self.effects()), 1)
+        replay = await self.run_plan(plan)
+        self.assertEqual(replay, result)
+        self.assertEqual(len(self.effects()), 1)
+        wrong_button = {"run_id": "quick-wrong", **quick_bot_plan(
+            SCOPE, "synthetic challenge", "ready", 0, reply=True,
+            button=(0, 0, "Missing"))}
+        failed = await self.run_plan(wrong_button)
+        self.assertFalse(failed["ok"], failed)
+        self.assertEqual(failed["status"], "failed")
+        self.assertEqual(len(self.effects()), 2)
 
     async def status(self, run_id):
         return await self.core.dispatch("scenario_status", {"run_id": run_id})

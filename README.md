@@ -61,8 +61,11 @@ for details. A complete local source checkout can still run `bash install.sh`.
 3. Select the active target and open **Interactive chat**. Send a test message,
    inspect the response and use the available keyboard actions. The same
    selected account/network/peer works for later tests.
-4. Open **Scenarios** to build, import and run a reusable test plan. Inspect
-   the actual result and retained evidence; see [scenario execution](docs/SCENARIOS.md)
+4. Open **Scenarios > Quick bot test** to send a test message and verify
+   its expected response or button; optionally save the definition. Build
+   more advanced scenarios using common actions, task-word search or the
+   full action list, or import a JSON plan. Inspect the actual result and
+   retained evidence; see [scenario execution](docs/SCENARIOS.md)
    and [interactive test and diagnostics](docs/RUNTIME.md#interactive-test-and-diagnostics).
 5. For automation, use the CLI/private API, connect the standalone MCP server,
    or use the existing AI Server Agent without another Telegram session.

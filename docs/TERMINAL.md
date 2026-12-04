@@ -492,8 +492,22 @@ text/file/contact/location suggested-post proposal/read/decision; the existing
 - Token rotation/deletion retains the existing exact-target confirmation
   and lifecycle checks. All new settings and chat forms use the same
   mutation/recovery path, not a second network client.
-- **Scenarios** builds reusable typed plans with explicit scopes, native
-  action arguments, assertions and prior-step result references. Save, edit,
+- In native task menus, use `s` (Find an action) to search the current
+  action group by its labels, method names and descriptions. Search returns
+  the original typed action in the same selected scope. Back returns to
+  the full group, and existing numeric choices and paging remain available.
+- **Scenarios > Quick bot test** sends a message and verifies expected
+  incoming text and/or a button at a selected row/column using an ordinary
+  checkpoint/send/wait scenario. It shows the selected network/account/target
+  and any selected topic/thread, supports a user-chosen timeout, exact reply
+  correlation or an explicitly unthreaded observation, and can save the
+  definition for later runs. Unthreaded evidence does not prove causality;
+  use a unique expected response for concurrent chats. No button is clicked
+  by this test. Inspect the original run after interruption.
+- **Scenarios > Build reusable scenario** presents common actions, Find an
+  action (shared task-word search) and Browse all actions. The existing
+  typed forms, explicit scopes, native action arguments, assertions and
+  prior-step result references remain. Save, edit,
   inspect and run definitions, browse recorded runs and recover the
   exact retained run plan. JSON import remains available. Private authored
   definitions and original run inputs are kept separately from Core

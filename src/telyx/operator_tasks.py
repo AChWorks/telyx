@@ -12,6 +12,7 @@ from .diagnostic import validation_issues
 from .models import ACCOUNT_FILE_MUTATIONS, BOT_ACTOR_METHODS, CORE_METHODS, DURABLE_OPERATIONS, Scope
 from .operator_values import GuidedValues
 from .terminal import Back
+from .surface import search_entries
 
 
 PROFILE = (
@@ -314,13 +315,20 @@ class TaskMenu:
                 self.t.line(("Topic #" if key=="topic_id" else "User thread #")+str(context[key]),"muted")
 
     def group(self,title,scope,entries):
+        def find(query):
+            return search_entries(query, (
+                (index, action if isinstance(action, str) else label,
+                 label + (" " + CORE_METHODS[action].description
+                          if isinstance(action, str) else ""))
+                for index, (label, action) in enumerate(entries)))
         while True:
             self.heading(title,scope)
             current=scope() if callable(scope) else scope
             prompt=f"{title} | {self.scope_label(current)}" if current else title
             try:
                 choice=self.t.choice([label for label,_ in entries],
-                    prompt=prompt,redraw=lambda:self.heading(title,scope))
+                    prompt=prompt,redraw=lambda:self.heading(title,scope),
+                    search=find if any(isinstance(action, str) for _, action in entries) else None)
             except Back:
                 return
             label,action=entries[choice]

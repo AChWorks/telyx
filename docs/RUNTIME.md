@@ -1135,8 +1135,13 @@ printf '%s\n' '{"method":"send","include_schema":true}' |
 ```
 
 Use `{"query":"create bot"}` to find matching public methods by name and
-description, with exact name words ranked first; then request the schema of
-the selected method. Schemas are optional. A filtered lookup returns only
+description, with exact names and practical task phrases ranked first; then
+request the schema of the selected method. Search accepts concise phrases
+such as `send a message to a bot`, `send as bot`, `show recent messages` and
+`change bot commands`. It is lexical discovery, not a decision to execute
+a matching action: check the actor, effect, scope and exact method contract.
+Schemas omit automatic, name-derived field titles while retaining explicit
+annotations, defaults, type definitions, references and constraints. A filtered lookup returns only
 matching scenario actions, not the entire unrelated action list; scenario-only
 actions are separate from callable public methods. Without either selector,
 the full local method and scenario inventory remains available. This search
@@ -1431,6 +1436,63 @@ Confirm tool discovery and `telyx_status` first, then use the explicitly
 authorized account/target with `telyx_identity` and actual history/interaction.
 The [qualification issue](https://github.com/AChWorks/telyx/issues/1) records
 the specific tested client/transport and access scope.
+
+### Efficient AI tool use
+
+Telyx exposes ordinary individually callable typed MCP tools, using the same
+method contracts for discovery and direct invocation. Tool search/deferred
+loading and programmatic tool calling are client features, not a second Telyx
+API or a server-side code executor. For a supported model and Responses API
+client, add the native tool definitions and configure the existing MCP
+entry with deferred loading. An illustrative tools array (replace the
+example URL with the already authorized MCP endpoint and preserve its
+authorization, tool selection and approval settings):
+
+```json
+[
+  {"type": "tool_search"},
+  {"type": "programmatic_tool_calling"},
+  {
+    "type": "mcp",
+    "server_label": "telyx",
+    "server_description": "Manage authorized Telegram accounts, bots and chats; interact, test and recover scenarios.",
+    "server_url": "https://your-authorized-mcp-endpoint.example/mcp",
+    "defer_loading": true,
+    "allowed_callers": ["direct", "programmatic"]
+  }
+]
+```
+
+See OpenAI's [Tool search](https://developers.openai.com/api/docs/guides/tools-tool-search),
+[Programmatic tool calling](https://developers.openai.com/api/docs/guides/tools-programmatic-tool-calling)
+and [MCP servers](https://developers.openai.com/api/docs/guides/tools-connectors-mcp)
+for current model and client support. Agents API uses its native MCP
+connection configuration and can discover tools automatically; its managed
+programmatic calling is enabled by default. ChatGPT-hosted connectors
+control their own loading behavior; a standard server list and a successful
+MCP call do not prove deferred model loading, client flag support or token
+savings. Do not create another MCP adapter solely to emulate these features.
+
+Discover only the relevant method and schema when using the machine CLI,
+a local MCP client or an existing Agent/Gateway. Native programmatic calls
+are useful for combining predictable reads and projecting the specific
+fields a task needs. Load the needed tools before composing a program;
+return actual application status, errors and correlation IDs, not a
+manufactured success summary. Use ordinary direct calls when model judgment
+or an existing approval is needed, and use the existing declarative
+Scenario Runner for repeatable tests with durable replay/recovery. Both
+paths retain the same Core authority and operation identity.
+
+For bounded results, use existing history/event pagination, scenario_list
+for summaries and scenario_status for one exact run, scoped operation
+search and digest-only media evidence or explicit artifact retrieval.
+Request complete relevant evidence when needed. MCP structuredContent
+contains the original application object; its compact JSON text fallback
+retains the same data for clients that do not consume structured results
+(see the [MCP tools specification](https://modelcontextprotocol.io/specification/2025-11-25/server/tools)).
+No result fields are silently removed to save tokens. Measure actual
+input/output usage and task success in the target client before claiming
+token savings.
 
 ## Scenario execution
 

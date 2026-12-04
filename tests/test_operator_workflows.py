@@ -23,7 +23,7 @@ from telyx.operator import Operator
 from telyx.operator_content import ContentMenu
 from telyx.operator_evidence import EvidenceMenu
 from telyx.operator_management import ManagementMenu
-from telyx.operator_scenarios import ScenarioFiles, ScenarioMenu
+from telyx.operator_scenarios import ScenarioFiles, ScenarioMenu, quick_bot_plan
 from telyx.operator_values import GuidedValues
 from telyx.terminal import Back
 from test_core import config, SCOPE, private_write
@@ -227,7 +227,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(account["targets"]["room"],{"kind":"group","peer_id":-42})
 
     def test_guided_topic_field_in_existing_send_form(self):
-        index=sorted(SCENARIO_ACTIONS).index("send")+1
+        index=1  # Common Send a message shortcut.
         optional=[n for n in step_model("send").model_json_schema()["properties"] if n in ARGUMENTS["send"][1]]
         op,out=self.operator(f"{index}\nforum-send\n1\nFixture\n{optional.index('topic_id')+1}\n1\n42\n{len(optional)}\n")
         op.scope=dict(SCOPE)
@@ -236,8 +236,57 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(step["scope"],SCOPE)
         self.assertIn("topic_id",out.getvalue())
 
+    def test_group_search_preserves_scope_and_exact_action(self):
+        from telyx.operator_tasks import TaskMenu
+        op, out = self.operator("s\nshow recent messages\n1\n0\n")
+        menu = TaskMenu(op)
+        menu.execute = Mock()
+        menu.group("Existing actions", SCOPE,
+                   (("Send a message", "send"), ("Read history", "history"),
+                    ("Other action", "click")))
+        menu.execute.assert_called_once_with("history", SCOPE, label="Read history", select_created=False)
+        self.assertIn("Find an action", out.getvalue())
+        self.assertIn("Matching actions", out.getvalue())
+        op, _ = self.operator("s\nno-such-task-xyz\n2\n0\n")
+        menu = TaskMenu(op)
+        menu.execute = Mock()
+        menu.group("Existing actions", SCOPE, (("Send", "send"), ("History", "history")))
+        menu.execute.assert_called_once_with("history", SCOPE, label="History", select_created=False)
+
+    def test_scenario_action_search_and_complete_catalog(self):
+        op, out = self.operator("9\nsend a message to a bot\n1\n")
+        self.assertEqual(ScenarioMenu(op).choose_action(), "send")
+        self.assertIn("Matching scenario actions", out.getvalue())
+        index = sorted(SCENARIO_ACTIONS).index("account_profile_update") + 1
+        op, _ = self.operator(f"9\nnot-a-real-method-xyz\n10\n{index}\n")
+        self.assertEqual(ScenarioMenu(op).choose_action(), "account_profile_update")
+        op, _ = self.operator("9\n\n1\n")
+        self.assertEqual(ScenarioMenu(op).choose_action(), "send")
+
+    def test_quick_bot_test_uses_runner_and_explicit_correlation(self):
+        op, out = self.operator("/start\nReady\nConfirm\n\n\n1\n\n1\n")
+        op.scope = dict(SCOPE)
+        op.scoped = Mock(return_value=op.scope)
+        menu = ScenarioMenu(op)
+        menu.new_run = Mock(return_value={"ok": True})
+        self.assertEqual(menu.quick_test(), {"ok": True})
+        plan = menu.new_run.call_args.args[0]
+        self.assertEqual(menu.new_run.call_args.kwargs, {"confirm": False})
+        self.assertEqual(plan, quick_bot_plan(SCOPE, "/start", "Ready", 30, reply=True,
+                                               button=(0, 0, "Confirm")))
+        self.assertEqual(plan["steps"][2]["args"]["match"]["reply_to"],
+                         {"$ref": "send", "path": ["result", "message_id"]})
+        self.assertIn("Quick bot test", out.getvalue())
+        op, out = self.operator("/start\nReady\n\n2\n1.5\n3\n")
+        op.scoped = Mock(return_value=dict(SCOPE))
+        menu = ScenarioMenu(op)
+        menu.new_run = Mock()
+        menu.quick_test()
+        menu.new_run.assert_not_called()
+        self.assertIn("not proof", out.getvalue())
+
     def test_guided_scenario_values_references_and_exact_recovery(self):
-        op,_ = self.operator(f"{sorted(SCENARIO_ACTIONS).index('fixture')+1}\nfixture1\n2\n42\n")
+        op,_ = self.operator("8\nfixture1\n2\n42\n")
         step = ScenarioMenu(op).step([])
         self.assertEqual(step,{"id":"fixture1","action":"fixture","args":{"value":42}})
         # Guided JSON scalar and prior-step reference (no manual JSON).
@@ -425,8 +474,8 @@ class ConnectedWorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.uploads),2)
 
     async def test_guided_author_execute_interrupt_and_exact_restart_recovery(self):
-        send_index = str(sorted(SCENARIO_ACTIONS).index("send")+1)
-        assert_index = str(sorted(SCENARIO_ACTIONS).index("assert")+1)
+        send_index = "1"
+        assert_index = "6"
         # Complete a guided plan, with an actual typed reference to the
         # response of a previous native send. Fail only the step-state write.
         optional=[n for n in step_model("send").model_json_schema()["properties"] if n in ARGUMENTS["send"][1]]

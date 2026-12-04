@@ -10,6 +10,7 @@ from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 from pydantic import TypeAdapter
+from pydantic.json_schema import GenerateJsonSchema
 
 from .config import TelyxError
 from .models import CORE_METHODS, MethodContract
@@ -25,14 +26,21 @@ PUBLIC_METHODS = {
     "scenario_run": MethodContract(ScenarioRun, "Execute or recover an exact declarative scenario with a stable run ID.", "scenario"),
     "scenario_matrix_run": MethodContract(ScenarioMatrix, "Run explicit fixture/scope cases through the ordinary scenario journal; recover each original run ID.", "scenario"),
     "scenario_cancel": MethodContract(ScenarioStatus,"Request cooperative cancellation of an exact run; drain in-flight effects and run explicitly declared cleanup.", "local_write"),
-    "scenario_status": MethodContract(ScenarioStatus, "Inspect durable scenario progress without executing a step."),
+    "scenario_status": MethodContract(ScenarioStatus, "Inspect failed test or current scenario status by run ID, with durable step results; no execution."),
     "scenario_list": MethodContract(ScenarioList, "Discover recorded scenario summaries with status, scope and pagination; no Telegram call."),
 }
 
 
+class CompactSchema(GenerateJsonSchema):
+    """Omit only Pydantic's automatic field titles (not explicit metadata)."""
+
+    def field_title_should_be_set(self, schema):
+        return False
+
+
 def method_schema(spec):
-    return (spec.model.model_json_schema() if spec.model is not None
-            else {"type": "object", "properties": {}})
+    return (spec.model.model_json_schema(schema_generator=CompactSchema)
+            if spec.model is not None else {"type": "object", "properties": {}})
 
 
 def installed_version(distribution):
@@ -62,6 +70,12 @@ def _words(value):
     return re.findall(r"[^\W_]+", value.casefold())
 
 
+# Function words are weak lexical evidence, but retain direction and role
+# in phrase ranking ("to a bot" and "as a bot" are different operations).
+_SEARCH_NOISE = frozenset("a an the please i want can could would you how do me my".split())
+_SEARCH_CONNECTORS = frozenset("to from as of for in on with by and".split())
+
+
 def _term_matches(term, words):
     # Match whole words and ordinary singular/plural forms, not unrelated
     # substrings (e.g. "send" must not match "sender").
@@ -69,18 +83,55 @@ def _term_matches(term, words):
                or word + "s" == term or word + "es" == term for word in words)
 
 
-def _search_rank(terms, name, description=""):
-    """Prefer exact names and concise action names over incidental mentions."""
-    name_words = set(_words(name))
-    description_words = _words(description)
-    searchable = name_words | set(description_words)
+def _search_rank(query_words, name, description=""):
+    """Rank exact names and task phrases before incidental mentions."""
+    phrase = [word for word in query_words if word not in _SEARCH_NOISE]
+    terms = [word for word in phrase if word not in _SEARCH_CONNECTORS]
+    name_words = _words(name)
+    description_words = [word for word in _words(description) if word not in _SEARCH_NOISE]
+    searchable = set(name_words) | set(description_words)
     if not terms or not all(_term_matches(term, searchable) for term in terms):
         return None
-    task_prefix = len(terms) <= len(description_words) and all(
-        _term_matches(term, [word]) for term, word in zip(terms, description_words))
-    return (set(terms) != name_words, not task_prefix,
+
+    def phrase_at(words, offset):
+        return len(words) >= offset + len(phrase) and all(
+            _term_matches(term, [words[offset+i]]) for i, term in enumerate(phrase))
+
+    return (name_words != query_words,
+            set(terms) != set(name_words),
+            not phrase_at(description_words, 0),
+            not any(phrase_at(description_words, i) for i in range(len(description_words))),
             -sum(_term_matches(term, name_words) for term in terms),
             len(name_words), name)
+
+
+def search_entries(query, entries):
+    """Rank (key, name, description) records without a separate search index."""
+    query = query.strip()
+    if query.casefold().startswith("telyx_"):
+        query = query[6:]
+    words = _words(query)
+    ranked = []
+    for key, name, description in entries:
+        rank = _search_rank(words, name, description)
+        if rank is not None:
+            ranked.append((rank, key))
+    return [key for _, key in sorted(ranked, key=lambda item: item[0])]
+
+
+def search_methods(query, *, scenario=False):
+    """Search existing names and descriptions; no extra executable registry."""
+    names = SCENARIO_ACTIONS if scenario else PUBLIC_METHODS.keys()
+    # Scenario-only primitives already have a dedicated typed runner; their
+    # short explanations describe their actual behavior rather than new tools.
+    primitives = {
+        "assert": "Assert an expected value against actual evidence.",
+        "backend_assert": "Check backend state through a configured assertion hook.",
+        "fixture": "Provide literal fixture data for later steps.",
+    }
+    return search_entries(query, (
+        (name, name, PUBLIC_METHODS[name].description if name in PUBLIC_METHODS
+         else primitives.get(name, "")) for name in sorted(names)))
 
 
 def describe_methods(req, runtime, *, token_reference=None, target_kind=None):
@@ -89,11 +140,9 @@ def describe_methods(req, runtime, *, token_reference=None, target_kind=None):
     selected = ([(req.method, PUBLIC_METHODS[req.method])] if req.method is not None
                 else list(PUBLIC_METHODS.items()))
     if req.query is not None:
-        terms = _words(req.query)
-        matches = [(_search_rank(terms, name, spec.description), name, spec)
-                   for name, spec in selected]
-        selected = [(name, spec) for rank, name, spec in sorted(
-            (row for row in matches if row[0] is not None), key=lambda row: row[0])]
+        matches = search_methods(req.query)
+        selected = [(name, PUBLIC_METHODS[name]) for name in matches
+                    if req.method is None or name == req.method]
     filtered = req.method is not None or req.query is not None
     names = {name for name, _ in selected}
     actions = []
@@ -110,15 +159,14 @@ def describe_methods(req, runtime, *, token_reference=None, target_kind=None):
         scenario_actions = SCENARIO_ACTIONS & names
         if req.method is None:
             # Scenario-only actions have no public MCP/REST method.
-            scenario_actions |= {name for name in SCENARIO_ACTIONS - PUBLIC_METHODS.keys()
-                                 if _search_rank(terms, name) is not None}
+            scenario_actions |= set(search_methods(req.query, scenario=True)) - PUBLIC_METHODS.keys()
     result = {"runtime": runtime, "basis": "local_contract_not_provider_verification",
               "actions": actions, "scenario_actions": sorted(scenario_actions)}
     if req.provider_types is not None:
         result["provider_schema"] = native_type_catalog(req.provider_types, typed_entities=TYPED_ENTITIES)
     if req.include_schema and (not filtered or names & {"bot_configure", "bot_inspect"}):
         result["bot_settings"] = {name: {"selectors": list(spec.selectors),
-            "value_schema": TypeAdapter(spec.value_type).json_schema(),
+            "value_schema": TypeAdapter(spec.value_type).json_schema(schema_generator=CompactSchema),
             "native_getter": spec.getter, "native_setter": spec.setter}
             for name, spec in SETTINGS.items()}
     if req.scope is not None:

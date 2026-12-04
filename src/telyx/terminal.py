@@ -133,7 +133,7 @@ class Terminal:
             except ValueError as exc:
                 self.line(str(exc), "error")
 
-    def choice(self, options, *, back="Back", prompt="Choose an option", redraw=None):
+    def choice(self, options, *, back="Back", prompt="Choose an option", redraw=None, search=None):
         if not options:
             self.line("There are no available choices.", "warning")
             raise Back()
@@ -142,11 +142,11 @@ class Terminal:
         while True:
             # Short terminals and long account/target lists need paging, not
             # truncated aliases or hidden choices. Keep their global indices.
-            budget = self.size().lines - self.lines_written - 5
+            budget = self.size().lines - self.lines_written - 5 - int(search is not None)
             if self.fullscreen and budget < 2:
                 self.clear()
                 self.line("Telyx | " + prompt, "title")
-                budget = max(1, self.size().lines - self.lines_written - 5)
+                budget = max(1, self.size().lines - self.lines_written - 5 - int(search is not None))
             end = len(options)
             if self.fullscreen:
                 end, used = offset, 0
@@ -160,11 +160,36 @@ class Terminal:
                 self.line(f" {index+1:>2}. {options[index]}")
             if offset or end < len(options):
                 self.line(f"Showing {offset+1}-{end} of {len(options)} | n: next  p: previous", "muted")
+            if search is not None:
+                self.line("  s: Find an action", "muted")
             self.line(f"  0. {back}", "muted")
             while True:
                 value = self.read(prompt).strip()
                 if value == "0":
                     raise Back()
+                if value.casefold() == "s" and search is not None:
+                    no_matches = False
+                    try:
+                        query = self.ask("Find an action (name or task words)")
+                        indices = search(query)
+                        if indices:
+                            self.clear()
+                            self.line("Telyx | " + prompt, "title")
+                            selected = self.choice([options[i] for i in indices],
+                                                   back="Back to all actions",
+                                                   prompt="Matching actions | " + prompt)
+                            return indices[selected]
+                        no_matches = True
+                    except Back:
+                        pass
+                    if redraw is not None:
+                        redraw()
+                    else:
+                        self.clear()
+                        self.line("Telyx | " + prompt, "title")
+                    if no_matches:
+                        self.line("No matching actions. Try shorter task words.", "warning")
+                    break
                 if value.casefold() in ("n", "p") and (offset or end < len(options)):
                     if value.casefold() == "n" and end < len(options):
                         previous.append(offset)
