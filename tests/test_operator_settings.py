@@ -181,12 +181,16 @@ class OperatorSettingTests(unittest.TestCase):
         menu, _ = self.menu("1\n\nUpdated name\n1\n\n")
         menu.configure()
         self.assertEqual(self.assert_confirmed()["result"]["value"], "Updated name")
-        menu, _ = self.menu("4\nfa\n5\n1\nstart\nStart here\n2\n1\n\n")
+        menu, _ = self.menu("4\nfa\n5\n1\nstart\nStart here\n1\n2\n1\n\n")
         menu.configure()
         result = self.assert_confirmed()["result"]
         self.assertEqual(result["selector"]["scope"], {"type": "chat", "chat_id": 101})
         self.assertEqual(result["language_code"], "fa")
         self.assertEqual(result["value"], [{"command": "start", "description": "Start here"}])
+        menu, _ = self.menu("4\nfa\n5\n1\npreview\nPreview privately\n2\n2\n1\n\n")
+        menu.configure()
+        self.assertEqual(self.assert_confirmed()["result"]["value"],
+                         [{"command":"preview","description":"Preview privately","is_ephemeral":True}])
 
     def test_mini_app_and_native_feature_patch(self):
         menu, _ = self.menu("5\n2\n3\nOpen\nhttps://example.invalid/app\n1\n\n")
