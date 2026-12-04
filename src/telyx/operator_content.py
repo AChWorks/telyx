@@ -10,7 +10,7 @@ from pathlib import Path
 from pydantic import TypeAdapter, ValidationError
 
 from .message_content import FormattingEntity, validate_text_spans
-from .native_payload import ContactPayload, LocationPayload
+from .native_payload import ContactPayload, LocationPayload, VenuePayload, LiveLocationPayload, DicePayload
 from .predicates import Predicate
 from .operator_values import GuidedValues
 from .operator import integer, seconds, json_object
@@ -53,17 +53,19 @@ class ContentMenu:
 
     def payload(self, button=None):
         t = self.t
-        kind = (button["kind"] if button else
-                ("ButtonTypeRequestPhone", "ButtonTypeRequestGeoLocation")[t.choice(["Contact test data", "Location test data"])])
-        model = ContactPayload if kind == "ButtonTypeRequestPhone" else LocationPayload
+        models=(ContactPayload,LocationPayload,VenuePayload,LiveLocationPayload,DicePayload)
+        kinds=("contact","location","venue","live_location","dice")
+        index=(0 if button["kind"]=="ButtonTypeRequestPhone" else 1) if button else t.choice(
+            ["Contact test data","Location test data","Venue test data","Live location test data","Native dice"])
+        model=models[index]
         schema = model.model_json_schema()
         names = list(schema["properties"])
         value = GuidedValues(t, schema).fields(names, set(schema.get("required",[])),
-                    initial={"kind":"contact" if model is ContactPayload else "location"}, title="Optional test data fields")
+                    initial={"kind":kinds[index]}, title="Optional test data fields")
         try:
             value = model.model_validate(value).model_dump(exclude_none=True)
         except ValidationError:
-            t.line("Invalid contact or location values. Check the supplied test data.", "error")
+            t.line("Invalid native payload values. Check the supplied test data.", "error")
             t.pause()
             return
         payload = {"payload":value,**self.op.topic_arguments()}

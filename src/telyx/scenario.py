@@ -410,12 +410,16 @@ def native_payload_literals(value, key):
         return value
     defaults = {"kind":"contact", "phone_number":"reference", "first_name":"reference",
                 "last_name":"", "vcard":"", "latitude":0.0, "longitude":0.0,
-                "accuracy_radius":0, "message_id":1, "row":0, "column":0,
+                "accuracy_radius":0,"period":60,"heading":90,"proximity_radius":100,
+                "title":"reference","address":"reference","provider":"","venue_id":"","venue_type":"",
+                "emoji":"dice","message_id":1,"row":0,"column":0,
                 "button_key":"reference"}
     if key == "payload" and isinstance(value.get("kind"), dict):
         # Infer the possible typed shape from the known field names; the
         # resolved discriminator is still validated before dispatch.
-        defaults["kind"] = "location" if value.keys() & {"latitude","longitude","accuracy_radius"} else "contact"
+        defaults["kind"]=("dice" if "emoji" in value else "venue" if "title" in value or "address" in value
+                          else "live_location" if "period" in value else "location"
+                          if value.keys() & {"latitude","longitude","accuracy_radius"} else "contact")
     return {field:reference_placeholder(item, defaults.get(field)) for field,item in value.items()}
 
 

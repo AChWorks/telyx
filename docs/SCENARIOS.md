@@ -606,7 +606,8 @@ source identity and existing authority checks apply to retained results.
 
 Use `bot_actor_identity`, `bot_actor_chat_read`, `bot_actor_member_read`,
 `bot_actor_updates_peek`, `bot_actor_updates_capture`, `bot_actor_updates_ack`,
-`bot_actor_send`, `bot_actor_send_payload`, `bot_actor_send_media`,
+`bot_actor_send`, `bot_actor_send_payload`, `bot_actor_live_location_edit`,
+`bot_actor_live_location_stop`, `bot_actor_send_media`,
 `bot_actor_send_album`, `bot_actor_edit_media`, `bot_actor_edit`,
 `bot_actor_delete`, `bot_actor_answer_callback`,
 `bot_actor_business_read`, `bot_actor_transfer`, `bot_actor_caption_set`,
@@ -636,22 +637,30 @@ capture it and use a reference such as
 acknowledgement argument only after consuming the selected observations.
 Reference a captured callback's `update_key` to answer it after queue
 acknowledgement. Guest answers and inline edits similarly reference exact
-captured update keys; use the returned topic ID for a subsequent private
+captured update keys. Alternatively use the confirmed guest answer
+operation ID as `source_operation_id` and its returned `inline_message_id`
+for an inline edit. Use the returned topic ID for a subsequent private
 topic message or draft. A draft acknowledgement does not imply a persisted
 message. Widget workflows can reference the returned `widget.id` to
 resend or update shared widgets, and captured update keys to answer
 widget queries. Widget rendering needs independent real-client evidence.
 Rich media accepts staged scoped artifacts, including nested references
 to an earlier fixture's artifact ID/size; use the same acting-bot scope.
-Inline edits require captured inline-message evidence and native eligible
-media sources. For ephemeral follow-ups, reference the returned
+Inline edits require captured inline-message or confirmed guest-answer
+evidence and native eligible media sources. The same unknown-destination
+authority applies to either reference. For ephemeral follow-ups, reference the returned
 `ephemeral_message_id`, `chat_id` and `receiver_user_id` rather than a
 persistent message ID. Recipient ephemeral observations are distinct
 from history and may expire. Use `live_photo_component` on download
 actions to verify photo and motion bytes separately. Provider
 acknowledgements never substitute for independent client observations.
 The typed inline answer accepts either the existing `articles`
-or `results` (rich/text articles, contact/location or cached media).
+or `results` (rich/text/widget articles, contact/location/venue/live location
+or cached media). Use `send_payload` or `bot_actor_send_payload` for native
+venue/dice/live-location messages. Reference the exact send result and
+original route for `live_location_edit`, `live_location_stop` or their
+bot_actor equivalents. Assert `payload_verified` separately from the
+operation outcome when exact location fidelity is required.
 Use the ordinary durable operation IDs and recovery
 semantics; a failed precondition with `effect_dispatched:false` is distinct
 from an unknown acknowledgement effect. Do not resume uncertain effects

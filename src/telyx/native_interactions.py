@@ -668,3 +668,54 @@ async def change_send_as(client,entity,actor,req,check,authorize):
         raise TelyxError("send_as_readback_unconfirmed",error_type=type(exc).__name__,
                          reason=exc.details["kind"] if isinstance(exc,TelyxError) else "native_readback_failed") from None
     return {"send_as_id":req.send_as_id,"transition":"requested_state_verified","basis":"native_send_as_default"}
+
+
+async def prepare_live_location(client,entity,actor,req,method,check,authorize,progress,project):
+    """Edit/stop the exact outgoing native message, without inventing a location source."""
+    from .native_routing import message_route
+    from .native_payload import native_live_media,observed_payload,compare_payload,LiveLocationFields
+    from .diagnostic import native_readback_error
+    route=await message_route(client,entity,actor,req,check,authorize,for_read=True)
+
+    async def observe():
+        message=await client.get_messages(entity,ids=req.message_id)
+        check()
+        route.authorize(authorize)
+        if not isinstance(message,types.Message) or message.id!=req.message_id or not route.outgoing(message):
+            raise TelyxError("live_location_message_mismatch")
+        return message
+
+    before=await observe()
+    if not isinstance(before.media,types.MessageMediaGeoLive):
+        raise TelyxError("live_location_required")
+    stopping=method=="live_location_stop"
+    media=(types.InputMediaGeoLive(types.InputGeoPointEmpty(),stopped=True)
+           if stopping else native_live_media(req))
+
+    async def invoke():
+        current=await observe()
+        if not isinstance(current.media,types.MessageMediaGeoLive):
+            raise TelyxError("live_location_required")
+        response=await client(functions.messages.EditMessageRequest(route.input_peer,req.message_id,media=media))
+        if not isinstance(response,(types.Updates,types.UpdatesCombined,types.UpdateShort)):
+            raise TelyxError("live_location_edit_acknowledgement_unconfirmed")
+        progress({"stage":"native_live_location_edit_acknowledged","message_id":req.message_id,**route.fields()})
+        try:
+            after=await observe()
+            actual=observed_payload(after.media)
+            if stopping:
+                # Telegram may keep a GeoLive message with a shortened period.
+                # Accept a static result or an expired native period, not mere class equality.
+                now=datetime.now(timezone.utc)
+                expired=(isinstance(after.media,types.MessageMediaGeoLive) and after.date is not None
+                         and after.date.timestamp()+after.media.period<=now.timestamp())
+                if actual is None or not (actual["kind"]=="location" or expired):
+                    raise TelyxError("live_location_stop_unconfirmed")
+                verification={"live_location_stopped":True}
+            else:
+                expected={"kind":"live_location",**{k:getattr(req,k) for k in LiveLocationFields.model_fields}}
+                verification=compare_payload(actual,expected)
+            return {**project(after),**route.fields(),**verification,"basis":"native_live_location_readback"}
+        except Exception as exc:
+            raise native_readback_error("live_location_readback_unconfirmed",exc) from None
+    return invoke

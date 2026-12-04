@@ -244,6 +244,13 @@ def serialize_message(message, network, user_id, chat_id, *, peer_kind=None):
     via_bot_id=getattr(message,"via_bot_id",None)
     if type(via_bot_id) is int and via_bot_id>0:
         result["via_bot_id"]=via_bot_id
+    guest_caller=getattr(message,"guestchat_via_from",None)
+    if guest_caller is not None:
+        result["guest_caller_marked_id"]=peer_id(guest_caller)
+        result["guest_message"]=True
+    effect=getattr(message,"effect",None)
+    if type(effect) is int:
+        result["message_effect_id"]=effect
     grouped_id = getattr(message, "grouped_id", None)
     if type(grouped_id) is int:
         result["grouped_id"] = grouped_id
@@ -1035,6 +1042,11 @@ class TelegramAccount:
             async def invoke():
                 return await change_send_as(client,entity,actor,req,check,authorize)
             return invoke
+        if method in ("live_location_edit","live_location_stop"):
+            from .native_interactions import prepare_live_location
+            peer=describe_peer(entity,actor_id=actor)
+            project=lambda m:serialize_message(m,self.account.network,actor,peer.marked_id,peer_kind=peer.kind)
+            return await prepare_live_location(client,entity,actor,req,method,check,authorize,progress,project)
         peer,input_peer,subject=await interaction_context(client,entity,actor,req,check)
         project=lambda m:serialize_message(m,self.account.network,actor,peer.marked_id,peer_kind=peer.kind)
         await interaction_preflight(client,entity,peer,input_peer,subject,req,method,check,project)

@@ -753,6 +753,11 @@ class Lifecycle:
                 # Telegram processes uploads and returns new file identities,
                 # not a digest of the supplied bytes.
                 photo_verification = "acknowledged_current_photo_changed"
+        elif req.setting == "features" and set(value)-set(observed):
+            # Some documented setters do not expose the corresponding fields
+            # in getMe. Acknowledgement is not independently observed state.
+            raise TelyxError("bot_configuration_readback_unavailable",
+                             acknowledged=True,unobservable_fields=sorted(set(value)-set(observed)))
         elif not verify_setting(req.setting, value, observed):
             raise TelyxError("bot_configuration_readback_mismatch")
         response = {**bot, "setting": req.setting, "value": public_setting(req.setting, observed),

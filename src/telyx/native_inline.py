@@ -14,7 +14,7 @@ from .bot_api import redact_json
 from .config import TelyxError
 from .diagnostic import native_readback_error
 from .message_content import projected_entities, redact_projected_links, reply_context
-from .native_payload import comparable_contact, payload_metadata
+from .native_payload import comparable_contact, payload_metadata, geo_fields, evidence
 from .native_routing import message_route
 from .values import digest
 
@@ -57,6 +57,15 @@ def result_evidence(result, query_id):
     if isinstance(message,types.BotInlineMessageMediaContact):
         row["payload"]={"kind":"contact","fields_sha256":digest(comparable_contact(
             message.phone_number,message.first_name,message.last_name,message.vcard))}
+    if isinstance(message,(types.BotInlineMessageMediaGeo,types.BotInlineMessageMediaVenue)) and isinstance(message.geo,types.GeoPoint):
+        data={"kind":"location",**geo_fields(message.geo)}
+        if isinstance(message,types.BotInlineMessageMediaVenue):
+            data.update(kind="venue",title=message.title,address=message.address,
+                provider=message.provider,venue_id=message.venue_id,venue_type=message.venue_type)
+        elif message.period is not None:
+            data.update(kind="live_location",period=message.period,heading=message.heading,
+                        proximity_radius=message.proximity_notification_radius)
+        row["payload"]=evidence(data)
     if isinstance(result,types.BotInlineMediaResult):
         for kind,cls in (("photo",types.Photo),("document",types.Document)):
             media=getattr(result,kind,None)

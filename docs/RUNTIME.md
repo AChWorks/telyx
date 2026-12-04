@@ -283,7 +283,8 @@ JSON request/result. CLI and API operations:
 | delete_message | operation_id, message_id, explicit revoke boolean; exact outgoing message |
 | send_media | operation_id, filename, exactly one of content_base64 or artifact; optional caption, entities, force_document, reply_to, voice_note, video_note, supports_streaming, mime_type, expected_kind, topic_id |
 | send_album | operation_id, files (ordered media items with filename and content_base64 or artifact and optional caption/entities/expected_kind), optional force_document, reply_to, supports_streaming, topic_id |
-| send_payload | operation_id, typed contact or location payload; optional exact request-button reference, reply_to and topic_id |
+| send_payload | operation_id, typed contact, location, venue, live_location or dice payload; optional reply_to and topic_id; exact request-button reference for contact/static location |
+| live_location_edit / live_location_stop | exact outgoing message and existing peer/topic/thread route, explicit coordinates for edit, verified native readback |
 | download_media | message_id, optional include_content (default true), topic_id or thread_peer_id; actual bytes or digest-only evidence |
 | download_artifact | message_id, optional topic_id or thread_peer_id; exact native download to private scoped storage, metadata and artifact reference |
 | artifact_put | artifact reference, offset, content_base64 chunk, optional topic_id or thread_peer_id; resume or replay exact bytes |
@@ -843,11 +844,13 @@ is reported as local_effect_unknown; reconcile artifact_info/list and replay
 the exact chunk if appropriate. Do not repeat a Telegram mutation with a
 fresh operation ID merely because local attachment storage is missing.
 
-Contact and location test payloads are sent through send_payload:
-payload.kind is contact (explicit phone_number, first_name, optional
-last_name and vcard) or location (explicit latitude, longitude, optional
-accuracy_radius). An optional button contains message_id, row, column and
-button_key from the observed request button. Native returned payloads are
+Native test payloads are sent through send_payload: contact (explicit
+phone_number, first_name, optional last_name and vcard), location (explicit
+latitude, longitude, optional accuracy_radius), venue (coordinates, title,
+address and optional native provider identity), live_location (coordinates,
+period and optional heading/proximity_radius), or dice (explicit emoji;
+Telegram generates the value). An optional button contains message_id, row,
+column and button_key from an observed contact or static-location request. Native returned payloads are
 checked and the evidence records kind and a digest of the normalized fields
 instead of raw contact or location data. A verified, correctly scoped
 native location-message acknowledgement confirms the send effect even when
@@ -862,6 +865,12 @@ when exact fidelity is required. No arbitrary coordinate tolerance is
 assumed, no automatic retry is performed, and incorrect native media type
 or unverifiable scope remains unconfirmed. No device/contact-book data is
 collected. Use only operator-authorized test data.
+Use live_location_edit and live_location_stop with the exact outgoing
+message and its original route. Edit accepts coordinates and optional
+period, heading, accuracy and proximity radius. Stop verifies a static
+location or expired native live period. An acknowledgement with unavailable
+readback is not success. Dice evidence includes the native random value;
+no caller-selected result or automatic reroll exists.
 
 ## Native message content and capability discovery
 
@@ -1611,7 +1620,8 @@ or member rights, and explicitly select a Business connection when required.
 | bot_actor_updates_peek | one unconfirmed native update page, optional long poll; no offset, acknowledgement, subscription change or webhook deletion |
 | bot_actor_updates_capture | deduplicated scoped Journal observations, stable update keys and event cursors; no native acknowledgement |
 | bot_actor_updates_ack | explicit acknowledgement of an exact captured, still-current and authorized native queue prefix |
-| bot_actor_send_payload | native contact/location, optional reply/keyboard/Business routing; payload digest and verification |
+| bot_actor_send_payload | native contact, location, venue, live location or dice; optional reply/keyboard/Business routing where eligible; payload digest and verification |
+| bot_actor_live_location_edit / bot_actor_live_location_stop | exact bot message and route, native live location update/stop acknowledgement and returned location state |
 | bot_actor_send_reply_markup | Send text with typed reply keyboard (ordinary, request_users, request_chat, contact, location or poll), remove keyboard or ForceReply; optional topic/reply/formatting; Bot API message acknowledgement and requested markup digest, not a claim of recipient readback |
 | bot_actor_send_media | native document/photo/audio/video/animation/voice/video note/sticker from verified scoped artifact or inline bytes; source digest and actual returned media identity |
 | bot_actor_send_album | one native 2-10 item media group; each file specifies media_kind, filename, inline content or scoped artifact, optional caption/entities; native audio/document groups are homogeneous, photo/video may mix |
@@ -1623,15 +1633,15 @@ or member rights, and explicitly select a Business connection when required.
 | bot_actor_poll_send / bot_actor_poll_stop | native poll/quiz and close, returned poll identity, options, flags and closure; explicit timer when selected |
 | bot_actor_pin_set / bot_actor_reaction_set / bot_actor_chat_action | exact pin/unpin, ordinary/custom reaction replacement or native ephemeral chat action; no paid reaction |
 | bot_actor_business_message_read / bot_actor_business_message_delete | native read acknowledgement or deletion; deletion requires exact retained update/send evidence linking connection, chat and message |
-| bot_actor_inline_answer / bot_actor_inline_callback | answer an exact observed inline query with typed text/rich/widget articles, contact/location or cached media results, or inline callback; current observation or retained update key |
+| bot_actor_inline_answer / bot_actor_inline_callback | answer an exact observed inline query with typed text/rich/widget articles, contact/location/venue/live-location or cached media results, or inline callback; current observation or retained update key |
 | bot_actor_guest_answer | answer the exact captured guest query in its native chat with one typed inline result; returned inline message identifier |
-| bot_actor_inline_edit | edit text, rich content, caption, media or keyboard of an observed inline message; retained update key and sender correlation; no fabricated destination/readback |
+| bot_actor_inline_edit | edit text, rich content, caption, media or keyboard of an observed inline message; retained update key and sender correlation, or the exact confirmed guest-answer operation ID plus returned inline message ID; no fabricated destination/readback |
 | bot_actor_rich_send / bot_actor_rich_edit | send or edit HTML, Markdown or typed rich blocks; returned block identities/digest and exact route acknowledgement |
 | bot_actor_draft_send | temporary text/rich draft with explicit native draft ID, optional stop behavior; does not establish a persisted message |
 | bot_actor_widget_send / bot_actor_shared_widget_send | native HTML widget creation or reuse by shared ID, explicit chat/topic, returned message and widget data digests |
 | bot_actor_widget_answer | answer exact captured query by sender and query ID; acknowledgement does not update widget state |
 | bot_actor_widget_edit / bot_actor_shared_widget_edit | explicit local message data or shared public-data mutation; provider acknowledgement only |
-| bot_actor_inline_widget_edit | update an observed inline widget using captured query evidence and sender correlation; no independent rendering claim |
+| bot_actor_inline_widget_edit | update an observed inline widget using captured query evidence and sender correlation or an exact confirmed guest answer; no independent rendering claim |
 | bot_actor_ephemeral_send / bot_actor_ephemeral_edit / bot_actor_ephemeral_delete / bot_actor_ephemeral_callback | receiver-specific native ephemeral identity, distinct from persistent message ID; exact direct destination or captured callback for send |
 | bot_actor_live_photo_send / bot_actor_live_photo_edit | distinct static photo and motion video sources, verified returned identities; one native multipart operation or cached IDs |
 | bot_actor_topic_action | close, reopen, delete or unpin all messages in an explicitly selected native topic |
@@ -1698,6 +1708,10 @@ component through `download_media` or `download_artifact` with
 is the static component; results label the selected component. Inline
 media replacement follows native URL/cached-file eligibility and cannot
 upload a new file.
+Feature setters may be acknowledged without corresponding getMe fields.
+Missing requested fields are reported as unobservable, distinct from a
+returned mismatching value; an acknowledged setter alone does not verify
+current state.
 Uncertain effects retain the original operation ID; replay does not send the
 request again. Update peek does not establish exhaustive delivery and may
 conflict with an existing polling consumer or webhook. Do not implicitly
@@ -1735,9 +1749,11 @@ Bot actor media uses the acting bot's artifact scope (destination topics
 are not artifact namespace selectors). Telegram acknowledges the returned
 media type/identity, caption and message route; source bytes are verified
 locally, not assumed equal to delivered bytes. Independently read/download
-the delivered message when byte fidelity is required. Contact/location
-results retain digests rather than repeat sensitive raw payloads; provider
-location-field differences are explicit. No financial effect or paid
+the delivered message when byte fidelity is required. Native payload
+results retain digests rather than repeat sensitive raw contact, venue and
+location fields; provider field differences are explicit. Bot API venue
+provider metadata maps to its native Foursquare/Google Places fields;
+unrepresentable metadata is reported rather than silently discarded. No financial effect or paid
 broadcast is implied by ordinary actor operations.
 
 ### Continuous capture and authenticated webhook ingress

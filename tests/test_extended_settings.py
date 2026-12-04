@@ -185,6 +185,9 @@ class ExtendedSettingTests(unittest.IsolatedAsyncioTestCase):
         unknown = await self.write("ack-only","features",{"callback_query_mode":"inline"})
         self.assertEqual(unknown["outcome"], "outcome_unknown")
         self.assertEqual(unknown["progress"], "configuration_acknowledged")
+        self.assertEqual(unknown["error"]["kind"],"bot_configuration_readback_unavailable")
+        self.assertEqual(unknown["error"]["unobservable_fields"],["callback_query_mode"])
+        self.assertTrue(unknown["error"]["acknowledged"])
         self.assertEqual(await self.write("ack-only","features",{"callback_query_mode":"inline"}),unknown)
         self.provider.rejection = True
         rejected = await self.write("rejected","features",{"supports_inline_queries":True})

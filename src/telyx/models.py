@@ -21,7 +21,7 @@ from typing_extensions import TypedDict
 from .config import StrictModel, Network, TelyxError, AccountAccess
 from .diagnostic import validation_issues
 from .artifacts import ArtifactRef, NamedStream, disk_io, hash_stream
-from .native_payload import NativePayload, PayloadButton
+from .native_payload import NativePayload, InlinePayload, PayloadButton, LiveLocationFields
 from .native_participants import admin_fields, banned_fields
 from .predicates import Predicate, evaluate, matches_fields
 from .message_content import TextContent, FormattingEntity, validate_text_spans
@@ -1278,6 +1278,12 @@ class SendPayload(Operation, SendRouteFields):
     button: PayloadButton | None = None
     reply_to: int | None = Field(default=None, gt=0)
 
+    @model_validator(mode="after")
+    def button_payload(self):
+        if self.button is not None and self.payload.kind not in ("contact","location"):
+            raise ValueError("native request buttons accept contact or static location")
+        return self
+
     @model_serializer(mode="wrap")
     def compatible_topic(self,handler):
         result=handler(self)
@@ -1810,6 +1816,14 @@ class BotActorMessage(BotOperation,BotActorChat):
     business_connection_id: str | None = Field(default=None,min_length=1)
 
 
+class BotActorLiveLocationEdit(BotActorMessage,LiveLocationFields):
+    inline_keyboard: list[list[BotInlineButton]] | None = None
+
+
+class BotActorLiveLocationStop(BotActorMessage):
+    inline_keyboard: list[list[BotInlineButton]] | None = None
+
+
 class BotActorEditMedia(BotActorMessage,BotActorMediaFields):
     media_kind: Literal["document","photo","audio","video","animation"]
 
@@ -2259,15 +2273,15 @@ class BotInlineRichArticle(BotInlineResultBase):
 
 class BotInlinePayloadResult(BotInlineResultBase):
     kind: Literal["payload"]
-    payload: NativePayload
+    payload: InlinePayload
     title: str | None = None
 
     @model_validator(mode="after")
     def location_title(self):
-        if self.payload.kind=="location" and not self.title:
+        if self.payload.kind in ("location","live_location") and not self.title:
             raise ValueError("native location result requires a title")
-        if self.payload.kind=="contact" and self.title is not None:
-            raise ValueError("native contact result uses contact names, not a title")
+        if self.payload.kind in ("contact","venue") and self.title is not None:
+            raise ValueError("native contact/venue result carries its own names or title")
         return self
 
 
@@ -2383,23 +2397,37 @@ class BotMessageEditContent(StrictModel):
         return self
 
 
-class BotActorInlineEdit(BotOperation,BotMessageEditContent):
-    sender_id: int = Field(gt=0)
+class BotInlineEditSelector(StrictModel):
+    sender_id: int | None = Field(default=None,gt=0)
     inline_message_id: str = Field(min_length=1)
-    update_key: str = Field(pattern=r"^[0-9a-f]{64}$")
+    update_key: str | None = Field(default=None,pattern=r"^[0-9a-f]{64}$")
+    source_operation_id: str | None = Field(default=None,min_length=1)
+
+    @model_validator(mode="after")
+    def exact_inline_source(self):
+        if self.source_operation_id is not None:
+            if self.update_key is not None or self.sender_id is not None:
+                raise ValueError("select the confirmed guest answer or the observed inline update")
+        elif self.sender_id is None or self.update_key is None:
+            raise ValueError("provide sender and retained update or confirmed guest answer")
+        return self
 
     @model_serializer(mode="wrap")
-    def optional_media(self,handler):
+    def inline_source_fields(self,handler):
         result=handler(self)
-        if self.media is None:
-            result.pop("media",None)
+        for key in ("source_operation_id","sender_id","update_key"):
+            if result.get(key) is None:
+                result.pop(key,None)
+        if "media" in result and result["media"] is None:
+            result.pop("media")
         return result
 
 
-class BotActorInlineWidgetEdit(BotOperation):
-    sender_id: int = Field(gt=0)
-    inline_message_id: str = Field(min_length=1)
-    update_key: str = Field(pattern=r"^[0-9a-f]{64}$")
+class BotActorInlineEdit(BotOperation,BotInlineEditSelector,BotMessageEditContent):
+    pass
+
+
+class BotActorInlineWidgetEdit(BotOperation,BotInlineEditSelector):
     public_data: str | None = None
     chat_data: str | None = None
 
@@ -3062,6 +3090,10 @@ class InteractionOperation(InteractionMessage, Operation):
     pass
 
 
+class LiveLocationEdit(InteractionOperation,LiveLocationFields):
+    pass
+
+
 class SuggestedPostPropose(Send):
     schedule_at: str | None = None
 
@@ -3296,6 +3328,8 @@ CORE_METHODS = {
     "suggested_post_decide_free": MethodContract(SuggestedPostDecide, "Approve or reject an exact free incoming native suggested post; verify proposal state. Paid effects remain outside this method.", "message_mutation", scenario=True, account_wide=True),
     "message_interaction_read": MethodContract(InteractionMessage, "Read actual exact message pin, reactions and poll state with native option references and partial-result evidence.", scenario=True, account_wide=True),
     "message_reactions_set": MethodContract(MessageReactionsSet, "Replace the selected native account context's ordinary/custom reactions, empty clears; verify actual readback; no paid reaction.", "message_mutation", scenario=True, account_wide=True),
+    "live_location_edit": MethodContract(LiveLocationEdit, "Edit one exact outgoing live-location message in the selected peer/topic/thread.", "message_mutation", scenario=True, account_wide=True),
+    "live_location_stop": MethodContract(InteractionOperation, "Stop one exact outgoing live-location message and verify native readback.", "message_mutation", scenario=True, account_wide=True),
     "message_pin_set": MethodContract(MessagePinSet, "Set pin state for one exact message with explicit native notification and one-sided options.", "message_mutation", scenario=True, account_wide=True),
     "poll_create": MethodContract(PollCreate, "Create an ordinary poll or quiz with exact question, answer text/entities and native settings; verify provider message and poll identity.", "message_mutation", scenario=True, account_wide=True),
     "poll_vote": MethodContract(PollVote, "Select exact native poll options by observed digest, empty retracts where permitted; verify vote readback.", "message_mutation", scenario=True, account_wide=True),
@@ -3382,7 +3416,9 @@ CORE_METHODS = {
     "bot_actor_updates_peek": MethodContract(BotActorUpdates, "Observe one native unconfirmed update page without acknowledging, modifying subscriptions or deleting a webhook. For explicit testing, not a queue consumer.", scenario=True, token_reference=True, account_wide=True),
     "bot_actor_updates_capture": MethodContract(BotActorUpdates, "Persist a deduplicated native update page as scoped Journal events without acknowledgement.", scenario=True, token_reference=True, account_wide=True),
     "bot_actor_updates_ack": MethodContract(BotActorUpdatesAck, "Explicitly acknowledge the exact currently pending captured prefix; never acknowledge unseen or unauthorized updates.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
-    "bot_actor_send_payload": MethodContract(BotActorPayload, "Send a native contact/location as the bot or Business actor with scoped acknowledgement.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
+    "bot_actor_live_location_edit": MethodContract(BotActorLiveLocationEdit, "Update exact native live location coordinates and optional period/heading/radius as the configured bot.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
+    "bot_actor_live_location_stop": MethodContract(BotActorLiveLocationStop, "Stop one exact native live-location message as the configured bot.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
+    "bot_actor_send_payload": MethodContract(BotActorPayload, "Send native contact, location, live location, venue or dice as the bot or Business actor with scoped acknowledgement.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
     "bot_actor_send_media": MethodContract(BotActorMedia, "Send an explicit native media kind from a scoped artifact or inline bytes as the bot or Business actor.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
     "bot_actor_send_album": MethodContract(BotActorAlbum, "Send one native media group from explicit scoped files, preserving per-item captions and group identity.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
     "bot_actor_edit_media": MethodContract(BotActorEditMedia, "Replace media and caption on an exact bot or Business message using an explicit scoped file and native acknowledgement.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
@@ -3403,7 +3439,7 @@ CORE_METHODS = {
     "bot_actor_business_message_delete": MethodContract(BotActorBusinessDelete, "Delete the exact Business message bound to the specified chat by retained native update or send evidence.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
     "bot_actor_inline_answer": MethodContract(BotActorInlineAnswer, "Answer an observed inline query with text/rich articles, contact/location or cached media results; no automatic acknowledgement.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
     "bot_actor_guest_answer": MethodContract(BotActorGuestAnswer, "Answer an exact captured guest message with one typed inline result.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
-    "bot_actor_inline_edit": MethodContract(BotActorInlineEdit, "Edit exact observed inline message content, caption or keyboard; provider acknowledgement only.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
+    "bot_actor_inline_edit": MethodContract(BotActorInlineEdit, "Edit exact observed inline message or confirmed guest answer; provider acknowledgement only.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
     "bot_actor_rich_send": MethodContract(BotRichSend, "Send native rich content with optional keyboard and topic.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
     "bot_actor_rich_edit": MethodContract(BotRichEdit, "Edit exact native message rich content and optional keyboard.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
     "bot_actor_draft_send": MethodContract(BotActorDraft, "Send a temporary text/rich generation draft with explicit draft ID and optional stop behavior.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
@@ -3412,7 +3448,7 @@ CORE_METHODS = {
     "bot_actor_widget_answer": MethodContract(BotActorWidgetAnswer, "Answer an exact captured native widget query without changing widget state.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
     "bot_actor_widget_edit": MethodContract(BotActorWidgetEdit, "Change native message widget data using its exact chat/message identity.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
     "bot_actor_shared_widget_edit": MethodContract(BotActorSharedWidgetEdit, "Change public data of a shared widget owned by the selected bot.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
-    "bot_actor_inline_widget_edit": MethodContract(BotActorInlineWidgetEdit, "Edit widget data of an exact observed inline message.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
+    "bot_actor_inline_widget_edit": MethodContract(BotActorInlineWidgetEdit, "Edit widget data of an exact observed inline message or confirmed guest answer.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
     "bot_actor_ephemeral_send": MethodContract(BotActorEphemeralSend, "Send a text/rich ephemeral message to an explicit receiver or captured callback; separate native identity.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
     "bot_actor_ephemeral_edit": MethodContract(BotActorEphemeralEdit, "Edit an exact ephemeral message by chat, receiver and native ephemeral ID.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
     "bot_actor_ephemeral_delete": MethodContract(BotActorEphemeralMessage, "Delete an exact ephemeral message by chat, receiver and native ephemeral ID.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
@@ -3547,7 +3583,7 @@ CHAT_MUTATIONS = frozenset(
     name for name in MEMBERSHIP_MUTATIONS if name.startswith(("chat_","community_","monoforum_","invite_admin_","topic_","dialog_")))
 CHAT_ACTIONS = CHAT_MUTATIONS | {"chat_usernames_read","chat_username_check","chat_photo_read","chat_photo_history","chat_inspect","chat_links","chat_direct_messages_read","monoforum_list","monoforum_read","monoforum_history","community_inspect","community_link_requests","community_participant_chats","invite_admin_list","invite_admin_link","invite_admin_owners","invite_admin_importers","topic_list","topic_read","dialog_read"}
 INTERACTION_READS = frozenset({"inline_query_read","message_search","message_interaction_read","scheduled_list","chat_send_as_read","suggested_post_read"})
-INTERACTION_MUTATIONS = frozenset({"bot_start","bot_share_peers","inline_result_send","suggested_post_propose_free","suggested_post_propose_media_free","suggested_post_propose_payload_free","suggested_post_decide_free","quick_reply_send","chat_send_as_set","message_reactions_set","message_pin_set","poll_create","poll_vote","poll_close",
+INTERACTION_MUTATIONS = frozenset({"live_location_edit","live_location_stop","bot_start","bot_share_peers","inline_result_send","suggested_post_propose_free","suggested_post_propose_media_free","suggested_post_propose_payload_free","suggested_post_decide_free","quick_reply_send","chat_send_as_set","message_reactions_set","message_pin_set","poll_create","poll_vote","poll_close",
                                   "scheduled_create","scheduled_create_media","scheduled_create_payload","scheduled_edit","scheduled_edit_media","scheduled_edit_payload","scheduled_cancel","scheduled_send"})
 INTERACTION_ACTIONS = INTERACTION_READS | INTERACTION_MUTATIONS
 PEER_FILE_MUTATIONS = frozenset({"chat_photo_upload","send_media","send_album","scheduled_create_media",

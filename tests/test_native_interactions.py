@@ -224,6 +224,45 @@ class NativeInteractionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([row["marked_id"] for row in r["result"]["peers"]],[202])
         self.assertTrue(r["result"]["peer_selection_partial"])
 
+    async def test_live_location_edit_stop_scoped_readback(self):
+        self.core.accounts["alice"].ai_access=AccountAccess(mode="full_management")
+        geo=types.GeoPoint(long=2.0,lat=1.0,access_hash=7)
+        initial=native_message(HUMAN,mid=71,text="")
+        initial.media=types.MessageMediaGeoLive(geo,600)
+        state={"message":initial,"calls":[]}
+        async def read(entity,ids=None,**kw):
+            return copy.deepcopy(state["message"])
+        async def native(req):
+            self.assertIsInstance(req,functions.messages.EditMessageRequest)
+            self.assertEqual(req.id,71)
+            self.assertEqual(peer_id(req.peer),HUMAN.id)
+            state["calls"].append(req)
+            m=req.media
+            if m.stopped:
+                self.assertIsInstance(m.geo_point,types.InputGeoPointEmpty)
+                state["message"].media=types.MessageMediaGeo(geo)
+            else:
+                point=m.geo_point
+                state["message"].media=types.MessageMediaGeoLive(
+                    types.GeoPoint(long=point.long,lat=point.lat,access_hash=7),600,heading=m.heading)
+            return updates()
+        self.client.get_messages.side_effect=read
+        self.client.side_effect=native
+        args={"message_id":71,"latitude":3.0,"longitude":4.0,"heading":90}
+        e=await self.call("human","live_location_edit",operation_id="live-edit",**args)
+        self.assertTrue(e["ok"],e)
+        self.assertTrue(e["result"]["payload_verified"])
+        self.assertEqual(await self.call("human","live_location_edit",operation_id="live-edit",**args),e)
+        self.assertEqual(len(state["calls"]),1)
+        s=await self.call("human","live_location_stop",operation_id="live-stop",message_id=71)
+        self.assertTrue(s["ok"],s)
+        self.assertTrue(s["result"]["live_location_stopped"])
+        self.assertEqual(s["result"]["media"]["kind"],"location")
+        self.assertEqual(len(state["calls"]),2)
+        bad=await self.call("human","live_location_edit",operation_id="live-edit-after-stop",**args)
+        self.assertFalse(bad["ok"])
+        self.assertEqual(len(state["calls"]),2)
+
     async def test_reactions_pin_replay_concurrency_and_rejection(self):
         _,_,calls,state=self.fixture()
         args={"operation_id":"react","message_id":12,"reactions":[{"kind":"emoji","emoji":"x"},{"kind":"custom_emoji","document_id":77}]}

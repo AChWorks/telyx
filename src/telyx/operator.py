@@ -1164,7 +1164,7 @@ class Operator:
                 elif action==1:
                     menu.group("Send / reply / media",scope,old_actions((("Send text / bot command",1),("Reply to message",9),
                         ("Edit outgoing message",10),("Delete outgoing message",11),("Send media file",6),
-                        ("Formatted text / reply / edit",12),("Native media / albums / notes",13),("Contact / location test data",14)))+
+                        ("Formatted text / reply / edit",12),("Native media / albums / notes",13),("Native payload test data",14)))+
                         (("Send text with native options","send"),("Send attachment with native options","send_media"),
                          ("Send album with native options","send_album")))
                 elif action==2:

@@ -159,7 +159,7 @@ class BotActorTests(LifecycleFixture):
                     if self.bad_reply:
                         value["chat"]["id"]=999
                     return value
-                if method in ("sendContact","sendLocation"):
+                if method in ("sendContact","sendLocation","sendVenue","sendDice","editMessageLiveLocation","stopMessageLiveLocation"):
                     self.native_id+=1
                     row={"message_id":self.native_id,"chat":{"id":params["chat_id"],"type":"private"},
                          "from":{"id":self.mid}}
@@ -174,8 +174,25 @@ class BotActorTests(LifecycleFixture):
                         row["reply_markup"]=params["reply_markup"]
                     if method=="sendContact":
                         row["contact"]={key:params[key] for key in ("phone_number","first_name","last_name","vcard")}
+                    elif method=="sendDice":
+                        row["dice"]={"emoji":params["emoji"],"value":4}
+                    elif method=="sendVenue":
+                        row["venue"]={**{k:params[k] for k in ("title","address","foursquare_id","foursquare_type",
+                            "google_place_id","google_place_type") if k in params},
+                            "location":{k:params[k] for k in ("latitude","longitude")}}
+                        row["location"]=row["venue"]["location"]
+                    elif method=="stopMessageLiveLocation":
+                        row=copy.deepcopy(self.messages[(params["chat_id"],params["message_id"])])
+                        for key in ("live_period","heading","proximity_alert_radius"):
+                            row["location"].pop(key,None)
                     else:
-                        row["location"]={key:params[key] for key in ("latitude","longitude","horizontal_accuracy") if key in params}
+                        row["location"]={key:params[key] for key in ("latitude","longitude","horizontal_accuracy",
+                            "live_period","heading","proximity_alert_radius") if key in params}
+                        if method=="editMessageLiveLocation":
+                            original=self.messages[(params["chat_id"],params["message_id"])]
+                            row["message_id"]=params["message_id"]
+                            row["location"]={**original["location"],**row["location"]}
+                    self.messages[(params["chat_id"],row["message_id"])]=copy.deepcopy(row)
                     return row
                 if method in ("forwardMessage","copyMessage","forwardMessages","copyMessages"):
                     source=params.get("message_ids",[params.get("message_id")])
@@ -755,6 +772,41 @@ class BotActorTests(LifecycleFixture):
         self.assertEqual(await self.call("bot_actor_send_media","bad-doc",**args),bad)
         self.assertEqual(len(self.uploads),2)
 
+    async def test_specialized_payloads_and_live_location_lifecycle(self):
+        venue={"kind":"venue","latitude":10.0,"longitude":20.0,"title":"Synthetic place","address":"Fixture",
+               "provider":"foursquare","venue_id":"example","venue_type":"test"}
+        v=await self.good("bot_actor_send_payload","venue",chat_id=101,payload=venue)
+        self.assertEqual(v["payload"]["kind"],"venue")
+        self.assertTrue(v["payload_verified"])
+        self.assertNotIn("Synthetic place",json.dumps(v))
+        self.assertNotIn("latitude",json.dumps(v))
+        params=next(p for m,p in self.calls if m=="sendVenue")
+        self.assertEqual(params["foursquare_id"],"example")
+        dice={"kind":"dice","emoji":"🎲"}
+        args={"chat_id":101,"payload":dice}
+        d=await self.call("bot_actor_send_payload","dice",**args)
+        self.assertTrue(d["ok"],d)
+        self.assertEqual(d["result"]["native_random_value"],4)
+        self.assertEqual(d,await self.call("bot_actor_send_payload","dice",**args))
+        self.assertEqual(self.count("sendDice"),1)
+        live={"kind":"live_location","latitude":10.0,"longitude":20.0,"period":600,
+              "heading":90,"proximity_radius":100}
+        l=await self.good("bot_actor_send_payload","live-location",chat_id=101,payload=live)
+        self.assertEqual(l["payload"]["period"],600)
+        sel={"chat_id":101,"message_id":l["message_id"]}
+        edit=await self.good("bot_actor_live_location_edit","live-location-edit",**sel,
+                             latitude=11.0,longitude=21.0,heading=180)
+        self.assertTrue(edit["payload_verified"])
+        self.assertEqual(edit["payload"]["kind"],"live_location")
+        stopped=await self.good("bot_actor_live_location_stop","live-location-stop",**sel)
+        self.assertTrue(stopped["live_location_stopped"])
+        self.assertEqual(stopped["payload"]["kind"],"location")
+        self.assertEqual(self.count("stopMessageLiveLocation"),1)
+        with_unknown=await self.call("bot_actor_send_payload","venue-unrepresentable",chat_id=101,
+                                    payload={**venue,"provider":"unsupported-by-bot-api"})
+        self.assertFalse(with_unknown["ok"])
+        self.assertEqual(self.count("sendVenue"),1)
+
     async def test_native_media_album_edit_and_exact_replay(self):
         raw=b"first album fixture"
         ref={"sha256":hashlib.sha256(raw).hexdigest(),"size":len(raw)}
@@ -1024,6 +1076,17 @@ class BotActorTests(LifecycleFixture):
         guest=await self.good("bot_actor_guest_answer","p1-guest",chat_id=101,
             guest_query_id="guest-q",update_key=page["update_keys"][1],result=results[0])
         self.assertEqual(guest["inline_message_id"],"guest-result")
+        source={"source_operation_id":"p1-guest","inline_message_id":"guest-result"}
+        edit_guest=await self.call("bot_actor_inline_edit","guest-edit",**source,text="Changed")
+        self.assertTrue(edit_guest["ok"],edit_guest)
+        self.assertEqual(await self.call("bot_actor_inline_edit","guest-edit",**source,text="Changed"),edit_guest)
+        before=self.count("editMessageText")
+        for changed in ({"inline_message_id":"another"},{"source_operation_id":"p1-inline"}):
+            bad=await self.call("bot_actor_inline_edit","bad-guest-"+next(iter(changed)),
+                                **{**source,**changed},text="No")
+            self.assertFalse(bad["ok"],bad)
+        self.assertEqual(self.count("editMessageText"),before)
+        await self.good("bot_actor_inline_widget_edit","guest-widget-edit",**source,chat_data="data")
         edit=await self.good("bot_actor_inline_edit","p1-edit",sender_id=101,
             inline_message_id="inline-id",update_key=page["update_keys"][2],rich_message=rich)
         self.assertFalse(edit["content_verified"])
