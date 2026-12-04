@@ -122,6 +122,7 @@ TOPICS = (
 INTERACTIONS = (
     ("Query inline bot for selected chat","inline_query_read"),
     ("Send retained inline result","inline_result_send"),
+    ("Start bot with deep-link parameter","bot_start"),("Share selected peers with request button","bot_share_peers"),
     ("Read exact message state","message_interaction_read"),("Set / clear reactions","message_reactions_set"),
     ("Pin / unpin message","message_pin_set"),("Create poll / quiz","poll_create"),("Vote / retract vote","poll_vote"),
     ("Close poll","poll_close"),("List scheduled messages","scheduled_list"),("Schedule message","scheduled_create"),
@@ -165,6 +166,7 @@ BOT_ACTOR = (
     ("Capture pending updates in Journal","bot_actor_updates_capture"),
     ("Acknowledge captured queue prefix","bot_actor_updates_ack"),
     ("Send as bot / Business bot","bot_actor_send"),
+    ("Send reply keyboard / removal / ForceReply","bot_actor_send_reply_markup"),
     ("Send contact / location as bot","bot_actor_send_payload"),
     ("Send media as bot","bot_actor_send_media"),
     ("Send media album as bot","bot_actor_send_album"),

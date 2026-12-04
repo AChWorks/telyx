@@ -373,7 +373,7 @@ class Journal:
             SELECT 1 FROM operations
             WHERE scope=? AND outcome='confirmed' AND identity=?
               AND (
-                (json_extract(intent,'$.action') IN ('send','send_media','send_payload','poll_create','scheduled_send','inline_result_send')
+                (json_extract(intent,'$.action') IN ('send','send_media','send_payload','poll_create','scheduled_send','inline_result_send','bot_start')
                  OR (json_extract(intent,'$.action')='click'
                      AND json_extract(response,'$.result.button_action')='reply_text'))
                 AND json_extract(response,'$.result.message_id')=?

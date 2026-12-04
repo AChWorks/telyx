@@ -41,6 +41,7 @@ from .native_communities import (list_communities,read_community,link_requests a
                                  community_membership,resolve_marked_entity)
 from .native_dialogs import read_dialog, change_dialog
 from .native_inline import query_results,prepare_result
+from .native_bot_interactions import prepare_start,prepare_share,request_peer_constraints
 from .native_updates import normalize as normalize_update,SUPPORTED_UPDATES
 from .native_interactions import (owned_bots, interaction_context, exact_message, interaction_state,
                                   search_messages, scheduled_read, change_interaction, change_schedule,
@@ -91,6 +92,7 @@ def button_metadata(button):
         result["button_id"] = native.button_id
         result["max_quantity"] = native.max_quantity
         result["peer_kind"] = type(native.peer_type).__name__
+        result["peer_constraints"]=request_peer_constraints(native)
     if isinstance(native, types.ButtonTypeRequestPoll) and native.quiz is not None:
         result["quiz"] = native.quiz
     style = getattr(button, "style", None)
@@ -294,7 +296,9 @@ def provider_error(exc, *, membership_effect=False, profile_effect=False, contac
                        errors.ScheduleStatusPrivateError, errors.ScheduleTooMuchError,
                        errors.ChatAdminRequiredError, errors.PremiumAccountRequiredError, errors.SendAsPeerInvalidError,
                        errors.MessageNotModifiedError,errors.InlineResultExpiredError,
-                       errors.ResultIdInvalidError,errors.QueryIdEmptyError,errors.ResultIdEmptyError)
+                       errors.ResultIdInvalidError,errors.QueryIdEmptyError,errors.ResultIdEmptyError,
+                       errors.StartParamEmptyError,errors.StartParamInvalidError,errors.StartParamTooLongError,
+                       errors.BotInvalidError)
     if profile_effect:
         definitive += (errors.FirstNameInvalidError, errors.AboutTooLongError,
                        errors.UsernameInvalidError,errors.UsernameOccupiedError,
@@ -959,6 +963,18 @@ class TelegramAccount:
             check_source()
         check()
         return client,entity,bot,actor,check
+
+    async def prepare_bot_start(self,req,authorize,*,progress):
+        context=req.model_copy(update={"source_target":req.source_target or req.target})
+        client,entity,bot,actor,check=await self.inline_context(context)
+        return await prepare_start(client,entity,bot,actor,context,check,authorize,progress)
+
+    async def prepare_bot_share(self,req,authorize,*,progress):
+        client,bot,actor,check=await self.participant_context(req.target)
+        def key_for(message,button):
+            return button_key(self.account.network,actor,peer_id(bot),message.id,
+                              req.button.row,req.button.column,button)
+        return await prepare_share(client,bot,actor,req,check,authorize,progress,key_for)
 
     async def inline_query_read(self,req,authorize):
         client,entity,bot,actor,check=await self.inline_context(req)

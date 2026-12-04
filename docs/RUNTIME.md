@@ -310,6 +310,26 @@ not byte identity with the source; source_message_id, source_photo_id and
 identity_preserved distinguish this case. Community current-photo operations use its distinct snapshot;
 the ordinary history path does not apply to a Community.
 
+Native bot deep links use Telegram's StartBot operation rather than
+simulating a typed command. For a group, select the group and an explicit
+configured source bot (the ordinary membership workflow is separate).
+Only the native command and its exact message readback prove delivery;
+do not assume that the bot handled the parameter. Use synthetic start
+parameters for testing: ordinary message history and scenario fixtures
+can contain the actual command even though operation evidence uses its digest.
+
+Reply-keyboard sends use the native Bot API reply markup. The returned
+message does not echo a reply keyboard; inspect the recipient's native
+history for the actual button and its exact button_key. To share peers,
+explicitly choose existing marked identities and use the observed request
+button, including its message ID, row and column. Native quantity/type
+criteria apply; Telegram decides the remaining membership and administrator
+eligibility. Requesting admin rights can affect the selected chat; the
+operation never independently changes rights or automatically creates bots.
+A confirmed selection proves the service message, not arbitrary subsequent
+bot access. Peer selections and service observations use existing authority
+for every selected ID.
+
 Previously resolved configured targets receive peer observations. Call identity
 to establish observation; history and mutations also connect/resolve as needed.
 The same Event Journal stores normal message/edit/correlated deletion evidence,
@@ -324,6 +344,7 @@ folder/order invalidations and exposed gap signals are recorded on a separate
 account scope in the same journal, without raw privacy exception lists, phone
 numbers, authorization hashes, invitation secrets or raw service payloads.
 Account observations use the selected enrolled actor, never another target.
+Native request-peer service observations retain the request ID and exact selected marked IDs under the same peer grants; names/photos from the service payload are not exported.
 The same cursor, retention, predicate, timeout and durable scenario machinery
 serves both streams. Existing peer grants apply to explicit participant/thread
 and migration/Community identities in returned events and retained scenario evidence.
@@ -1470,6 +1491,8 @@ not a safe invitation to repeat an effect with a new operation ID.
 | --- | --- |
 | message_search | Selected peer, optional forum topic or monoforum user thread; query/filter, limit, before_id, native pagination and explicit completeness |
 | inline_query_read, inline_result_send | Selected destination and same-account inline source bot; native pagination and retained result selection; exact message acknowledgement, via-bot identity and available content readback |
+| bot_start | operation_id, native start_param, optional source_target (omit for private bot); exact native StartBot command acknowledgement and message readback, parameter digest in operation evidence |
+| bot_share_peers | operation_id, exact current request-peer button (message_id/row/column/button_key), explicit existing marked peer_ids; native service-message acknowledgement and readback with request_id and selected IDs |
 | message_interaction_read, message_reactions_set, message_pin_set | Exact message ID within its selected scope; native reaction selection, pin state; silent/one_side are requested flags, not proof of counterparty state |
 | poll_create, poll_vote, poll_close | Create with typed formatted question/answers; vote or retract by native poll ID and option_sha256 references from readback; verify selected options or closure |
 | scheduled_list, scheduled_create, scheduled_edit, scheduled_cancel, scheduled_send | Separate scheduled_id namespace; ISO timestamp with timezone, optional repeat period, queue readback; delivery verifies native queue-to-ordinary ID mapping and exact outgoing message readback; optional from_scheduled flag is reported, not required |
@@ -1586,6 +1609,7 @@ or member rights, and explicitly select a Business connection when required.
 | bot_actor_updates_capture | deduplicated scoped Journal observations, stable update keys and event cursors; no native acknowledgement |
 | bot_actor_updates_ack | explicit acknowledgement of an exact captured, still-current and authorized native queue prefix |
 | bot_actor_send_payload | native contact/location, optional reply/keyboard/Business routing; payload digest and verification |
+| bot_actor_send_reply_markup | Send text with typed reply keyboard (ordinary, request_users, request_chat, contact, location or poll), remove keyboard or ForceReply; optional topic/reply/formatting; Bot API message acknowledgement and requested markup digest, not a claim of recipient readback |
 | bot_actor_send_media | native document/photo/audio/video/animation/voice/video note/sticker from verified scoped artifact or inline bytes; source digest and actual returned media identity |
 | bot_actor_send_album | one native 2-10 item media group; each file specifies media_kind, filename, inline content or scoped artifact, optional caption/entities; native audio/document groups are homogeneous, photo/video may mix |
 | bot_actor_edit_media | exact chat/message and optional Business connection, one explicit document/photo/audio/video/animation, caption/entities and optional inline keyboard; native media replacement acknowledgement |

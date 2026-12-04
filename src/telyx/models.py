@@ -1644,6 +1644,87 @@ class BotActorSend(BotOperation,BotActorRoute,TextContent):
     inline_keyboard: list[list[BotInlineButton]] | None = None
 
 
+class ReplyRequestUsers(StrictModel):
+    request_id: int = Field(ge=-(2**31),lt=2**31)
+    user_is_bot: bool | None = None
+    user_is_premium: bool | None = None
+    max_quantity: int | None = Field(default=None,ge=1,le=10)
+    request_name: bool | None = None
+    request_username: bool | None = None
+    request_photo: bool | None = None
+
+
+class ReplyRequestChat(StrictModel):
+    request_id: int = Field(ge=-(2**31),lt=2**31)
+    chat_is_channel: bool
+    chat_is_forum: bool | None = None
+    chat_has_username: bool | None = None
+    chat_is_created: bool | None = None
+    user_administrator_rights: dict[str,bool] | None = None
+    bot_administrator_rights: dict[str,bool] | None = None
+    bot_is_member: bool | None = None
+    request_title: bool | None = None
+    request_username: bool | None = None
+    request_photo: bool | None = None
+
+
+class ReplyRequestPoll(StrictModel):
+    type: Literal["quiz","regular"] | None = None
+
+
+class BotReplyButton(StrictModel):
+    text: str = Field(min_length=1)
+    request_users: ReplyRequestUsers | None = None
+    request_chat: ReplyRequestChat | None = None
+    request_contact: Literal[True] | None = None
+    request_location: Literal[True] | None = None
+    request_poll: ReplyRequestPoll | None = None
+
+    @model_validator(mode="after")
+    def one_action(self):
+        if sum(getattr(self,k) is not None for k in ("request_users","request_chat",
+            "request_contact","request_location","request_poll"))>1:
+            raise ValueError("select at most one native reply-button action")
+        return self
+
+
+class BotReplyKeyboard(StrictModel):
+    kind: Literal["keyboard"]
+    keyboard: list[list[BotReplyButton]] = Field(min_length=1)
+    resize_keyboard: bool | None = None
+    one_time_keyboard: bool | None = None
+    is_persistent: bool | None = None
+    selective: bool | None = None
+    input_field_placeholder: str | None = None
+
+    @model_validator(mode="after")
+    def native_keyboard(self):
+        if any(not row for row in self.keyboard):
+            raise ValueError("provide nonempty keyboard rows")
+        ids=[request.request_id for row in self.keyboard for button in row
+             for request in (button.request_users,button.request_chat) if request is not None]
+        if len(set(ids))!=len(ids):
+            raise ValueError("provide distinct peer request IDs within the keyboard")
+        return self
+
+
+class BotReplyRemove(StrictModel):
+    kind: Literal["remove"]
+    selective: bool | None = None
+
+
+class BotReplyForce(StrictModel):
+    kind: Literal["force_reply"]
+    selective: bool | None = None
+    input_field_placeholder: str | None = None
+
+
+class BotActorReplyMarkup(BotOperation,BotActorChat,TextContent):
+    reply_markup: Annotated[BotReplyKeyboard | BotReplyRemove | BotReplyForce,Field(discriminator="kind")]
+    topic_id: int | None = Field(default=None,gt=0)
+    reply_to: int | None = Field(default=None,gt=0)
+
+
 class BotActorPayload(BotOperation,BotActorRoute):
     payload: NativePayload
     reply_to: int | None = Field(default=None,gt=0)
@@ -2364,6 +2445,32 @@ class MessageSearch(InteractionScope):
     before_id: int | None = Field(default=None, gt=0)
 
 
+class BotStart(Operation):
+    start_param: str = Field(min_length=1,max_length=64,pattern=r"^[A-Za-z0-9_-]+$",
+        description="Native deep-link parameter (not a URL); use a synthetic test value.")
+    source_target: str | None = Field(default=None,min_length=1,
+        description="Configured bot for a group start; omit when the target itself is the bot.")
+
+
+class BotSharePeers(Operation):
+    button: PayloadButton
+    peer_ids: list[int] = Field(min_length=1,
+        description="Explicit existing native marked IDs to share; no automatic peer selection.")
+
+    @field_validator("peer_ids")
+    @classmethod
+    def distinct_native_peers(cls,value):
+        from .peers import peer_namespace
+        if len(set(value))!=len(value):
+            raise ValueError("provide distinct selected peer IDs")
+        for mid in value:
+            try:
+                peer_namespace(mid)
+            except TelyxError:
+                raise ValueError("provide exact native marked peer IDs") from None
+        return value
+
+
 class InlineQueryRead(InteractionScope):
     source_target: str = Field(min_length=1,description="Configured inline bot in the same account/network.")
     query: str = ""
@@ -2617,6 +2724,8 @@ CORE_METHODS = {
     "chat_send_as_set": MethodContract(ChatSendAsSet, "Set the native chat-level default send-as identity used for sends, reactions and votes; verify actual readback.", "message_mutation", scenario=True, account_wide=True),
     "account_owned_bots_list": MethodContract(AccountScope, "List actual bots owned by the verified account, active usernames and safe native identities; no tokens.", scenario=True, account_wide=True),
     "message_search": MethodContract(MessageSearch, "Search native selected peer, optional exact forum/monoforum thread and media filter; explicit continuation.", scenario=True, account_wide=True),
+    "bot_start": MethodContract(BotStart, "Invoke native bot deep-link start in the selected private or group chat, verify exact command delivery.", "message_mutation", scenario=True, account_wide=True),
+    "bot_share_peers": MethodContract(BotSharePeers, "Answer the exact current native request-peer button with explicitly selected authorized existing peers; verify native service message.", "message_mutation", scenario=True, account_wide=True),
     "inline_query_read": MethodContract(InlineQueryRead, "Query a configured inline bot in the selected destination context; retain exact result references and native continuation.", scenario=True, account_wide=True),
     "inline_result_send": MethodContract(InlineResultSend, "Send one retained inline result to its verified destination; native via-bot and message readback.", "message_mutation", scenario=True, account_wide=True),
     "suggested_post_read": MethodContract(InteractionMessage, "Read an exact native Monoforum proposal, including paid price metadata and current approval state.", scenario=True, account_wide=True),
@@ -2716,6 +2825,7 @@ CORE_METHODS = {
     "bot_actor_send_media": MethodContract(BotActorMedia, "Send an explicit native media kind from a scoped artifact or inline bytes as the bot or Business actor.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
     "bot_actor_send_album": MethodContract(BotActorAlbum, "Send one native media group from explicit scoped files, preserving per-item captions and group identity.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
     "bot_actor_edit_media": MethodContract(BotActorEditMedia, "Replace media and caption on an exact bot or Business message using an explicit scoped file and native acknowledgement.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
+    "bot_actor_send_reply_markup": MethodContract(BotActorReplyMarkup, "Send text with typed native reply keyboard, removal or ForceReply as the configured bot; independent recipient markup readback is separate.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
     "bot_actor_send": MethodContract(BotActorSend, "Send formatted text or inline keyboard as the configured bot or explicit Business connection; verify native acknowledgement.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
     "bot_actor_edit": MethodContract(BotActorEdit, "Edit the exact bot/Business chat message; verify native acknowledgement.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
     "bot_actor_delete": MethodContract(BotActorDelete, "Delete an explicitly selected message using native Bot API rights and acknowledgement.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
@@ -2856,7 +2966,7 @@ CHAT_MUTATIONS = frozenset(
     name for name in MEMBERSHIP_MUTATIONS if name.startswith(("chat_","community_","monoforum_","invite_admin_","topic_","dialog_")))
 CHAT_ACTIONS = CHAT_MUTATIONS | {"chat_usernames_read","chat_username_check","chat_photo_read","chat_photo_history","chat_inspect","chat_links","chat_direct_messages_read","monoforum_list","monoforum_read","monoforum_history","community_inspect","community_link_requests","community_participant_chats","invite_admin_list","invite_admin_link","invite_admin_owners","invite_admin_importers","topic_list","topic_read","dialog_read"}
 INTERACTION_READS = frozenset({"inline_query_read","message_search","message_interaction_read","scheduled_list","chat_send_as_read","suggested_post_read"})
-INTERACTION_MUTATIONS = frozenset({"inline_result_send","suggested_post_propose_free","suggested_post_propose_media_free","suggested_post_propose_payload_free","suggested_post_decide_free","quick_reply_send","chat_send_as_set","message_reactions_set","message_pin_set","poll_create","poll_vote","poll_close",
+INTERACTION_MUTATIONS = frozenset({"bot_start","bot_share_peers","inline_result_send","suggested_post_propose_free","suggested_post_propose_media_free","suggested_post_propose_payload_free","suggested_post_decide_free","quick_reply_send","chat_send_as_set","message_reactions_set","message_pin_set","poll_create","poll_vote","poll_close",
                                   "scheduled_create","scheduled_create_media","scheduled_create_payload","scheduled_edit","scheduled_edit_media","scheduled_edit_payload","scheduled_cancel","scheduled_send"})
 INTERACTION_ACTIONS = INTERACTION_READS | INTERACTION_MUTATIONS
 PEER_FILE_MUTATIONS = frozenset({"chat_photo_upload","send_media","send_album","scheduled_create_media",

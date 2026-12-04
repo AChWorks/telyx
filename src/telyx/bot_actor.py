@@ -90,6 +90,14 @@ def text_entities(entities):
 
 
 def markup(req):
+    reply=getattr(req,"reply_markup",None)
+    if reply is not None:
+        value=reply.model_dump(exclude_none=True,exclude={"kind"})
+        if reply.kind=="remove":
+            value["remove_keyboard"]=True
+        elif reply.kind=="force_reply":
+            value["force_reply"]=True
+        return value
     keyboard=getattr(req,"inline_keyboard",None)
     return None if keyboard is None else {"inline_keyboard":[
         [button.model_dump(exclude_none=True) for button in row] for row in keyboard]}
@@ -1210,6 +1218,15 @@ class BotActor:
             row=verify_route(value,req,actor["bot_id"],business)
             record_media_ack([row])
             return {**verify_media(row,req.media,req.media_kind,entities,keyboard),
+                    "basis":"native_bot_api_message_acknowledgement"}
+        if method=="bot_actor_send_reply_markup":
+            params={**self.send_arguments(req,None,keyboard),"text":req.text}
+            if entities is not None:
+                params["entities"]=entities
+            value=await api.call("sendMessage",**params)
+            row=verify_message(value,req,actor["bot_id"],None,entities,None)
+            return {**row,"reply_markup_kind":req.reply_markup.kind,
+                    "reply_markup_sha256":digest(keyboard),"reply_markup_verified":False,
                     "basis":"native_bot_api_message_acknowledgement"}
         if method in ("bot_actor_send","bot_actor_edit"):
             params={**self.send_arguments(req,business,keyboard),"text":req.text}

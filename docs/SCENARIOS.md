@@ -101,6 +101,9 @@ Supported actions:
 | download_media | `message_id`, optional `topic_id` or `thread_peer_id`; read the actual attachment and retain metadata, size and SHA-256 (not the attachment bytes). Compare the returned digest/size with an expected value using `assert`. |
 | download_artifact | `message_id`, optional `topic_id` or `thread_peer_id`; verified stored reference usable by a later scoped send; keep bytes until recovery is complete. |
 | send_payload | Explicit typed contact/location, optional exact request-button reference, reply_to and topic_id. |
+| bot_start | Selected destination, native start_param, optional same-account source_target for group start; exact command message and digest. |
+| bot_actor_send_reply_markup | Bot actor and chat_id; text/entities and typed reply_markup (keyboard/remove/force_reply), optional topic_id/reply_to. Recipient history is independent evidence. |
+| bot_share_peers | Private bot scope, explicit existing peer_ids and current button reference; native request_id, shared_peer_ids and service message ID. |
 | click | `message_id`, `row`, `column`, exactly one `callback_key` or `button_key`, optional `topic_id` or `thread_peer_id`; recorded action on the exact keyboard. |
 | wait_event | `after` (exclusive event sequence), nonempty exact-field `match` and/or typed `predicate`, finite nonnegative `timeout_seconds`. Returns the first matching recorded event. |
 | assert | `actual`, exactly one of `equals` or `predicate`. |

@@ -323,6 +323,11 @@ def normalize(update,actor):
                 fields["participant_ids"]=[user(identifier) for identifier in action.users]
             elif isinstance(action,types.MessageActionChatDeleteUser):
                 fields["participant_id"]=user(action.user_id)
+            elif isinstance(action,(types.MessageActionRequestedPeer,types.MessageActionRequestedPeerSentMe)):
+                from .native_bot_interactions import shared_peer_fields
+                fields.update(shared_peer_fields(action))
+            elif isinstance(action,types.MessageActionManagedBotCreated):
+                fields["participant_id"]=user(action.bot_id)
             elif isinstance(action,(types.MessageActionChangeCommunity,types.MessageActionChatJoinedViaCommunity)):
                 raw=action.community_id
                 if raw is None and isinstance(action,types.MessageActionChangeCommunity):

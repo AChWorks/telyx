@@ -250,6 +250,31 @@ class BotActorTests(LifecycleFixture):
     def count(self,method):
         return sum(m==method for m,_ in self.calls)
 
+    async def test_reply_markup_send_native_request_and_non_echo(self):
+        keyboard={"kind":"keyboard","keyboard":[[
+            {"text":"Share","request_users":{"request_id":-17,"user_is_bot":True,"max_quantity":2}},
+            {"text":"Select chat","request_chat":{"request_id":18,"chat_is_channel":False}}],
+            [{"text":"Location","request_location":True}]],"one_time_keyboard":True}
+        req={**SCOPE,"operation_id":"request-peers","chat_id":101,"text":"Choose","reply_markup":keyboard}
+        r=await self.core.dispatch("bot_actor_send_reply_markup",req)
+        self.assertTrue(r["ok"],r)
+        params=next(p for method,p in self.calls if method=="sendMessage")
+        self.assertEqual(params["reply_markup"],{k:v for k,v in keyboard.items() if k!="kind"})
+        self.assertFalse(r["result"]["reply_markup_verified"])
+        self.assertEqual(r["result"]["reply_markup_kind"],"keyboard")
+        count=len(self.calls)
+        self.assertEqual(await self.core.dispatch("bot_actor_send_reply_markup",req),r)
+        self.assertEqual(len(self.calls),count)
+        for kind,expected in (("remove",{"remove_keyboard":True}),
+                              ("force_reply",{"force_reply":True})):
+            r=await self.core.dispatch("bot_actor_send_reply_markup",{**req,"operation_id":kind,
+                    "reply_markup":{"kind":kind}})
+            self.assertTrue(r["ok"],r)
+            self.assertEqual(self.calls[-1][1]["reply_markup"],expected)
+        invalid=await self.core.dispatch("bot_actor_send_reply_markup",{**req,"operation_id":"invalid",
+             "reply_markup":{"kind":"keyboard","keyboard":[[{"text":"x","request_location":True,"request_contact":True}]]}})
+        self.assertFalse(invalid["ok"],invalid)
+
     async def test_actor_text_keyboard_reply_edit_delete_and_replay(self):
         bot=await self.good("bot_actor_identity")
         self.assertEqual(bot["bot_id"],self.mid)

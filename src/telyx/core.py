@@ -397,7 +397,7 @@ class Core:
             keys.add(encode([payload[k] for k in ("network", "account", "target")]))
             if method in ("bot_create","bot_rotate") and isinstance(payload.get("manager_target"),str):
                 keys.add(encode([payload["network"],payload["account"],payload["manager_target"]]))
-            if method in ("forward_messages","inline_query_read","inline_result_send") and isinstance(payload.get("source_target"), str):
+            if method in ("forward_messages","inline_query_read","inline_result_send","bot_start") and isinstance(payload.get("source_target"), str):
                 keys.add(encode([payload["network"], payload["account"], payload["source_target"]]))
         if (method in ACCOUNT_FILE_MUTATIONS and isinstance(payload,dict)
                 and all(isinstance(payload.get(k),str) for k in ("network","account"))):
@@ -493,8 +493,11 @@ class Core:
                 mid=getattr(req,field,None)
                 if mid is not None:
                     self.authority.check(req,method,marked_id=mid)
-            if method in ("forward_messages","inline_query_read","inline_result_send"):
-                self.authority.check(req, method, target=req.source_target)
+            if method in ("forward_messages","inline_query_read","inline_result_send","bot_start"):
+                self.authority.check(req, method, target=req.source_target or req.target)
+            if method=="bot_share_peers":
+                for mid in req.peer_ids:
+                    self.authority.check(req,method,marked_id=mid)
             if method in ("participant_read","community_participant_chats") or method in PARTICIPANT_MUTATIONS:
                 self.authority.check(req,method,marked_id=req.participant_id)
             if method in ("community_link_set","community_request_decide"):
@@ -1082,8 +1085,8 @@ class Core:
             source_scope=Scope(network=req.network,account=req.account,target=req.manager_target)
             _,source_key=self.select(source_scope)
             self.authority.check(source_scope,method)
-        if method in ("forward_messages","inline_result_send"):
-            source_scope = Scope(network=req.network, account=req.account, target=req.source_target)
+        if method in ("forward_messages","inline_result_send","bot_start"):
+            source_scope = Scope(network=req.network, account=req.account, target=req.source_target or req.target)
             _, source_key = self.select(source_scope)
         elif method=="invite_join_reference":
             source_scope=InviteAdminReference(network=req.network,account=req.source_account,
@@ -1213,7 +1216,18 @@ class Core:
                             self.authority.check(req,method,marked_id=mid)
                 intent=operation_intent(method,req)
                 progress=lambda value:self.journal.progress(req.operation_id,value)
-                if method=="inline_result_send":
+                if method=="bot_start":
+                    self.authority.check(source_scope,method)
+                    def authorize_start(mid=None):
+                        authorize_interaction(mid)
+                        self.guard_evidence(source_scope)
+                        self.authority.check(source_scope,method)
+                    invoke,fields=await session.prepare_bot_start(req,authorize_start,progress=progress)
+                    intent.update(fields,source_identity=self.journal.recorded_identity(source_key,verified=True))
+                elif method=="bot_share_peers":
+                    invoke,fields=await session.prepare_bot_share(req,authorize_interaction,progress=progress)
+                    intent.update(fields)
+                elif method=="inline_result_send":
                     observation=self.journal.inline_query(scope,req.query_ref)
                     if observation is None:
                         raise TelyxError("inline_query_not_observed")

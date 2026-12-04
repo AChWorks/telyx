@@ -183,7 +183,7 @@ class EffectiveAuthority:
             _,key=self.core.select(source)
             if self.core.artifact_namespace(source,key)!=intent["source_namespace"]:
                 raise TelyxError("identity_configuration_changed")
-        if action in ("inline_query_read","inline_result_send"):
+        if action in ("inline_query_read","inline_result_send","bot_start"):
             evidence=intent if "source_identity" in intent else result
             # A failed read/preflight has no source observation to reveal.
             if evidence.get("source_identity") is not None:
@@ -283,6 +283,9 @@ class EffectiveAuthority:
             observed=result.get("marked_id",(progress or {}).get("marked_id"))
             if observed is not None:
                 self.check(req,method,marked_id=observed)
+        if action=="bot_share_peers":
+            for mid in set(intent.get("affected_peer_ids",[]))|set(result.get("shared_peer_ids",[]))|set(progress.get("affected_peer_ids",[])):
+                self.check(req,method,marked_id=mid)
         if action=="click":
             for mid in {v.get("via_bot_id") for v in (result,intent,progress)}-{None}:
                 self.check(req,method,marked_id=mid)
@@ -370,7 +373,7 @@ class EffectiveAuthority:
                 self.check_peer_result(req,method,None)
             for mid in related:
                 self.check(req,method,marked_id=mid)
-        for mid in event.get("participant_ids",[]):
+        for mid in [*event.get("participant_ids",[]),*event.get("shared_peer_ids",[])]:
             self.check(req,method,marked_id=mid)
 
     def event_visible(self,req,method,event):
