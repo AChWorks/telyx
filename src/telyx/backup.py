@@ -3,7 +3,7 @@
 # Original project: https://github.com/AChWorks/telyx
 # Additional attribution terms: see NOTICE.
 
-"""Operator-owned, offline private state snapshots and same-layout recovery."""
+"""Operator-owned, offline private state snapshots and layout-aware recovery."""
 from __future__ import annotations
 
 from contextlib import ExitStack, closing
@@ -22,15 +22,16 @@ from uuid import uuid4
 
 from .artifacts import BUFFER, NAME, opened
 from .config import (FileLease, TelyxError, atomic_write, load_accounts, load_backend_hooks,
-                     load_config, private_stat, read_private_json, state_directory)
+                     load_config, private_stat, read_private_json, registry_bytes, state_directory)
 from .core import session_binding_key
+from .lifecycle import token_stage_path
 from .diagnostic import exception_details
 from .surface import runtime_identity
 from .recovery import sync_directory
 from .scenario import ScenarioStore
 from .store import Journal, binding_scope, digest, encode
 
-FORMAT=1
+FORMAT=2
 MANIFEST="manifest.json"
 PAYLOAD="state"
 LOCKS={"core.lock","mcp.lock","tunnel/manager.lock","scenario-plans/.plans.lock"}
@@ -134,17 +135,24 @@ def source_paths(state,config):
     accounts=load_accounts(state,config)
     hooks=load_backend_hooks(state,config)
     paths=set()
+    references={}
     sessions={}
     for alias,account in accounts.items():
+        declared=config.accounts[alias]
         sessions[alias]=account.session
         paths.add(account.session)
-        api=state/Path(config.accounts[alias].api_file).expanduser()
-        paths.add(api.resolve(strict=True))
-        for target in account.targets.values():
+        references[declared.session_file]=str(account.session)
+        api=(state/Path(declared.api_file).expanduser()).resolve(strict=True)
+        paths.add(api)
+        references[declared.api_file]=str(api)
+        for target_alias,target in account.targets.items():
             for name in ("token_file","webhook_secret_file"):
                 value=getattr(target,name)
                 if value is not None:
                     paths.add(Path(value))
+                    references[getattr(declared.targets[target_alias],name)]=value
+    for alias,hook in hooks.items():
+        references[config.backend_hooks[alias].path]=hook.path
     # Enrollment recovery and unresolved lifecycle credentials can refer
     # to files no longer selected by the current registry. Do not lose them.
     from .recovery import Recovery
@@ -166,7 +174,7 @@ def source_paths(state,config):
     external={p for p in paths if not p.is_relative_to(state)}
     # External backend hook files are mutable product-owned evidence, not
     # authoritative Telyx credentials or state.
-    return accounts,sessions,external,len([h for h in hooks.values() if not Path(h.path).is_relative_to(state)])
+    return accounts,sessions,external,len([h for h in hooks.values() if not Path(h.path).is_relative_to(state)]),references
 
 
 def inventory(root, *, sealed=False):
@@ -244,7 +252,7 @@ def publish_directory(stage,destination):
 
 
 def summary(manifest):
-    return {"format":FORMAT,"snapshot_id":manifest["snapshot_id"],
+    return {"format":manifest["format"],"snapshot_id":manifest["snapshot_id"],
             "created_at":manifest["created_at"],"files":len(manifest["files"]),
             "directories":len(manifest["directories"]),"bytes":sum(r["size"] for r in manifest["files"].values()),
             "accounts":len(manifest["sessions"]),
@@ -273,7 +281,7 @@ def create(state,destination):
                 private_stat(path.parent,directory=True)
                 lock(path,create=True)
         config=load_config(state/"config.json")
-        accounts,sessions,external,external_hooks=source_paths(state,config)
+        accounts,sessions,external,external_hooks,references=source_paths(state,config)
         dirs,files,databases,sidecars=inventory(state)
         # Retained enrollment sessions are also owned via their actual file.
         session_paths={state/name for name in databases if name.endswith(".session")}
@@ -309,7 +317,8 @@ def create(state,destination):
                 info=private_stat(path)
                 session_map[alias]={"path":str(path),"network":accounts[alias].network,
                     "file_key":session_binding_key(path,(info.st_dev,info.st_ino))}
-            if inventory(state)!=baseline or external_records(external)!=external_before:
+            if (inventory(state)!=baseline or external_records(external)!=external_before
+                    or source_paths(state,config)[4]!=references):
                 raise TelyxError("backup_source_changed")
             journal_schema=None
             if "journal.sqlite3" in databases:
@@ -320,7 +329,7 @@ def create(state,destination):
                 "created_at":datetime.now(timezone.utc).isoformat(),
                 "directories":dirs,"files":copied,"databases":sorted(databases),
                 "sessions":session_map,"external":external_before,
-                "external_backend_hooks":external_hooks}
+                "external_backend_hooks":external_hooks,"registry_paths":references}
             manifest["snapshot_id"]=digest(manifest)
             atomic_write(stage/MANIFEST,(json.dumps(manifest,ensure_ascii=False,sort_keys=True)+"\n").encode())
             read_manifest(stage)
@@ -364,8 +373,18 @@ def read_manifest(snapshot):
     snapshot=state_directory(snapshot)
     manifest=read_private_json(snapshot/MANIFEST)
     fields={"format","source_state","created_at","directories","files","databases","sessions","external","external_backend_hooks","snapshot_id","runtime","journal_schema"}
-    if not isinstance(manifest,dict) or set(manifest)!=fields or type(manifest["format"]) is not int or manifest["format"]!=FORMAT:
+    if not isinstance(manifest,dict) or type(manifest.get("format")) is not int or manifest["format"] not in (1,FORMAT):
         raise TelyxError("backup_manifest_invalid")
+    if manifest["format"]==2:
+        fields.add("registry_paths")
+    if set(manifest)!=fields:
+        raise TelyxError("backup_manifest_invalid")
+    if manifest["format"]==2:
+        references=manifest["registry_paths"]
+        if not isinstance(references,dict) or any(
+                not isinstance(k,str) or not isinstance(v,str) or not Path(v).is_absolute()
+                or str(Path(v))!=v or ".." in Path(v).parts for k,v in references.items()):
+            raise TelyxError("backup_manifest_invalid")
     if digest({k:v for k,v in manifest.items() if k!="snapshot_id"})!=manifest["snapshot_id"]:
         raise TelyxError("backup_manifest_integrity_failed")
     if (not isinstance(manifest["created_at"],str) or not isinstance(manifest["runtime"],dict)
@@ -440,14 +459,31 @@ def verify(snapshot):
     return {"ok":True,"result":{**summary(manifest),"integrity_verified":True}}
 
 
-def staged_registry(stage,source,manifest):
-    config=load_config(stage/"config.json")
+def mapped_reference(value,source,destination):
+    # Durable references are already canonical. Never re-resolve an old
+    # external path through a newly changed alias.
+    path=Path(value)
+    if path.is_relative_to(source):
+        return str(destination/path.relative_to(source))
+    return str(path)
+
+
+def mapped_config(config,source,destination,manifest,*,preserve_layout=False):
     adjusted=config.model_copy(deep=True)
+    references=manifest.get("registry_paths")
     def remap(value):
-        path=(source/Path(value).expanduser()).resolve(strict=False)
-        if path.is_relative_to(source):
-            return str(stage/path.relative_to(source))
-        return str(path)
+        if references is not None:
+            if value not in references:
+                raise TelyxError("backup_registry_association_invalid")
+            path=Path(references[value])
+        else:
+            # Version 1 did not capture raw-to-canonical associations.
+            path=Path(os.path.normpath(source/Path(value).expanduser()))
+            if not path.is_relative_to(source):
+                path=path.resolve(strict=False)
+        if preserve_layout and Path(os.path.normpath(source/Path(value).expanduser()))==path:
+            return value
+        return mapped_reference(path,source,destination)
     for account in adjusted.accounts.values():
         account.api_file=remap(account.api_file)
         account.session_file=remap(account.session_file)
@@ -457,6 +493,11 @@ def staged_registry(stage,source,manifest):
                     setattr(target,field,remap(getattr(target,field)))
     for hook in adjusted.backend_hooks.values():
         hook.path=remap(hook.path)
+    return adjusted
+
+
+def staged_registry(stage,source,manifest,config):
+    adjusted=mapped_config(config,source,stage,manifest)
     accounts=load_accounts(stage,adjusted)
     load_backend_hooks(stage,adjusted)
     for alias,account in accounts.items():
@@ -471,10 +512,86 @@ def staged_registry(stage,source,manifest):
     return accounts
 
 
+def relocate_state_references(stage,source,destination,config,manifest):
+    """Transform declared local references only; never rewrite opaque data."""
+    old_bytes=(stage/"config.json").read_bytes()
+    adjusted=mapped_config(config,source,destination,manifest,preserve_layout=source==destination)
+    new_bytes=old_bytes if adjusted==config else registry_bytes(adjusted)
+    if source==destination:
+        if new_bytes!=old_bytes:
+            atomic_write(stage/"config.json",new_bytes)
+        return hashlib.sha256(old_bytes).hexdigest(),hashlib.sha256(new_bytes).hexdigest()
+    def remap(value):
+        return mapped_reference(value,source,destination)
+    # Pending supervisor transactions refer to the original systemd units.
+    # Those are not part of the archive. Preserve same-layout recovery and
+    # require reconciliation before moving an interrupted supervisor setup.
+    for name in ("tunnel/setup-pending.json","tunnel/update.json"):
+        if present(stage/name):
+            raise TelyxError("backup_tunnel_reconciliation_required")
+    settings=stage/"tunnel/settings.json"
+    if present(settings):
+        from .tunnel import TunnelManager
+        data=TunnelManager(stage).validate_settings(read_private_json(settings))
+        data["client"]=remap(data["client"])
+        atomic_write(settings,encode(data).encode())
+    from .recovery import Recovery
+    # Invalid historical locators remain retained and invalid, rather
+    # than blocking relocation of otherwise usable state.
+    records,_=Recovery(stage).records("enrollment")
+    for path,row in records:
+        row["session"]=remap(row["session"])
+        atomic_write(path,encode(row).encode())
+    atomic_write(stage/"config.json",new_bytes)
+    return hashlib.sha256(old_bytes).hexdigest(),hashlib.sha256(new_bytes).hexdigest()
+
+
+def relocate_journal_references(journal,stage,source,destination,registry_hashes):
+    # Operation IDs, fingerprints, outcomes and remote identities are
+    # unchanged. Rebase only typed local associations, including the staged
+    # file name derived from the exact destination and original operation ID.
+    old_hash,new_hash=registry_hashes
+    cursor=journal.db.execute("SELECT id,intent FROM operations WHERE intent IS NOT NULL")
+    for op_id,raw in cursor:
+        intent=json.loads(raw)
+        credential=intent.get("credential")
+        if credential is not None:
+            old=Path(credential["destination"])
+            if not old.is_absolute() or ".." in old.parts:
+                raise TelyxError("backup_credential_association_invalid")
+            if old.is_relative_to(source):
+                new=destination/old.relative_to(source)
+                if "staged" in credential:
+                    previous=Path(credential["staged"])
+                    if previous!=token_stage_path(old,op_id):
+                        raise TelyxError("backup_credential_association_invalid")
+                    relocated=token_stage_path(new,op_id)
+                    old_file=stage/previous.relative_to(source)
+                    new_file=stage/relocated.relative_to(destination)
+                    if present(old_file) and old_file!=new_file:
+                        if present(new_file):
+                            raise TelyxError("backup_credential_association_conflict")
+                        os.rename(old_file,new_file)
+                    credential["staged"]=str(relocated)
+                credential["destination"]=str(new)
+        if "webhook_secret_reference" in intent:
+            intent["webhook_secret_reference"]=mapped_reference(
+                intent["webhook_secret_reference"],source,destination)
+        transaction=intent.get("registry_transaction")
+        if transaction and transaction.get("after")==old_hash and new_hash!=old_hash:
+            # Only the exact captured post-commit registry can be recognized
+            # after relocation. Do not invent a new pre-commit inode/version
+            # or mark an uncertain transaction as applied.
+            transaction.setdefault("original_after",old_hash)
+            transaction["after"]=new_hash
+        if encode(intent)!=raw:
+            journal.db.execute("UPDATE operations SET intent=? WHERE id=?",(encode(intent),op_id))
+
+
 def verify_external(manifest):
     for raw,record in manifest["external"].items():
         path=Path(raw)
-        if present(path)!=(record is not None):
+        if path.resolve(strict=False)!=path or present(path)!=(record is not None):
             raise TelyxError("backup_external_dependency_changed")
         if record is not None:
             actual=file_record(path)
@@ -486,10 +603,7 @@ def restore(state,snapshot):
     snapshot,manifest=read_manifest(snapshot)
     destination=canonical_destination(state)
     source=Path(manifest["source_state"])
-    if destination!=source:
-        # Registry and durable credential intents retain exact absolute
-        # associations. Restore the same layout, not a silent path rewrite.
-        raise TelyxError("backup_state_layout_mismatch")
+    layout_changed=destination!=source
     if snapshot.is_relative_to(destination) or destination.is_relative_to(snapshot):
         raise TelyxError("backup_destination_inside_state")
     # Verify external references explicitly. Never write external paths.
@@ -497,7 +611,9 @@ def restore(state,snapshot):
     leases=[]
     try:
         verify_files(snapshot,manifest,destination=stage)
-        accounts=staged_registry(stage,source,manifest)
+        config=load_config(stage/"config.json")
+        accounts=staged_registry(stage,source,manifest,config)
+        registry_hashes=relocate_state_references(stage,source,destination,config,manifest)
         seen=set()
         for raw,record in manifest["external"].items():
             path=Path(raw)
@@ -521,8 +637,12 @@ def restore(state,snapshot):
                     original=source/account.session.relative_to(stage) if account.session.is_relative_to(stage) else account.session
                     if row["path"]!=str(original) or row["network"]!=account.network:
                         raise TelyxError("backup_session_association_invalid")
-                    new_key=session_binding_key(original,(info.st_dev,info.st_ino))
+                    final=(destination/account.session.relative_to(stage)
+                           if account.session.is_relative_to(stage) else account.session)
+                    new_key=session_binding_key(final,(info.st_dev,info.st_ino))
                     journal.restore_session_binding(binding_scope(account.network,alias,"user"),row["file_key"],new_key)
+                if layout_changed or registry_hashes[0]!=registry_hashes[1]:
+                    relocate_journal_references(journal,stage,source,destination,registry_hashes)
                 # A restore cannot prove what happened after the snapshot.
                 # Keep exact retained IDs but do not allow stale missing IDs
                 # or incomplete scenario steps to be dispatched implicitly.
@@ -549,6 +669,7 @@ def restore(state,snapshot):
         publish_directory(stage,destination)
         return {"ok":True,"result":{**summary(manifest),"restored":True,
             "new_id_prefix":prefix,"restored_journal_schema":4,"interrupted_scenarios":len(interrupted),
+            "layout_changed":layout_changed,
             "reacquire_event_checkpoints":True,"provider_identity_verified":False,
             "services_started":False}}
     finally:

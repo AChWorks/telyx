@@ -22,7 +22,7 @@ from telyx.operator_scenarios import ScenarioFiles
 from telyx.recovery import Recovery
 from telyx.retention import cleanup
 from telyx.scenario import ScenarioRun, operation_id
-from telyx.store import encode
+from telyx.store import digest, encode
 from test_core import config, private_write, FakeSession, SCOPE, send
 
 DATA=b"synthetic backup media"
@@ -76,6 +76,16 @@ class BackupTests(unittest.IsolatedAsyncioTestCase):
         uncertain=await core.dispatch("send",send("unknown"))
         self.assertEqual(uncertain["outcome"],"outcome_unknown")
         recovery=Recovery(self.state).remember("operation",**SCOPE,operation_id="unknown")
+        recovery_name=recovery.relative_to(self.state)
+        enrollment=Recovery(self.state).remember("enrollment",network="main",
+                                                 session=str(self.state/"alice.session"))
+        enrollment_name=enrollment.relative_to(self.state)
+        # Mix relative and absolute in-root references.
+        cfg=json.loads((self.state/"config.json").read_text())
+        cfg["accounts"]["bob"]["api_file"]=str(self.state/"bob.json")
+        cfg["accounts"]["bob"]["session_file"]=str(self.state/"bob.session")
+        # Leave registry unchanged while the Core is active; the identical
+        # resolved references are written only after closing the owner.
         plan={"run_id":"settled","steps":[{"id":"send","action":"send","scope":SCOPE,
                                                "args":{"text":"fixture"}}]}
         core.sessions["alice"].failure=None
@@ -83,11 +93,14 @@ class BackupTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(settled["ok"],settled)
         ScenarioFiles(self.state).retain_run(plan)
         await self.stop()
+        private_write(self.state/"config.json",cfg)
         report=create(self.state,self.archive)
         self.assertTrue(report["result"]["self_contained"])
         self.assertEqual(verify(self.archive)["result"]["snapshot_id"],report["result"]["snapshot_id"])
         previous=self.move_original()
+        self.state=self.root/"moved-state"
         restored=restore(self.state,self.archive)
+        self.assertTrue(restored["result"]["layout_changed"])
         self.assertFalse(restored["result"]["provider_identity_verified"])
         self.assertNotEqual((self.state/"alice.session").stat().st_ino,(previous/"alice.session").stat().st_ino)
         core=await self.start()
@@ -98,7 +111,12 @@ class BackupTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await core.dispatch("send",send("unknown")),uncertain)
         self.assertEqual(await core.dispatch("scenario_run",plan),settled)
         self.assertEqual(core.sessions["alice"].sent,[])
-        self.assertTrue((self.state/recovery.relative_to(self.state)).exists())
+        self.assertTrue((self.state/recovery_name).exists())
+        self.assertEqual(json.loads((self.state/enrollment_name).read_text())["session"],
+                         str(self.state/"alice.session"))
+        relocated_cfg=json.loads((self.state/"config.json").read_text())
+        self.assertEqual(relocated_cfg["accounts"]["bob"]["api_file"],str(self.state/"bob.json"))
+        self.assertEqual(relocated_cfg["accounts"]["bob"]["session_file"],str(self.state/"bob.session"))
         self.assertEqual(ScenarioFiles(self.state).original("settled"),plan)
         self.assertEqual((await core.dispatch("send",send("lost-newer")))["error"]["kind"],"history_unavailable")
         prefix=restored["result"]["new_id_prefix"]
@@ -202,8 +220,8 @@ class BackupTests(unittest.IsolatedAsyncioTestCase):
             create(self.state,self.archive)
         with self.assertRaisesRegex(TelyxError,"backup_destination_exists"):
             restore(self.state,self.archive)
-        with self.assertRaisesRegex(TelyxError,"backup_state_layout_mismatch"):
-            restore(self.root/"different",self.archive)
+        with self.assertRaisesRegex(TelyxError,"backup_destination_inside_state"):
+            restore(self.archive/"nested",self.archive)
         with self.assertRaisesRegex(TelyxError,"backup_destination_inside_state"):
             create(self.state,self.state/"nested")
         self.assertTrue((self.state/"config.json").exists())
@@ -250,6 +268,7 @@ class BackupTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["external_dependencies"],1)
         self.assertNotIn("synthetic_external",json.dumps(result))
         self.move_original()
+        self.state=self.root/"relocated"
         saved=api.read_bytes()
         private_write(api,{"api_id":2,"api_hash":"different_fixture"})
         with self.assertRaisesRegex(TelyxError,"backup_external_dependency_changed"):
@@ -258,6 +277,50 @@ class BackupTests(unittest.IsolatedAsyncioTestCase):
         api.write_bytes(saved)
         self.assertTrue(restore(self.state,self.archive)["ok"])
         self.assertEqual(api.read_bytes(),saved)
+        await self.start()
+
+    async def test_external_registry_alias_does_not_retarget_snapshot(self):
+        external=self.root/"external"
+        external.mkdir(mode=0o700)
+        one=external/"one"
+        two=external/"two"
+        one.mkdir(mode=0o700)
+        two.mkdir(mode=0o700)
+        for folder,value in ((one,1),(two,2)):
+            private_write(folder/"api.json",{"api_id":value,"api_hash":"synthetic"})
+        alias=self.root/"alias"
+        alias.symlink_to(one,target_is_directory=True)
+        registry=json.loads((self.state/"config.json").read_text())
+        registry["accounts"]["alice"]["api_file"]=str(alias/"api.json")
+        registry["accounts"]["bob"]["api_file"]=str(two/"api.json")
+        private_write(self.state/"config.json",registry)
+        create(self.state,self.archive)
+        alias.unlink()
+        alias.symlink_to(two,target_is_directory=True)
+        self.move_original()
+        # Even if both files are valid captured dependencies, only the
+        # originally associated file may be used for this account.
+        restore(self.state,self.archive)
+        core=await self.start()
+        self.assertEqual(core.accounts["alice"].api.api_id,1)
+        await self.stop()
+        self.state=self.root/"relocated"
+        restore(self.state,self.archive)
+        core=await self.start()
+        self.assertEqual(core.accounts["alice"].api.api_id,1)
+        self.assertEqual(core.accounts["bob"].api.api_id,2)
+
+    async def test_format_one_snapshot_remains_readable_and_recoverable(self):
+        create(self.state,self.archive)
+        path=self.archive/"manifest.json"
+        data=json.loads(path.read_text())
+        data.pop("registry_paths")
+        data["format"]=1
+        data["snapshot_id"]=digest({k:v for k,v in data.items() if k!="snapshot_id"})
+        private_write(path,data)
+        self.assertEqual(verify(self.archive)["result"]["format"],1)
+        self.move_original()
+        self.assertTrue(restore(self.state,self.archive)["ok"])
         await self.start()
 
     async def test_external_session_owner_and_rebinding(self):
@@ -303,13 +366,50 @@ class BackupTests(unittest.IsolatedAsyncioTestCase):
             return json.loads(stdout)["result"]
         first=await cli("create")
         self.move_original()
+        self.state=self.root/"relocated-cli"
         checked=await cli("verify")
         self.assertEqual(checked["snapshot_id"],first["snapshot_id"])
         restored=await cli("restore")
         self.assertEqual(restored["restored_journal_schema"],4)
+        self.assertTrue(restored["layout_changed"])
         self.assertTrue(restored["reacquire_event_checkpoints"])
         self.assertFalse(restored["services_started"])
         await self.start()
+
+    async def test_relocate_tunnel_settings_without_activating_services(self):
+        tunnel=self.state/"tunnel"
+        tunnel.mkdir(mode=0o700)
+        client=tunnel/"tunnel-client"
+        client.write_bytes(b"synthetic executable")
+        client.chmod(0o700)
+        key=tunnel/("key-"+"a"*32)
+        key.write_text("synthetic credential")
+        key.chmod(0o600)
+        private_write(tunnel/"settings.json",{"tunnel_id":"fixture","key_file":key.name,
+                                             "client":str(client)})
+        create(self.state,self.archive)
+        original=self.move_original()
+        self.state=self.root/"relocated"
+        result=restore(self.state,self.archive)["result"]
+        self.assertFalse(result["services_started"])
+        settings=json.loads((self.state/"tunnel/settings.json").read_text())
+        self.assertEqual(settings["client"],str(self.state/"tunnel/tunnel-client"))
+        self.assertEqual(settings["key_file"],key.name)
+        self.assertEqual((self.state/"tunnel/tunnel-client").stat().st_mode&0o777,0o700)
+        self.assertEqual(json.loads((original/"tunnel/settings.json").read_text())["client"],str(client))
+
+    async def test_pending_supervisor_transaction_requires_reconciliation_for_relocation(self):
+        tunnel=self.state/"tunnel"
+        tunnel.mkdir(mode=0o700)
+        private_write(tunnel/"update.json",{"active":[True,False],"enabled":[True,False]})
+        create(self.state,self.archive)
+        new=self.root/"relocated"
+        with self.assertRaisesRegex(TelyxError,"backup_tunnel_reconciliation_required"):
+            restore(new,self.archive)
+        self.assertFalse(new.exists())
+        self.assertTrue(verify(self.archive)["ok"])
+        self.move_original()
+        self.assertTrue(restore(self.state,self.archive)["ok"])
 
     async def test_invalid_artifact_prevents_misleading_snapshot(self):
         await self.start()

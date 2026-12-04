@@ -6,6 +6,7 @@
 import asyncio
 import errno
 import json
+import tempfile
 from pathlib import Path
 from unittest.mock import patch
 from test_lifecycle import LifecycleFixture
@@ -241,6 +242,89 @@ class RegistryTests(LifecycleFixture):
         self.assertTrue((await self.call("target_reconcile", "create", target="replacement"))["ok"])
         self.assertEqual(self.provider.actions, actions)
         self.assertEqual((await self.call("operation", "create"))["outcome"], "outcome_unknown")
+
+    async def test_cross_layout_uncertain_creation_recovery(self):
+        from telyx.backup import create, restore, verify
+        self.assertTrue((await self.prepare_target())["ok"])
+        original=Path(self.core.accounts["alice"].targets["probe"].token_file)
+        with patch.object(self.core.lifecycle,"verified_bot",side_effect=OSError(errno.EIO,"synthetic")):
+            unknown=await self.call("bot_create","create",username="synthetic_bot",name="Synthetic")
+        self.assertEqual(unknown["progress"],"created_token_staged")
+        original_stage=token_stage_path(original,"create")
+        self.assertTrue(original_stage.exists())
+        self.assertTrue((await self.call("target_remove","remove",provision_id="prepare"))["ok"])
+        await self.core.close()
+        self.core=None
+        with tempfile.TemporaryDirectory() as tmp:
+            archive=Path(tmp)/"snapshot"
+            new=Path(tmp)/"new-state"
+            create(self.state,archive)
+            result=restore(new,archive)["result"]
+            self.assertTrue(result["layout_changed"])
+            original_state=self.state
+            self.state=new
+            path=new/original.relative_to(original_state)
+            stage=token_stage_path(path,"create")
+            self.assertTrue(stage.exists())
+            self.assertFalse((new/original_stage.relative_to(original_state)).exists())
+            self.assertTrue(original_stage.exists())
+            self.assertTrue(verify(archive)["ok"])
+            self.core=self.make_core()
+            actions=list(self.provider.actions)
+            try:
+                prior=await self.call("operation","create")
+                self.assertEqual(prior["outcome"],"outcome_unknown")
+                self.assertEqual(prior["intent"]["credential"],
+                                 {"destination":str(path),"staged":str(stage)})
+                prefix=result["new_id_prefix"]
+                recovered=await self.call("target_prepare",prefix+"restore",
+                                          target="replacement",username="synthetic_bot")
+                self.assertTrue(recovered["ok"],recovered)
+                self.assertEqual(recovered["result"]["recovery_operation_id"],"create")
+                self.assertEqual(Path(self.core.accounts["alice"].targets["replacement"].token_file),path)
+                result=await self.call("target_reconcile","create",target="replacement")
+                self.assertTrue(result["ok"],result)
+                self.assertTrue(path.exists())
+                self.assertFalse(stage.exists())
+                self.assertEqual(self.provider.actions,actions)
+            finally:
+                await self.core.close()
+                self.core=None
+                self.state=original_state
+
+    async def test_cross_layout_retains_exact_committed_registry_evidence(self):
+        from telyx.backup import create, restore
+        from telyx.config import atomic_write, registry_bytes
+        def replaced(state,candidate):
+            atomic_write(state/"config.json",registry_bytes(candidate))
+            raise OSError(errno.EIO,"synthetic directory sync failure")
+        with (patch("telyx.registry.publish_registry",side_effect=replaced),
+              patch("telyx.registry.sync_directory",side_effect=OSError(errno.EIO,"synthetic"))):
+            failed=await self.prepare_target()
+        self.assertEqual(failed["error"]["kind"],"registry_commit_unconfirmed",failed)
+        await self.core.close()
+        self.core=None
+        with tempfile.TemporaryDirectory() as tmp:
+            archive=Path(tmp)/"snapshot"
+            new=Path(tmp)/"new-state"
+            create(self.state,archive)
+            restore(new,archive)
+            original=self.state
+            self.state=new
+            self.core=self.make_core()
+            try:
+                before=(new/"config.json").read_bytes()
+                result=await self.prepare_target()
+                self.assertTrue(result["ok"],result)
+                self.assertEqual(result["progress"],"registry_committed")
+                self.assertEqual(result["intent"]["registry_transaction"]["original_after"],
+                                 failed["intent"]["registry_transaction"]["after"])
+                self.assertEqual((new/"config.json").read_bytes(),before)
+                self.assertFalse(self.provider.actions)
+            finally:
+                await self.core.close()
+                self.core=None
+                self.state=original
 
     async def test_creation_lost_acknowledgement_preserves_intent_without_token(self):
         self.assertTrue((await self.prepare_target())["ok"])

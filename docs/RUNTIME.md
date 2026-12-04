@@ -1348,8 +1348,8 @@ automatically created or purged by Telyx.
 ## Private state backup and restore
 
 The local installation owner can create and verify an offline snapshot,
-then recover the state at its original absolute location when that state
-is lost or has been explicitly retired. This is a local maintenance
+then recover the state at its original or a new absolute location when the
+original state is lost or has been explicitly retired. This is a local maintenance
 command, not a delegated API/MCP method or a remote credential export.
 
 1. Stop the selected Core, MCP/tunnel services, other session owners and
@@ -1365,7 +1365,7 @@ command, not a delegated API/MCP method or a remote credential export.
    a separate encryption service or prescribe off-host storage.
 3. Before recovery, reconcile any actions that could have occurred after
    the snapshot; retire the original state/session owner and retain newer
-   evidence separately. Use the original absolute state path, which must
+   evidence separately. Choose an absolute destination state path that must
    not exist. Restore never overwrites a present directory, writes external
    dependency files, starts services, or contacts Telegram. Do not run an
    original session copy and its restored copy concurrently.
@@ -1378,8 +1378,8 @@ Example (paths are illustrative; select your actual private paths):
 ```sh
 telyx --state /private/telyx backup create /private/recovery/telyx-snapshot
 telyx backup verify /private/recovery/telyx-snapshot
-# Only when /private/telyx is absent and the original owner is retired:
-telyx --state /private/telyx backup restore /private/recovery/telyx-snapshot
+# Only when the original owner is retired and the destination is absent:
+telyx --state /new/private/telyx backup restore /private/recovery/telyx-snapshot
 ```
 
 The snapshot captures the selected private directory, including registry,
@@ -1395,9 +1395,21 @@ only aggregate counts and non-secret recovery metadata; the manifest and
 payload remain private. Checksums detect corruption, not a malicious
 archive supplied by an untrusted party.
 
-Existing registry/lifecycle records use absolute credential paths and
-filesystem identity. Restore deliberately preserves the same layout;
-moving to a different absolute path is not yet a supported migration.
+Restore at a new state root rebases declared in-root registry paths,
+enrollment locators, tunnel client paths and retained lifecycle credential
+associations (including operation-specific staged names). It preserves
+operation IDs, fingerprints and remote identities; opaque payloads and
+scenario plans are not rewritten. Only an exact captured post-commit
+registry digest can be translated to its relocated equivalent. Interrupted
+tunnel setup/update transactions depend on the original supervisor units:
+reconcile them at the original layout before creating a new snapshot for
+relocation. Restore does not install or activate systemd units.
+
+Snapshot format 2 records the resolved associations of each configured
+registry reference, so a changed directory alias or home directory cannot
+silently select a different credential during recovery. Format 1 remains
+readable; its external references must still resolve to their original
+associations because it did not record the individual mappings.
 Configured private files outside the selected state root are not silently
 copied: they are listed as external dependencies in the private manifest.
 Keep their own private backups and restore them separately at the recorded
