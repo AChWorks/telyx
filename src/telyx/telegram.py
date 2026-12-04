@@ -84,6 +84,10 @@ def button_metadata(button):
     if isinstance(native, types.InlineButtonTypeSwitchInline):
         result["query"] = native.query
         result["same_peer"] = bool(native.same_peer)
+        if native.peer_types is not None:
+            result["inline_peer_types"]=[type(item).__name__ for item in native.peer_types]
+    if isinstance(native,types.InlineButtonTypeDisabled):
+        result["disabled"]=True
     if isinstance(native, types.InlineButtonTypeCopy):
         result["copy_text"] = native.copy_text
     if isinstance(native, types.InlineButtonTypeUserProfile):

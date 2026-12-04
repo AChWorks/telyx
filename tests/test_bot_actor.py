@@ -9,6 +9,9 @@ import json
 import base64
 import hashlib
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
+from telyx.peers import NativePeer,ResolvedNativePeer
+from telyx.native_bot_membership import ADMIN_FIELDS,PERMISSION_FIELDS,effective_admin,effective_permissions
 
 from telyx.config import AccountAccess, TelyxError
 from telyx.store import encode
@@ -41,6 +44,10 @@ class BotActorTests(LifecycleFixture):
         self.native_id=30
         self.transfer_partial=False
         self.album_fault=None
+        self.destination_bot_id=707
+        self.member_states={}
+        self.default_permissions={}
+        self.member_read_error=False
         original=self.provider.api
         def make_api(token,network,timeout):
             fallback=original(token,network,timeout)
@@ -49,9 +56,47 @@ class BotActorTests(LifecycleFixture):
                 if method==self.reject:
                     raise TelyxError("provider_rejected",provider_code=400)
                 if method=="getChat":
-                    return {"id":params["chat_id"],"type":"private","first_name":"Fixture","username":"destination_fixture"}
+                    return {"id":params["chat_id"],"type":"supergroup" if params["chat_id"]<0 else "private",
+                            "first_name":"Fixture","username":"destination_fixture","permissions":self.default_permissions}
                 if method=="getChatMember":
-                    return {"user":{"id":params["user_id"]},"status":"administrator","can_delete_messages":True}
+                    if self.member_read_error:
+                        raise TelyxError("provider_rejected",provider_code=400)
+                    return copy.deepcopy(self.member_states.get((params["chat_id"],params["user_id"]),
+                           {"user":{"id":params["user_id"]},"status":"administrator","can_delete_messages":True}))
+                if method in ("answerChatJoinRequestQuery","sendChatJoinRequestWebApp"):
+                    return True
+                if method=="setChatPermissions":
+                    self.default_permissions=effective_permissions(params["permissions"],params["use_independent_chat_permissions"])
+                    return True
+                if method in ("approveChatJoinRequest","declineChatJoinRequest","promoteChatMember","restrictChatMember",
+                              "banChatMember","unbanChatMember","setChatMemberTag","setChatAdministratorCustomTitle"):
+                    key=(params["chat_id"],params["user_id"])
+                    member=self.member_states.setdefault(key,{"user":{"id":params["user_id"]},"status":"member"})
+                    if method=="promoteChatMember":
+                        rights=effective_admin({k:params[k] for k in ADMIN_FIELDS})
+                        member={"user":member["user"],"status":"administrator" if any(rights.values()) else "member"}
+                        if member["status"]=="administrator":
+                            member.update(rights)
+                    elif method=="restrictChatMember":
+                        rights=effective_permissions(params["permissions"],params["use_independent_chat_permissions"])
+                        member={"user":member["user"],"status":"member" if all(rights.values()) else "restricted"}
+                        if member["status"]=="restricted":
+                            member.update(rights,is_member=True,until_date=params.get("until_date",0))
+                    elif method=="banChatMember":
+                        member={"user":member["user"],"status":"kicked","until_date":params.get("until_date",0)}
+                    elif method=="unbanChatMember":
+                        if member["status"]=="kicked" or not params["only_if_banned"]:
+                            member={"user":member["user"],"status":"left"}
+                    elif method=="approveChatJoinRequest":
+                        member={"user":member["user"],"status":"member"}
+                    elif method=="declineChatJoinRequest":
+                        member={"user":member["user"],"status":"left"}
+                    elif method=="setChatMemberTag":
+                        member["tag"]=params["tag"]
+                    else:
+                        member["custom_title"]=params["custom_title"]
+                    self.member_states[key]=member
+                    return True
                 if method=="getBusinessConnection":
                     return {"id":params["business_connection_id"],"user":{"id":self.business_owner},
                             "user_chat_id":self.business_owner,"is_enabled":self.business_enabled,
@@ -141,7 +186,8 @@ class BotActorTests(LifecycleFixture):
                     if method=="sendMessage":
                         self.native_id+=1
                     mid=params.get("message_id",self.native_id)
-                    value={"message_id":mid,"chat":{"id":params["chat_id"],"type":"private"},
+                    native_chat=self.destination_bot_id if isinstance(params["chat_id"],str) else params["chat_id"]
+                    value={"message_id":mid,"chat":{"id":native_chat,"type":"private"},
                            "from":{"id":self.mid},"text":params["text"]}
                     if "business_connection_id" in params:
                         value.update(business_connection_id=params["business_connection_id"],
@@ -414,6 +460,137 @@ class BotActorTests(LifecycleFixture):
         denied=await self.call("bot_actor_send","direct",**args)
         self.assertFalse(denied["ok"],denied)
         self.assertEqual(self.count("sendMessage"),1)
+
+    async def test_private_bot_username_transport_rechecks_native_identity(self):
+        destination=ResolvedNativePeer(NativePeer(707,"user","bot","full"),"fixture_bot",("fixture_bot",))
+        session=self.core.sessions["alice"]
+        session.resolve_native_peer=AsyncMock(return_value=destination)
+        args=dict(chat_id=707,destination_bot_username="@Fixture_Bot",text="private fixture")
+        sent=await self.call("bot_actor_send","bot-name",**args)
+        self.assertTrue(sent["ok"],sent)
+        self.assertEqual(sent["result"]["destination_bot_id"],707)
+        self.assertFalse(sent["result"]["recipient_delivery_verified"])
+        self.assertEqual(self.calls[-1][1]["chat_id"],"@fixture_bot")
+        session.resolve_native_peer.assert_awaited_once_with(username="@fixture_bot")
+        self.assertEqual(await self.call("bot_actor_send","bot-name",**args),sent)
+        self.assertEqual(self.count("sendMessage"),1)
+        session.resolve_native_peer.return_value=ResolvedNativePeer(NativePeer(708,"user","bot","full"),
+                                                                    "fixture_bot",("fixture_bot",))
+        wrong=await self.call("bot_actor_send","wrong-name",**args)
+        self.assertFalse(wrong["ok"],wrong)
+        self.assertEqual(self.count("sendMessage"),1)
+        self.account.ai_access=AccountAccess(mode="custom_access",methods=["bot_actor_send","operation"],
+                                             peer_ids=[self.mid])
+        denied=await self.call("bot_actor_send","bot-name",**args)
+        self.assertFalse(denied["ok"],denied)
+        self.assertEqual(self.count("sendMessage"),1)
+
+    async def test_advanced_keyboard_native_shape_and_replay(self):
+        keyboard=[[{"text":"Copy","copy_text":{"text":"synthetic"},"style":"success"},
+                   {"text":"Disabled","disabled":{},"style":"danger"}],
+                  [{"text":"Inline","switch_inline_query":""},
+                   {"text":"Here","switch_inline_query_current_chat":"fixture"}],
+                  [{"text":"Choose","switch_inline_query_chosen_chat":{"query":"fixture","allow_user_chats":True}},
+                   {"text":"App","web_app":{"url":"https://example.test/fixture"},"icon_custom_emoji_id":"5123456789012345678"}]]
+        args=dict(chat_id=101,text="Keyboard",inline_keyboard=keyboard,inline_force_reply=True)
+        sent=await self.call("bot_actor_send","advanced",**args)
+        self.assertTrue(sent["ok"],sent)
+        self.assertEqual(self.calls[-1][1]["reply_markup"],{"inline_keyboard":keyboard,"force_reply":True})
+        self.assertEqual(sent["result"]["inline_keyboard"],keyboard)
+        self.assertTrue(sent["result"]["inline_force_reply"])
+        self.assertEqual(await self.call("bot_actor_send","advanced",**args),sent)
+        invalid=await self.call("bot_actor_send","invalid-actions",chat_id=101,text="bad",inline_keyboard=[[
+            {"text":"Bad","disabled":{},"callback_data":"x"}]])
+        self.assertFalse(invalid["ok"],invalid)
+        self.assertEqual(self.count("sendMessage"),1)
+        reply={"kind":"keyboard","keyboard":[[{"text":"New Bot","request_managed_bot":{
+            "request_id":19,"suggested_name":"Fixture"},"style":"primary"}],
+            [{"text":"App","web_app":{"url":"https://example.test/fixture"}}]],"force_reply":True}
+        sent=await self.call("bot_actor_send_reply_markup","managed-button",chat_id=101,text="Fixture",reply_markup=reply)
+        self.assertTrue(sent["ok"],sent)
+        self.assertEqual(self.calls[-1][1]["reply_markup"],{k:v for k,v in reply.items() if k!="kind"})
+        self.assertFalse(sent["result"]["reply_markup_verified"])
+
+    async def test_join_requests_and_exact_guard_query(self):
+        chat=-1000000000101
+        uid=707
+        self.updates=[{"update_id":1,"chat_join_request":{"chat":{"id":chat,"type":"supergroup"},
+                        "from":{"id":uid},"user_chat_id":uid,"date":1,"query_id":"guard-fixture"}}]
+        captured=await self.good("bot_actor_updates_capture")
+        key=captured["updates"][0]["update_key"]
+        args=dict(chat_id=chat,user_id=uid,update_key=key)
+        web=await self.call("bot_actor_join_query_webapp","guard-app",**args,web_app_url="https://example.test/fixture")
+        self.assertTrue(web["ok"],web)
+        self.assertFalse(web["result"]["decision_made"])
+        self.assertEqual(self.calls[-1][1]["chat_join_request_query_id"],"guard-fixture")
+        queued=await self.call("bot_actor_join_query_answer","guard-queue",**args,decision="queue")
+        self.assertTrue(queued["ok"],queued)
+        self.assertFalse(queued["result"]["membership_verified"])
+        self.assertEqual(self.calls[-1][1],{"chat_join_request_query_id":"guard-fixture","result":"queue"})
+        self.assertEqual(await self.call("bot_actor_join_query_answer","guard-queue",**args,decision="queue"),queued)
+        wrong=await self.call("bot_actor_join_query_answer","guard-wrong",**{**args,"user_id":708},decision="approve")
+        self.assertFalse(wrong["ok"],wrong)
+        self.assertEqual(self.count("answerChatJoinRequestQuery"),1)
+        joined=await self.call("bot_actor_join_request_decide","approve",chat_id=chat,user_id=uid,decision="approve")
+        self.assertTrue(joined["ok"],joined)
+        self.assertTrue(joined["result"]["membership_verified"])
+        declined=await self.call("bot_actor_join_request_decide","decline",chat_id=chat,user_id=uid,decision="decline")
+        self.assertTrue(declined["ok"],declined)
+        self.assertFalse(declined["result"]["membership_verified"])
+        self.assertFalse(declined["result"]["is_member"])
+        self.member_read_error=True
+        observed=await self.call("bot_actor_join_request_decide","approve-read-lost",chat_id=chat,user_id=uid,decision="approve")
+        self.assertTrue(observed["ok"],observed)
+        self.assertTrue(observed["result"]["effect_acknowledged"])
+        self.assertFalse(observed["result"]["readback_available"])
+
+    async def test_native_member_roles_permissions_tags_and_ban_semantics(self):
+        chat=-1000000000101
+        uid=707
+        args=dict(chat_id=chat,user_id=uid)
+        promoted=await self.call("bot_actor_member_admin_set","promote",**args,rights={"can_delete_messages":True})
+        self.assertTrue(promoted["ok"],promoted)
+        self.assertTrue(promoted["result"]["rights_verified"])
+        self.assertTrue(promoted["result"]["member"]["rights"]["can_manage_chat"])
+        self.assertFalse(promoted["result"]["member"]["rights"]["can_restrict_members"])
+        title=await self.call("bot_actor_member_label_set","admin-title",**args,kind="admin_title",label="Fixture")
+        self.assertTrue(title["result"]["label_verified"],title)
+        demoted=await self.call("bot_actor_member_admin_set","demote",**args,rights={})
+        self.assertTrue(demoted["result"]["rights_verified"],demoted)
+        tag=await self.call("bot_actor_member_label_set","tag",**args,kind="tag",label="Fixture")
+        self.assertTrue(tag["result"]["label_verified"],tag)
+        member=await self.good("bot_actor_member_read",**args)
+        self.assertEqual(member["tag"],"Fixture")
+        permissions={"can_send_other_messages":True}
+        r=await self.call("bot_actor_member_permissions_set","restrict",**args,permissions=permissions,independent=False,until_date=1000)
+        self.assertTrue(r["result"]["permissions_verified"],r)
+        self.assertTrue(r["result"]["member"]["rights"]["can_send_messages"])
+        self.assertTrue(r["result"]["until_date_verified"])
+        r=await self.call("bot_actor_chat_permissions_set","defaults",chat_id=chat,permissions=permissions,independent=True)
+        self.assertTrue(r["result"]["permissions_verified"],r)
+        self.assertFalse(r["result"]["permissions"]["can_send_messages"])
+        blocked=await self.call("bot_actor_member_ban_set","preserve-history",**args,banned=True,revoke_messages=False)
+        self.assertFalse(blocked["ok"],blocked)
+        self.assertEqual(self.count("banChatMember"),0)
+        r=await self.call("bot_actor_member_ban_set","ban",**args,banned=True,revoke_messages=True)
+        self.assertTrue(r["result"]["ban_verified"],r)
+        r=await self.call("bot_actor_member_ban_set","unban",**args,banned=False)
+        self.assertTrue(r["result"]["ban_verified"],r)
+        self.assertTrue(next(p for m,p in self.calls if m=="unbanChatMember")["only_if_banned"])
+        self.assertEqual(r["result"]["membership_state"],"left")
+
+    async def test_membership_ack_survives_readback_failure_and_replay(self):
+        args=dict(chat_id=-1000000000101,user_id=707,rights={"can_delete_messages":True})
+        self.member_read_error=True
+        r=await self.call("bot_actor_member_admin_set","uncertain-admin",**args)
+        self.assertEqual(r["outcome"],"outcome_unknown",r)
+        self.assertEqual(r["error"]["kind"],"bot_actor_membership_readback_unconfirmed")
+        self.assertEqual(r["progress"]["stage"],"native_membership_acknowledged")
+        self.assertTrue(r["progress"]["effect_acknowledged"])
+        self.assertEqual(r["progress"]["affected_peer_ids"],[-1000000000101,707])
+        self.assertFalse(r["progress"]["readback"]["readback_available"])
+        self.assertEqual(await self.call("bot_actor_member_admin_set","uncertain-admin",**args),r)
+        self.assertEqual(self.count("promoteChatMember"),1)
 
     async def test_actor_text_keyboard_reply_edit_delete_and_replay(self):
         bot=await self.good("bot_actor_identity")

@@ -748,6 +748,9 @@ async def read_receipts(client,entity,actor,req,check,authorize):
         route.authorize(authorize)
         reason={"UserPrivacyRestrictedError":"USER_PRIVACY_RESTRICTED",
                 "ChatTooBigError":"CHAT_TOO_BIG","MsgTooOldError":"MSG_TOO_OLD"}.get(type(exc).__name__,exc.message)
+        if kind=="bot" and isinstance(exc,errors.PeerIdInvalidError):
+            return {**base,"read_state":"unavailable","reason":"PEER_ID_INVALID",
+                    "complete":False,"provider_code":exc.code}
         if reason=="MESSAGE_NOT_READ_YET":
             return {**base,"read_state":"not_read","complete":True,"reason":reason}
         if reason in ("MESSAGE_TOO_OLD","MSG_TOO_OLD","CHAT_TOO_BIG","USER_PRIVACY_RESTRICTED","YOUR_PRIVACY_RESTRICTED"):

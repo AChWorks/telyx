@@ -13,6 +13,7 @@ from .message_content import redact_projected_links,observed_fields
 from .store import digest, encode
 from .models import Scope
 from .native_bot_content import ContentFiles
+from .native_bot_membership import MEMBERSHIP_MUTATIONS,execute_membership
 from .native_payload import (comparable_contact,comparable_payload,bot_payload_arguments,bot_observed_payload,
                              evidence as payload_evidence,compare_payload,bot_live_fields)
 
@@ -101,8 +102,47 @@ def markup(req):
             value["force_reply"]=True
         return value
     keyboard=getattr(req,"inline_keyboard",None)
-    return None if keyboard is None else {"inline_keyboard":[
-        [button.model_dump(exclude_none=True) for button in row] for row in keyboard]}
+    if keyboard is None:
+        return None
+    result={"inline_keyboard":[[button.model_dump(exclude_none=True) for button in row] for row in keyboard]}
+    force=getattr(req,"inline_force_reply",None)
+    if force is not None:
+        result["force_reply"]=force
+    return result
+
+
+def inline_button_projection(button):
+    # Keep supported native actions, not arbitrary new provider payloads.
+    fields=("text","callback_data","url","style","icon_custom_emoji_id",
+            "switch_inline_query","switch_inline_query_current_chat")
+    result={k:button[k] for k in fields if isinstance(button.get(k),str)}
+    for name,keys in (("web_app",("url",)),("copy_text",("text",)),
+                      ("switch_inline_query_chosen_chat",("query","allow_user_chats","allow_bot_chats",
+                         "allow_group_chats","allow_channel_chats")),("disabled",())):
+        value=button.get(name)
+        if isinstance(value,dict):
+            result[name]={k:value[k] for k in keys if type(value.get(k)) in (str,bool)}
+    unknown=set(button)-set(result)
+    if unknown:
+        result["unprojected_fields"]=sorted(unknown)
+    return result
+
+
+def normalized_inline_keyboard(rows):
+    # Telegram can omit default false/empty optional chosen-chat values.
+    # Preserve exact explicit nondefault actions, icons, styles and text.
+    normalized=[]
+    for row in rows:
+        line=[]
+        for item in row:
+            button=dict(item)
+            selector=button.get("switch_inline_query_chosen_chat")
+            if isinstance(selector,dict):
+                button["switch_inline_query_chosen_chat"]={k:v for k,v in selector.items()
+                    if v is not False and not (k=="query" and v=="")}
+            line.append(button)
+        normalized.append(line)
+    return normalized
 
 
 def inline_result(item):
@@ -208,8 +248,11 @@ def message_projection(value):
     if isinstance(value.get("reply_markup"),dict):
         keyboard=value["reply_markup"].get("inline_keyboard")
         if isinstance(keyboard,list):
-            row["inline_keyboard"]=[[{k:b[k] for k in ("text","callback_data","url") if k in b}
-                for b in buttons if isinstance(b,dict)] for buttons in keyboard if isinstance(buttons,list)]
+            row["inline_keyboard"]=[[inline_button_projection(b) for b in buttons if isinstance(b,dict)]
+                for buttons in keyboard if isinstance(buttons,list)]
+            force=value["reply_markup"].get("force_reply")
+            if type(force) is bool:
+                row["inline_force_reply"]=force
     row["media_kinds"]=[kind for kind in ("animation","audio","document","photo","sticker","video",
                                            "video_note","voice","contact","location","poll","venue","live_photo","dice")
                         if kind in value]
@@ -398,8 +441,11 @@ def verify_format(row,expected_entities,expected_markup,*,field="entities"):
         manual=set(ENTITIES.values())-{"mention","hashtag","cashtag","bot_command","url","email","phone_number"}
         if any(item.get("type") in manual|{"expandable_blockquote","text_mention"} for item in actual):
             raise TelyxError("bot_actor_entities_unconfirmed")
-    if expected_markup is not None and row.get("inline_keyboard",[])!=expected_markup["inline_keyboard"]:
-        raise TelyxError("bot_actor_keyboard_unconfirmed")
+    if expected_markup is not None:
+        if normalized_inline_keyboard(row.get("inline_keyboard",[]))!=normalized_inline_keyboard(expected_markup["inline_keyboard"]):
+            raise TelyxError("bot_actor_keyboard_unconfirmed")
+        if "force_reply" in expected_markup and row.get("inline_force_reply",False)!=expected_markup["force_reply"]:
+            raise TelyxError("bot_actor_force_reply_unconfirmed")
     return row
 
 
@@ -471,7 +517,7 @@ def member_state(value):
         raise TelyxError("bot_actor_member_unconfirmed")
     return {"user_id":user_id(value.get("user")),"status":value["status"],
             "rights":{k:v for k,v in value.items() if type(v) is bool},
-            **native_fields(value,{"until_date":int,"custom_title":str})}
+            **native_fields(value,{"until_date":int,"custom_title":str,"tag":str})}
 
 
 def invite_metadata(value):
@@ -880,8 +926,7 @@ class BotActor:
                 value=await api.call("getChatMember",chat_id=req.chat_id,user_id=req.user_id)
                 if not isinstance(value,dict) or user_id(value.get("user"))!=req.user_id or not isinstance(value.get("status"),str):
                     raise TelyxError("bot_actor_member_unconfirmed")
-                result={"chat_id":req.chat_id,"user_id":req.user_id,"status":value["status"],
-                        "rights":{k:v for k,v in value.items() if type(v) is bool}}
+                result={"chat_id":req.chat_id,**member_state(value)}
             elif method=="bot_actor_business_read":
                 result=await self.business(req,method,api,req.business_connection_id)
             elif method=="managed_bot_access_read":
@@ -1041,6 +1086,17 @@ class BotActor:
                 if actor["bot_id"]!=expected:
                     raise TelyxError("bot_actor_identity_changed")
                 affected=set(self.input_ids(req))
+                destination=getattr(req,"destination_bot_username",None)
+                if destination is not None:
+                    # Username is a transport selector, never the authority
+                    # or durable identity. Resolve on the same network
+                    # immediately before the explicit native send.
+                    resolved=await session.resolve_native_peer(username=destination)
+                    if (resolved.identity.marked_id!=req.chat_id or resolved.identity.kind!="bot"
+                            or resolved.identity.representation!="full"
+                            or destination.lstrip("@").casefold() not in resolved.active_usernames):
+                        raise TelyxError("bot_actor_destination_identity_mismatch",effect_dispatched=False)
+                    self.authorize(req,method,resolved.identity.marked_id)
                 expected_thread=direct_topic_peer()
                 if expected_thread!=intent.get("direct_topic_thread_peer_id"):
                     raise TelyxError("bot_actor_direct_topic_identity_changed",effect_dispatched=False)
@@ -1057,6 +1113,15 @@ class BotActor:
                     affected.update(before["added_user_ids"])
                 if method=="bot_actor_business_message_delete":
                     affected.update(self.business_message_evidence(req,method,scope))
+                if method in ("bot_actor_join_query_answer","bot_actor_join_query_webapp"):
+                    candidates=await self.observed(req,method,api,scope)
+                    matches=[row for row in candidates if row["kind"]=="chat_join_request"
+                             and row.get("chat_id")==req.chat_id and row.get("sender_id")==req.user_id
+                             and isinstance(row.get("query_id"),str) and row["query_id"]]
+                    if len(matches)!=1:
+                        raise TelyxError("bot_actor_join_query_not_observed",effect_dispatched=False)
+                    affected.update(matches[0]["related_peer_ids"])
+                    prepared["join_query_id"]=matches[0]["query_id"]
                 if method=="bot_actor_answer_callback":
                     candidates=await self.observed(req,method,api,scope)
                     matches=[row for row in candidates if row["kind"]=="callback_query"
@@ -1192,6 +1257,8 @@ class BotActor:
                 self.authorize(req,method,*affected)
                 self.core.journal.progress(req.operation_id,{"stage":"bot_actor_prepared",
                     "bot_actor_id":expected,"affected_peer_ids":sorted(affected)})
+                if method in MEMBERSHIP_MUTATIONS:
+                    prepared["membership_affected_peer_ids"]=sorted(affected)
                 # A provider success is a native acknowledgement, not an
                 # independent getMessage readback (Bot API has no such RPC).
                 try:
@@ -1241,7 +1308,7 @@ class BotActor:
 
     @staticmethod
     def send_arguments(req,business,keyboard):
-        params={"chat_id":req.chat_id}
+        params={"chat_id":getattr(req,"destination_bot_username",None) or req.chat_id}
         if keyboard is not None:
             params["reply_markup"]=keyboard
         if business is not None:
@@ -1272,6 +1339,8 @@ class BotActor:
 
     async def effect(self,method,req,api,actor,business,entities,keyboard,record_media_ack,content,prepared,ephemeral_route):
         basis="native_bot_api_acknowledgement"
+        if method in MEMBERSHIP_MUTATIONS:
+            return await execute_membership(self,method,req,api,actor,prepared)
         if method=="bot_actor_transfer":
             params=self.send_arguments(req,None,None)
             params["from_chat_id"]=req.source_chat_id
@@ -1757,8 +1826,14 @@ class BotActor:
             value=await api.call("sendMessage" if method=="bot_actor_send" else "editMessageText",**params)
             row=verify_route(value,req,actor["bot_id"],business)
             record_media_ack([row])
-            return {**verify_message(value,req,actor["bot_id"],business,entities,keyboard),
+            result={**verify_message(value,req,actor["bot_id"],business,entities,keyboard),
                     "basis":"native_bot_api_message_acknowledgement"}
+            if getattr(req,"destination_bot_username",None) is not None:
+                if result["chat_type"]!="private":
+                    raise TelyxError("bot_actor_destination_identity_mismatch")
+                result.update(destination_bot_username=req.destination_bot_username,
+                              destination_bot_id=req.chat_id,recipient_delivery_verified=False)
+            return result
         if method=="bot_actor_delete":
             value=await api.call("deleteMessage",chat_id=req.chat_id,message_id=req.message_id)
             if value is not True:

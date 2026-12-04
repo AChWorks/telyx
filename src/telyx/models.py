@@ -23,10 +23,12 @@ from .diagnostic import validation_issues
 from .artifacts import ArtifactRef, NamedStream, disk_io, hash_stream
 from .native_payload import NativePayload, InlinePayload, PayloadButton, LiveLocationFields
 from .native_participants import admin_fields, banned_fields
+from .native_bot_membership import ADMIN_FIELDS, PERMISSION_FIELDS, complete_rights
 from .predicates import Predicate, evaluate, matches_fields
 from .message_content import (TextContent, FormattingEntity, validate_text_spans, LinkPreviewOptions,
                               SingleDeliveryOptions, PreviewControl, omit_absent_delivery)
-from .rich_content import RichText, RichActionButton, RichBlockCaption
+from .rich_content import (RichText, RichActionButton, RichBlockCaption, RichWebApp,
+                           RichSwitchChat, RichCopyText, RichDisabled)
 from .bot_settings import (BotCommand, SETTINGS, SettingSelectors, known_setting, normalize_value)
 
 
@@ -1658,24 +1660,65 @@ class BotSendRoute(BotActorRoute,BotDirectTopic,SingleDeliveryOptions):
     pass
 
 
-class BotInlineButton(StrictModel):
+class BotButtonAppearance(StrictModel):
+    style: Literal["danger","success","primary"] | None = None
+    icon_custom_emoji_id: str | None = Field(default=None,min_length=1)
+
+
+class BotInlineButton(BotButtonAppearance):
     text: str = Field(min_length=1)
     callback_data: str | None = None
     url: str | None = None
+    web_app: RichWebApp | None = None
+    switch_inline_query: str | None = None
+    switch_inline_query_current_chat: str | None = None
+    switch_inline_query_chosen_chat: RichSwitchChat | None = None
+    copy_text: RichCopyText | None = None
+    disabled: RichDisabled | None = None
 
     @model_validator(mode="after")
     def action(self):
-        if (self.callback_data is None)==(self.url is None):
-            raise ValueError("select callback data or URL")
+        if sum(getattr(self,k) is not None for k in ("callback_data","url","web_app",
+               "switch_inline_query","switch_inline_query_current_chat","switch_inline_query_chosen_chat",
+               "copy_text","disabled"))!=1:
+            raise ValueError("select exactly one native inline-button action")
         if self.callback_data is not None and not 1<=len(self.callback_data.encode("utf-8"))<=64:
             raise ValueError("native callback data must be 1-64 UTF-8 bytes")
         return self
+
+    @model_serializer(mode="wrap")
+    def stable_shape(self,handler):
+        value=handler(self)
+        return {k:v for k,v in value.items() if v is not None or k in ("callback_data","url")}
 
 
 class BotActorSend(BotOperation,BotSendRoute,TextContent):
     link_preview_options: LinkPreviewOptions | None = None
     reply_to: int | None = Field(default=None,gt=0)
     inline_keyboard: list[list[BotInlineButton]] | None = None
+
+    destination_bot_username: str | None = Field(default=None,min_length=1,
+        description="For private Bot-to-Bot text sends, resolve this active username against the exact numeric chat_id.")
+    inline_force_reply: bool | None = None
+
+    @model_validator(mode="after")
+    def text_route(self):
+        if self.destination_bot_username is not None:
+            if self.chat_id<=0 or self.topic_id is not None or self.direct_messages_topic_id is not None or self.business_connection_id is not None:
+                raise ValueError("a private Bot-to-Bot username route requires the exact private bot ID")
+            import re
+            if not re.fullmatch(r"@?[A-Za-z0-9_]+",self.destination_bot_username):
+                raise ValueError("provide a Telegram username, not a link")
+            self.destination_bot_username="@"+self.destination_bot_username.lstrip("@").casefold()
+        if self.inline_force_reply is not None and not self.inline_keyboard:
+            raise ValueError("inline force reply requires a keyboard")
+        return self
+
+    @model_serializer(mode="wrap")
+    def text_route_shape(self,handler):
+        value=omit_absent_delivery(handler(self))
+        return {k:v for k,v in value.items() if v is not None or k not in
+                ("destination_bot_username","inline_force_reply")}
 
 
 class ReplyRequestUsers(StrictModel):
@@ -1706,20 +1749,34 @@ class ReplyRequestPoll(StrictModel):
     type: Literal["quiz","regular"] | None = None
 
 
-class BotReplyButton(StrictModel):
+class ReplyRequestManagedBot(StrictModel):
+    request_id: int = Field(ge=-(2**31),lt=2**31)
+    suggested_name: str | None = None
+    suggested_username: str | None = None
+
+
+class BotReplyButton(BotButtonAppearance):
     text: str = Field(min_length=1)
     request_users: ReplyRequestUsers | None = None
     request_chat: ReplyRequestChat | None = None
     request_contact: Literal[True] | None = None
     request_location: Literal[True] | None = None
     request_poll: ReplyRequestPoll | None = None
+    request_managed_bot: ReplyRequestManagedBot | None = None
+    web_app: RichWebApp | None = None
 
     @model_validator(mode="after")
     def one_action(self):
         if sum(getattr(self,k) is not None for k in ("request_users","request_chat",
-            "request_contact","request_location","request_poll"))>1:
+            "request_contact","request_location","request_poll","request_managed_bot","web_app"))>1:
             raise ValueError("select at most one native reply-button action")
         return self
+
+    @model_serializer(mode="wrap")
+    def stable_shape(self,handler):
+        value=handler(self)
+        return {k:v for k,v in value.items() if v is not None or k not in
+                ("style","icon_custom_emoji_id","request_managed_bot","web_app")}
 
 
 class BotReplyKeyboard(StrictModel):
@@ -1728,6 +1785,7 @@ class BotReplyKeyboard(StrictModel):
     resize_keyboard: bool | None = None
     one_time_keyboard: bool | None = None
     is_persistent: bool | None = None
+    force_reply: bool | None = None
     selective: bool | None = None
     input_field_placeholder: str | None = None
 
@@ -1736,10 +1794,17 @@ class BotReplyKeyboard(StrictModel):
         if any(not row for row in self.keyboard):
             raise ValueError("provide nonempty keyboard rows")
         ids=[request.request_id for row in self.keyboard for button in row
-             for request in (button.request_users,button.request_chat) if request is not None]
+             for request in (button.request_users,button.request_chat,button.request_managed_bot) if request is not None]
         if len(set(ids))!=len(ids):
             raise ValueError("provide distinct peer request IDs within the keyboard")
         return self
+
+    @model_serializer(mode="wrap")
+    def stable_shape(self,handler):
+        value=handler(self)
+        if self.force_reply is None:
+            value.pop("force_reply",None)
+        return value
 
 
 class BotReplyRemove(StrictModel):
@@ -1954,6 +2019,79 @@ class BotActorReaction(BotOperation,BotActorChat):
 class BotActorChatAction(BotOperation,BotActorRoute):
     action: Literal["typing","upload_photo","record_video","upload_video","record_voice","upload_voice",
                     "upload_document","choose_sticker","find_location","record_video_note","upload_video_note"]
+
+
+class BotActorMemberAdminSet(BotOperation,BotActorMember):
+    rights: dict[str,bool] = Field(description="Complete replacement: unspecified native rights are false; empty object demotes.",
+        json_schema_extra={"propertyNames":{"enum":list(ADMIN_FIELDS)}})
+
+    @field_validator("rights")
+    @classmethod
+    def native_rights(cls,value):
+        return complete_rights(value,ADMIN_FIELDS)
+
+
+class BotActorPermissionValues(StrictModel):
+    permissions: dict[str,bool] = Field(description="Complete replacement of native member permissions.",
+        json_schema_extra={"propertyNames":{"enum":list(PERMISSION_FIELDS)}})
+    independent: bool = True
+
+    @field_validator("permissions")
+    @classmethod
+    def native_permissions(cls,value):
+        return complete_rights(value,PERMISSION_FIELDS)
+
+
+class BotActorMemberPermissionsSet(BotOperation,BotActorMember,BotActorPermissionValues):
+    until_date: int | None = Field(default=None,ge=0)
+
+
+class BotActorChatPermissionsSet(BotOperation,BotActorChat,BotActorPermissionValues):
+    pass
+
+
+class BotActorMemberBanSet(BotOperation,BotActorMember):
+    banned: bool
+    until_date: int | None = Field(default=None,ge=0)
+    revoke_messages: bool | None = None
+    only_if_banned: bool = Field(default=True,description="When unbanning, preserve a user who is already a member unless explicitly false.")
+
+    @model_validator(mode="after")
+    def native_ban_fields(self):
+        if not self.banned and (self.until_date is not None or self.revoke_messages is not None):
+            raise ValueError("ban expiry and message revocation apply only when banning")
+        return self
+
+
+class BotActorMemberLabelSet(BotOperation,BotActorMember):
+    kind: Literal["tag","admin_title"]
+    label: str = Field(max_length=16,description="Native member tag or administrator title; empty clears.")
+
+
+class BotActorJoinDecision(BotOperation,BotActorMember):
+    decision: Literal["approve","decline"]
+
+
+class BotActorJoinQuery(BotOperation,BotActorMember):
+    update_key: str = Field(pattern=r"^[0-9a-f]{64}$",
+        description="Exact captured chat_join_request with native query_id.")
+
+
+class BotActorJoinQueryAnswer(BotActorJoinQuery):
+    decision: Literal["approve","decline","queue"]
+
+
+class BotActorJoinQueryWebApp(BotActorJoinQuery):
+    web_app_url: str = Field(min_length=1)
+
+    @field_validator("web_app_url")
+    @classmethod
+    def native_https(cls,value):
+        from urllib.parse import urlsplit
+        parsed=urlsplit(value)
+        if parsed.scheme!="https" or not parsed.hostname or parsed.username is not None or parsed.password is not None:
+            raise ValueError("provide the native HTTPS Web App URL without embedded credentials")
+        return value
 
 
 class BotActorBusinessMessage(BotOperation,BotActorChat):
@@ -3468,6 +3606,14 @@ CORE_METHODS = {
     "bot_actor_identity": MethodContract(BotActorRead, "Verify the configured Bot API actor, separate from the enrolled user.", scenario=True, token_reference=True, account_wide=True),
     "bot_actor_chat_read": MethodContract(BotActorChat, "Read the exact chat through the configured Bot API actor.", scenario=True, token_reference=True, account_wide=True),
     "bot_actor_member_read": MethodContract(BotActorMember, "Read exact chat membership and native rights through the Bot API actor.", scenario=True, token_reference=True, account_wide=True),
+    "bot_actor_member_admin_set": MethodContract(BotActorMemberAdminSet, "Replace exact native member admin rights as the verified bot or demote with empty rights.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
+    "bot_actor_member_permissions_set": MethodContract(BotActorMemberPermissionsSet, "Set exact native member permissions and optional expiry, report observed effective state.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
+    "bot_actor_member_ban_set": MethodContract(BotActorMemberBanSet, "Ban or unban an exact member as the bot; native message revocation semantics apply.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
+    "bot_actor_member_label_set": MethodContract(BotActorMemberLabelSet, "Set or clear exact member tag or administrator title as the bot.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
+    "bot_actor_chat_permissions_set": MethodContract(BotActorChatPermissionsSet, "Replace native default chat permissions as the bot and observe effective permissions.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
+    "bot_actor_join_request_decide": MethodContract(BotActorJoinDecision, "Approve or decline the current exact chat/user join request as the verified bot; report acknowledgement and observed membership separately.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
+    "bot_actor_join_query_answer": MethodContract(BotActorJoinQueryAnswer, "Resolve a retained exact guard-bot join request query with approve, decline or queue.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
+    "bot_actor_join_query_webapp": MethodContract(BotActorJoinQueryWebApp, "Present an HTTPS Mini App for an exact captured guard-bot join request query; does not decide admission.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
     "bot_actor_business_read": MethodContract(BotActorBusiness, "Read exact native Business connection owner, rights and status through its bot.", scenario=True, token_reference=True, account_wide=True),
     "bot_actor_updates_peek": MethodContract(BotActorUpdates, "Observe one native unconfirmed update page without acknowledging, modifying subscriptions or deleting a webhook. For explicit testing, not a queue consumer.", scenario=True, token_reference=True, account_wide=True),
     "bot_actor_updates_capture": MethodContract(BotActorUpdates, "Persist a deduplicated native update page as scoped Journal events without acknowledgement.", scenario=True, token_reference=True, account_wide=True),

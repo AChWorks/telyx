@@ -596,6 +596,13 @@ def validate_literals(step, run_id):
                     raise TelyxError("invalid_request")
                 TypeAdapter(field.rebuild_annotation()).validate_python(literal,strict=True)
                 continue
+            if (step.action in ("bot_actor_member_admin_set","bot_actor_member_permissions_set","bot_actor_chat_permissions_set")
+                    and key in ("rights","permissions") and isinstance(value,dict)):
+                from .native_bot_membership import ADMIN_FIELDS,PERMISSION_FIELDS,complete_rights
+                literal={k:reference_placeholder(v,False) for k,v in value.items()}
+                TypeAdapter(field.rebuild_annotation()).validate_python(literal,strict=True)
+                complete_rights(literal,ADMIN_FIELDS if key=="rights" else PERMISSION_FIELDS)
+                continue
             if key in ("reply_quote","link_preview_options") and isinstance(value,dict):
                 from .message_content import ReplyQuote,LinkPreviewOptions
                 nested=ReplyQuote if key=="reply_quote" else LinkPreviewOptions

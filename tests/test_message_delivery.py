@@ -103,6 +103,22 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(unavailable["result"]["reason"],"USER_PRIVACY_RESTRICTED")
         self.assertFalse(unavailable["result"]["complete"])
 
+    async def test_bot_receipt_unavailable_is_not_a_false_receipt(self):
+        self.grant()
+        resolve=self.client.get_entity.side_effect
+        self.client.get_entity.side_effect=lambda selector: (
+            types.User(id=202,bot=True,username="synthetic_bot",access_hash=81)
+            if selector=="synthetic_bot" else resolve(selector))
+        self.client.get_messages.side_effect=lambda entity,ids: native_message(entity,mid=ids)
+        self.client.side_effect=errors.PeerIdInvalidError(None)
+        result=await self.call("probe","message_read_receipts",message_id=71)
+        self.assertTrue(result["ok"],result)
+        self.assertEqual(result["result"]["read_state"],"unavailable")
+        self.assertEqual(result["result"]["reason"],"PEER_ID_INVALID")
+        self.assertFalse(result["result"]["complete"])
+        human=await self.call("human","message_read_receipts",message_id=71)
+        self.assertFalse(human["ok"],human)
+
     async def test_admin_exact_deletion_and_replay(self):
         self.grant()
         messages={i:native_message(SUPERGROUP,mid=i,sender=types.PeerUser(707),outgoing=False) for i in (11,12,13)}

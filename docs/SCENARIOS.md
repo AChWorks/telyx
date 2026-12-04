@@ -624,7 +624,11 @@ Use `bot_actor_identity`, `bot_actor_chat_read`, `bot_actor_member_read`,
 `bot_actor_widget_edit`, `bot_actor_shared_widget_edit`, `bot_actor_inline_widget_edit`,
 `bot_actor_ephemeral_send`, `bot_actor_ephemeral_edit`, `bot_actor_ephemeral_delete`,
 `bot_actor_ephemeral_callback`, `bot_actor_live_photo_send`, `bot_actor_live_photo_edit`,
-`bot_actor_topic_action`,
+`bot_actor_topic_action`, `bot_actor_join_request_decide`,
+`bot_actor_join_query_answer`, `bot_actor_join_query_webapp`,
+`bot_actor_member_admin_set`, `bot_actor_member_permissions_set`,
+`bot_actor_member_ban_set`, `bot_actor_member_label_set`,
+`bot_actor_chat_permissions_set`,
 `managed_bot_access_read` and
 `managed_bot_access_set` in typed scenarios. The scope selects the acting
 bot; destination IDs are explicit action arguments. Reference the returned
@@ -691,3 +695,13 @@ actual user thread. Assert requested `delivery_verification` fields
 separately from a confirmed send, and inspect `complete` and `read_state`
 for receipts. Administrative delete steps must name exact message IDs and
 verify `absence_confirmed`; preserve operation IDs on recovery.
+
+Bot admission and moderation steps use the same durable operation IDs
+and exact bot/chat/user scope. Guard query steps reference a captured
+update key rather than guessing a native query identifier; an answer
+does not acknowledge that queue. Administrator and permission objects
+are complete replacements and may use boolean step references.
+Private Bot-to-Bot text sends can select `destination_bot_username`
+alongside the exact numeric destination; independently capture the
+recipient update to establish delivery. An uncertain readback is
+not permission to repeat a mutation with a different operation ID.

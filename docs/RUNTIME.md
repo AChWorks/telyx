@@ -1625,11 +1625,16 @@ or member rights, and explicitly select a Business connection when required.
 | bot_actor_updates_ack | explicit acknowledgement of an exact captured, still-current and authorized native queue prefix |
 | bot_actor_send_payload | native contact, location, venue, live location or dice; optional reply/keyboard/Business routing where eligible; payload digest and verification |
 | bot_actor_live_location_edit / bot_actor_live_location_stop | exact bot message and route, native live location update/stop acknowledgement and returned location state |
-| bot_actor_send_reply_markup | Send text with typed reply keyboard (ordinary, request_users, request_chat, contact, location or poll), remove keyboard or ForceReply; optional topic/reply/formatting; Bot API message acknowledgement and requested markup digest, not a claim of recipient readback |
+| bot_actor_send_reply_markup | Send text with typed reply keyboard (ordinary, request_users, request_chat, contact, location, poll, Web App or managed bot request), remove keyboard or ForceReply; optional topic/reply/formatting; Bot API message acknowledgement and requested markup digest, not a claim of recipient readback |
 | bot_actor_send_media | native document/photo/audio/video/animation/voice/video note/sticker from verified scoped artifact or inline bytes; source digest and actual returned media identity |
 | bot_actor_send_album | one native 2-10 item media group; each file specifies media_kind, filename, inline content or scoped artifact, optional caption/entities; native audio/document groups are homogeneous, photo/video may mix |
 | bot_actor_edit_media | exact chat/message and optional Business connection, one explicit document/photo/audio/video/animation, caption/entities and optional inline keyboard; native media replacement acknowledgement |
-| bot_actor_send / bot_actor_edit | exact destination, text/entities, optional callback/URL keyboard and Business connection; send supports native topic and reply selectors |
+| bot_actor_send / bot_actor_edit | exact destination, text/entities, optional typed inline keyboard and Business connection; send supports native topic and reply selectors, private Bot-to-Bot username routing |
+| bot_actor_join_request_decide | approve/decline an exact chat/user join request; native acknowledgement and separate observed membership |
+| bot_actor_join_query_answer / bot_actor_join_query_webapp | exact retained guard query, chat and sender; approve, decline, queue or request native Mini App presentation |
+| bot_actor_member_admin_set / bot_actor_member_permissions_set | replace native rights/permissions for the exact member; readback or uncertain outcome |
+| bot_actor_member_ban_set / bot_actor_member_label_set | exact member ban/unban, tag or administrator title with observed state |
+| bot_actor_chat_permissions_set | replace native default chat permissions, verify observed state |
 | bot_actor_delete | delete exact ordinary Bot API chat/message, native acknowledgement |
 | bot_actor_transfer | native Forward/Copy, explicit source and destination, ordered native IDs, actual delivered count; incomplete batch does not invent source mapping |
 | bot_actor_caption_set / bot_actor_keyboard_set | edit exact caption/entities or replace/clear inline keyboard, optionally on a Business connection |
@@ -1652,6 +1657,51 @@ or member rights, and explicitly select a Business connection when required.
 | bot_actor_answer_callback | answer an exact observed callback query in the selected chat/message, optionally using a retained update key after acknowledgement |
 | bot_actor_business_read | native Business connection identity, owner, enabled state and rights |
 | managed_bot_access_read / managed_bot_access_set | actual manager-side access settings and verified replacement |
+
+### Bot admission, moderation and advanced keyboards
+
+For private Bot-to-Bot text delivery, provide the exact numeric `chat_id`
+and `destination_bot_username` to `bot_actor_send`. The same enrolled
+network resolves the active username immediately before sending; returned
+Bot API chat identity must match the selected private bot. Username
+resolution is not an atomic provider reservation. Native eligibility
+(including Bot-to-Bot communication mode on both bots) applies. The
+acknowledgement does not independently establish recipient delivery;
+use the recipient bot's observed update. No implicit mode change or
+automatic numeric-route fallback is performed.
+
+Guard decisions use a retained `chat_join_request` update key, exact
+`chat_id` and `user_id`, not an arbitrary query identifier.
+`bot_actor_join_query_answer` accepts `approve`, `decline` or
+`queue`; `bot_actor_join_query_webapp` requests native HTTPS Mini App
+presentation without claiming a decision or a client render. Telegram
+controls the query deadline. Queue acknowledgement remains a separate
+explicit operation. Admission acknowledgement and current membership
+readback are different facts; declining a request cannot prove absence
+of every future request.
+
+Member administrator rights and member/default chat permissions are
+complete replacements, not patches: unspecified native booleans are
+false; an empty administrator rights object demotes. Set
+`independent=false` only when Telegram's implied permission semantics
+are desired. Explicit unban defaults to `only_if_banned=true` to
+preserve already admitted members; false selects native removal
+semantics. Native supergroup/channel banning always revokes the
+member's messages. An explicitly incompatible no-revocation request
+fails before dispatch. An acknowledged mutation with unverifiable
+rights, permissions, label, ban state or requested expiry retains
+its acknowledgement and safe readback evidence in an uncertain
+operation record; replay does not dispatch another mutation.
+
+Inline buttons support exactly one of callback, URL, Web App, switch
+inline (any/current/selected chat), copy text or disabled actions,
+with optional native style and custom emoji icon. Text send supports
+`inline_force_reply` for nonempty inline keyboards. Reply keyboards
+also support Web App and `request_managed_bot` with optional suggested
+name/username, native styling and force reply. Sending a request button
+does not create a bot or exercise a client action. Telegram's actor,
+chat and feature eligibility applies; actual returned markup and user
+observations remain distinct.
 
 ### Native message delivery controls
 
