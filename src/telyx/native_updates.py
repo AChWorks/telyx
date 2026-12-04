@@ -42,7 +42,7 @@ SUPPORTED_UPDATES=(
     types.UpdateReadMonoForumInbox,types.UpdateReadMonoForumOutbox,types.UpdateUser,
     types.UpdateUserName,types.UpdateUserPhone,types.UpdateUserStatus,
     types.UpdateUserTyping,types.UpdateAutoSaveSettings,types.UpdateSavedRingtones,
-    types.UpdateRecentEmojiStatuses,types.UpdateStarsBalance,types.UpdateUserEmojiStatus,
+    types.UpdateRecentEmojiStatuses,types.UpdateStarsBalance,types.UpdateUserEmojiStatus,types.UpdateConfig,
     types.UpdateNewEphemeralMessage,types.UpdateEditEphemeralMessage,types.UpdateDeleteEphemeralMessages,
 )
 
@@ -155,6 +155,8 @@ def normalize(update,actor):
             raise ValueError("invalid native ephemeral removal")
         yield row(peer_id(update.peer),"ephemeral_messages_deleted",
                   ephemeral_message_ids=list(update.ids),persistent_message=False)
+    elif isinstance(update,types.UpdateConfig):
+        yield row(None,"account_config_changed",readback_required=True)
     elif isinstance(update,types.UpdateStarsBalance):
         from .native_entitlements import amount
         yield row(None,"account_stars_changed",balance=amount(update.balance),readback_required=True)

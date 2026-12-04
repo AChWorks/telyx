@@ -161,6 +161,10 @@ JSON request/result. CLI and API operations:
 | account_global_privacy_read, account_global_privacy_set | network/account; set adds operation_id and explicit native field patches (including nested disallowed_gifts and noncontact_peers_paid_stars) |
 | account_notification_read, account_notification_set | network/account, category (users/chats/broadcasts); set adds operation_id and value (native notification patch) |
 | account_notification_exceptions | network/account, optional category, compare_sound and compare_stories (default true); native peer/topic exceptions with scoped authority and completeness |
+| account_default_reaction_read, account_default_reaction_set | network/account; native quick reaction from provider configuration (null if not supplied); set adds operation_id and explicit reaction (emoji or custom_emoji) |
+| account_reaction_notifications_read, account_reaction_notifications_set | network/account; message, story and non-anonymous poll-vote audiences, previews and sound; set adds operation_id and explicit value patch (messages/stories/poll_votes: all/contacts/off; show_previews; sound: default/none/native ringtone document ID) |
+| top_peers_read | network/account, category, optional offset/limit; provider page, enabled state and completeness, filtered by effective peer grant |
+| top_peers_set, top_peer_reset | network/account, operation_id; set accepts enabled boolean; reset accepts category and exact marked_id, verifies zero or absence in a complete native inventory |
 | account_autodownload_read, account_autodownload_set | network/account; native low/medium/high client presets; set adds operation_id, preset and explicit typed value patch |
 | account_status_read, account_status_set | network/account; transient own presence representation and native timestamps; set adds operation_id and offline boolean |
 | account_preference_read, account_preference_set | network/account, field (contact_signup_silent, default_history_ttl_seconds, account_ttl_days, authorization_ttl_days); set adds operation_id and typed value |
@@ -191,6 +195,7 @@ JSON request/result. CLI and API operations:
 | block_set | network/account, operation_id, kind (main/stories), exact marked_id, blocked boolean; verified single-peer block/unblock |
 | contacts_list | network/account; verified contact snapshot with explicit completeness |
 | contact_add, contact_remove | network/account, operation_id, exact positive marked_id; add/rename requires first_name, optional last_name, without phone import |
+| contact_note_read, contact_note_set | network/account, exact positive marked_id; private formatted note; set adds operation_id, text (empty clears), optional typed UTF-16 entities (omitted means no explicit formatting), requires an existing contact |
 | invite_inspect, invite_join | network/account, invite_hash (private hash or Telegram invite link); join additionally requires operation_id |
 | invite_join_reference | network/account, operation_id, source_account, source_target, invite_ref and optional admin_id; use exact native invitation from an authorized chat on the same network without handling the private link manually |
 | account_operation, account_operation_list | network/account; original operation_id or optional outcome/action/time/offset/limit filters |
@@ -376,6 +381,38 @@ the unsupported action returns a structured failure. URL/Mini App activation
 belongs to an explicit browser/client workflow, not click. Live enrollment, expanded message/media actions and multi-account
 network qualification require
 separate actual provider evidence.
+
+### Native reaction preferences, frequent peers and contact notes
+
+The default quick reaction uses Telegram's `help.getConfig` and
+`messages.setDefaultReaction` ([native reaction documentation](https://core.telegram.org/api/reactions)).
+Missing configuration is not a guessed default. Reaction notifications use
+`account.getReactionsNotifySettings` / `account.setReactionsNotifySettings`
+([native schema](https://core.telegram.org/constructor/reactionsNotifySettings)).
+Only the supplied fields are patched; omitted audiences and platform-local
+sound data remain unchanged. Native sound and audience fingerprints provide
+readback evidence without exporting opaque sound payloads. `account_config_changed`
+is an invalidation signal, not proof of a particular reaction setting.
+
+Frequent-peer categories and rating state use Telegram's
+[contacts top-peer methods](https://core.telegram.org/api/top-rating).
+Pagination follows provider count and offset, not the number of rows visible
+under a narrower grant. An unavailable category or incomplete page is not
+proof of absence. Reset targets one exact peer/category; disabling ratings
+is an account-wide action and can discard previous ratings, not an ordinary
+reversible fixture change. The methods do not remove contacts or history.
+
+Private contact notes use [Telegram's native contact note API](https://core.telegram.org/api/contacts).
+Explicit reads return the selected authorized note and formatted entities.
+Updates replace or clear the note, never implicitly add a contact or share
+phone details. Mutation intent, acknowledgement and outcome retain hashes,
+entity count and affected peer IDs rather than note text. Scenario inputs
+and results, if explicitly used with these methods, remain subject to the
+existing private scenario storage and retention contract. Readback compares
+the native text and explicit formatting; scoped related identity and
+same-operation replay checks apply. A native acknowledgement without matching
+readback remains outcome_unknown.
+
 
 ## Configured authority (development candidate)
 

@@ -171,12 +171,13 @@ class NativeUpdateTests(unittest.IsolatedAsyncioTestCase):
         await self.account("account_checkpoint")
         for u in (types.UpdateAutoSaveSettings(),types.UpdateSavedRingtones(),
                   types.UpdateRecentEmojiStatuses(),types.UpdateStarsBalance(types.StarsAmount(7,250000000)),
+                  types.UpdateConfig(),
                   types.UpdateUserEmojiStatus(101,types.EmojiStatusEmpty()),
                   types.UpdateUserEmojiStatus(HUMAN.id,types.EmojiStatusEmpty())):
             await self.emit(u)
         rows=(await self.account("account_events"))["result"]
         self.assertEqual([r["kind"] for r in rows],["account_autosave_changed","account_ringtones_changed",
-                         "account_emoji_statuses_changed","account_stars_changed","account_profile_changed"])
+                         "account_emoji_statuses_changed","account_stars_changed","account_config_changed","account_profile_changed"])
         self.assertEqual(rows[3]["balance"],{"stars":7,"nanos":250000000})
         self.assertTrue(all(r["readback_required"] for r in rows))
         peer=await self.peer_events("human")

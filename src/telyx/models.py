@@ -832,6 +832,74 @@ class ChatReactionChoice(StrictModel):
         return self
 
 
+class AccountDefaultReactionSet(AccountOperation):
+    reaction: ChatReactionChoice
+
+
+class ReactionNotificationPatch(TypedDict,total=False):
+    __pydantic_config__ = ConfigDict(extra="forbid",strict=True)
+    messages: Literal["all","contacts","off"]
+    stories: Literal["all","contacts","off"]
+    poll_votes: Literal["all","contacts","off"]
+    sound: Literal["default","none"] | Annotated[int,Field(ge=-(2**63),le=2**63-1)]
+    show_previews: bool
+
+
+class AccountReactionNotificationSet(AccountOperation):
+    value: ReactionNotificationPatch
+
+    @field_validator("value")
+    @classmethod
+    def explicit_patch(cls,value):
+        if not value:
+            raise ValueError("provide an explicit native reaction notification patch")
+        return value
+
+
+TopPeerCategory = Literal["correspondents","bots_pm","bots_inline","phone_calls",
+                          "forward_users","forward_chats","groups","channels",
+                          "bots_app","bots_guestchat"]
+
+
+class TopPeersRead(AccountScope):
+    category: TopPeerCategory
+    offset: int = Field(default=0,ge=0,le=2**31-1)
+    limit: int = Field(default=100,gt=0,le=2**31-1)
+
+
+class TopPeersSet(AccountOperation):
+    enabled: bool
+
+
+class TopPeerReset(AccountOperation):
+    category: TopPeerCategory
+    marked_id: int
+
+    @field_validator("marked_id")
+    @classmethod
+    def native_peer(cls,value):
+        from .peers import peer_namespace
+        try:
+            peer_namespace(value)
+        except TelyxError:
+            raise ValueError("provide a valid marked peer ID") from None
+        return value
+
+
+class ContactNoteRead(AccountScope):
+    marked_id: int = Field(gt=0)
+
+
+class ContactNoteSet(ContactNoteRead,AccountOperation):
+    text: str
+    entities: list[FormattingEntity] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def note_entities(self):
+        validate_text_spans(self.text,self.entities)
+        return self
+
+
 class ChatReactionPolicy(StrictModel):
     mode: Literal["none","all","some"]
     allow_custom: bool | None = None
@@ -3570,6 +3638,15 @@ CORE_METHODS = {
     "account_global_privacy_set": MethodContract(GlobalPrivacySet, "Patch explicitly supplied global privacy settings, preserving omitted fields; no Stars purchase.", "account_mutation", scenario=True, account_wide=True),
     "account_notification_read": MethodContract(AccountNotificationRead, "Read native account notification defaults for private chats, groups or broadcasts.", scenario=True, account_wide=True),
     "account_notification_set": MethodContract(AccountNotificationSet, "Patch native category notification flags and message/story sound choices; verify readback.", "account_mutation", scenario=True, account_wide=True),
+    "account_default_reaction_read": MethodContract(AccountScope, "Read the native account default quick reaction, distinguishing absent/unknown from a concrete emoji.", scenario=True, account_wide=True),
+    "account_default_reaction_set": MethodContract(AccountDefaultReactionSet, "Set an explicit default emoji or custom emoji reaction and verify provider config; no paid reaction.", "account_mutation", scenario=True, account_wide=True),
+    "account_reaction_notifications_read": MethodContract(AccountScope, "Read native message, story and non-anonymous poll-vote notification audiences, sound and preview settings.", scenario=True, account_wide=True),
+    "account_reaction_notifications_set": MethodContract(AccountReactionNotificationSet, "Patch explicitly selected reaction notification settings, preserving omitted fields and opaque platform sound; verify native readback.", "account_mutation", scenario=True, account_wide=True),
+    "top_peers_read": MethodContract(TopPeersRead, "Read one native top-peer category and provider offset, filtered by the effective peer grant.", scenario=True, account_wide=True),
+    "top_peers_set": MethodContract(TopPeersSet, "Enable or disable native top-peer ratings and verify state. Disabling may discard prior ratings.", "account_mutation", scenario=True, account_wide=True),
+    "top_peer_reset": MethodContract(TopPeerReset, "Reset the native rating of one exact peer in one category and verify zero or complete absence; no contact deletion.", "account_mutation", scenario=True, account_wide=True),
+    "contact_note_read": MethodContract(ContactNoteRead, "Read the private note and UTF-16 entities of one exact authorized contact.", scenario=True, account_wide=True),
+    "contact_note_set": MethodContract(ContactNoteSet, "Replace or clear one existing contact's private formatted note; no implicit contact addition or phone sharing.", "account_mutation", scenario=True, account_wide=True),
     "account_notification_exceptions": MethodContract(AccountNotificationExceptions, "List native peer/topic notification exceptions, optionally by category, including sound/story differences and scoped evidence.", scenario=True, account_wide=True),
     "account_autodownload_read": MethodContract(AccountScope, "Read native low, medium and high media autodownload presets.", scenario=True, account_wide=True),
     "account_autodownload_set": MethodContract(AccountAutoDownloadSet, "Patch one native media autodownload preset, preserving omitted fields and other presets; verify readback.", "account_mutation", scenario=True, account_wide=True),

@@ -26,6 +26,8 @@ PROFILE = (
     ("Read usernames","account_usernames_read"),("Check username availability","account_username_check"),
     ("Set / clear username","account_username_set"),("Toggle collectible username","account_username_toggle"),
     ("Order usernames","account_username_order"),
+    ("Read default quick reaction","account_default_reaction_read"),("Set default quick reaction","account_default_reaction_set"),
+    ("Read reaction notifications","account_reaction_notifications_read"),("Change reaction notifications","account_reaction_notifications_set"),
     ("Read notification defaults","account_notification_read"),("Change notification defaults","account_notification_set"),
     ("List notification exceptions","account_notification_exceptions"),
     ("Read account preference","account_preference_read"),("Change account preference","account_preference_set"),
@@ -42,6 +44,9 @@ PROFILE = (
 )
 CONTACTS = (
     ("List contacts","contacts_list"),("Add contact by ID","contact_add"),("Remove contact","contact_remove"),
+    ("Read private contact note","contact_note_read"),("Set / clear private contact note","contact_note_set"),
+    ("Read frequent peer ratings","top_peers_read"),("Enable / disable frequent peer ratings","top_peers_set"),
+    ("Reset one frequent peer rating","top_peer_reset"),
     ("Read Close Friends","close_friends_read"),("Set Close Friends","close_friends_set"),
     ("List main / Stories blocklist","block_list"),("Read block status","block_read"),("Block / unblock","block_set"),
 )
@@ -241,6 +246,9 @@ CONSEQUENCES = {
     "bot_actor_transfer":"Deliver selected source messages to the explicit destination as the acting bot.",
     "bot_actor_poll_stop":"Close the selected native poll.",
     "managed_bot_access_set":"Replace the managed bot access settings with the explicitly selected values.",
+    "top_peers_set":"Change native frequent-peer ratings. Disabling may discard prior ratings.",
+    "top_peer_reset":"Reset the selected peer rating in the exact native category.",
+    "contact_note_set":"Replace or clear the selected contact private note.",
     "account_authorization_revoke":"Revoke the selected remote authorization.",
     "account_profile_photo_delete":"Permanently delete the selected own profile photo or video.",
     "account_profile_photo_upload":"Set the selected file as the current or fallback own profile photo.",

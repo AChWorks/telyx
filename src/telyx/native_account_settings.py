@@ -21,6 +21,8 @@ from .peers import peer_id
 from .native_entitlements import ENTITLEMENT_READS, read_entitlement
 from .native_business_links import LINK_READS, LINK_MUTATIONS, read_links, change_link
 from .native_account_media import MEDIA_READS, MEDIA_MUTATIONS, read_media_setting, change_media_setting
+from .native_account_preferences import (PREFERENCE_READS,PREFERENCE_MUTATIONS,
+    read_account_preference,change_account_preference)
 from .native_usernames import username_inventory,check_name,change_name
 
 
@@ -395,13 +397,15 @@ async def change_close_friends(client,actor,req,check,authorize,progress):
 
 SETTINGS_READS={"account_authorizations_list","account_security_read","account_privacy_read","account_global_privacy_read","account_notification_read",
                 "account_preference_read","account_usernames_read","account_username_check","close_friends_read",
-                "account_notification_exceptions","account_status_read"} | BUSINESS_READS | ENTITLEMENT_READS | LINK_READS | MEDIA_READS
+                "account_notification_exceptions","account_status_read"} | BUSINESS_READS | ENTITLEMENT_READS | LINK_READS | MEDIA_READS | PREFERENCE_READS
 SETTINGS_MUTATIONS={"account_authorization_set","account_authorization_revoke","account_privacy_set","account_global_privacy_set","account_notification_set",
                     "account_preference_set","account_username_set","account_username_toggle",
-                    "account_username_order","close_friends_set","account_status_set"} | BUSINESS_MUTATIONS | LINK_MUTATIONS | MEDIA_MUTATIONS
+                    "account_username_order","close_friends_set","account_status_set"} | BUSINESS_MUTATIONS | LINK_MUTATIONS | MEDIA_MUTATIONS | PREFERENCE_MUTATIONS
 
 
 def setting_peer_ids(method,req):
+    if method in ('top_peer_reset','contact_note_set'):
+        return [req.marked_id]
     if method=="account_privacy_set":
         return sorted(rule_ids(rule.model_dump() for rule in req.rules))
     if method=="close_friends_set":
@@ -412,6 +416,8 @@ def setting_peer_ids(method,req):
 
 
 async def read_account_setting(client,actor,req,method,check):
+    if method in PREFERENCE_READS:
+        return await read_account_preference(client,actor,req,method,check)
     if method in ENTITLEMENT_READS:
         return await read_entitlement(client,actor,req,method,check)
     if method in LINK_READS:
@@ -448,6 +454,8 @@ async def read_account_setting(client,actor,req,method,check):
 
 
 async def change_account_setting(client,actor,req,method,check,authorize,progress):
+    if method in PREFERENCE_MUTATIONS:
+        return await change_account_preference(client,actor,req,method,check,authorize,progress)
     if method in LINK_MUTATIONS:
         return await change_link(client,req,method,check,authorize,progress)
     if method in MEDIA_MUTATIONS:
