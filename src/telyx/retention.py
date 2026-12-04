@@ -123,6 +123,16 @@ def plan_journal(db, policy, stamp):
         intent = json.loads(raw_intent) if raw_intent else None
         if not intent:
             hold_artifacts = True
+        elif "content_files" in intent:
+            files=intent["content_files"]
+            if not isinstance(files,list):
+                hold_artifacts=True
+                continue
+            for item in files:
+                if not isinstance(item,dict) or "artifact" not in item:
+                    hold_artifacts=True
+                elif item["artifact"] is not None:
+                    protected_artifacts.add(ArtifactRef.model_validate(item["artifact"]).name)
         elif intent.get("action") in FILE_MUTATIONS:
             for item in intent.get("files", [intent]):
                 sha, size = item.get("content_sha256"), item.get("content_size")

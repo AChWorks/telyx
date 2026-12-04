@@ -295,6 +295,26 @@ class RetentionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(store.paths(ref)[0].exists() for ref in refs[:3]))
         self.assertFalse(store.paths(refs[3])[0].exists())
 
+    async def test_unresolved_rich_and_live_photo_keep_nested_artifacts(self):
+        contents=(b"rich photo",b"live motion",b"unrelated")
+        refs=[ArtifactRef(sha256=hashlib.sha256(raw).hexdigest(),size=len(raw)) for raw in contents]
+        store=ArtifactStore(self.state,"a"*64)
+        for ref,raw in zip(refs,contents):
+            store.put(ref,0,raw)
+            stamp=(STAMP-timedelta(days=100)).timestamp()
+            os.utime(store.paths(ref)[0],(stamp,stamp))
+        await self.core.sessions["alice"].identity("probe")
+        for i,action in enumerate(("bot_actor_rich_send","bot_actor_live_photo_edit")):
+            op="advanced-content-"+str(i)
+            self.core.journal.begin(op,SCOPE_KEY,"fingerprint",{"action":action,
+                "content_files":[{"artifact":refs[i].model_dump()},{"artifact":None}]})
+            self.core.journal.finish(op,{"ok":False,"outcome":"outcome_unknown"})
+        await self.stop()
+        result=cleanup(self.state,stamp=STAMP,apply=True)
+        self.assertTrue(result["ok"],result)
+        self.assertTrue(all(store.paths(ref)[0].exists() for ref in refs[:2]))
+        self.assertFalse(store.paths(refs[2])[0].exists())
+
     async def test_unknown_ack_observations_survive_epoch_rotation(self):
         await self.core.sessions["alice"].identity("probe")
         journal=self.core.journal

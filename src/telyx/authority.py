@@ -236,7 +236,7 @@ class EffectiveAuthority:
                     self.check_peer_result(req,method,None)
                 for mid in related:
                     self.check(req,method,marked_id=mid)
-        if action in ("bot_actor_inline_edit","bot_actor_shared_widget_edit") or (
+        if action in ("bot_actor_inline_edit","bot_actor_inline_widget_edit","bot_actor_shared_widget_edit") or (
                 action=="bot_actor_widget_edit" and intent.get("shared_public_data_effect_possible")):
             self.check_peer_result(req,method,None)
         if action and action.startswith(("bot_actor_","managed_bot_access_")):
@@ -354,6 +354,14 @@ class EffectiveAuthority:
         for field in ("thread_peer_id","participant_id","source_marked_id","destination_marked_id","community_marked_id"):
             mid=event.get(field)
             if type(mid) is int:
+                self.check(req,method,marked_id=mid)
+        if event.get("kind") in ("ephemeral_message_new","ephemeral_message_edit","ephemeral_messages_deleted"):
+            if event.get("marked_id") is None:
+                self.check_peer_result(req,method,None)
+            # The enrolled receiver itself is not an additional selected peer.
+            # An explicitly different receiver must satisfy the existing grant.
+            mid=event.get("receiver_user_id")
+            if type(mid) is int and not event.get("receiver_is_observer"):
                 self.check(req,method,marked_id=mid)
         if event.get("kind")=="inline_query_results":
             # Historical results from a removed/rebound source must not

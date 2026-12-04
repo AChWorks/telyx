@@ -1284,10 +1284,11 @@ class TelegramAccount:
             raise TelyxError(error_kind)
         return message
 
-    async def download_media(self, target, message_id, include_content, *, artifact_stream=None):
+    async def download_media(self, target, message_id, include_content, *, artifact_stream=None, live_photo_component=None):
         client, bot = await self.resolve(target)
         message = await self.scoped_message(client, bot, message_id, "media_message_unavailable")
-        return await self._download_attachment(client,message,include_content,artifact_stream=artifact_stream)
+        return await self._download_attachment(client,message,include_content,artifact_stream=artifact_stream,
+                                               live_photo_component=live_photo_component)
 
     async def attachment_context(self,req,authorize):
         client,entity,actor,check=await self.participant_context(req.target)
@@ -1302,26 +1303,39 @@ class TelegramAccount:
         if not route.belongs(message):
             raise TelyxError("media_message_context_mismatch")
         route.authorize(authorize)
-        result=await self._download_attachment(client,message,include_content,artifact_stream=artifact_stream)
+        result=await self._download_attachment(client,message,include_content,artifact_stream=artifact_stream,
+                                               live_photo_component=req.live_photo_component)
         check()
         route.authorize(authorize)
         return {**result,**route.fields()}
 
-    async def _download_attachment(self,client,message,include_content,*,artifact_stream=None):
+    async def _download_attachment(self,client,message,include_content,*,artifact_stream=None,live_photo_component=None):
         media = message.media
         document = isinstance(media, types.MessageMediaDocument) and isinstance(media.document, types.Document)
         photo = isinstance(media, types.MessageMediaPhoto) and isinstance(media.photo, types.Photo)
+        live = isinstance(media, types.MessageMediaPhoto) and bool(media.live_photo)
+        if live_photo_component is not None and not live:
+            raise TelyxError("live_photo_required")
+        component = (live_photo_component or "photo") if live else None
+        download_source = message
+        if component == "video":
+            if not isinstance(media.video, types.Document):
+                raise TelyxError("live_photo_video_unavailable")
+            # Use the exact motion document from the scoped native message,
+            # not a user-provided file reference or the static photo bytes.
+            download_source = media.video
+            document, photo = True, False
         if not (document or photo):
             raise TelyxError("downloadable_media_required")
         # Let the native client resolve file references/DCs and fetch the actual
         # attachment. Never accept a caller path, file reference or URL.
         options = {}
         if document:
-            expected_size = media.document.size
+            expected_size = (media.video if component == "video" else media.document).size
         else:
             options["thumb"], expected_size = photo_download_variant(media.photo)
         sink = bytes if include_content else MediaDigest(artifact_stream)
-        content = await client.download_media(message, file=sink, **options)
+        content = await client.download_media(download_source, file=sink, **options)
         if include_content:
             if type(content) is not bytes:
                 raise TelyxError("unconfirmed_media_download")
@@ -1334,6 +1348,8 @@ class TelegramAccount:
             raise TelyxError("unconfirmed_media_download")
         result = {"message_id": message.id, "media": media_summary(media),
                   "content_size": size, "content_sha256": sha256}
+        if component is not None:
+            result["live_photo_component"] = component
         if photo:
             result["photo_variant"] = options["thumb"]
         if include_content:

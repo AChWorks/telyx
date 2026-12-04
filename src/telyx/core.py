@@ -883,7 +883,8 @@ class Core:
                     result=await session.download_context_media(req,req.include_content,context,authorize)
                     context[0].authorize(authorize)
                 else:
-                    result = await session.download_media(req.target, req.message_id, req.include_content)
+                    result = await session.download_media(req.target, req.message_id, req.include_content,
+                        **({"live_photo_component":req.live_photo_component} if req.live_photo_component is not None else {}))
                 self.guard_evidence(req)
                 self.authority.check_related_evidence(req,method,method,result)
                 # Record only the verified message association, never file bytes.
@@ -923,7 +924,8 @@ class Core:
                 store = self.artifacts(artifact_req, scope)
                 with store.capture() as stream:
                     if context is None:
-                        result=await session.download_media(req.target,req.message_id,False,artifact_stream=stream)
+                        result=await session.download_media(req.target,req.message_id,False,artifact_stream=stream,
+                            **({"live_photo_component":req.live_photo_component} if req.live_photo_component is not None else {}))
                     else:
                         result=await session.download_context_media(req,False,context,authorize,artifact_stream=stream)
                     authorize()

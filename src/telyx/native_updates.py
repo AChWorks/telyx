@@ -43,6 +43,7 @@ SUPPORTED_UPDATES=(
     types.UpdateUserName,types.UpdateUserPhone,types.UpdateUserStatus,
     types.UpdateUserTyping,types.UpdateAutoSaveSettings,types.UpdateSavedRingtones,
     types.UpdateRecentEmojiStatuses,types.UpdateStarsBalance,types.UpdateUserEmojiStatus,
+    types.UpdateNewEphemeralMessage,types.UpdateEditEphemeralMessage,types.UpdateDeleteEphemeralMessages,
 )
 
 def native_stamp(value):
@@ -124,7 +125,37 @@ def normalize(update,actor):
         if marked is not None:
             value["marked_id"]=marked
         return marked,redact_json(value)
-    if isinstance(update,types.UpdateStarsBalance):
+    if isinstance(update,(types.UpdateNewEphemeralMessage,types.UpdateEditEphemeralMessage)):
+        message=update.message
+        if (not isinstance(message,types.EphemeralMessage) or type(message.id) is not int
+                or type(message.receiver_id) is not int or message.receiver_id<=0):
+            raise ValueError("invalid native ephemeral message observation")
+        # Do not invent a peer when Telegram omits the peer from its native
+        # ephemeral envelope. This is not a persistent history message.
+        marked=peer_id(message.peer_id) if message.peer_id is not None else None
+        sender=peer_id(message.from_id)
+        fields={"ephemeral_message_id":message.id,"receiver_user_id":message.receiver_id,
+                "receiver_is_observer":message.receiver_id==actor,
+                "sender_marked_id":sender,"outgoing":bool(message.out),
+                "message_date":native_stamp(message.date),"persistent_message":False,
+                "text_sha256":sha256(message.message.encode("utf-8")).hexdigest(),
+                "has_media":message.media is not None}
+        if message.top_msg_id is not None:
+            fields["topic_id"]=message.top_msg_id
+        if message.anchor_msg_id is not None:
+            fields["anchor_message_id"]=message.anchor_msg_id
+        from .message_content import native_rich_metadata
+        rich=native_rich_metadata(message.rich_message)
+        if rich is not None:
+            fields["native_rich_content"]=rich
+        yield row(marked,"ephemeral_message_new" if isinstance(update,types.UpdateNewEphemeralMessage)
+                  else "ephemeral_message_edit",**fields)
+    elif isinstance(update,types.UpdateDeleteEphemeralMessages):
+        if any(type(mid) is not int for mid in update.ids):
+            raise ValueError("invalid native ephemeral removal")
+        yield row(peer_id(update.peer),"ephemeral_messages_deleted",
+                  ephemeral_message_ids=list(update.ids),persistent_message=False)
+    elif isinstance(update,types.UpdateStarsBalance):
         from .native_entitlements import amount
         yield row(None,"account_stars_changed",balance=amount(update.balance),readback_required=True)
     elif isinstance(update,(types.UpdateAutoSaveSettings,types.UpdateSavedRingtones,types.UpdateRecentEmojiStatuses)):

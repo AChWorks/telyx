@@ -25,6 +25,7 @@ from .native_payload import NativePayload, PayloadButton
 from .native_participants import admin_fields, banned_fields
 from .predicates import Predicate, evaluate, matches_fields
 from .message_content import TextContent, FormattingEntity, validate_text_spans
+from .rich_content import RichText, RichActionButton, RichBlockCaption
 from .bot_settings import (BotCommand, SETTINGS, SettingSelectors, known_setting, normalize_value)
 
 
@@ -1436,6 +1437,7 @@ class SendAlbum(Operation, SendRouteFields):
 class DownloadMedia(Scope, MessageRouteFields):
     message_id: int = Field(gt=0)
     include_content: bool = True
+    live_photo_component: Literal["photo", "video"] | None = None
 
 
 class ScopedArtifact(Scope, MessageRouteFields):
@@ -1486,6 +1488,7 @@ class ArtifactList(Scope, MessageRouteFields):
 
 class DownloadArtifact(Scope, MessageRouteFields):
     message_id: int = Field(gt=0)
+    live_photo_component: Literal["photo", "video"] | None = None
 
 
 class AccountOperationList(AccountScope):
@@ -1921,18 +1924,18 @@ class BotActorBusinessDelete(BotActorBusinessMessage):
 
 class RichTextBlock(StrictModel):
     type: Literal["paragraph","footer","thinking"]
-    text: str
+    text: RichText
 
 
 class RichHeadingBlock(StrictModel):
     type: Literal["heading"]
-    text: str
+    text: RichText
     size: int = Field(ge=1,le=6)
 
 
 class RichPreBlock(StrictModel):
     type: Literal["pre"]
-    text: str
+    text: RichText
     language: str | None = None
 
 
@@ -1951,7 +1954,7 @@ class RichAnchorBlock(StrictModel):
 
 
 class RichTableCell(StrictModel):
-    text: str | None = None
+    text: RichText | None = None
     is_header: Literal[True] | None = None
     colspan: int | None = Field(default=None,gt=0)
     rowspan: int | None = Field(default=None,gt=0)
@@ -1962,14 +1965,10 @@ class RichTableCell(StrictModel):
 class RichTableBlock(StrictModel):
     type: Literal["table"]
     cells: list[list[RichTableCell]]
-    caption: str | None = None
+    caption: RichText | None = None
     is_bordered: Literal[True] | None = None
     is_striped: Literal[True] | None = None
     is_compact: Literal[True] | None = None
-
-
-class RichActionButton(BotInlineButton):
-    style: Literal["danger","success","primary","link"] | None = None
 
 
 class RichButtonsBlock(StrictModel):
@@ -1981,27 +1980,110 @@ class RichButtonsBlock(StrictModel):
 class RichNestedBlock(StrictModel):
     type: Literal["blockquote","expandable_blockquote"]
     blocks: list["RichBlock"]
-    credit: str | None = None
+    credit: RichText | None = None
 
 
 class RichDetailsBlock(StrictModel):
     type: Literal["details"]
-    summary: str
+    summary: RichText
     blocks: list["RichBlock"]
     is_open: Literal[True] | None = None
 
 
+class BotMediaSource(StrictModel):
+    file_id: str | None = Field(default=None,min_length=1)
+    url: str | None = Field(default=None,min_length=1)
+    upload: FileContent | None = None
+
+    @model_validator(mode="after")
+    def source(self):
+        if sum(x is not None for x in (self.file_id,self.url,self.upload))!=1:
+            raise ValueError("select one provider file ID, HTTP(S) URL or scoped upload")
+        if self.url is not None:
+            parsed=urlsplit(self.url)
+            if parsed.scheme not in ("http","https") or not parsed.hostname:
+                raise ValueError("provider media URL must be HTTP(S)")
+        if self.upload is not None and any(ord(c)<32 or ord(c)==127 for c in self.upload.filename):
+            raise ValueError("invalid control character in multipart filename")
+        return self
+
+
+class RichMediaBlock(StrictModel):
+    type: Literal["animation","audio","document","photo","video","voice_note"]
+    media: BotMediaSource
+    caption: RichBlockCaption | None = None
+
+
+class RichEmbeddedMedia(StrictModel):
+    id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")
+    type: Literal["animation","audio","document","photo","video","voice_note"]
+    media: BotMediaSource
+
+
+class RichListItem(StrictModel):
+    blocks: list["RichBlock"]
+    has_checkbox: Literal[True] | None = None
+    is_checked: Literal[True] | None = None
+    value: int | None = None
+    type: Literal["a","A","i","I","1"] | None = None
+
+
+class RichListBlock(StrictModel):
+    type: Literal["list"]
+    items: list[RichListItem]
+
+
+class RichPullQuote(StrictModel):
+    type: Literal["pullquote"]
+    text: RichText
+    credit: RichText | None = None
+
+
+class RichGalleryBlock(StrictModel):
+    type: Literal["collage","slideshow"]
+    blocks: list["RichBlock"]
+    caption: RichBlockCaption | None = None
+
+
+class RichMapLocation(StrictModel):
+    latitude: float = Field(ge=-90,le=90,allow_inf_nan=False)
+    longitude: float = Field(ge=-180,le=180,allow_inf_nan=False)
+
+
+class RichMapBlock(StrictModel):
+    type: Literal["map"]
+    location: RichMapLocation
+    zoom: int | None = Field(default=None,ge=0,le=24)
+    width: int | None = Field(default=None,ge=0,le=10000)
+    height: int | None = Field(default=None,ge=0,le=10000)
+    caption: RichBlockCaption | None = None
+
+    @model_validator(mode="after")
+    def provider_dimensions(self):
+        if self.width is not None and self.height is not None:
+            if self.width+self.height>10000:
+                raise ValueError("native map width plus height must not exceed 10000")
+            if min(self.width,self.height)>0 and max(self.width,self.height)>20*min(self.width,self.height):
+                raise ValueError("native map aspect ratio must not exceed 20")
+        return self
+
+
 RichBlock = Annotated[RichTextBlock | RichHeadingBlock | RichPreBlock | RichDividerBlock |
     RichMathBlock | RichAnchorBlock | RichTableBlock | RichButtonsBlock | RichNestedBlock |
-    RichDetailsBlock, Field(discriminator="type")]
+    RichDetailsBlock | RichMediaBlock | RichListBlock | RichPullQuote | RichGalleryBlock |
+    RichMapBlock, Field(discriminator="type")]
 RichNestedBlock.model_rebuild()
 RichDetailsBlock.model_rebuild()
+RichListItem.model_rebuild()
+RichListBlock.model_rebuild()
+RichGalleryBlock.model_rebuild()
 
 
 class BotRichContent(StrictModel):
     html: str | None = None
     markdown: str | None = None
     blocks: list[RichBlock] | None = None
+    media: list[RichEmbeddedMedia] | None = None
     is_rtl: bool | None = None
     skip_entity_detection: bool | None = None
 
@@ -2009,7 +2091,18 @@ class BotRichContent(StrictModel):
     def one_format(self):
         if sum(x is not None for x in (self.html,self.markdown,self.blocks))!=1:
             raise ValueError("select exactly one rich message representation")
+        if self.media is not None and self.blocks is not None:
+            raise ValueError("explicit media mappings belong to HTML or Markdown")
+        if self.media is not None and len({item.id for item in self.media})!=len(self.media):
+            raise ValueError("provide distinct rich media mapping IDs")
         return self
+
+    @model_serializer(mode="wrap")
+    def optional_media(self,handler):
+        result=handler(self)
+        if self.media is None:
+            result.pop("media",None)
+        return result
 
 
 class BotRichSend(BotOperation,BotActorRoute):
@@ -2205,8 +2298,63 @@ class BotInlineTextResult(BotInlineArticle):
     kind: Literal["article"]
 
 
+class BotInlineWidgetArticle(BotInlineResultBase):
+    kind: Literal["widget_article"]
+    title: str = Field(min_length=1)
+    description: str | None = None
+    html: str = Field(min_length=1)
+    width: int | None = None
+    height: int | None = None
+    public_data: str | None = None
+    chat_data: str | None = None
+    caption: str | None = None
+    entities: list[FormattingEntity] | None = None
+    show_caption_above_media: bool | None = None
+    allow_queries: bool | None = None
+    is_shared: bool | None = None
+
+    @field_validator("html")
+    @classmethod
+    def native_html_size(cls,value):
+        return BotActorWidgetSend.native_html_size(value)
+
+    @model_validator(mode="after")
+    def caption_fields(self):
+        validate_text_spans(self.caption or "",self.entities)
+        return self
+
+
+class BotInlineSharedWidgetArticle(BotInlineResultBase):
+    kind: Literal["shared_widget_article"]
+    title: str = Field(min_length=1)
+    description: str | None = None
+    widget_id: str = Field(min_length=1)
+    chat_data: str | None = None
+    caption: str | None = None
+    entities: list[FormattingEntity] | None = None
+    show_caption_above_media: bool | None = None
+
+    @model_validator(mode="after")
+    def caption_fields(self):
+        validate_text_spans(self.caption or "",self.entities)
+        return self
+
+
+class BotInputMedia(StrictModel):
+    type: Literal["animation","audio","document","photo","video","voice_note"]
+    source: BotMediaSource
+    caption: str | None = None
+    entities: list[FormattingEntity] | None = None
+
+    @model_validator(mode="after")
+    def caption_fields(self):
+        validate_text_spans(self.caption or "",self.entities)
+        return self
+
+
 BotInlineResult = Annotated[BotInlineTextResult | BotInlineRichArticle |
-    BotInlinePayloadResult | BotInlineCachedResult,Field(discriminator="kind")]
+    BotInlinePayloadResult | BotInlineCachedResult | BotInlineWidgetArticle |
+    BotInlineSharedWidgetArticle,Field(discriminator="kind")]
 
 
 class BotActorGuestAnswer(BotOperation,BotActorChat):
@@ -2215,26 +2363,129 @@ class BotActorGuestAnswer(BotOperation,BotActorChat):
     result: BotInlineResult
 
 
-class BotActorInlineEdit(BotOperation):
-    sender_id: int = Field(gt=0)
-    inline_message_id: str = Field(min_length=1)
-    update_key: str = Field(pattern=r"^[0-9a-f]{64}$")
+class BotMessageEditContent(StrictModel):
     text: str | None = None
     caption: str | None = None
     entities: list[FormattingEntity] | None = None
     rich_message: BotRichContent | None = None
+    media: BotInputMedia | None = None
     inline_keyboard: list[list[BotInlineButton]] | None = None
 
     @model_validator(mode="after")
     def content(self):
-        if sum(x is not None for x in (self.text,self.caption,self.rich_message))>1:
-            raise ValueError("select text, rich content or caption")
-        if all(x is None for x in (self.text,self.caption,self.rich_message,self.inline_keyboard)):
+        if sum(x is not None for x in (self.text,self.caption,self.rich_message,self.media))>1:
+            raise ValueError("select text, rich content, caption or media")
+        if all(x is None for x in (self.text,self.caption,self.rich_message,self.media,self.inline_keyboard)):
             raise ValueError("select content or keyboard")
         if self.entities is not None and self.text is None and self.caption is None:
             raise ValueError("entities require text or caption")
         validate_text_spans(self.text if self.text is not None else self.caption or "",self.entities)
         return self
+
+
+class BotActorInlineEdit(BotOperation,BotMessageEditContent):
+    sender_id: int = Field(gt=0)
+    inline_message_id: str = Field(min_length=1)
+    update_key: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+    @model_serializer(mode="wrap")
+    def optional_media(self,handler):
+        result=handler(self)
+        if self.media is None:
+            result.pop("media",None)
+        return result
+
+
+class BotActorInlineWidgetEdit(BotOperation):
+    sender_id: int = Field(gt=0)
+    inline_message_id: str = Field(min_length=1)
+    update_key: str = Field(pattern=r"^[0-9a-f]{64}$")
+    public_data: str | None = None
+    chat_data: str | None = None
+
+    @model_validator(mode="after")
+    def patch(self):
+        if self.public_data is None and self.chat_data is None:
+            raise ValueError("select widget data to change")
+        return self
+
+
+class BotActorEphemeralSend(BotOperation):
+    chat_id: int | None = None
+    receiver_user_id: int | None = Field(default=None,gt=0)
+    callback_query_id: str | None = Field(default=None,min_length=1)
+    update_key: str | None = Field(default=None,pattern=r"^[0-9a-f]{64}$")
+    replace_callback_query_message: bool | None = None
+    topic_id: int | None = Field(default=None,gt=0)
+    text: str | None = Field(default=None,min_length=1)
+    entities: list[FormattingEntity] | None = None
+    rich_message: BotRichContent | None = None
+    inline_keyboard: list[list[BotInlineButton]] | None = None
+    reply_to_ephemeral_id: int | None = None
+
+    @model_validator(mode="after")
+    def route_content(self):
+        if self.chat_id is not None:
+            BotActorChat.valid_chat(self.chat_id)
+        if self.callback_query_id is None:
+            if self.chat_id is None or self.receiver_user_id is None or self.update_key is not None:
+                raise ValueError("direct ephemeral messages require chat and receiver; callback replies require observed query")
+            if self.replace_callback_query_message is not None:
+                raise ValueError("replacement applies to callback replies")
+        elif self.update_key is None:
+            raise ValueError("provide the captured callback update key")
+        if (self.text is None)==(self.rich_message is None):
+            raise ValueError("select text or rich content")
+        if self.entities is not None and self.text is None:
+            raise ValueError("ordinary entities require text")
+        validate_text_spans(self.text or "",self.entities)
+        return self
+
+
+class BotActorEphemeralMessage(BotOperation,BotActorChat):
+    receiver_user_id: int = Field(gt=0)
+    ephemeral_message_id: int
+
+
+class BotActorEphemeralEdit(BotActorEphemeralMessage,BotMessageEditContent):
+    pass
+
+
+class BotActorEphemeralCallback(BotActorEphemeralMessage):
+    callback_query_id: str = Field(min_length=1)
+    update_key: str = Field(pattern=r"^[0-9a-f]{64}$")
+    text: str | None = None
+    show_alert: bool = False
+
+
+class BotActorLivePhoto(BotOperation,BotActorRoute):
+    photo: BotMediaSource
+    video: BotMediaSource
+    caption: str = ""
+    entities: list[FormattingEntity] | None = None
+    inline_keyboard: list[list[BotInlineButton]] | None = None
+
+    @model_validator(mode="after")
+    def native_sources(self):
+        if self.photo.url is not None or self.video.url is not None:
+            raise ValueError("native live photos require cached IDs or multipart uploads")
+        validate_text_spans(self.caption,self.entities)
+        return self
+
+
+class BotActorLivePhotoSend(BotActorLivePhoto):
+    reply_to: int | None = Field(default=None,gt=0)
+    silent: bool | None = None
+    protect_content: bool | None = None
+
+
+class BotActorLivePhotoEdit(BotActorLivePhoto):
+    message_id: int = Field(gt=0)
+
+
+class BotActorTopicAction(BotOperation,BotActorChat):
+    topic_id: int = Field(gt=0)
+    action: Literal["close","reopen","delete","unpin_all"]
 
 
 class BotActorInlineAnswer(BotOperation):
@@ -3161,6 +3412,14 @@ CORE_METHODS = {
     "bot_actor_widget_answer": MethodContract(BotActorWidgetAnswer, "Answer an exact captured native widget query without changing widget state.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
     "bot_actor_widget_edit": MethodContract(BotActorWidgetEdit, "Change native message widget data using its exact chat/message identity.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
     "bot_actor_shared_widget_edit": MethodContract(BotActorSharedWidgetEdit, "Change public data of a shared widget owned by the selected bot.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
+    "bot_actor_inline_widget_edit": MethodContract(BotActorInlineWidgetEdit, "Edit widget data of an exact observed inline message.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
+    "bot_actor_ephemeral_send": MethodContract(BotActorEphemeralSend, "Send a text/rich ephemeral message to an explicit receiver or captured callback; separate native identity.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
+    "bot_actor_ephemeral_edit": MethodContract(BotActorEphemeralEdit, "Edit an exact ephemeral message by chat, receiver and native ephemeral ID.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
+    "bot_actor_ephemeral_delete": MethodContract(BotActorEphemeralMessage, "Delete an exact ephemeral message by chat, receiver and native ephemeral ID.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
+    "bot_actor_ephemeral_callback": MethodContract(BotActorEphemeralCallback, "Answer an exact captured ephemeral message callback.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
+    "bot_actor_live_photo_send": MethodContract(BotActorLivePhotoSend, "Send a native live photo using distinct photo/video sources.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
+    "bot_actor_live_photo_edit": MethodContract(BotActorLivePhotoEdit, "Replace an exact message with a native live photo.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
+    "bot_actor_topic_action": MethodContract(BotActorTopicAction, "Close, reopen, delete or unpin all messages in an exact bot forum topic.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
     "bot_actor_topic_create": MethodContract(BotActorTopicCreate, "Create a native bot forum topic in a private chat or supergroup; return the provider topic ID.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
     "bot_actor_topic_edit": MethodContract(BotActorTopicEdit, "Edit exact bot forum topic name/icon in private chat or supergroup.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
     "bot_actor_inline_callback": MethodContract(BotActorInlineCallback, "Answer an exact observed inline-message callback for the verified sender.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),

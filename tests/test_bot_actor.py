@@ -67,8 +67,42 @@ class BotActorTests(LifecycleFixture):
                         if self.ack_response_lost:
                             raise TelyxError("outcome_unknown")
                     return copy.deepcopy(self.updates[:params.get("limit",100)])
-                if method in ("editMessageText","editMessageCaption","editMessageReplyMarkup") and "inline_message_id" in params:
+                if method in ("editMessageText","editMessageCaption","editMessageReplyMarkup","editMessageMedia") and "inline_message_id" in params:
                     return True
+                if method.startswith("editEphemeralMessage") or method in (
+                        "deleteEphemeralMessage","closeForumTopic","reopenForumTopic","deleteForumTopic","unpinAllForumTopicMessages"):
+                    return True
+                if "ephemeral_message_parameters" in params:
+                    route=params["ephemeral_message_parameters"]
+                    self.native_id+=1
+                    row={"message_id":0,"ephemeral_message_id":self.native_id,
+                        "chat":{"id":params.get("chat_id",-1000000000101),"type":"supergroup"},
+                        "receiver_user":{"id":999 if self.bad_reply else route.get("receiver_user_id",101)},
+                        "from":{"id":self.mid}}
+                    if "text" in params:
+                        row["text"]=params["text"]
+                    if "rich_message" in params:
+                        row["rich_message"]={"blocks":params["rich_message"].get("blocks",[{"type":"paragraph","text":"parsed"}])}
+                    if "reply_parameters" in params:
+                        row["reply_to_message"]={"message_id":0,"chat":row["chat"],
+                            "receiver_user":row["receiver_user"],
+                            "ephemeral_message_id":params["reply_parameters"]["ephemeral_message_id"]}
+                    if "reply_markup" in params:
+                        row["reply_markup"]=params["reply_markup"]
+                    if "entities" in params:
+                        row["entities"]=params["entities"]
+                    return row
+                if method=="sendLivePhoto" or (method=="editMessageMedia" and params.get("media",{}).get("type")=="live_photo"):
+                    self.native_id+=1
+                    data=params if method=="sendLivePhoto" else params["media"]
+                    static={"file_unique_id":"static-fixture","file_id":"not-in-projection","width":100,"height":100}
+                    row={"message_id":params.get("message_id",self.native_id),
+                         "chat":{"id":params["chat_id"],"type":"private"},"from":{"id":self.mid},
+                         "photo":[static],"live_photo":{"file_unique_id":"motion-fixture","file_id":"not-in-projection",
+                         "photo":[static],"duration":2,"width":100,"height":100},"caption":data.get("caption","")}
+                    if "caption_entities" in data:
+                        row["caption_entities"]=data["caption_entities"]
+                    return row
                 if method in ("sendWidget","sendSharedWidget"):
                     self.native_id+=1
                     widget={"html":params.get("html","<p>Fixture</p>")}
@@ -224,6 +258,14 @@ class BotActorTests(LifecycleFixture):
                     row["chat"]["id"]=999
                 return row
             async def call_files(method,files,**params):
+                if method in ("sendRichMessage","editMessageText","sendLivePhoto") or method.startswith("editEphemeralMessage") or (
+                        method=="editMessageMedia" and params.get("media",{}).get("type")=="live_photo"):
+                    for field,filename,stream,size in files:
+                        raw=stream.read()
+                        self.assertEqual(len(raw),size)
+                        self.assertIn("attach://"+field,json.dumps(params))
+                        self.uploads.append((method,field,filename,raw,copy.deepcopy(params)))
+                    return await call(method,**params)
                 self.calls.append((method,copy.deepcopy(params)))
                 if method==self.reject:
                     raise TelyxError("provider_rejected",provider_code=400)
@@ -1075,5 +1117,130 @@ class BotActorTests(LifecycleFixture):
                                 rich_message={"html":"<b>A</b>","markdown":"**A**"})
         self.assertFalse(invalid["ok"])
         self.assertEqual(self.count("sendRichMessage"),0)
+
+    async def test_nested_rich_media_upload_cached_inline_and_draft(self):
+        raw=b"fixture-photo"
+        ref={"sha256":hashlib.sha256(raw).hexdigest(),"size":len(raw)}
+        await self.good("artifact_put",artifact=ref,offset=0,content_base64=base64.b64encode(raw).decode())
+        rich={"blocks":[{"type":"paragraph","text":["Nested ",{"type":"bold","text":["strong",{"type":"italic","text":" and emphasis"}]}]},
+            {"type":"list","items":[{"has_checkbox":True,"is_checked":True,"blocks":[
+                {"type":"photo","media":{"upload":{"filename":"fixture.jpg","artifact":ref}},
+                 "caption":{"text":"Photo","credit":{"type":"italic","text":"Fixture"}}}]}]},
+            {"type":"collage","blocks":[{"type":"video","media":{"file_id":"fixture-video"}},
+                                       {"type":"photo","media":{"file_id":"fixture-photo"}}]},
+            {"type":"pullquote","text":{"type":"url","text":"Link","url":"https://example.invalid"}},
+            {"type":"map","location":{"latitude":1.0,"longitude":2.0},"zoom":12},
+            {"type":"buttons","buttons":[{"text":"Copy","copy_text":{"text":"fixture"}}]}]}
+        args={"chat_id":101,"rich_message":rich}
+        result=await self.call("bot_actor_rich_send","rich-multipart",**args)
+        self.assertTrue(result["ok"],result)
+        self.assertEqual(await self.call("bot_actor_rich_send","rich-multipart",**args),result)
+        self.assertEqual(self.count("sendRichMessage"),1)
+        native=self.uploads[-1]
+        self.assertEqual(native[1:4],("content0","fixture.jpg",raw))
+        block=native[4]["rich_message"]["blocks"][1]["items"][0]["blocks"][0]
+        self.assertEqual(block["photo"],{"type":"photo","media":"attach://content0"})
+        self.assertNotIn("upload",json.dumps(native[4]))
+        retained=json.loads(self.core.journal.db.execute("select intent from operations where id='rich-multipart'").fetchone()[0])
+        self.assertEqual(retained["content_files"][0]["artifact"],ref)
+        await self.good("bot_actor_rich_edit","rich-edit-multipart",chat_id=101,
+            message_id=result["result"]["message_id"],rich_message={
+                "markdown":"![fixture](tg://photo?id=fixture)",
+                "media":[{"id":"fixture","type":"photo","media":{"upload":{"filename":"fixture.jpg","artifact":ref}}}]})
+        self.assertEqual(self.uploads[-1][4]["rich_message"]["media"],[
+            {"id":"fixture","media":{"type":"photo","media":"attach://content0"}}])
+        blocked=await self.call("bot_actor_draft_send","rich-draft-upload",chat_id=101,draft_id=7,rich_message=rich)
+        self.assertFalse(blocked["ok"],blocked)
+        self.assertEqual(self.count("sendRichMessageDraft"),0)
+        await self.good("bot_actor_draft_send","rich-cached-draft",chat_id=101,draft_id=7,
+            rich_message={"blocks":[{"type":"photo","media":{"file_id":"fixture-photo"}}]})
+        await self.good("bot_actor_draft_send","thinking-draft",chat_id=101,draft_id=8)
+        self.assertEqual(next(p for m,p in self.calls if m=="sendMessageDraft")["text"],"")
+
+    async def test_ephemeral_namespace_callback_and_replay(self):
+        chat=-1000000000101
+        result=await self.call("bot_actor_ephemeral_send","ephemeral",chat_id=chat,receiver_user_id=101,
+                               text="Private fixture",inline_keyboard=[[{"text":"OK","callback_data":"ok"}]])
+        self.assertTrue(result["ok"],result)
+        r=result["result"];eid=r["ephemeral_message_id"]
+        self.assertEqual(r["message_id"],0)
+        self.assertFalse(r["ordinary_message_available"])
+        self.assertFalse(r["delivery_verified"])
+        replay=await self.call("bot_actor_ephemeral_send","ephemeral",chat_id=chat,receiver_user_id=101,
+                               text="Private fixture",inline_keyboard=[[{"text":"OK","callback_data":"ok"}]])
+        self.assertEqual(result,replay)
+        self.assertEqual(self.count("sendMessage"),1)
+        self.updates=[{"update_id":1,"callback_query":{"id":"ephemeral-cb","from":{"id":101},
+             "message":{"message_id":0,"ephemeral_message_id":eid,"receiver_user":{"id":101},
+                        "chat":{"id":chat,"type":"supergroup"},"from":{"id":self.mid}},"data":"ok"}}]
+        page=await self.good("bot_actor_updates_capture")
+        self.assertIn(101,page["updates"][0]["related_peer_ids"])
+        await self.good("bot_actor_updates_ack","ephemeral-ack",update_keys=page["update_keys"])
+        common={"chat_id":chat,"receiver_user_id":101,"ephemeral_message_id":eid}
+        key=page["update_keys"][0]
+        bad=await self.call("bot_actor_ephemeral_callback","ephemeral-wrong",**{**common,"receiver_user_id":405},
+                            callback_query_id="ephemeral-cb",update_key=key)
+        self.assertFalse(bad["ok"])
+        self.assertEqual(self.count("answerCallbackQuery"),0)
+        await self.good("bot_actor_ephemeral_callback","ephemeral-callback",**common,
+                        callback_query_id="ephemeral-cb",update_key=key)
+        await self.good("bot_actor_ephemeral_edit","ephemeral-edit",**common,rich_message={"markdown":"**Edited**"})
+        await self.good("bot_actor_ephemeral_edit","ephemeral-media",**common,media={"type":"photo","source":{"file_id":"photo"}})
+        await self.good("bot_actor_ephemeral_send","ephemeral-reply",callback_query_id="ephemeral-cb",
+                        update_key=key,text="Reply")
+        await self.good("bot_actor_ephemeral_delete","ephemeral-delete",**common)
+        self.assertEqual(self.count("deleteMessage"),0)
+        self.assertEqual(self.count("deleteEphemeralMessage"),1)
+        self.account.ai_access=AccountAccess(mode="custom_access",methods=["bot_actor_ephemeral_send"],
+                                              peer_ids=[chat,self.mid])
+        denied=await self.call("bot_actor_ephemeral_send","ephemeral-denied",chat_id=chat,receiver_user_id=101,text="No")
+        self.assertFalse(denied["ok"])
+        self.assertEqual(self.count("sendMessage"),2)
+
+    async def test_live_photo_and_inline_widget_media_family(self):
+        raw=b"synthetic-photo"
+        photo={"upload":{"filename":"photo.jpg","content_base64":base64.b64encode(raw).decode()}}
+        video={"upload":{"filename":"video.mp4","content_base64":base64.b64encode(b"synthetic-motion").decode()}}
+        result=await self.good("bot_actor_live_photo_send","live-photo",chat_id=101,photo=photo,video=video,caption="Fixture")
+        self.assertEqual(result["media"]["live_photo"]["file_unique_id"],"motion-fixture")
+        self.assertEqual(result["live_photo_static"]["file_unique_id"],"static-fixture")
+        self.assertFalse(result["delivery_bytes_verified"])
+        params=self.uploads[-1][4]
+        self.assertEqual((params["photo"],params["live_photo"]),("attach://content0","attach://content1"))
+        await self.good("bot_actor_live_photo_edit","live-photo-edit",chat_id=101,message_id=result["message_id"],
+                        photo={"file_id":"static"},video={"file_id":"motion"})
+        self.updates=[
+            {"update_id":1,"inline_query":{"id":"widget-inline","from":{"id":101},"query":"test","offset":""}},
+            {"update_id":2,"chosen_inline_result":{"result_id":"widget","from":{"id":101},"query":"test","inline_message_id":"widget-message"}},
+        ]
+        page=await self.good("bot_actor_updates_capture")
+        await self.good("bot_actor_updates_ack","new-inline-ack",update_keys=page["update_keys"])
+        await self.good("bot_actor_inline_answer","widget-results",sender_id=101,query_id="widget-inline",
+                        update_key=page["update_keys"][0],results=[
+            {"kind":"widget_article","id":"widget","title":"Fixture","html":"<p>Fixture</p>"},
+            {"kind":"shared_widget_article","id":"shared","title":"Reuse","widget_id":"widget-id","chat_data":"fixture"}])
+        native=next(p["results"] for m,p in self.calls if m=="answerInlineQuery")
+        self.assertEqual(native[0]["input_message_content"],{"html":"<p>Fixture</p>"})
+        self.assertEqual(native[1]["input_message_content"],{"widget_id":"widget-id","chat_data":"fixture"})
+        selector={"sender_id":101,"inline_message_id":"widget-message","update_key":page["update_keys"][1]}
+        await self.good("bot_actor_inline_widget_edit","inline-widget-edit",**selector,chat_data="new")
+        await self.good("bot_actor_inline_edit","inline-media",**selector,media={"type":"photo","source":{"file_id":"photo"}})
+        for action in ("close","reopen","unpin_all","delete"):
+            await self.good("bot_actor_topic_action","topic-"+action,chat_id=101,topic_id=7,action=action)
+
+    async def test_rich_scenario_can_use_staged_artifact_reference(self):
+        await self.good("bot_actor_identity")
+        raw=b"scenario-rich"
+        artifact={"sha256":hashlib.sha256(raw).hexdigest(),"size":len(raw)}
+        await self.good("artifact_put",artifact=artifact,offset=0,content_base64=base64.b64encode(raw).decode())
+        plan={"run_id":"rich-upload-workflow","steps":[
+            {"id":"stage","action":"fixture","args":{"value":artifact}},
+            {"id":"send","action":"bot_actor_rich_send","scope":SCOPE,"args":{"chat_id":101,
+                "rich_message":{"blocks":[{"type":"document","media":{"upload":{"filename":"fixture.bin",
+                    "artifact":{"$ref":"stage","path":["result"]}}}}]}}}]}
+        result=await self.core.dispatch("scenario_run",plan)
+        self.assertTrue(result["ok"],result)
+        self.assertEqual(await self.core.dispatch("scenario_run",plan),result)
+        self.assertEqual(self.count("sendRichMessage"),1)
 
 del LifecycleFixture

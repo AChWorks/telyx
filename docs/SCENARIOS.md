@@ -617,7 +617,10 @@ Use `bot_actor_identity`, `bot_actor_chat_read`, `bot_actor_member_read`,
 `bot_actor_guest_answer`, `bot_actor_rich_send`, `bot_actor_rich_edit`,
 `bot_actor_draft_send`, `bot_actor_topic_create`, `bot_actor_topic_edit`,
 `bot_actor_widget_send`, `bot_actor_shared_widget_send`, `bot_actor_widget_answer`,
-`bot_actor_widget_edit`, `bot_actor_shared_widget_edit`,
+`bot_actor_widget_edit`, `bot_actor_shared_widget_edit`, `bot_actor_inline_widget_edit`,
+`bot_actor_ephemeral_send`, `bot_actor_ephemeral_edit`, `bot_actor_ephemeral_delete`,
+`bot_actor_ephemeral_callback`, `bot_actor_live_photo_send`, `bot_actor_live_photo_edit`,
+`bot_actor_topic_action`,
 `managed_bot_access_read` and
 `managed_bot_access_set` in typed scenarios. The scope selects the acting
 bot; destination IDs are explicit action arguments. Reference the returned
@@ -638,6 +641,15 @@ topic message or draft. A draft acknowledgement does not imply a persisted
 message. Widget workflows can reference the returned `widget.id` to
 resend or update shared widgets, and captured update keys to answer
 widget queries. Widget rendering needs independent real-client evidence.
+Rich media accepts staged scoped artifacts, including nested references
+to an earlier fixture's artifact ID/size; use the same acting-bot scope.
+Inline edits require captured inline-message evidence and native eligible
+media sources. For ephemeral follow-ups, reference the returned
+`ephemeral_message_id`, `chat_id` and `receiver_user_id` rather than a
+persistent message ID. Recipient ephemeral observations are distinct
+from history and may expire. Use `live_photo_component` on download
+actions to verify photo and motion bytes separately. Provider
+acknowledgements never substitute for independent client observations.
 The typed inline answer accepts either the existing `articles`
 or `results` (rich/text articles, contact/location or cached media).
 Use the ordinary durable operation IDs and recovery

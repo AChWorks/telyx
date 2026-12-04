@@ -387,6 +387,24 @@ def artifact_literals(value):
             for key, item in value.items()}
 
 
+def bot_content_literals(value):
+    """Validate known nested content around typed prior-step file references."""
+    if isinstance(value,list):
+        return [bot_content_literals(item) for item in value]
+    if not isinstance(value,dict) or "$ref" in value:
+        return value
+    placeholders={"file_id":"reference","url":"https://example.invalid/fixture",
+                  "filename":"fixture","content_base64":"",
+                  "artifact":{"sha256":"0"*64,"size":0},
+                  "upload":{"filename":"fixture","content_base64":""}}
+    result={}
+    for key,item in value.items():
+        if key in placeholders:
+            item=reference_placeholder(item,placeholders[key])
+        result[key]=artifact_literals(item) if key=="artifact" else bot_content_literals(item)
+    return result
+
+
 def native_payload_literals(value, key):
     if not isinstance(value, dict):
         return value
@@ -574,7 +592,9 @@ def validate_literals(step, run_id):
                     raise TelyxError("invalid_request")
                 TypeAdapter(field.rebuild_annotation()).validate_python(literal,strict=True)
                 continue
-            literal = (entity_literals(value) if key == "entities" else artifact_literals(value) if key == "artifact"
+            literal = (bot_content_literals(value) if step.action in BOT_ACTOR_METHODS and key in (
+                           "rich_message","media","photo","video","results","result") else
+                       entity_literals(value) if key == "entities" else artifact_literals(value) if key == "artifact"
                        else native_payload_literals(value, key) if (step.action in PAYLOAD_MUTATIONS and key in ("payload","button")
                            or step.action=="bot_share_peers" and key=="button")
                        else {k:reference_placeholder(v,"reference" if k=="target" else 1) for k,v in value.items()}

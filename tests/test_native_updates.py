@@ -51,6 +51,24 @@ class NativeUpdateTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(r["ok"],r)
         return r["result"]
 
+    async def test_ephemeral_update_routing_separate_ids_and_receiver(self):
+        await self.establish("supergroup")
+        peer=types.PeerChannel(SUPERGROUP.id)
+        msg=types.EphemeralMessage(4,types.PeerUser(HUMAN.id),101,NOW,"private fixture",
+                                   peer_id=peer,top_msg_id=7)
+        await self.emit(types.UpdateNewEphemeralMessage(msg))
+        msg.message="changed"
+        await self.emit(types.UpdateEditEphemeralMessage(msg))
+        await self.emit(types.UpdateDeleteEphemeralMessages(peer,[4]))
+        rows=await self.peer_events("supergroup")
+        self.assertEqual([row["kind"] for row in rows],["ephemeral_message_new","ephemeral_message_edit","ephemeral_messages_deleted"])
+        self.assertEqual(rows[0]["ephemeral_message_id"],4)
+        self.assertEqual(rows[0]["receiver_user_id"],101)
+        self.assertFalse(rows[0]["persistent_message"])
+        self.assertNotIn("private fixture",str(rows))
+        self.assertNotEqual(rows[0]["text_sha256"],rows[1]["text_sha256"])
+        self.assertEqual(rows[2]["ephemeral_message_ids"],[4])
+
     async def test_participant_namespaces_exact_routing_and_private_invites_not_retained(self):
         await self.establish("group","channel","supergroup")
         invite=types.ChatInviteExported("https://t.me/+fixture-private-invite",101,NOW)

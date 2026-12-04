@@ -22,7 +22,7 @@ def media_metadata(media):
     if payload is not None:
         return payload
     if isinstance(media, types.MessageMediaPhoto):
-        kind, item = "photo", media.photo
+        kind, item = ("live_photo" if media.live_photo else "photo"), media.photo
     elif isinstance(media, types.MessageMediaDocument):
         kind, item = "document", media.document
         if isinstance(item, types.Document):
@@ -42,6 +42,15 @@ def media_metadata(media):
         # contacts, geo coordinates, access tokens or external URLs.
         return {"kind": type(media).__name__}
     result = {"kind": kind}
+    if kind=="live_photo":
+        # Static image and motion document are independently identified.
+        if isinstance(item,types.Photo):
+            result["photo_id"]=item.id
+        if isinstance(media.video,types.Document):
+            f=File(media.video)
+            result["video"]={"document_id":media.video.id,
+                **{key:getattr(f,key) for key in ("size","mime_type","duration","width","height")
+                   if getattr(f,key) is not None}}
     if isinstance(item, (types.Document, types.Photo)):
         f = File(item)
         fields = ("name", "mime_type", "size", "duration", "title", "performer", "emoji")
@@ -119,7 +128,12 @@ def media_fidelity(media):
     elif isinstance(media,types.MessageMediaPhoto):
         if not isinstance(media.photo,types.Photo):
             raise TelyxError("native_photo_identity_unconfirmed")
-        media_value=("photo",media.photo.id)
+        if media.live_photo:
+            if not isinstance(media.video,types.Document):
+                raise TelyxError("native_live_photo_identity_unconfirmed")
+            media_value=("live_photo",media.photo.id,media.video.id)
+        else:
+            media_value=("photo",media.photo.id)
     elif media is None or isinstance(media,types.MessageMediaEmpty):
         media_value=("none",None)
     else:

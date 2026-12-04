@@ -141,6 +141,42 @@ class NativeMediaTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(media_summary(types.MessageMediaUnsupported()),
                          {"kind": "MessageMediaUnsupported"})
 
+    async def test_live_photo_keeps_both_native_components(self):
+        from telyx.native_file_content import media_fidelity
+        live=photo()
+        live.live_photo=True
+        live.video=document(types.DocumentAttributeVideo(duration=2,w=100,h=150)).document
+        result=media_summary(live)
+        self.assertEqual(result["kind"],"live_photo")
+        self.assertEqual(result["photo_id"],988)
+        self.assertEqual(result["video"]["document_id"],987)
+        self.assertEqual(media_fidelity(live),("live_photo",988,987))
+        self.assertNotIn("synthetic-reference",str(result))
+
+    async def test_live_photo_download_selects_independent_components(self):
+        live = photo()
+        live.live_photo = True
+        live.video = document(types.DocumentAttributeVideo(duration=2,w=100,h=150)).document
+        native = message(live)
+        self.client.get_messages.return_value = native
+        self.downloaded(b"p" * 400)
+        still = await self.session.download_media("probe",71,False)
+        self.assertEqual(still["live_photo_component"],"photo")
+        self.assertEqual(still["content_size"],400)
+        self.assertEqual(still["photo_variant"],"x")
+        self.downloaded(CONTENT)
+        motion = await self.session.download_media("probe",71,True,live_photo_component="video")
+        self.assertEqual(motion["live_photo_component"],"video")
+        self.assertEqual(motion["content_base64"],CONTENT64)
+        self.assertNotIn("photo_variant",motion)
+        self.client.download_media.assert_awaited_with(live.video,file=bytes)
+        live.video = None
+        with self.assertRaisesRegex(TelyxError,"live_photo_video_unavailable"):
+            await self.session.download_media("probe",71,False,live_photo_component="video")
+        self.client.get_messages.return_value = message(photo())
+        with self.assertRaisesRegex(TelyxError,"live_photo_required"):
+            await self.session.download_media("probe",71,False,live_photo_component="video")
+
     async def test_history_does_not_accept_foreign_chat(self):
         self.client.get_messages.return_value = [message(document(), peer=203)]
         with self.assertRaisesRegex(TelyxError, "history_message_mismatch"):

@@ -12,6 +12,7 @@ from .config import TelyxError
 from .message_content import redact_projected_links
 from .store import digest, encode
 from .models import Scope
+from .native_bot_content import ContentFiles
 from .native_payload import comparable_contact, comparable_payload
 
 ENTITIES = {
@@ -114,12 +115,23 @@ def inline_result(item):
         if item.description is not None:
             row["description"]=item.description
         if kind=="rich_article":
-            row["input_message_content"]={"rich_message":item.rich_message.model_dump(exclude_none=True)}
+            row["input_message_content"]={"rich_message":ContentFiles(uploads=False,urls=False).rich(item.rich_message)}
         else:
             content={"message_text":item.text}
             if item.entities is not None:
                 content["entities"]=text_entities(item.entities)
             row["input_message_content"]=content
+    elif kind in ("widget_article","shared_widget_article"):
+        row.update(type="article",title=item.title)
+        if item.description is not None:
+            row["description"]=item.description
+        names=("html","width","height","public_data","chat_data","caption","show_caption_above_media",
+               "allow_queries","is_shared") if kind=="widget_article" else (
+                   "widget_id","chat_data","caption","show_caption_above_media")
+        content={k:getattr(item,k) for k in names if getattr(item,k) is not None}
+        if item.entities is not None:
+            content["caption_entities"]=text_entities(item.entities)
+        row["input_message_content"]=content
     elif kind=="payload":
         payload=item.payload.model_dump(exclude_none=True,exclude={"kind"})
         if "accuracy_radius" in payload:
@@ -147,8 +159,16 @@ def message_projection(value):
     if type(mid) is not int or mid<0:
         raise TelyxError("bot_actor_message_unconfirmed")
     row={"message_id":mid,**chat_projection(value.get("chat"))}
-    if mid==0:
+    if mid==0 or "ephemeral_message_id" in value:
         row["ordinary_message_available"]=False
+    if "ephemeral_message_id" in value:
+        eid=value["ephemeral_message_id"]
+        if type(eid) is not int:
+            raise TelyxError("bot_actor_ephemeral_identity_unconfirmed")
+        row["ephemeral_message_id"]=eid
+        row["receiver_user_id"]=user_id(value.get("receiver_user"))
+    elif value.get("receiver_user") is not None:
+        row["receiver_user_id"]=user_id(value["receiver_user"])
     for key in ("text","caption","date","edit_date","business_connection_id"):
         if key in value:
             row[key]=value[key]
@@ -168,7 +188,14 @@ def message_projection(value):
         reply=value["reply_to_message"]
         if not isinstance(reply,dict):
             raise TelyxError("bot_actor_reply_unconfirmed")
-        row["reply_to"]=require_id(reply.get("message_id"))
+        if "ephemeral_message_id" in reply:
+            if type(reply["ephemeral_message_id"]) is not int:
+                raise TelyxError("bot_actor_reply_unconfirmed")
+            row["reply_ephemeral_message_id"]=reply["ephemeral_message_id"]
+            if reply.get("receiver_user") is not None:
+                row["reply_receiver_user_id"]=user_id(reply["receiver_user"])
+        else:
+            row["reply_to"]=require_id(reply.get("message_id"))
         if reply.get("chat") is not None:
             row["reply_chat_id"]=chat_projection(reply["chat"])["chat_id"]
     for key in ("entities","caption_entities"):
@@ -181,7 +208,7 @@ def message_projection(value):
             row["inline_keyboard"]=[[{k:b[k] for k in ("text","callback_data","url") if k in b}
                 for b in buttons if isinstance(b,dict)] for buttons in keyboard if isinstance(buttons,list)]
     row["media_kinds"]=[kind for kind in ("animation","audio","document","photo","sticker","video",
-                                           "video_note","voice","contact","location","poll","venue")
+                                           "video_note","voice","contact","location","poll","venue","live_photo")
                         if kind in value]
     if "contact" in value and isinstance(value["contact"],dict):
         contact=value["contact"]
@@ -203,6 +230,14 @@ def message_projection(value):
                 "width","height","duration") if key in item}
     if media:
         row["media"]=media
+    if isinstance(value.get("live_photo"),dict):
+        live=value["live_photo"]
+        if "live_photo" in media:
+            static=live.get("photo",value.get("photo"))
+            if isinstance(static,list) and static and isinstance(static[-1],dict):
+                item=static[-1]
+                if isinstance(item.get("file_unique_id"),str):
+                    row["live_photo_static"]={key:item[key] for key in ("file_unique_id","width","height","file_size") if key in item}
     if isinstance(value.get("forward_origin"),dict):
         row["forward_origin"]=origin_projection(value["forward_origin"])
     if isinstance(value.get("poll"),dict):
@@ -286,7 +321,7 @@ def poll_projection(value):
 
 def verify_route(value,req,bot_id,business):
     row=message_projection(value)
-    if row["message_id"]<=0:
+    if row["message_id"]<=0 or "ephemeral_message_id" in row:
         raise TelyxError("bot_actor_message_not_yet_available")
     if row["chat_id"]!=req.chat_id or row.get("business_connection_id")!=getattr(req,"business_connection_id",None):
         raise TelyxError("bot_actor_message_scope_mismatch")
@@ -497,7 +532,8 @@ def service_metadata(value):
 
 def related_message_peers(message):
     peers={message[key] for key in ("chat_id","sender_id","sender_chat_id","sender_business_bot_id",
-        "reply_chat_id","thread_peer_id","via_bot_id","guest_bot_caller_id","guest_bot_caller_chat_id")
+        "reply_chat_id","thread_peer_id","via_bot_id","guest_bot_caller_id","guest_bot_caller_chat_id",
+        "receiver_user_id","reply_receiver_user_id")
         if type(message.get(key)) is int}
     origin=message.get("forward_origin",{})
     peers.update(origin[key] for key in ("sender_id","sender_chat_id","source_chat_id") if type(origin.get(key)) is int)
@@ -688,7 +724,7 @@ class BotActor:
 
     def input_ids(self,req):
         return [mid for mid in (getattr(req,"chat_id",None),getattr(req,"source_chat_id",None),
-                                getattr(req,"user_id",None),getattr(req,"sender_id",None),
+                                getattr(req,"user_id",None),getattr(req,"sender_id",None),getattr(req,"receiver_user_id",None),
                                 getattr(req,"managed_bot_id",None),*getattr(req,"added_user_ids",[]))
                 if mid is not None]
 
@@ -808,7 +844,11 @@ class BotActor:
             self.authorize(req,method,*self.input_ids(req))
             if method=="bot_actor_identity":
                 value=await self.lifecycle.verified_bot_info(api,self.lifecycle.target(req),bot["bot_id"])
-                result={k:v for k,v in value.items() if k in ("id","username","first_name","is_bot") or type(v) is bool}
+                from .bot_settings import feature_values
+                result={**{k:v for k,v in value.items() if k in ("id","username","first_name","is_bot")},
+                        **feature_values(value)}
+                if isinstance(value.get("active_usernames"),list) and all(isinstance(x,str) for x in value["active_usernames"]):
+                    result["active_usernames"]=value["active_usernames"]
             elif method=="bot_actor_chat_read":
                 result=chat_projection(await api.call("getChat",chat_id=req.chat_id),req.chat_id)
             elif method=="bot_actor_member_read":
@@ -858,7 +898,8 @@ class BotActor:
             if (record is None or record.get("outcome")!="confirmed"
                     or record.get("identity")!=self.core.journal.recorded_identity(scope,verified=True)
                     or intent.get("action") not in ("bot_actor_send","bot_actor_send_media","bot_actor_send_payload",
-                        "bot_actor_send_album","bot_actor_edit_media",
+                        "bot_actor_send_album","bot_actor_edit_media","bot_actor_rich_send","bot_actor_rich_edit",
+                        "bot_actor_live_photo_send","bot_actor_live_photo_edit",
                         "bot_actor_poll_send","bot_actor_edit","bot_actor_caption_set","bot_actor_keyboard_set")):
                 raise TelyxError("bot_actor_business_message_unconfirmed",effect_dispatched=False)
             self.core.authority.check_related_evidence(req,method,intent["action"],row,intent,record.get("progress"))
@@ -891,6 +932,27 @@ class BotActor:
                 for item in files:
                     item.attach_store(store)
         expected_markup=markup(req)
+        content=ContentFiles(uploads=method not in ("bot_actor_inline_edit","bot_actor_draft_send"),
+                             urls=method!="bot_actor_draft_send")
+        prepared={}
+        rich=getattr(req,"rich_message",None)
+        if rich is not None:
+            if method=="bot_actor_inline_edit":
+                content.allow_urls=False
+            prepared["rich_message"]=content.rich(rich)
+        if method in ("bot_actor_inline_edit","bot_actor_ephemeral_edit") and req.media is not None:
+            media=content.media(req.media.type,req.media.source)
+            if req.media.caption is not None:
+                media["caption"]=req.media.caption
+            if req.media.entities is not None:
+                media["caption_entities"]=text_entities(req.media.entities)
+            prepared["media"]=media
+        if method in ("bot_actor_live_photo_send","bot_actor_live_photo_edit"):
+            prepared.update(photo=content.source(req.photo),video=content.source(req.video))
+        if any(item.artifact is not None for _,item in content.files):
+            store=self.core.artifacts(Scope(network=req.network,account=req.account,target=req.target),scope)
+            for _,item in content.files:
+                item.attach_store(store)
         if method=="bot_actor_inline_answer":
             for item in req.articles if req.articles is not None else req.results:
                 inline_result(item)
@@ -901,6 +963,11 @@ class BotActor:
                 "parameters_sha256":digest(req.model_dump(mode="json",exclude={"operation_id"}))}
         if method=="bot_actor_widget_edit":
             intent["shared_public_data_effect_possible"]=req.public_data is not None
+        if content.files:
+            intent["content_files"]=[{"field":field,
+                "artifact":item.artifact.model_dump() if item.artifact is not None else None,
+                "content_sha256":item.content_ref.sha256,"content_size":item.content_ref.size}
+                for field,item in content.files]
         if files:
             def evidence(item):
                 return {"artifact":item.artifact.model_dump() if item.artifact is not None else None,
@@ -944,7 +1011,8 @@ class BotActor:
                     matches=[row for row in candidates if row["kind"]=="callback_query"
                              and row.get("callback_query_id")==req.callback_query_id
                              and row.get("message",{}).get("chat_id")==req.chat_id
-                             and row.get("message",{}).get("message_id")==req.message_id]
+                             and row.get("message",{}).get("message_id")==req.message_id
+                             and "ephemeral_message_id" not in row.get("message",{})]
                     if len(matches)!=1:
                         raise TelyxError("bot_actor_callback_not_observed")
                     affected.update(matches[0]["related_peer_ids"])
@@ -961,7 +1029,7 @@ class BotActor:
                     if len(matches)!=1:
                         raise TelyxError("bot_actor_inline_query_not_observed",effect_dispatched=False)
                     affected.update(matches[0]["related_peer_ids"])
-                if method in ("bot_actor_guest_answer","bot_actor_inline_edit"):
+                if method in ("bot_actor_guest_answer","bot_actor_inline_edit","bot_actor_inline_widget_edit"):
                     candidates=await self.observed(req,method,api,scope)
                     if method=="bot_actor_guest_answer":
                         matches=[row for row in candidates if row["kind"]=="guest_message"
@@ -973,11 +1041,42 @@ class BotActor:
                                  and row.get("sender_id")==req.sender_id]
                     if len(matches)!=1:
                         raise TelyxError("bot_actor_query_not_observed",effect_dispatched=False)
-                    if method=="bot_actor_inline_edit":
+                    if method in ("bot_actor_inline_edit","bot_actor_inline_widget_edit"):
                         # Telegram's inline message identifier has no verified
                         # destination chat. Use existing unknown-peer authority.
                         self.core.authority.check_peer_result(req,method,None)
                     affected.update(matches[0]["related_peer_ids"])
+                # Ephemeral replies use the callback sender, not an untrusted
+                # numeric chat guess. The existing peer authority applies to
+                # every observed identity and to an unknown inline destination.
+                ephemeral_route={}
+                if method in ("bot_actor_ephemeral_send","bot_actor_ephemeral_callback"):
+                    if req.callback_query_id is not None:
+                        candidates=await self.observed(req,method,api,scope)
+                        matches=[row for row in candidates if row["kind"]=="callback_query"
+                                 and row.get("callback_query_id")==req.callback_query_id]
+                        if len(matches)!=1:
+                            raise TelyxError("bot_actor_callback_not_observed",effect_dispatched=False)
+                        match=matches[0]
+                        message=match.get("message",{})
+                        sender=match.get("sender_id")
+                        chat=message.get("chat_id")
+                        if (type(sender) is not int or
+                                req.receiver_user_id is not None and req.receiver_user_id!=sender or
+                                req.chat_id is not None and chat is not None and req.chat_id!=chat):
+                            raise TelyxError("bot_actor_ephemeral_scope_mismatch",effect_dispatched=False)
+                        if method=="bot_actor_ephemeral_callback" and (
+                                chat!=req.chat_id or message.get("ephemeral_message_id")!=req.ephemeral_message_id
+                                or message.get("receiver_user_id")!=req.receiver_user_id):
+                            raise TelyxError("bot_actor_ephemeral_scope_mismatch",effect_dispatched=False)
+                        if method=="bot_actor_ephemeral_send" and req.replace_callback_query_message and "ephemeral_message_id" in message:
+                            raise TelyxError("provider_ephemeral_edit_required",effect_dispatched=False)
+                        if chat is None:
+                            self.core.authority.check_peer_result(req,method,None)
+                        ephemeral_route={"receiver_user_id":sender,"chat_id":chat}
+                        affected.update(match["related_peer_ids"])
+                    else:
+                        ephemeral_route={"receiver_user_id":req.receiver_user_id,"chat_id":req.chat_id}
                 if method=="bot_actor_widget_answer":
                     candidates=await self.observed(req,method,api,scope)
                     matches=[row for row in candidates if row["kind"] in ("widget_query","shared_widget_query")
@@ -1032,16 +1131,19 @@ class BotActor:
                 try:
                     def record_media_ack(rows):
                         for row in rows:
+                            if "ephemeral_message_id" in row:
+                                affected.update(related_message_peers(row))
                             if row.get("thread_peer_id") is not None:
                                 affected.add(row["thread_peer_id"])
                         self.authorize(req,method,*affected)
                         self.core.journal.progress(req.operation_id,self.project({"stage":"native_bot_media_ack",
                             "bot_actor_id":expected,"affected_peer_ids":sorted(affected),
                             "messages":[{k:row[k] for k in ("chat_id","message_id","media_group_id",
-                                "topic_id","business_connection_id","thread_peer_id") if k in row}
+                                "topic_id","business_connection_id","thread_peer_id",
+                                "receiver_user_id","ephemeral_message_id") if k in row}
                                 for row in rows]},token))
                     result=await self.effect(method,req,api,actor,business,expected_entities,expected_markup,
-                                             record_media_ack)
+                                             record_media_ack,content,prepared,ephemeral_route)
                 except TelyxError as exc:
                     # A native 4xx on a single effect is definitive. A
                     # rejection of post-effect readback is not.
@@ -1051,6 +1153,8 @@ class BotActor:
                     raise
                 if result.get("thread_peer_id") is not None:
                     affected.add(result["thread_peer_id"])
+                if method=="bot_actor_ephemeral_send":
+                    affected.update(related_message_peers(result))
                 self.authorize(req,method,*affected)
                 return self.project({**actor,**result,"affected_peer_ids":sorted(affected)},token)
         return invoke,intent
@@ -1068,7 +1172,7 @@ class BotActor:
             params["reply_parameters"]={"message_id":req.reply_to,"allow_sending_without_reply":False}
         return params
 
-    async def effect(self,method,req,api,actor,business,entities,keyboard,record_media_ack):
+    async def effect(self,method,req,api,actor,business,entities,keyboard,record_media_ack,content,prepared,ephemeral_route):
         basis="native_bot_api_acknowledgement"
         if method=="bot_actor_transfer":
             params=self.send_arguments(req,None,None)
@@ -1185,37 +1289,120 @@ class BotActor:
             return {"chat_id":req.chat_id,"guest_query_id":req.guest_query_id,
                     "inline_message_id":value["inline_message_id"],"result_id":req.result.id,
                     "answered":True,"basis":basis}
-        if method=="bot_actor_inline_edit":
-            params={"inline_message_id":req.inline_message_id}
+        if method in ("bot_actor_inline_edit","bot_actor_ephemeral_edit"):
+            inline=method=="bot_actor_inline_edit"
+            prefix="editMessage" if inline else "editEphemeralMessage"
+            params={"inline_message_id":req.inline_message_id} if inline else {
+                "chat_id":req.chat_id,"receiver_user_id":req.receiver_user_id,
+                "ephemeral_message_id":req.ephemeral_message_id}
+            result=({"sender_id":req.sender_id,"inline_message_id":req.inline_message_id}
+                    if inline else dict(params))
             if keyboard is not None:
                 params["reply_markup"]=keyboard
             if req.text is not None or req.rich_message is not None:
-                native="editMessageText"
+                native=prefix+"Text"
                 if req.rich_message is not None:
-                    params["rich_message"]=req.rich_message.model_dump(exclude_none=True)
+                    params["rich_message"]=prepared["rich_message"]
                 else:
                     params["text"]=req.text
                     if entities is not None:
                         params["entities"]=entities
             elif req.caption is not None:
-                native="editMessageCaption"
+                native=prefix+"Caption"
                 params["caption"]=req.caption
                 if entities is not None:
                     params["caption_entities"]=entities
+            elif req.media is not None:
+                native=prefix+"Media"
+                params["media"]=prepared["media"]
             else:
-                native="editMessageReplyMarkup"
+                native=prefix+"ReplyMarkup"
+            if await content.call(api,native,**params) is not True:
+                raise TelyxError("bot_actor_inline_edit_unconfirmed" if inline else "bot_actor_ephemeral_edit_unconfirmed")
+            return {**result,"edited":True,"content_verified":False,"basis":basis}
+        if method=="bot_actor_ephemeral_send":
+            params=self.send_arguments(req,None,keyboard)
+            if req.receiver_user_id is None:
+                params.pop("chat_id",None)
+            elif req.chat_id is None:
+                if ephemeral_route["chat_id"] is None:
+                    raise TelyxError("bot_actor_ephemeral_chat_required",effect_dispatched=False)
+                params["chat_id"]=ephemeral_route["chat_id"]
+            native_route={k:getattr(req,k) for k in ("receiver_user_id","callback_query_id",
+                         "replace_callback_query_message") if getattr(req,k) is not None}
+            params["ephemeral_message_parameters"]=native_route
+            if req.reply_to_ephemeral_id is not None:
+                params["reply_parameters"]={"ephemeral_message_id":req.reply_to_ephemeral_id}
+            if req.rich_message is not None:
+                native="sendRichMessage"
+                params["rich_message"]=prepared["rich_message"]
+            else:
+                native="sendMessage"
+                params["text"]=req.text
+                if entities is not None:
+                    params["entities"]=entities
+            row=message_projection(await content.call(api,native,**params))
+            if ("ephemeral_message_id" not in row or row.get("receiver_user_id")!=ephemeral_route["receiver_user_id"]
+                    or ephemeral_route["chat_id"] is not None and row["chat_id"]!=ephemeral_route["chat_id"]
+                    or row.get("sender_id")!=actor["bot_id"]
+                    or req.topic_id is not None and row.get("topic_id")!=req.topic_id):
+                raise TelyxError("bot_actor_ephemeral_scope_mismatch")
+            record_media_ack([row])
+            if req.text is not None and row.get("text")!=req.text or req.rich_message is not None and "rich_content" not in row:
+                raise TelyxError("bot_actor_ephemeral_content_unconfirmed")
+            if req.reply_to_ephemeral_id is not None and (
+                    row.get("reply_ephemeral_message_id")!=req.reply_to_ephemeral_id):
+                raise TelyxError("bot_actor_ephemeral_reply_unconfirmed")
+            verify_format(row,entities,keyboard)
+            return {**row,"delivery_verified":False,"basis":"native_bot_api_ephemeral_acknowledgement"}
+        if method in ("bot_actor_ephemeral_delete","bot_actor_ephemeral_callback"):
+            result={"chat_id":req.chat_id,"receiver_user_id":req.receiver_user_id,
+                    "ephemeral_message_id":req.ephemeral_message_id}
+            if method=="bot_actor_ephemeral_delete":
+                native="deleteEphemeralMessage"
+                params=dict(result)
+                result["deleted"]=True
+            else:
+                native="answerCallbackQuery"
+                params={"callback_query_id":req.callback_query_id,"show_alert":req.show_alert}
+                if req.text is not None:
+                    params["text"]=req.text
+                result["callback_answered"]=True
             if await api.call(native,**params) is not True:
-                raise TelyxError("bot_actor_inline_edit_unconfirmed")
-            return {"sender_id":req.sender_id,"inline_message_id":req.inline_message_id,
-                    "edited":True,"content_verified":False,"basis":basis}
+                raise TelyxError("bot_actor_ephemeral_effect_unconfirmed")
+            return {**result,"delivery_verified":False,"basis":basis}
+        if method in ("bot_actor_live_photo_send","bot_actor_live_photo_edit"):
+            params=self.send_arguments(req,business,keyboard)
+            fields={"caption":req.caption}
+            if entities is not None:
+                fields["caption_entities"]=entities
+            if method=="bot_actor_live_photo_send":
+                native="sendLivePhoto"
+                params.update(photo=prepared["photo"],live_photo=prepared["video"],**fields)
+                if req.silent is not None:
+                    params["disable_notification"]=req.silent
+                if req.protect_content is not None:
+                    params["protect_content"]=req.protect_content
+            else:
+                native="editMessageMedia"
+                params.pop("message_thread_id",None)
+                params.update(message_id=req.message_id,
+                    media={"type":"live_photo","media":prepared["video"],"photo":prepared["photo"],**fields})
+            row=verify_route(await content.call(api,native,**params),req,actor["bot_id"],business)
+            record_media_ack([row])
+            if ("live_photo" not in row.get("media",{}) or "live_photo_static" not in row
+                    or row.get("caption","")!=req.caption):
+                raise TelyxError("bot_actor_live_photo_unconfirmed")
+            verify_format(row,entities,keyboard,field="caption_entities")
+            return {**row,"delivery_bytes_verified":False,"basis":"native_bot_api_message_acknowledgement"}
         if method in ("bot_actor_rich_send","bot_actor_rich_edit"):
             params=self.send_arguments(req,business,keyboard)
             if method=="bot_actor_rich_edit":
                 # editMessageText does not accept the send-only topic selector.
                 params.pop("message_thread_id",None)
                 params["message_id"]=req.message_id
-            params["rich_message"]=req.rich_message.model_dump(exclude_none=True)
-            value=await api.call("sendRichMessage" if method=="bot_actor_rich_send" else "editMessageText",**params)
+            params["rich_message"]=prepared["rich_message"]
+            value=await content.call(api,"sendRichMessage" if method=="bot_actor_rich_send" else "editMessageText",**params)
             row=verify_route(value,req,actor["bot_id"],business)
             record_media_ack([row])
             if "rich_content" not in row:
@@ -1227,10 +1414,9 @@ class BotActor:
             params=self.send_arguments(req,None,None)
             params["draft_id"]=req.draft_id
             if req.rich_message is not None:
-                params["rich_message"]=req.rich_message.model_dump(exclude_none=True)
+                params["rich_message"]=prepared["rich_message"]
             else:
-                if req.text is not None:
-                    params["text"]=req.text
+                params["text"]=req.text or ""
                 if entities is not None:
                     params["entities"]=entities
             for key in ("can_stop","keep_on_stop"):
@@ -1282,10 +1468,11 @@ class BotActor:
                 raise TelyxError("bot_actor_widget_answer_unconfirmed")
             return {"sender_id":req.sender_id,"widget_query_id":req.widget_query_id,"answered":True,
                     **private_refs(params,("data",)),"basis":basis}
-        if method in ("bot_actor_widget_edit","bot_actor_shared_widget_edit"):
-            if method=="bot_actor_widget_edit":
+        if method in ("bot_actor_widget_edit","bot_actor_shared_widget_edit","bot_actor_inline_widget_edit"):
+            if method in ("bot_actor_widget_edit","bot_actor_inline_widget_edit"):
                 native="editMessageWidgetData"
-                params={"chat_id":req.chat_id,"message_id":req.message_id}
+                params=({"chat_id":req.chat_id,"message_id":req.message_id} if method=="bot_actor_widget_edit"
+                        else {"inline_message_id":req.inline_message_id})
                 for key in ("public_data","chat_data"):
                     if getattr(req,key) is not None:
                         params[key]=getattr(req,key)
@@ -1296,9 +1483,15 @@ class BotActor:
                     params["cache_time"]=req.cache_time
             if await api.call(native,**params) is not True:
                 raise TelyxError("bot_actor_widget_edit_unconfirmed")
-            return {**{key:params[key] for key in ("chat_id","message_id","widget_id","cache_time") if key in params},
+            return {**{key:params[key] for key in ("chat_id","message_id","inline_message_id","widget_id","cache_time") if key in params},
                     **private_refs(params,("public_data","chat_data")),"edited":True,
                     "content_verified":False,"basis":basis}
+        if method=="bot_actor_topic_action":
+            native={"close":"closeForumTopic","reopen":"reopenForumTopic","delete":"deleteForumTopic",
+                    "unpin_all":"unpinAllForumTopicMessages"}[req.action]
+            if await api.call(native,chat_id=req.chat_id,message_thread_id=req.topic_id) is not True:
+                raise TelyxError("bot_actor_topic_unconfirmed")
+            return {"chat_id":req.chat_id,"topic_id":req.topic_id,"action":req.action,"basis":basis}
         if method in ("bot_actor_topic_create","bot_actor_topic_edit"):
             params={"chat_id":req.chat_id}
             for key in ("name","icon_color","icon_custom_emoji_id"):
