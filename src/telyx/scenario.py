@@ -16,6 +16,7 @@ from pydantic import Field, JsonValue, TypeAdapter, ValidationError, field_valid
 from .config import StrictModel, TelyxError
 from .diagnostic import exception_details, failure_log
 from .bot_api import contains_token, redact_json
+from .authority import has_related_route_evidence
 from .models import BOT_ACTOR_METHODS, INTERACTION_ACTIONS, AccountScope, Scope, REQUESTS, CORE_METHODS, DURABLE_OPERATIONS, PARTICIPANT_MUTATIONS, PARTICIPANT_ACTIONS, CHAT_ACTIONS, WaitArgs, MediaItem, decode_media_content, validation_issues, FILE_MUTATIONS, ACCOUNT_FILE_MUTATIONS, PAYLOAD_MUTATIONS
 from .store import digest, encode, now
 from .backend import BackendAssertion, assert_backend, hook_for
@@ -863,7 +864,17 @@ class ScenarioRunner:
             if response.get("ok") is True and isinstance(response.get("result"),dict):
                 self.core.authority.check_event(scope,method,response["result"])
             return
-        if isinstance(scope,Scope) and action not in PARTICIPANT_ACTIONS | CHAT_ACTIONS | INTERACTION_ACTIONS | BOT_ACTOR_METHODS | {"click"}:
+        if action == "history":
+            # History returns a list, unlike the structured native search
+            # results. Recheck every retained event against the current grant;
+            # a previously authorized scenario is not a new grant.
+            if response.get("ok") is True and isinstance(response.get("result"),list):
+                for event in response["result"]:
+                    self.core.authority.check_event(scope,method,event)
+            return
+        if (isinstance(scope,Scope)
+                and action not in PARTICIPANT_ACTIONS | CHAT_ACTIONS | INTERACTION_ACTIONS | BOT_ACTOR_METHODS | {"click","download_media","download_artifact"}
+                and not has_related_route_evidence(response.get("result"),response.get("intent"),response.get("progress"))):
             return
         self.core.authority.check_related_evidence(scope, method, action, response.get("result"),
                                                   response.get("intent"),response.get("progress"))

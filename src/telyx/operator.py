@@ -30,6 +30,7 @@ from .artifacts import BUFFER, hash_stream
 from .bot_api import redact_json
 from .config import FileLease, TelyxError, configure, private_stat, state_directory, registry_bytes, validate_registry, session_replacement_matches
 from .local_api import request
+from .models import PRIVATE_DURABLE_OPERATIONS
 from .operator_credentials import CredentialFiles, hidden_value, secret_entry
 from .recovery import Recovery
 from .terminal import Back, EndInput, Terminal
@@ -112,6 +113,8 @@ ERRORS = {
     "enrollment_code_unavailable": "Telegram did not return a usable login-code reference. Inspect the retained session and provider outcome.",
     "enrollment_failed": "Telegram login could not start. Check the API credentials, network access and provider error.",
     "enrollment_recovery_unconfirmed": "The private recovery locator could not be confirmed. No login request was submitted; the session path was retained.",
+    "authorization_current_session_unconfirmed": "The current session could not be uniquely verified. No logout was submitted by this check.",
+    "authorization_reference_changed": "The session authorization changed. Inspect the current device again before attempting logout.",
     "enrollment_authorization_unconfirmed": "Telegram did not return a usable authorization result. Inspect the retained session before another login.",
     "enrollment_identity_mismatch": "The returned authorization and actual user differ. Inspect the retained session; it was not registered.",
     "enrollment_unconfirmed": "Login may have changed the new session. Inspect the retained private session; do not request another login blindly.",
@@ -347,6 +350,13 @@ class Operator:
                        else ["Completed successfully."])
             if pending_approval:
                 role = "warning"
+            if isinstance(state,dict) and state.get("basis")=="native_logout_acknowledgement" and state.get("remote_logout_acknowledged") is True:
+                summary = ["Telegram acknowledged logout of the selected session.",
+                           "Local disconnect: " + ("confirmed" if state.get("local_disconnect_confirmed") else "unconfirmed"),
+                           "Local identity invalidation: " + ("confirmed" if state.get("identity_invalidated") else "unconfirmed"),
+                           "Local session file and registry retained. Verify enrollment or replacement with the same actor before reuse."]
+                if not (state.get("local_disconnect_confirmed") and state.get("identity_invalidated")):
+                    role = "warning"
             for key in ("outcome", "status", "operation_id", "run_id"):
                 if key in result:
                     summary.append(f"{key.replace('_', ' ').capitalize()}: {result[key]}")
@@ -577,7 +587,9 @@ class Operator:
 
     def perform(self, method, payload, *, scope=None):
         scope = self.scope if scope is None else scope
-        discovery = self.call("capabilities", {"method": method})
+        # The replay prefix is public metadata; private durable methods must
+        # not be added to the public capability registry to allocate an ID.
+        discovery = self.call("capabilities", {"method": "capabilities" if method in PRIVATE_DURABLE_OPERATIONS else method})
         if not discovery.get("ok"):
             self.report(discovery)
             return
@@ -1175,6 +1187,8 @@ class Operator:
                     else:
                         title,entries={7:("Account profile & preferences",PROFILE),9:("Sessions & security",SECURITY),
                                        10:("Business & Quick Replies",BUSINESS)}[action]
+                        if action==9:
+                            entries=(*entries,("Log out current Telyx session",lambda:menu.logout_current_session(scope)))
                         menu.group(title,scope,entries)
                 else:
                     # Allow a complete, validated replacement to repair a

@@ -37,6 +37,13 @@ def method_allowed(grant, method):
     return method in grant.methods
 
 
+def has_related_route_evidence(*values):
+    """Whether retained evidence contains an explicitly selected route peer."""
+    return any(isinstance(value,dict) and any(
+        key in value for key in ("thread_peer_id","source_thread_peer_id","send_as_id"))
+        for value in values)
+
+
 class EffectiveAuthority:
     def __init__(self, core):
         self.core = core

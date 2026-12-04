@@ -64,6 +64,52 @@ class WorkflowTests(unittest.TestCase):
         TaskMenu(op).execute("topic_pin",SCOPE,label="Pin topic")
         op.perform.assert_not_called()
 
+    def test_current_session_logout_exact_preview_confirm_and_cancel(self):
+        from telyx.operator_tasks import TaskMenu
+        account={"network":"main","account":"alice"}
+        current={"current":True,"authorization_ref":"a"*64,"device_model":"Lab Device","platform":"Linux"}
+        snapshot={"ok":True,"result":{"kind":"session","complete":True,"basis":"native_authorizations",
+            "authorizations":[{"current":False,"authorization_ref":"b"*64},current]}}
+        for choice in ("1","2"):
+            op,out=self.operator("\n"+choice+"\n")
+            op.call=Mock(return_value=snapshot)
+            op.perform=Mock(return_value={"ok":True})
+            TaskMenu(op).logout_current_session(account)
+            op.call.assert_called_once_with("account_authorizations_list",{**account,"kind":"session"})
+            self.assertIn("Lab Device",out.getvalue())
+            self.assertIn("main / alice",out.getvalue())
+            self.assertIn("access grants",out.getvalue())
+            if choice=="1":
+                op.perform.assert_called_once_with("operator_session_logout",{"authorization_ref":"a"*64},scope=account)
+            else:
+                op.perform.assert_not_called()
+        op,_=self.operator()
+        op.call=Mock(return_value={"ok":True,"result":{**snapshot["result"],"authorizations":[]}})
+        op.perform=Mock()
+        with self.assertRaises(TelyxError):
+            TaskMenu(op).logout_current_session(account)
+        op.perform.assert_not_called()
+
+    def test_private_logout_uses_public_replay_metadata_and_reports_partial_cleanup(self):
+        account={"network":"main","account":"alice"}
+        op,out=self.operator("\n")
+        def invoke(method,payload):
+            if method=="capabilities":
+                self.assertEqual(payload,{"method":"capabilities"})
+                return {"ok":True,"result":{"replay":{"new_id_prefix":"audit:"}}}
+            self.assertEqual(method,"operator_session_logout")
+            self.assertEqual(payload["authorization_ref"],"a"*64)
+            self.assertTrue(payload["operation_id"].startswith("audit:"))
+            return {"ok":True,"outcome":"confirmed","operation_id":payload["operation_id"],
+                    "result":{"basis":"native_logout_acknowledgement","remote_logout_acknowledged":True,
+                              "local_disconnect_confirmed":False,"identity_invalidated":True}}
+        op.call=Mock(side_effect=invoke)
+        result=op.perform("operator_session_logout",{"authorization_ref":"a"*64},scope=account)
+        self.assertTrue(result["ok"])
+        self.assertIn("Telegram acknowledged logout",out.getvalue())
+        self.assertIn("Local disconnect: unconfirmed",out.getvalue())
+        self.assertIn("Local identity invalidation: confirmed",out.getvalue())
+
     def test_grouped_topic_context_verification_and_scope(self):
         from telyx.operator_tasks import TaskMenu
         op,out=self.operator("2\n73\n\n")

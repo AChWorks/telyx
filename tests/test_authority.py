@@ -109,6 +109,68 @@ class AuthorityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await core.dispatch("scenario_run",plan),result)
         self.assertEqual((await core.dispatch("scenario_status",{"run_id":"read"}))["error"]["kind"],"authority_method_denied")
 
+    async def test_retained_scenario_history_rechecks_related_peers(self):
+        self.start({"mode":"full_management"})
+        core=self.core
+        session=core.sessions["alice"]
+
+        async def history(*args,**kwargs):
+            await session.identity("probe")
+            return [{"message_id":21,"text":"synthetic related-peer evidence","source_marked_id":303}]
+
+        session.history=history
+        plan={"run_id":"related-history","steps":[{"id":"read","action":"history","scope":SCOPE}]}
+        first=await core.dispatch("scenario_run",plan)
+        self.assertTrue(first["ok"],first)
+        grant={"mode":"custom_access","methods":["history","scenario_run","scenario_status","scenario_list"],
+               "peer_ids":[202]}
+        changed=await core.dispatch("operator_access_set",{
+            "network":"main","account":"alice","expected":{"mode":"full_management"},"grant":grant},
+            trusted_caller="operator")
+        self.assertTrue(changed["ok"],changed)
+        self.assertEqual((await core.dispatch("history",SCOPE))["result"],[])
+        for method,payload in (("scenario_status",{"run_id":plan["run_id"]}),("scenario_run",plan)):
+            denied=await core.dispatch(method,payload)
+            self.assertEqual(denied["error"]["kind"],"authority_peer_denied",denied)
+            self.assertNotIn("synthetic related-peer evidence",json.dumps(denied))
+        self.assertEqual((await core.dispatch("scenario_list",{}))["result"]["runs"],[])
+        restored={**grant,"peer_ids":[202,303]}
+        self.assertTrue((await core.dispatch("operator_access_set",{
+            "network":"main","account":"alice","expected":grant,"grant":restored},
+            trusted_caller="operator"))["ok"])
+        self.assertEqual(await core.dispatch("scenario_run",plan),first)
+        self.assertEqual(len((await core.dispatch("scenario_list",{}))["result"]["runs"]),1)
+        self.assertEqual(session.sent,[])
+
+    async def test_retained_scenario_send_rechecks_explicit_route(self):
+        self.start({"mode":"full_management"})
+        core=self.core
+        session=core.sessions["alice"]
+
+        async def prepare(method,req,authorize,*,progress):
+            authorize(req.send_as_id)
+            return await session.prepare(method,req)
+
+        session.prepare_topic_send=prepare
+        plan={"run_id":"related-route","steps":[{"id":"send","action":"send","scope":SCOPE,
+                                               "args":{"text":"synthetic","send_as_id":303}}]}
+        first=await core.dispatch("scenario_run",plan)
+        self.assertTrue(first["ok"],first)
+        grant={"mode":"custom_access","methods":["operation","scenario_run","scenario_status","scenario_list"],
+               "peer_ids":[202]}
+        self.assertTrue((await core.dispatch("operator_access_set",{
+            "network":"main","account":"alice","expected":{"mode":"full_management"},"grant":grant},
+            trusted_caller="operator"))["ok"])
+        operation_id=first["steps"][0]["response"]["operation_id"]
+        direct=await core.dispatch("operation",{**SCOPE,"operation_id":operation_id})
+        self.assertEqual(direct["error"]["kind"],"authority_peer_denied",direct)
+        for method,payload in (("scenario_status",{"run_id":plan["run_id"]}),("scenario_run",plan)):
+            denied=await core.dispatch(method,payload)
+            self.assertEqual(denied["error"]["kind"],"authority_peer_denied",denied)
+            self.assertNotIn("steps",denied)
+        self.assertEqual((await core.dispatch("scenario_list",{}))["result"]["runs"],[])
+        self.assertEqual(len(session.sent),1)
+
     async def test_full_and_registered_peer_accounts_keep_scoped_access(self):
         self.start({"mode":"full_management"})
         self.assertTrue((await self.core.dispatch("send",send()))["ok"])

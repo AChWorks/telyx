@@ -117,6 +117,12 @@ class CatalogTests(unittest.TestCase):
             ("wait for response", "wait_event"), ("find media", "message_search"),
             ("create group", "chat_create"), ("inspect scenario run", "scenario_status"),
             ("download artifact", "download_artifact"),
+            ("send a photo", "send_media"), ("download a file", "download_media"),
+            ("what is my account identity", "account_identity"), ("find my bots", "account_owned_bots_list"),
+            ("recover uncertain send", "operation"), ("cancel a running scenario", "scenario_cancel"),
+            ("edit bot commands", "bot_configure"), ("set webhook", "bot_configure"),
+            ("send a message to a group", "send"), ("read history of a chat", "history"),
+            ("reply to a message", "send"),
         ):
             with self.subTest(query=query):
                 result = describe_methods(Capabilities(query=query), runtime)
@@ -138,6 +144,18 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(search_methods("check backend state", scenario=True)[0], "backend_assert")
         self.assertNotIn("fixture", search_methods("fixture"))
         self.assertEqual(set(search_methods("send", scenario=True)) - SCENARIO_ACTIONS, set())
+
+    def test_discovery_schema_cache_preserves_independent_results(self):
+        request=Capabilities(method="send",include_schema=True)
+        first=describe_methods(request,{})
+        first["actions"][0]["input_schema"]["properties"].clear()
+        second=describe_methods(request,{})
+        self.assertEqual(second["actions"][0]["input_schema"],method_schema(PUBLIC_METHODS["send"]))
+        request=Capabilities(method="bot_configure",include_schema=True)
+        first=describe_methods(request,{})
+        expected=describe_methods(request,{})
+        first["bot_settings"].clear()
+        self.assertEqual(describe_methods(request,{}),expected)
 
     def test_native_date_normalization(self):
         req = TextContent(text="x",entities=[{"kind":"MessageEntityFormattedDate","offset":0,

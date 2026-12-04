@@ -9,7 +9,7 @@ from pydantic import ValidationError
 
 from .config import TelyxError
 from .diagnostic import validation_issues
-from .models import ACCOUNT_FILE_MUTATIONS, BOT_ACTOR_METHODS, CORE_METHODS, DURABLE_OPERATIONS, Scope
+from .models import ACCOUNT_FILE_MUTATIONS, BOT_ACTOR_METHODS, CORE_METHODS, DURABLE_OPERATIONS, OperatorSessionLogout, Scope
 from .operator_values import GuidedValues
 from .terminal import Back
 from .surface import search_entries
@@ -343,6 +343,44 @@ class TaskMenu:
                 self.op.report({"ok":False,"error":exc.details},label)
             except KeyboardInterrupt:
                 self.op.notice=("Wait cancelled. Check the previous operation before retrying.","warning")
+
+    def logout_current_session(self,scope):
+        op,t=self.op,self.t
+        scope={key:scope[key] for key in ("network","account")}
+        result=op.call("account_authorizations_list",{**scope,"kind":"session"})
+        if not result.get("ok"):
+            op.report(result,"Current session unavailable")
+            return
+        snapshot=result.get("result")
+        if not isinstance(snapshot,dict) or snapshot.get("kind")!="session" or snapshot.get("complete") is not True or snapshot.get("basis")!="native_authorizations":
+            raise TelyxError("authorization_current_session_unconfirmed")
+        rows=snapshot.get("authorizations")
+        if not isinstance(rows,list) or any(not isinstance(row,dict) for row in rows):
+            raise TelyxError("authorization_current_session_unconfirmed")
+        current=[row for row in rows if row.get("current") is True]
+        if len(current)!=1:
+            raise TelyxError("authorization_current_session_unconfirmed")
+        row=current[0]
+        try:
+            preview=OperatorSessionLogout.model_validate({**scope,"authorization_ref":row.get("authorization_ref"),"operation_id":"preview"})
+        except ValidationError as exc:
+            raise TelyxError("authorization_current_session_unconfirmed") from exc
+        # Preview uses the exact provider readback, not an editable selector.
+        # The private Core rechecks the same reference before submission.
+        lines=[("Current Telyx device | "+self.scope_label(scope),"title")]
+        for key,label in (("device_model","Device"),("platform","Platform"),("system_version","System"),
+                          ("app_name","Application"),("app_version","Version"),("date_active","Last active")):
+            if row.get(key) is not None:
+                lines.append(label+": "+str(row[key]))
+        lines.extend([("",None),("Telegram authorization for this session will end.","warning"),
+                      "The local session file, registry, access grants and history are retained.",
+                      "Before reuse, enroll or replace the session with verified identity of the same actor."])
+        if not t.show("Log out current Telyx session",lines):
+            return
+        t.clear()
+        if t.choice(["Log out current session","Cancel"],
+                    prompt="End Telegram authorization | "+self.scope_label(scope))==0:
+            return op.perform("operator_session_logout",{"authorization_ref":preview.authorization_ref},scope=scope)
 
     def execute(self,method,scope,label=None,*,initial=None,select_created=False):
         op,t=self.op,self.t

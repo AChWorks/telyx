@@ -40,7 +40,7 @@ from .observations import Observations
 from .surface import describe_methods, runtime_identity
 from .lifecycle import ConfigurationRejected, Lifecycle, username_key
 from .registry import TargetRegistry, REGISTRY_METHODS
-from .authority import EffectiveAuthority, caller, is_operator
+from .authority import EffectiveAuthority, caller, is_operator, has_related_route_evidence
 
 
 def session_binding_key(path, session_file):
@@ -1233,9 +1233,7 @@ class Core:
                                                   record.get("result"), intent,record.get("progress"))
             return self.settle_operation_record(op_id, record)
         self.guard_evidence(req)
-        if intent.get("manager_bot_id") is not None or intent.get("action") in PARTICIPANT_MUTATIONS | CHAT_MUTATIONS | INTERACTION_MUTATIONS | BOT_ACTOR_MUTATIONS | {"click"} or any(
-                k in value for k in ("thread_peer_id","source_thread_peer_id","send_as_id")
-                for value in (intent,record.get("result") or {},record.get("progress") or {})):
+        if intent.get("manager_bot_id") is not None or intent.get("action") in PARTICIPANT_MUTATIONS | CHAT_MUTATIONS | INTERACTION_MUTATIONS | BOT_ACTOR_MUTATIONS | {"click"} or has_related_route_evidence(intent,record.get("result"),record.get("progress")):
             self.authority.check_related_evidence(req,access_method,intent["action"],
                                                   record.get("result"),intent,record.get("progress"))
         if intent.get("action") == "forward_messages":

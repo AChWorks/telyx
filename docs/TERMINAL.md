@@ -422,6 +422,16 @@ service, Select active target and MCP Tunnel Management.
   Community management. Select a newly created verified peer to associate it
   locally. Private invitations retain their existing explicit hidden-input
   and reference-based paths.
+- **Accounts & sessions > Sessions & security > Log out current Telyx session**
+  reads the current verified device for the selected network and account.
+  Review the consequence and confirm or cancel. Only that exact authorization
+  is eligible. Telegram logout ends the remote authorization; the local session
+  file, registry, access grants and history are retained. Re-enroll or replace
+  with verified same-actor identity before reuse. A native acknowledgement is
+  shown separately from local disconnect and identity invalidation, which may
+  be unconfirmed. Recover an uncertain operation by its original operation ID
+  via the existing account-scoped recovery path; do not repeat it blindly.
+  This action is private to the local operator, not a public AI or scenario tool.
 - **Targets & bot lifecycle > Inventory > Manage target registrations** adds existing
   bots or explicit group/channel peers, edits selectors, and removes local
   registrations. Group/channel registration and changed selectors are

@@ -6,6 +6,8 @@
 """Public method discovery and exact local runtime source identity."""
 import hashlib
 import re
+from copy import deepcopy
+from functools import cache
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
@@ -25,7 +27,7 @@ PUBLIC_METHODS = {
     **CORE_METHODS,
     "scenario_run": MethodContract(ScenarioRun, "Execute or recover an exact declarative scenario with a stable run ID.", "scenario"),
     "scenario_matrix_run": MethodContract(ScenarioMatrix, "Run explicit fixture/scope cases through the ordinary scenario journal; recover each original run ID.", "scenario"),
-    "scenario_cancel": MethodContract(ScenarioStatus,"Request cooperative cancellation of an exact run; drain in-flight effects and run explicitly declared cleanup.", "local_write"),
+    "scenario_cancel": MethodContract(ScenarioStatus,"Cancel a running scenario cooperatively by exact run ID; drain in-flight effects and run explicitly declared cleanup.", "local_write"),
     "scenario_status": MethodContract(ScenarioStatus, "Inspect failed test or current scenario status by run ID, with durable step results; no execution."),
     "scenario_list": MethodContract(ScenarioList, "Discover recorded scenario summaries with status, scope and pagination; no Telegram call."),
 }
@@ -41,6 +43,19 @@ class CompactSchema(GenerateJsonSchema):
 def method_schema(spec):
     return (spec.model.model_json_schema(schema_generator=CompactSchema)
             if spec.model is not None else {"type": "object", "properties": {}})
+
+
+@cache
+def _discovery_schema(model):
+    return model.model_json_schema(schema_generator=CompactSchema) if model is not None else {"type":"object","properties":{}}
+
+
+@cache
+def _bot_setting_schemas():
+    return {name: {"selectors": list(spec.selectors),
+        "value_schema": TypeAdapter(spec.value_type).json_schema(schema_generator=CompactSchema),
+        "native_getter": spec.getter, "native_setter": spec.setter}
+        for name, spec in SETTINGS.items()}
 
 
 def installed_version(distribution):
@@ -72,7 +87,7 @@ def _words(value):
 
 # Function words are weak lexical evidence, but retain direction and role
 # in phrase ranking ("to a bot" and "as a bot" are different operations).
-_SEARCH_NOISE = frozenset("a an the please i want can could would you how do me my".split())
+_SEARCH_NOISE = frozenset("a an the please i want can could would you how do me my what is".split())
 _SEARCH_CONNECTORS = frozenset("to from as of for in on with by and".split())
 
 
@@ -152,7 +167,7 @@ def describe_methods(req, runtime, *, token_reference=None, target_kind=None):
         if filtered:
             item["description"] = spec.description
         if req.include_schema:
-            item["input_schema"] = method_schema(spec)
+            item["input_schema"] = deepcopy(_discovery_schema(spec.model))
         actions.append(item)
     scenario_actions = SCENARIO_ACTIONS
     if filtered:
@@ -165,10 +180,7 @@ def describe_methods(req, runtime, *, token_reference=None, target_kind=None):
     if req.provider_types is not None:
         result["provider_schema"] = native_type_catalog(req.provider_types, typed_entities=TYPED_ENTITIES)
     if req.include_schema and (not filtered or names & {"bot_configure", "bot_inspect"}):
-        result["bot_settings"] = {name: {"selectors": list(spec.selectors),
-            "value_schema": TypeAdapter(spec.value_type).json_schema(schema_generator=CompactSchema),
-            "native_getter": spec.getter, "native_setter": spec.setter}
-            for name, spec in SETTINGS.items()}
+        result["bot_settings"] = deepcopy(_bot_setting_schemas())
     if req.scope is not None:
         result["scope"] = req.scope.model_dump()
         result["configured_token_reference"] = token_reference
