@@ -99,7 +99,7 @@ output.
 .venv/bin/python -m unittest discover -s qualification -p 'test_*.py' -v
 ```
 
-Unit tests supply synthetic update/result data and intercept the HTTPS client; they make no network calls and cannot demonstrate live network acceptance. A Main Network pass is not a Test Network pass. A successful run of this fixture with a real user account still needs a separate user-client library qualification, session ownership/concurrency, and actual ChatGPT and Agent integration proof under [Issue #1](https://github.com/AChWorks/telyx/issues/1).
+Unit tests supply synthetic update/result data and intercept the HTTPS client; they make no network calls and cannot demonstrate live network acceptance. A Main Network pass is not a Test Network pass. A successful run of this fixture with a real user account is not by itself proof of user-client behavior, session ownership/concurrency or actual ChatGPT and Agent integration. See the [release notes](https://github.com/AChWorks/telyx/releases) and revision-bound evidence in the [capability roadmap](https://github.com/AChWorks/telyx/issues/22).
 
 ## Self-contained workload and fault qualification
 

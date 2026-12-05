@@ -78,7 +78,7 @@ Supported actions:
 | membership_read | Read actual group/channel membership and role of the selected account. |
 | membership_join, membership_leave | Native ordinary membership change on a peer scope; runner derives its durable operation ID and preserves actual outcome. |
 | chat_create | Account scope, kind/title, optional about and explicit initial_member_ids; verified creation and marked_id for a later peer association. |
-| chat_inspect, chat_configure, chat_reactions_set | Peer scope; native metadata, typed setting or explicit reaction policy patch; see [runtime fields](RUNTIME.md#configured-authority-development-candidate). |
+| chat_inspect, chat_configure, chat_reactions_set | Peer scope; native metadata, typed setting or explicit reaction policy patch; see [runtime fields](RUNTIME.md#configured-authority). |
 | chat_usernames_read, chat_username_check, chat_username_toggle, chat_username_order | Channel/supergroup scope; explicit native editable/collectible inventory and verified patch/order. |
 | chat_photo_read, chat_photo_history, chat_photo_upload, chat_photo_select, chat_photo_clear | Native current/photo service history; exact scoped bytes or artifact; select by retained message_id or compare-and-clear by returned current_photo_id. Community supports current-photo operations, not ordinary photo history. |
 | chat_convert, chat_links, chat_discussion_set | Peer scope; native conversion/link inventory or exact discussion link change. Conversion returns destination_marked_id for a later peer association. |
