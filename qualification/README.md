@@ -200,6 +200,67 @@ does not repeat the send, echo or deletion to manufacture a pass. No token,
 raw provider file reference or attachment bytes are printed in its progress
 output.
 
+## Native specialized media qualification
+
+For an existing exclusively controlled private polling bot and its enrolled
+user, `media_plan` builds one-call hosted scenarios on the existing runner:
+
+- `album_plan(scope, run_id, seconds)` sends two authored documents as one
+  native group, checks independent recipient ordering/grouping and exact
+  downloaded bytes, replaces the first document in place, and checks that
+  the other document remains unchanged.
+- `live_photo_plan(scope, run_id, seconds, photo, video, replacement_photo,
+  replacement_video)` sends and replaces a native Live Photo. Supply two
+  distinct valid JPEG/H.264 MP4 pairs as bytes. Check both native component
+  identities and download each selected component independently; Telegram
+  may transform media, so nonempty and distinct readback is not a claim of
+  exact uploaded-byte equality.
+- `round_video_plan(scope, run_id, seconds, video)` sends a captionless
+  native video note correlated to a fresh authored reply anchor, then checks
+  its independently observed media type and download. Supply a valid square
+  MP4 as bytes.
+
+For example, in the qualification checkout:
+
+```python
+from media_plan import album_plan
+
+plan = album_plan({"network": "test", "account": "test-lab",
+                   "target": "polling-lab-child"}, "fresh-album-id", 25)
+```
+
+If needed, generate synthetic square media locally with FFmpeg (not a
+runtime dependency):
+
+```sh
+for color in red blue; do
+  ffmpeg -f lavfi -i "color=c=$color:s=240x240:r=10:d=1" \
+    -an -c:v libx264 -preset ultrafast -pix_fmt yuv420p \
+    -movflags +faststart "$color.mp4"
+  ffmpeg -f lavfi -i "color=c=$color:s=240x240" \
+    -frames:v 1 -threads 1 "$color.jpg"
+done
+```
+
+Use a fresh run ID and isolated fixture chat with no competing producers
+for each journey. Preserve the exact plan in private evidence before
+submission, then submit via the authorized hosted `telyx_scenario_run`.
+The runner matches incoming private-bot events by verified scope identity,
+direction and authored content or native reply anchor, not a `sender_id`
+field absent from that projection. Bot API IDs are used for mutation and
+independently observed MTProto IDs for recipient downloads and readback.
+
+Teardown deletes only confirmed fixture messages and checks restoration of
+the recent history boundary and equality of the visible unacknowledged
+queue page. It never advances the native offset. If an effect is uncertain,
+inspect the durable operation, native progress and scoped history rather
+than retrying or assuming cleanup. Confirm exact terminal replay; compare
+received digests with retained source bytes where the provider preserves
+them. These checks establish native delivery/readback in the selected
+network, not client playback, rendering, or universal transformation
+behavior. No new credential, feature setting, runner or product dependency
+is required.
+
 ## Offline checks
 
 Use the repository-root [offline validation commands](../docs/RUNTIME.md#validation) for these tests.
