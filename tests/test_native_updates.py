@@ -7,7 +7,7 @@
 import asyncio
 import unittest
 from datetime import datetime,timezone
-from unittest.mock import AsyncMock,Mock
+from unittest.mock import AsyncMock,Mock,patch
 
 from telethon import types
 
@@ -275,6 +275,57 @@ class NativeUpdateTests(unittest.IsolatedAsyncioTestCase):
         r=await self.core.dispatch("scenario_status",{"run_id":"native-event"})
         self.assertEqual(r["error"]["kind"],"authority_peer_denied")
         self.assertEqual(await self.peer_events("group"),[])
+
+    async def test_pending_observation_scan_restarts_under_actual_grant_cas(self):
+        await self.establish("group")
+        # The first internal page has only one visible related peer.
+        # A later page contains enough authorized results to fill the limit.
+        for i, participant in enumerate([505] + [606]*99 + [HUMAN.id]*3, 1):
+            await self.emit(types.UpdateChatParticipantAdd(GROUP.id,participant,101,NOW,i))
+        methods=["events","event_search","identity"]
+        broad={"mode":"custom_access","methods":methods,"peer_ids":[GID,505,HUMAN.id]}
+        narrow={"mode":"custom_access","methods":methods,"peer_ids":[GID,HUMAN.id]}
+        async def cas(old,new):
+            r=await self.core.dispatch("operator_access_set",{**ACCOUNT,"expected":old,"grant":new},
+                                       trusted_caller="operator")
+            self.assertTrue(r["ok"],r)
+        await cas(None,broad)
+        for method,old,new in (("events",broad,narrow),("event_search",broad,narrow),
+                               ("event_search",narrow,broad)):
+            if self.core.accounts["alice"].ai_access.model_dump(exclude_none=True)!=old:
+                await cas(self.core.accounts["alice"].ai_access.model_dump(exclude_none=True),old)
+            tasks=[]
+            original=self.core.journal.events
+            def page(*args):
+                result=original(*args)
+                if not tasks:
+                    tasks.append(asyncio.create_task(cas(old,new)))
+                return result
+            params={"limit":2}
+            if method=="event_search":
+                params["match"]={"kind":"participant_update"}
+            with patch.object(self.core.journal,"events",side_effect=page):
+                r=await self.call("group",method,**params)
+            await asyncio.gather(*tasks)
+            self.assertTrue(r["ok"],r)
+            # Match the complete prefix, cursor and scan accounting from a
+            # fresh query under the new grant, not just filter a stale page.
+            self.assertEqual(r,await self.call("group",method,**params))
+            rows=r["result"] if method=="events" else r["result"]["events"]
+            self.assertEqual([e["participant_id"] for e in rows],
+                             [HUMAN.id,HUMAN.id] if new==narrow else [505,HUMAN.id])
+        tasks=[]
+        def page(*args):
+            rows=original(*args)
+            if not tasks:
+                tasks.append(asyncio.create_task(cas(broad,{"mode":"custom_access",
+                                                           "methods":["identity"],"peer_ids":[GID]})))
+            return rows
+        with patch.object(self.core.journal,"events",side_effect=page):
+            r=await self.call("group","event_search",limit=2,match={"kind":"participant_update"})
+        await asyncio.gather(*tasks)
+        self.assertEqual(r["error"]["kind"],"authority_method_denied",r)
+        self.assertNotIn("result",r)
 
     async def test_account_wait_scenario_reuses_observation_budget_and_durable_evidence(self):
         await self.establish()

@@ -21,7 +21,7 @@ from pydantic import ValidationError
 
 from .config import (FileLease, TelyxError, load_accounts, load_backend_hooks,
                      load_config, state_directory, private_stat)
-from .models import INTERACTION_READS, INTERACTION_MUTATIONS, INTERACTION_ACTIONS, REQUESTS, LIFECYCLE_MUTATIONS, MUTATIONS, ACCOUNT_MUTATIONS, MEMBERSHIP_MUTATIONS, PARTICIPANT_MUTATIONS, CHAT_MUTATIONS, Scope, AccountScope, AccountAccessChange, OperatorAccountAdd, OperatorAccountRemove, OperatorApplicationsReassign, OperatorApplicationRemove, OperatorSessionReplace, OperatorSessionLogout, InviteAdminReference, FolderInviteReference, FolderInviteJoin, normalize_folder_invite, normalize_invite, validation_issues
+from .models import INTERACTION_READS, INTERACTION_MUTATIONS, INTERACTION_ACTIONS, REQUESTS, LIFECYCLE_MUTATIONS, MESSAGE_MUTATIONS, MUTATIONS, ACCOUNT_MUTATIONS, MEMBERSHIP_MUTATIONS, PARTICIPANT_MUTATIONS, CHAT_MUTATIONS, Scope, AccountScope, AccountAccessChange, OperatorAccountAdd, OperatorAccountRemove, OperatorApplicationsReassign, OperatorApplicationRemove, OperatorSessionReplace, OperatorSessionLogout, InviteAdminReference, FolderInviteReference, FolderInviteJoin, normalize_folder_invite, normalize_invite, validation_issues
 from .bot_api import redact, redact_json
 from .bot_actor import BotActor
 from .models import BOT_ACTOR_METHODS, BOT_ACTOR_MUTATIONS, PEER_FILE_MUTATIONS, ACCOUNT_FILE_MUTATIONS, ScopedArtifact
@@ -1311,6 +1311,7 @@ class Core:
         guard = self.guard_account if account_only else self.guard_evidence
         source_method=method
         source_session=None
+        refresh_botfather = None
         if method in ("bot_create","bot_rotate") and req.manager_target is not None:
             source_scope=Scope(network=req.network,account=req.account,target=req.manager_target)
             _,source_key=self.select(source_scope)
@@ -1516,18 +1517,11 @@ class Core:
                 progress_click=lambda value:self.journal.progress(req.operation_id,value)
                 invoke,fields=await session.prepare_context_click(req,authorize_click,progress=progress_click)
                 intent={**operation_intent(method,req),**fields}
-                target=self.accounts[req.account].targets[req.target]
-                resolved=getattr(session,"targets",{}).get(req.target)
-                if target.kind=="bot" and "botfather" in (
-                        username_key(target.username),username_key(getattr(resolved,"username",None))):
-                    async def invoke():
-                        async with self.lifecycle.account_lock(req,session):
-                            authorize_click()
-                            action,current=await session.prepare_context_click(req,authorize_click,progress=progress_click)
-                            if current!=fields:
-                                raise TelyxError("button_identity_changed")
-                            authorize_click()
-                            return await action()
+                async def refresh_botfather():
+                    action,current=await session.prepare_context_click(req,authorize_click,progress=progress_click)
+                    if current!=fields:
+                        raise TelyxError("button_identity_changed")
+                    return action
             elif method in ("send","send_payload","send_media","send_album","edit_message","delete_message") and (
                     any(getattr(req,k,None) is not None for k in ("topic_id","thread_peer_id","send_as_id",
                         "reply_quote","message_effect_id","silent","protect_content","link_preview_options"))
@@ -1578,17 +1572,8 @@ class Core:
                 if source_scope is not None:
                     self.guard_evidence(source_scope)
                     intent["source_identity"] = self.journal.recorded_identity(source_key, verified=True)
-                resolved = getattr(session, "targets", {}).get(req.target)
-                if target.kind == "bot" and "botfather" in (
-                        username_key(target.username), username_key(getattr(resolved, "username", None))):
-                    # A normal call to the same chat must not interleave with
-                    # the stateful provider dialog. Recheck its button after waiting.
-                    async def invoke():
-                        async with self.lifecycle.account_lock(req, session):
-                            self.route_authorizer(req,method)()
-                            action = await session.prepare(method, req, authorize=self.route_authorizer(req,method))
-                            self.route_authorizer(req,method)()
-                            return await action()
+                async def refresh_botfather():
+                    return await session.prepare(method, req, authorize=self.route_authorizer(req,method))
         except Exception:
             # A concurrent identical request may have completed while this
             # preflight was awaiting the provider. Prefer its durable outcome.
@@ -1628,6 +1613,23 @@ class Core:
                                              equivalent_fingerprint=equivalent)
         if not created:
             return self.operation_result(req, scope, fingerprint, equivalent_fingerprint=equivalent, access_method=method)
+        # Every user-message effect into the resolved BotFather chat shares
+        # the lifecycle's actor/network lock, regardless of delivery route.
+        # Lifecycle effects acquire it themselves; Bot API actor methods use
+        # a different provider actor. Do not serialize unrelated chats.
+        if method in MESSAGE_MUTATIONS and not account_only:
+            target = self.accounts[req.account].targets[req.target]
+            resolved = getattr(session, "targets", {}).get(req.target)
+            if target.kind == "bot" and "botfather" in (
+                    username_key(target.username), username_key(getattr(resolved, "username", None))):
+                account_lock = self.lifecycle.account_lock(req, session)
+                async def botfather_effect(invoke=invoke):
+                    async with account_lock:
+                        authorize_effect()
+                        action = await refresh_botfather() if refresh_botfather is not None else invoke
+                        authorize_effect()
+                        return await action()
+                invoke = botfather_effect
         if account_only or method in MEMBERSHIP_MUTATIONS or method in INTERACTION_MUTATIONS:
             # Different session aliases may represent the same provider actor.
             # Serialize related account/peer transitions by verified native identity.

@@ -20,7 +20,6 @@ import re
 import shlex
 import shutil
 import socket
-import stat
 import struct
 import subprocess
 import sys
@@ -33,50 +32,21 @@ from zipfile import BadZipFile, ZipFile
 import httpx2 as httpx
 
 from .config import (FileLease, TelyxError, atomic_write, private_directory,
-                     private_stat, read_private_json, xdg_base_directory)
+                     private_stat, read_private_json)
 from .diagnostic import exception_details
 from .local_api import request as core_request
 from .recovery import sync_directory
 from .surface import PUBLIC_METHODS
+from .managed_units import (ManagedUnits, KEY_NAME, SAFE_CODE, exists, supervisor_reason,
+                            user_runtime_directory, unit_arg)
 
 RELEASES = "https://api.github.com/repos/openai/tunnel-client/releases/latest"
 DOWNLOAD_PREFIX = "https://github.com/openai/tunnel-client/releases/download/"
-KEY_NAME = re.compile(r"key-[0-9a-f]{32}")
-SAFE_CODE = re.compile(r"[a-zA-Z0-9_.-]{1,128}")
-
-
-def exists(path):
-    return path.exists() or path.is_symlink()
 
 
 def connection_rejection(status):
     code = status.get("health", {}).get("control_plane", {}).get("poll_observations", {}).get("http_status")
     return code if code in (401, 403, 404) else None
-
-
-def supervisor_reason(output):
-    output = output.lower()
-    return ("permission_denied" if b"access denied" in output or b"permission denied" in output else
-            "user_bus_unavailable" if (b"failed to connect to bus" in output or
-                                       b"failed to connect to user scope bus" in output) else
-            "unit_masked" if b"masked" in output else
-            "unit_not_found" if b"not found" in output else "systemctl_failed")
-
-
-def user_runtime_directory():
-    """Resolve the current user's systemd runtime, not an inherited foreign session."""
-    value = os.environ.get("XDG_RUNTIME_DIR")
-    if value:
-        path = Path(value)
-        if path.is_absolute():
-            try:
-                info = path.stat()
-                if stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid():
-                    return path
-            except OSError:
-                # runuser/su may retain an inaccessible administrator runtime.
-                pass
-    return Path("/run/user") / str(os.getuid())
 
 
 def native_env():
@@ -88,15 +58,6 @@ def native_env():
              "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY"}
     return {k: v for k, v in os.environ.items()
             if k.upper() in exact or k.startswith("LC_")}
-
-
-def unit_arg(value):
-    # systemd ExecStart syntax is not a shell. Prevent variable and specifier
-    # expansion and preserve spaces, quotes and backslashes in actual paths.
-    value = str(value)
-    if any(ord(c) < 32 or ord(c) == 127 for c in value):
-        raise TelyxError("tunnel_unit_path_invalid")
-    return '"' + value.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%").replace("$", "$$") + '"'
 
 
 def native_command(args, *, stage, timeout=30):
@@ -176,82 +137,7 @@ def verify_native(binary):
     return match.group().decode("ascii") if match else "unknown"
 
 
-class TunnelManager:
-    def __init__(self, state, *, python=None, unit_dir=None, runtime_dir=None):
-        self.state = Path(state).resolve()
-        self.python = str(Path(python or sys.executable).absolute())
-        self.root = self.state / "tunnel"
-        self.settings = self.root / "settings.json"
-        self.update_marker = self.root / "update.json"
-        self.pending = self.root / "setup-pending.json"
-        suffix = hashlib.sha256(os.fsencode(self.state)).hexdigest()[:24]
-        self.core_unit = f"telyx-core-{suffix}.service"
-        self.tunnel_unit = f"telyx-tunnel-{suffix}.service"
-        self.runtime_name = f"telyx-tunnel-{suffix}"
-        self.unit_dir = (Path(unit_dir) if unit_dir is not None else
-                         xdg_base_directory("XDG_CONFIG_HOME", ".config") / "systemd/user")
-        self.runtime_dir = Path(runtime_dir) if runtime_dir is not None else user_runtime_directory()
-        self.health_socket = self.runtime_dir / self.runtime_name / "health.sock"
-
-    def configured(self):
-        return exists(self.settings)
-
-    def validate_settings(self, data, *, require_key=True):
-        if (not isinstance(data, dict) or set(data) != {"tunnel_id", "key_file", "client"}
-                or not all(isinstance(v, str) and v for v in data.values())
-                or not KEY_NAME.fullmatch(data["key_file"])
-                or not Path(data["client"]).is_absolute()):
-            raise TelyxError("tunnel_configuration_invalid", stage="tunnel_config")
-        if require_key:
-            private_stat(self.root / data["key_file"])
-        return data
-
-    def load(self):
-        if not self.configured():
-            raise TelyxError("tunnel_not_configured", stage="tunnel_config")
-        private_stat(self.root, directory=True)
-        return self.validate_settings(read_private_json(self.settings))
-
-    def recovery_required(self):
-        return exists(self.pending)
-
-    def pending_operation(self):
-        if not self.recovery_required():
-            return None
-        private_stat(self.root, directory=True)
-        record = read_private_json(self.pending)
-        return "remove" if isinstance(record, dict) and record.get("operation") == "remove" else "setup"
-
-    def require_no_pending(self):
-        operation = self.pending_operation()
-        if operation == "remove":
-            raise TelyxError("tunnel_removal_recovery_required", stage="removal_recovery")
-        if operation == "setup":
-            raise TelyxError("tunnel_setup_recovery_required", stage="setup_recovery")
-
-    def ctl(self, *args, check=True):
-        # Only the current user's manager. Never run a user-writable service
-        # as root on behalf of another account.
-        env = os.environ.copy()
-        # Never reuse another login's bus address, including while logind
-        # is still creating the selected runtime. systemctl can use the
-        # private manager socket when the optional session bus is absent.
-        env["XDG_RUNTIME_DIR"] = str(self.runtime_dir)
-        env.pop("DBUS_SESSION_BUS_ADDRESS", None)
-        try:
-            bus = self.runtime_dir / "bus"
-            if bus.exists():
-                env["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=" + str(bus)
-            r = subprocess.run(["systemctl", "--user", *args], env=env,
-                               capture_output=True, check=False)
-        except OSError as exc:
-            raise TelyxError("tunnel_supervisor_unavailable", stage="systemd",
-                             **exception_details(exc)) from None
-        if check and r.returncode:
-            raise TelyxError("tunnel_supervisor_failed", stage="systemd", reason=supervisor_reason(r.stderr),
-                             action=args[0], exit_code=r.returncode)
-        return r
-
+class TunnelManager(ManagedUnits):
     def linger(self):
         try:
             r = subprocess.run(["loginctl", "show-user", str(os.getuid()), "-p", "Linger", "--value"],
@@ -288,35 +174,6 @@ class TunnelManager:
         raise TelyxError("tunnel_supervisor_unavailable", stage="systemd",
                          reason=supervisor_reason(result.stderr), exit_code=result.returncode)
 
-    def unit_contents(self):
-        command = " ".join(unit_arg(a) for a in (self.python, "-I", "-m", "telyx.cli", "--state", self.state))
-        base = "[Service]\nType=simple\nUMask=0077\nRestart=on-failure\nRestartSec=5s\n"
-        return {
-            self.core_unit: ("# Managed by Telyx\n[Unit]\nDescription=Telyx private core\n\n"
-                + base + "ExecStart=" + command + " serve\n"
-                "TimeoutStopSec=infinity\n\n[Install]\nWantedBy=default.target\n"),
-            self.tunnel_unit: ("# Managed by Telyx\n[Unit]\nDescription=Telyx Secure MCP Tunnel\n"
-                f"Wants={self.core_unit}\nAfter={self.core_unit}\n\n"
-                + base + "ExecStart=" + command + " tunnel run\n"
-                f"RuntimeDirectory={self.runtime_name}\nRuntimeDirectoryMode=0700\n"
-                "TimeoutStopSec=90s\n\n[Install]\nWantedBy=default.target\n"),
-        }
-
-    def verify_units(self, *, allow_missing=False):
-        try:
-            for name, content in self.unit_contents().items():
-                path = self.unit_dir / name
-                if not exists(path):
-                    if allow_missing:
-                        continue
-                    raise TelyxError("tunnel_unit_missing", stage="unit_validation")
-                private_stat(path)
-                if path.read_bytes() != content.encode():
-                    raise TelyxError("tunnel_unit_conflict", stage="unit_validation")
-        except OSError as exc:
-            raise TelyxError("tunnel_supervisor_unavailable", stage="unit_validation",
-                             reason="unit_access_failed", **exception_details(exc)) from None
-
     def install_units(self):
         self.verify_units(allow_missing=True)
         for name in self.unit_contents():
@@ -330,41 +187,6 @@ class TunnelManager:
                 atomic_write(path, content.encode())
         self.ctl("daemon-reload")
         self.verify_units()
-
-    def service_state(self, name):
-        r = self.ctl("show", name, "-p", "LoadState", "-p", "ActiveState", "-p", "SubState",
-                     "-p", "UnitFileState", "-p", "Result", "-p", "ExecMainStatus",
-                     "-p", "FragmentPath", "-p", "MainPID", "-p", "DropInPaths", check=False)
-        values = dict(line.split("=", 1) for line in r.stdout.decode(errors="replace").splitlines() if "=" in line)
-        if r.returncode and values.get("LoadState") != "not-found":
-            raise TelyxError("tunnel_supervisor_unavailable", stage="systemd_status",
-                             reason=supervisor_reason(r.stderr), exit_code=r.returncode)
-        path = values.pop("FragmentPath", "")
-        if values.get("LoadState") not in ("loaded", "not-found"):
-            raise TelyxError("tunnel_unit_conflict", stage="systemd_status")
-        if values.get("LoadState") == "loaded" and (Path(path) != self.unit_dir / name or values.get("DropInPaths")):
-            raise TelyxError("tunnel_unit_conflict", stage="systemd_status")
-        return {k: v for k, v in values.items()
-                if k in {"LoadState", "ActiveState", "SubState", "UnitFileState", "Result", "ExecMainStatus", "MainPID"}
-                and SAFE_CODE.fullmatch(v)}
-
-    def active(self, name):
-        # Potentially running: used to decide whether a stop is needed, not
-        # as proof that a start or restoration has completed.
-        return self.service_state(name).get("ActiveState") in ("active", "activating", "reloading", "deactivating", "refreshing")
-
-    @staticmethod
-    def running_service(state):
-        return state.get("LoadState") == "loaded" and state.get("ActiveState") == "active"
-
-    @staticmethod
-    def stopped_service(state):
-        return (state.get("ActiveState") in ("inactive", "failed") or
-                state.get("LoadState") == "not-found" and state.get("ActiveState") is None)
-
-    @staticmethod
-    def boot_enabled(state):
-        return state.get("UnitFileState", "").startswith("enabled")
 
     def core_peer_pid(self):
         path = self.state / "api.sock"
@@ -509,26 +331,6 @@ class TunnelManager:
         if exists(self.update_marker):
             raise TelyxError("tunnel_update_pending", stage="package_update")
 
-    @staticmethod
-    def validate_update(record):
-        if (not isinstance(record, dict) or set(record) - {"active", "enabled", "restoring"}
-                or not {"active", "enabled"} <= record.keys()
-                or any(not isinstance(record[k], list) or len(record[k]) != 2
-                       or any(type(x) is not bool for x in record[k]) for k in ("active", "enabled"))
-                or ("restoring" in record and type(record["restoring"]) is not bool)):
-            raise TelyxError("tunnel_update_state_invalid", stage="package_update")
-        return record
-
-    def read_update(self):
-        if not exists(self.update_marker):
-            return None
-        private_stat(self.root, directory=True)
-        return self.validate_update(read_private_json(self.update_marker))
-
-    def write_update(self, record):
-        atomic_write(self.update_marker, json.dumps(record).encode())
-        sync_directory(self.root)
-
     def verified_update(self):
         # update-resume is the installer's handoff after package integrity
         # checks. No service startup/correction during package replacement.
@@ -615,51 +417,12 @@ class TunnelManager:
                     "error": {"kind": "tunnel_stop_unconfirmed", "stage": "tunnel_stop"}}
         return status
 
-    def pause_core(self):
-        self.verify_units()
-        self.service_state(self.core_unit)
-        self.service_state(self.tunnel_unit)
-        tunnel_active = self.active(self.tunnel_unit)
-        core_active = self.active(self.core_unit)
-        if tunnel_active:
-            self.ctl("stop", self.tunnel_unit)
-        if core_active:
-            self.ctl("stop", self.core_unit)
-        return core_active, tunnel_active
-
     def resume_core(self, previous, *, updating=False):
         core_active, tunnel_active = previous
         if tunnel_active:
             return self.start(updating=updating)
         if core_active:
             self.start_core()
-
-    def pause_update(self):
-        # The durable intent survives a cancelled/failed installer. A retry
-        # must not forget which services were running before it stopped them.
-        self.verify_units()
-        previous = self.read_update()
-        if previous is None:
-            previous = {"active": [self.active(self.core_unit), self.active(self.tunnel_unit)],
-                        "enabled": [self.service_state(name).get("UnitFileState") == "enabled"
-                                    for name in (self.core_unit, self.tunnel_unit)]}
-            self.write_update(previous)
-        elif "restoring" in previous:
-            # A subsequent package replacement must close the correction
-            # window first without losing the original running/boot intent.
-            self.write_update({k: v for k, v in previous.items() if k != "restoring"})
-        else:
-            sync_directory(self.root)
-        # Prevent automatic boot of a partly updated environment. The marker
-        # records the original enable state before either service changes.
-        self.ctl("disable", self.tunnel_unit)
-        self.ctl("disable", self.core_unit)
-        self.pause_core()
-        for name in (self.core_unit, self.tunnel_unit):
-            service = self.service_state(name)
-            if not self.stopped_service(service) or service.get("UnitFileState") != "disabled":
-                raise TelyxError("tunnel_update_pause_incomplete", stage="package_update", service=service)
-        return {"ok": True, "update_pending": True}
 
     def update_service_error(self, previous, status):
         expected_active = (any(previous["active"]), previous["active"][1])
@@ -714,6 +477,8 @@ class TunnelManager:
         return {**status, "local_services_restored": True, "update_pending": False}
 
     def action(self, action):
+        if action == "update-pause":
+            return self.pause_for_install()
         if action == "status":
             return self.status()
         if action == "doctor":
@@ -736,12 +501,12 @@ class TunnelManager:
             if action == "remove" and not self.configured():
                 return {"ok": True, "configured": False}
             self.load()
-            if action not in ("update-pause", "update-resume", "stop", "remove"):
+            if action not in ("update-resume", "stop", "remove"):
                 self.require_no_update()
             return {
                 "start": self.start, "stop": self.stop, "restart": self.restart,
                 "enable": lambda: self.auto_start(True), "disable": lambda: self.auto_start(False),
-                "remove": self.remove, "update-pause": self.pause_update,
+                "remove": self.remove,
                 "update-resume": self.resume_update,
             }[action]()
         finally:

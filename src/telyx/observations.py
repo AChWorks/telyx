@@ -51,59 +51,56 @@ class Observations:
             result["event_cursor"] = self.core.journal.event_cursor(key)
         return result
 
-    async def page(self,req,method):
-        key=self.checked_scope(req)
-        cursor=req.after
-        upper=self.core.journal.event_cursor(key)
-        rows=[]
-        # Filter without prematurely stopping at a page containing only
-        # related peers outside the current configured grant.
+    async def scan(self, req, method, *, matches=lambda event: True):
+        key = self.checked_scope(req)
+        upper = self.core.journal.event_cursor(key)
+        cursor, scanned, rows = req.after, 0, []
+        grant = self.core.authority.account(req).ai_access
         while True:
             self.checked_scope(req)
-            self.core.authority.check(req,method)
-            page=self.core.journal.events(key,cursor,100)
-            if not page:
-                break
-            for event in page:
-                if event["seq"]>upper:
-                    return rows
-                cursor=event["seq"]
-                if self.core.authority.event_visible(req,method,event):
-                    rows.append(event)
-                    if len(rows)==req.limit:
-                        return rows
-            if len(page)<100 or cursor>=upper:
-                break
+            self.core.authority.check(req, method)
+            current = self.core.authority.account(req).ai_access
+            # A grant change can remove accumulated evidence or make
+            # earlier skipped evidence visible. Restart within the original
+            # upper bound instead of filtering an incomplete prefix.
+            if current != grant:
+                grant = current
+                cursor, scanned, rows = req.after, 0, []
+            exhausted = cursor >= upper
+            if not exhausted:
+                page = self.core.journal.events(key, cursor, 100)
+                for event in page:
+                    if event["seq"] > upper:
+                        exhausted = True
+                        break
+                    cursor = event["seq"]
+                    scanned += 1
+                    if self.core.authority.event_visible(req, method, event) and matches(event):
+                        rows.append(event)
+                        if len(rows) == req.limit:
+                            break
+                exhausted = exhausted or len(page) < 100 or cursor >= upper
+            if len(rows) == req.limit or exhausted:
+                # A related binding (e.g. an inline source) may have
+                # changed independently of the grant. Recheck the returned
+                # rows once, not the whole accumulated prefix on every page.
+                if any(not self.core.authority.event_visible(req, method, row) for row in rows):
+                    cursor, scanned, rows = req.after, 0, []
+                    continue
+                next_after = cursor if len(rows) == req.limit and cursor < upper else None
+                return rows, scanned, next_after, upper
+            # Final construction is synchronous with the latest check.
             await asyncio.sleep(0)
+
+    async def page(self, req, method):
+        rows, _, _, _ = await self.scan(req, method)
         return rows
 
     async def search(self, req):
-        method="event_search" if isinstance(req,Scope) else "account_event_search"
-        key = self.checked_scope(req)
-        cursor = req.after
-        upper = self.core.journal.event_cursor(key)
-        matches, scanned = [], 0
-        while cursor < upper:
-            self.checked_scope(req)
-            self.core.authority.check(req,method)
-            page = self.core.journal.events(key, cursor, 100)
-            if not page:
-                break
-            for event in page:
-                if event["seq"] > upper:
-                    break
-                cursor = event["seq"]
-                scanned += 1
-                if self.core.authority.event_visible(req,method,event) and req.matches(event):
-                    matches.append(event)
-                    if len(matches) == req.limit:
-                        return {"ok": True, "result": {"events": matches, "scanned": scanned,
-                            "next_after": cursor if cursor < upper else None, "upper_cursor": upper}}
-            if len(page) < 100 or page[-1]["seq"]>=upper:
-                break
-            await asyncio.sleep(0)
-        return {"ok": True, "result": {"events": matches, "scanned": scanned,
-                "next_after": None, "upper_cursor": upper}}
+        method = "event_search" if isinstance(req, Scope) else "account_event_search"
+        rows, scanned, next_after, upper = await self.scan(req, method, matches=req.matches)
+        return {"ok": True, "result": {"events": rows, "scanned": scanned,
+                "next_after": next_after, "upper_cursor": upper}}
 
     async def recover(self,scope,method):
         session,key=self.selection(scope)

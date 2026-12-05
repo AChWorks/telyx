@@ -195,25 +195,43 @@ export XDG_CONFIG_HOME="${selected_paths[2]}"
 export XDG_RUNTIME_DIR="${selected_paths[3]}"
 # Old installed versions also need a clean current-owner service environment.
 unset DBUS_SESSION_BUS_ADDRESS
-# One installer owns a selected environment through package replacement,
-# managed-service recovery and registration. Lock the directory inode, not
-# a disposable checkout or a lock file that another process could unlink.
-fresh=false
+# Publish a fresh directory only AFTER acquiring its lease and recording
+# installer-owned initialization. A competing installer can never observe
+# an unleased, markerless destination. The venv is initialized at its final
+# path (Python virtual environments are not relocatable).
+stage=""
+cleanup_stage() {
+    if [[ -n "$stage" && -d "$stage" && ! -L "$stage" ]]; then
+        rm -f -- "$stage/.telyx-initializing"
+        rmdir -- "$stage" 2>/dev/null || true
+    fi
+}
 if [[ -e "$env_dir" || -L "$env_dir" ]]; then
     [[ -d "$env_dir" && ! -L "$env_dir" ]] || fail "The selected path is not a normal virtual environment. It was left untouched. Choose another path with --venv."
+    lease_dir="$env_dir"
 else
+    # Confirm prerequisites before publishing a new environment.
     if ! python=$(find_python); then
         provision_python
     fi
     mkdir -p -- "$(dirname -- "$env_dir")" || fail "Could not create the environment parent directory."
-    mkdir -- "$env_dir" || fail "Environment creation could not start. Check the path or retry after another installer finishes."
-    fresh=true
+    stage=$(mktemp -d -- "$(dirname -- "$env_dir")/.telyx-init.XXXXXXXX") ||
+        fail "Could not prepare the environment directory."
+    trap cleanup_stage EXIT
+    (umask 077; printf 'Telyx environment initialization\n%s\n' "$env_dir" > "$stage/.telyx-initializing") ||
+        fail "Could not record environment initialization."
+    lease_dir="$stage"
 fi
-exec {install_fd}<"$env_dir" || fail "Could not open the selected environment for installation."
-"$selection_python" -I - "$install_fd" <<'PY_LEASE' || fail "Could not acquire the installation lock. If another installer is active, retry after it finishes."
-import fcntl, sys
+exec {install_fd}<"$lease_dir" || fail "Could not open the selected environment for installation."
+"$selection_python" -I - "$install_fd" "$lease_dir" <<'PY_LEASE' || fail "Could not acquire the installation lock. If another installer is active, retry after it finishes."
+import fcntl, os, stat, sys
 try:
-    fcntl.flock(int(sys.argv[1]), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    fd = int(sys.argv[1])
+    info, path = os.fstat(fd), os.lstat(sys.argv[2])
+    if (not stat.S_ISDIR(path.st_mode) or info.st_uid != os.getuid()
+            or info.st_mode & 0o022 or (info.st_dev, info.st_ino) != (path.st_dev, path.st_ino)):
+        raise OSError("Invalid installation directory")
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
 except BlockingIOError:
     print("Another installer is using the selected environment.", file=sys.stderr)
     raise SystemExit(1)
@@ -221,16 +239,49 @@ except OSError as exc:
     print(f"Installation lock unavailable (errno {exc.errno}).", file=sys.stderr)
     raise SystemExit(1)
 PY_LEASE
-if ! $fresh; then
+if [[ -n "$stage" ]]; then
+    # Linux/coreutils no-clobber rename within one parent: do not replace
+    # another installer's directory (or even an unrelated empty directory).
+    # Retain the already acquired directory-inode lock across publication.
+    mv -T --no-clobber -- "$stage" "$env_dir" ||
+        fail "Could not publish the selected environment directory."
+    [[ ! -e "$stage" ]] ||
+        fail "Another installer or existing path won environment creation. Retry using the intended path."
+    stage=""
+    trap - EXIT
+fi
+initializing="$env_dir/.telyx-initializing"
+if [[ -e "$initializing" || -L "$initializing" ]]; then
+    # Recover ONLY a matching, private initialization marker. Existing
+    # unrelated directories and damaged user-managed venvs remain untouched.
+    "$selection_python" -I - "$env_dir" <<'PY_INITIALIZING' || fail "Invalid environment initialization record. The directory was preserved."
+import os, stat, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+record = root / ".telyx-initializing"
+info = record.lstat()
+if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077
+        or record.read_bytes() != b"Telyx environment initialization\n" + os.fsencode(root) + b"\n"):
+    raise SystemExit(1)
+PY_INITIALIZING
+    if ! python=$(find_python); then
+        provision_python
+    fi
+    info "Using $("$python" --version). Initializing the private project environment."
+    "$python" -m venv "$env_dir" || fail "Virtual environment initialization failed. Retry this installer after correcting the cause."
+    python="$env_dir/bin/python"
+    usable_python "$python" || fail "Virtual environment initialization is incomplete. Correct the cause and retry."
+    "$python" -I -c 'import sys; assert sys.prefix != sys.base_prefix' ||
+        fail "Virtual environment initialization is incomplete. Correct the cause and retry."
+    "$python" -I -m pip --version >/dev/null 2>&1 ||
+        fail "Virtual environment pip initialization is incomplete. Correct the cause and retry."
+    rm -- "$initializing" || fail "Could not retire the initialization record. Retry the installer."
+else
     [[ -f "$env_dir/pyvenv.cfg" ]] || fail "The selected path is not a normal virtual environment. It was left untouched. Choose another path with --venv."
     python="$env_dir/bin/python"
     usable_python "$python" || fail "Existing environment is incompatible or damaged (Python 3.11+ required). It was preserved; choose another path with --venv."
     "$python" -I -c 'import sys; assert sys.prefix != sys.base_prefix' || fail "Existing environment does not isolate Python packages."
     info "Reusing existing virtual environment."
-else
-    info "Using $("$python" --version). Creating a private project environment."
-    "$python" -m venv "$env_dir" || fail "Virtual environment creation failed. Check disk space and Python venv support."
-    python="$env_dir/bin/python"
 fi
 if ! "$python" -I -m pip --version >/dev/null 2>&1; then
     warn "pip is missing in the project environment; bootstrapping it with ensurepip."
@@ -278,6 +329,9 @@ if [[ -e "$selected_state/tunnel/setup-pending.json" || -L "$selected_state/tunn
     fail "An interrupted tunnel setup or removal is retained. Use the installed menu: MCP Tunnel Management > Configure / edit tunnel to recover it before updating."
 fi
 if [[ -e "$selected_state/tunnel/settings.json" || -L "$selected_state/tunnel/settings.json" ]]; then managed=true; fi
+if ! $managed && [[ -e "$selected_state/tunnel/update.json" || -L "$selected_state/tunnel/update.json" ]]; then
+    fail "Managed update recovery record exists without tunnel settings. Preserve the state and recover the intended configuration before updating."
+fi
 if [[ -f "$stamp" && "$(cat "$stamp")" == "$fingerprint" ]] &&
    package_ready &&
    "$python" -I -m telyx.cli --help >/dev/null 2>&1; then
@@ -295,8 +349,33 @@ else
     "$python" -I -m pip --version >/dev/null 2>&1 ||
         fail "pip could not start after the tooling check. Repair the selected environment before retrying; no managed services were paused by this attempt."
     if $managed; then
-        "$python" -I -m telyx.cli "${args[@]}" tunnel update-pause ||
-            fail "Could not safely stop the selected Telyx-managed services. The Telyx package was not changed."
+        if [[ -e "$selected_state/tunnel/update.json" || -L "$selected_state/tunnel/update.json" ]]; then
+            # The previous package may be partly replaced or missing its
+            # dependencies. Use the same verified managed-unit transaction
+            # directly from trusted source, with stdlib only, to reestablish
+            # the original stopped/disabled invariant before repairing it.
+            "$selection_python" -I -S - "$root/src" "$selected_state" "$python" <<'PY_PAUSE' || fail "Could not verify and pause the retained managed update. The Telyx package was not changed."
+import json, os, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from telyx.managed_units import ManagedUnits
+from telyx.private_state import TelyxError, state_directory
+from telyx.diagnostic import exception_details
+os.umask(0o077)
+try:
+    state = state_directory(Path(sys.argv[2]))
+    manager = ManagedUnits(state, python=sys.argv[3])
+    result = manager.pause_for_install(require_existing_update=True)
+    print(json.dumps(result))
+except Exception as exc:
+    error = exc.details if isinstance(exc, TelyxError) else exception_details(exc)
+    print(json.dumps({"ok": False, "error": error}), file=sys.stderr)
+    raise SystemExit(1)
+PY_PAUSE
+        else
+            "$python" -I -m telyx.cli "${args[@]}" tunnel update-pause ||
+                fail "Could not safely stop the selected Telyx-managed services. The Telyx package was not changed."
+        fi
     fi
     # No --upgrade or force-reinstall for dependencies. pip's resolver installs
     # only packages needed to satisfy this source's declared requirements.

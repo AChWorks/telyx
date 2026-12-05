@@ -621,8 +621,15 @@ delegated transport to external clients.
 
 A grant change takes effect for pending read results and undispatched
 effects, including operations waiting for a resource lock or preparing
-provider content. Multi-step BotFather conversations recheck the grant
-before sending their next request. An effect already submitted to Telegram
+provider content. Multi-page event reads and searches restart from the
+requested cursor within their original upper cursor if the effective
+grant changes while scanning. New backend assertion results and nested
+scenario reads are reauthorized before becoming durable evidence; already
+recorded scenario evidence retains its historical-access contract.
+Multi-step BotFather conversations recheck the grant before sending
+their next request. User message mutations targeting the resolved
+BotFather chat, including native delivery options, share its verified
+actor/network conversation lock; unrelated chats remain independent. An effect already submitted to Telegram
 cannot be revoked locally: retain its acknowledgement/readback and durable
 operation identity. A stopped partial conversation or a reserved operation
 without a confirmed effect follows the existing uncertain-outcome contract;

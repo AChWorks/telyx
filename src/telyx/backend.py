@@ -131,9 +131,16 @@ async def assert_backend(core, scope, args):
     if contains_token(args):
         raise TelyxError("backend_sensitive_input")
     hook = hook_for(core, scope, req.hook)
-    core.guard_evidence(scope)
-    actual = await asyncio.to_thread(read_evidence, hook.path, req.correlation, req.path)
-    core.guard_evidence(scope)
+    def authorize():
+        core.guard_evidence(scope)
+        core.authority.check(scope, "backend_assert")
+    authorize()
+    try:
+        actual = await asyncio.to_thread(read_evidence, hook.path, req.correlation, req.path)
+    except Exception:
+        authorize()
+        raise
+    authorize()
     response = req.compare(actual)
     response["result"].update({
         "hook": req.hook, "correlation": req.correlation, "path": req.path,

@@ -95,10 +95,20 @@ The installer holds an OS-released exclusive lease on the selected venv
 directory across package installation, recovery and launcher registration.
 Concurrent installers for that same environment must finish separately;
 a failure or normal exit releases the lease without stale lock files.
-It is released before the interactive menu. A failed install may leave
+A new environment is published with its lease already held and a
+private initialization record for the selected path. If initialization
+is interrupted, retry the same verified installer and path; only a
+matching installer-owned initialization can be resumed. Unrelated
+directories and damaged user-managed environments are preserved.
+The lease is released before the interactive menu. A failed install may leave
 partially updated packages; correct the reported failure and rerun the
 verified installer. The existing managed-service recovery record is
 retained until package verification and service restoration succeed.
+When a previous package replacement left the installed CLI unusable,
+the trusted source installer can reestablish the stopped/disabled
+state using the same verified managed-unit transaction, without loading
+the damaged runtime or changing private account state. Conflicting unit
+ownership, setup state or an invalid recovery record stops that repair.
 
 On a capable TTY, successful installation/update (including an already-ready
 environment) opens the full-screen menu, clearing the visible screen and

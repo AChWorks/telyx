@@ -857,9 +857,10 @@ class ScenarioRunner:
         return encode([scope.network, scope.account, None])
 
     def check_related_result(self, scope, action, record, method):
-        if scope is None or record is None:
-            return
-        response = json.loads(record).get("response", {})
+        if scope is not None and record is not None:
+            self.check_related_response(scope, action, json.loads(record).get("response", {}), method)
+
+    def check_related_response(self, scope, action, response, method):
         # Pre-submission failures and explicitly skipped steps have no
         # provider result or durable intent. Preserve the original failure;
         # never try to recover a source identity that was not recorded.
@@ -1133,6 +1134,15 @@ class ScenarioRunner:
             responses=[]
             for plan in plans:
                 responses.append(await case_run(plan))
+        # An early case can finish before another case awaits provider I/O.
+        # Re-read the retained result under current scenario authority after
+        # all cases settle, preserving already submitted effects.
+        for index, (plan, response) in enumerate(zip(plans, responses)):
+            if "steps" in response:
+                try:
+                    responses[index] = self.status(plan.run_id, method="scenario_run")
+                except TelyxError as exc:
+                    responses[index] = {"ok": False, "error": exc.details}
         rows=[{"run_id":plan.run_id,"status":response.get("status","rejected"),
                "response":response} for plan,response in zip(plans,responses)]
         ok=all(row["status"]=="passed" and row["response"]["ok"] for row in rows)
@@ -1175,7 +1185,8 @@ class ScenarioRunner:
             for key in keys:
                 self.core.release_scope(key)
         task.add_done_callback(finished)
-        return await asyncio.shield(task)
+        result = await asyncio.shield(task)
+        return self.status(plan.run_id, method="scenario_run") if "steps" in result else result
 
     async def execute(self,plan):
         structured=structured_plan(plan)
@@ -1336,6 +1347,14 @@ class ScenarioRunner:
                 args=step.args if step.action=="fixture" else resolve(step.args,results)
                 response=await self.execute_step(run_id,step,args,stamp,
                     cancellable=step.phase in ("setup","main"))
+                if (step.scope is not None and step.action not in DURABLE_OPERATIONS
+                        and (response.get("ok") or response.get("result") is not None)):
+                    # A nested wait may have completed in another task,
+                    # followed by an await to drain cancellation helpers.
+                    # Revalidate before a NEW read becomes journal evidence.
+                    self.checked_scope(step.scope, "scenario_run")
+                    self.core.authority.check(step.scope, step.action)
+                    self.check_related_response(step.scope, step.action, response, step.action)
         except TelyxError as exc:
             response={"ok":False,"error":exc.details}
         except ValidationError as exc:
@@ -1381,6 +1400,7 @@ class ScenarioRunner:
         if step.action == "assert":
             req = Assertion.model_validate(args)
             return req.compare(req.actual)
+        self.core.authority.check(step.scope, "scenario_run")
         self.core.authority.check(step.scope, step.action)
         if step.action == "backend_assert":
             return await assert_backend(self.core, step.scope, args)

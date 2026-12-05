@@ -956,7 +956,7 @@ class TunnelTests(unittest.TestCase):
             self.assertEqual(failure.exception.details["kind"], "tunnel_supervisor_unavailable")
             self.assertEqual(failure.exception.details["stage"], "systemd_status")
             self.assertEqual(failure.exception.details["reason"], "user_bus_unavailable")
-        with patch("telyx.tunnel.exists", side_effect=PermissionError(13, "private path")):
+        with patch("telyx.managed_units.exists", side_effect=PermissionError(13, "private path")):
             with self.assertRaises(TelyxError) as failure:
                 manager.verify_units()
             self.assertEqual(failure.exception.details["kind"], "tunnel_supervisor_unavailable")

@@ -165,7 +165,7 @@ class LauncherTests(unittest.TestCase):
         from telyx.config import xdg_base_directory
         home = self.root / "numeric home"
         home.mkdir()
-        with patch("telyx.config.pwd.getpwuid", side_effect=KeyError("no passwd record")), \
+        with patch("telyx.private_state.pwd.getpwuid", side_effect=KeyError("no passwd record")), \
                 patch.dict(os.environ, {"HOME":str(home),"XDG_CONFIG_HOME":""}):
             self.assertEqual(xdg_base_directory("XDG_CONFIG_HOME",".config"), home/".config")
             with patch.dict(os.environ, {"XDG_CONFIG_HOME":str(home/"custom")}):

@@ -9,6 +9,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import patch, MagicMock
 
@@ -17,10 +18,12 @@ from telethon import types, errors, functions
 from telyx.bot_api import BotAPI, contains_token, read_token, redact, redact_json, stage_token
 from telyx.config import TelyxError, configure
 from telyx.core import Core
+from telyx.telegram import TelegramAccount
 from telyx.lifecycle import token_stage_path, CONFIRM_DELETE, lifecycle_intent
 from telyx.models import REQUESTS
 from telyx.store import binding_scope, digest, encode
 from test_core import private_write, config, SCOPE
+from test_peer_contexts import native_message
 
 
 def synthetic_token(number, letter):
@@ -198,7 +201,8 @@ class FakeConversation:
 class FakeClient:
     def __init__(self, provider):
         self.provider = provider
-        self.entity = types.User(id=900, bot=True, verified=True, username="BotFather")
+        self.entity = types.User(id=900, access_hash=123, bot=True, verified=True, username="BotFather")
+        self.sent_messages = {}
         self.active_conversation = None
         self.resolved = None
         self.resolution_calls = []
@@ -211,13 +215,31 @@ class FakeClient:
     async def get_input_entity(self, entity):
         return types.InputPeerUser(entity.id, 0)
 
-    async def get_messages(self, entity, limit):
+    async def send_message(self, entity, text, **kwargs):
+        self.provider.actions.append(("ordinary", entity.id, text))
+        self.provider.sequence += 1
+        message = native_message(entity, mid=self.provider.sequence, text=text)
+        self.sent_messages[message.id] = message
+        return message
+
+    async def get_messages(self, entity, limit=None, ids=None):
+        if ids is not None:
+            return self.sent_messages[ids]
         if self.provider.changed_dialogue is True or self.provider.changed_dialogue == self.active_conversation.state:
             changed = self.active_conversation.message("Choose a bot to delete.")
             return [changed]
         return [self.provider.latest] if self.provider.latest else []
 
     async def __call__(self, request):
+        if isinstance(request, functions.messages.SendMessageRequest):
+            assert request.silent is True
+            entity = types.User(id=request.peer.user_id, access_hash=123, bot=True)
+            self.provider.actions.append(("native", entity.id, request.message))
+            self.provider.sequence += 1
+            message = native_message(entity, mid=self.provider.sequence, text=request.message)
+            message.silent = True
+            self.sent_messages[message.id] = message
+            return types.UpdateShortSentMessage(message.id, 1, 1, datetime.now(timezone.utc), out=True)
         if isinstance(request, functions.contacts.ResolveUsernameRequest):
             self.resolution_calls.append(request.username)
             assert request.username == "BotFather"
@@ -267,6 +289,30 @@ class LifecycleSession:
 
     async def close(self):
         pass
+
+
+class DeliverySession(LifecycleSession):
+    prepare = TelegramAccount.prepare
+    prepare_topic_send = TelegramAccount.prepare_topic_send
+    participant_context = TelegramAccount.participant_context
+
+    async def resolve(self, target):
+        await self.connect()
+        entry = self.account.targets[target]
+        if target in self.targets:
+            return self.client, self.targets[target]
+        if entry.username == "BotFather":
+            entity = self.client.entity
+        else:
+            entity = types.User(id=self.provider.bots[entry.username], access_hash=123,
+                                bot=True, username=entry.username)
+        self.bind(("target",target),entity.id)
+        self.targets[target] = entity
+        return self.client, entity
+
+    async def identity(self, target):
+        _,entity = await self.resolve(target)
+        return {"user_id":self.user_id,"bot_id":entity.id}
 
 
 class LifecycleFixture(unittest.IsolatedAsyncioTestCase):
@@ -906,6 +952,116 @@ class LifecycleTests(LifecycleFixture):
         self.assertEqual(result["outcome"], "outcome_unknown")
         self.assertEqual(result["error"]["retry_after"], 5)
         self.assertEqual(result["progress"], "create_command_intent")
+
+
+class BotFatherDeliveryTests(LifecycleFixture):
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        await self.core.close()
+        path=self.state/"config.json"
+        data=json.loads(path.read_text())
+        for alias in ("alice","bob"):
+            data["accounts"][alias]["targets"]["father"]={"username":"BotFather","bot_id":900}
+            data["accounts"][alias]["ai_access"]={"mode":"full_management"}
+        private_write(path,data)
+        self.core=Core(self.state,adapter=lambda *args: DeliverySession(self.provider,*args))
+        self.core.lifecycle.api=self.provider.api
+        self.token("other_bot","other.token")
+
+    async def wait_reserved(self,task,op):
+        async with asyncio.timeout(2):
+            while op not in self.core.mutations:
+                if task.done():
+                    self.fail(str(task.result()))
+                await asyncio.sleep(0)
+
+    async def test_both_delivery_paths_share_real_lifecycle_conversation_lock(self):
+        self.provider.release.clear()
+        lifecycle=asyncio.create_task(self.call("bot_create","create",username="synthetic_bot",
+                                               name="Synthetic"))
+        queued=[]
+        try:
+            await asyncio.wait_for(self.provider.entered.wait(),2)
+            for op,extra in (("plain",{}),("native",{"silent":True})):
+                task=asyncio.create_task(self.call("send",op,account="bob",target="father",
+                                                   text=op,**extra))
+                queued.append(task)
+                await self.wait_reserved(task,op)
+            # A distinct peer remains independently usable while the
+            # actor/network's BotFather conversation is occupied.
+            other=await asyncio.wait_for(self.call("send","other",target="other",text="unrelated"),2)
+            self.assertTrue(other["ok"],other)
+            self.assertFalse(any(a[0] in ("ordinary","native") and a[1]==900
+                                 for a in self.provider.actions))
+        finally:
+            self.provider.release.set()
+            results=await asyncio.gather(lifecycle,*queued)
+        for result in results:
+            self.assertTrue(result["ok"],result)
+        effects=list(self.provider.actions)
+        self.assertGreater(effects.index(("ordinary",900,"plain")),
+                           effects.index(("BotFather","synthetic_bot")))
+        self.assertGreater(effects.index(("native",900,"native")),
+                           effects.index(("BotFather","synthetic_bot")))
+        for op,extra in (("plain",{}),("native",{"silent":True})):
+            result=await self.call("send",op,account="bob",target="father",text=op,**extra)
+            self.assertTrue(result["ok"],result)
+        self.assertEqual(self.provider.actions,effects)
+
+    async def test_cancelled_caller_retains_single_durable_delivery(self):
+        self.provider.release.clear()
+        lifecycle=asyncio.create_task(self.call("bot_create","create",username="synthetic_bot",
+                                               name="Synthetic"))
+        try:
+            await asyncio.wait_for(self.provider.entered.wait(),2)
+            delivery=asyncio.create_task(self.call("send","cancelled-caller",account="bob",
+                                        target="father",text="queued",silent=True))
+            await self.wait_reserved(delivery,"cancelled-caller")
+            delivery.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await delivery
+            self.assertNotIn(("native",900,"queued"),self.provider.actions)
+        finally:
+            self.provider.release.set()
+            result=await lifecycle
+        self.assertTrue(result["ok"],result)
+        async with asyncio.timeout(2):
+            while "cancelled-caller" in self.core.mutations:
+                await asyncio.sleep(0)
+        replay=await self.call("send","cancelled-caller",account="bob",target="father",
+                               text="queued",silent=True)
+        self.assertTrue(replay["ok"],replay)
+        self.assertEqual(self.provider.actions.count(("native",900,"queued")),1)
+
+    async def test_native_delivery_wait_revalidates_authority_and_never_repeats(self):
+        self.provider.release.clear()
+        lifecycle=asyncio.create_task(self.call("bot_create","create",username="synthetic_bot",
+                                               name="Synthetic"))
+        try:
+            await asyncio.wait_for(self.provider.entered.wait(),2)
+            delivery=asyncio.create_task(self.call("send","native-revoked",account="bob",
+                                        target="father",text="revoked",silent=True))
+            await self.wait_reserved(delivery,"native-revoked")
+            r=await self.core.dispatch("operator_access_set",{
+                "network":"main","account":"bob","expected":{"mode":"full_management"},
+                "grant":{"mode":"read_only"}},trusted_caller="operator")
+            self.assertTrue(r["ok"],r)
+        finally:
+            self.provider.release.set()
+            created=await lifecycle
+        self.assertTrue(created["ok"],created)
+        denied=await delivery
+        self.assertFalse(denied["ok"],denied)
+        self.assertIn("authority_method_denied",json.dumps(denied))
+        self.assertNotIn(("native",900,"revoked"),self.provider.actions)
+        r=await self.core.dispatch("operator_access_set",{
+            "network":"main","account":"bob","expected":{"mode":"read_only"},
+            "grant":{"mode":"full_management"}},trusted_caller="operator")
+        self.assertTrue(r["ok"],r)
+        replay=await self.call("send","native-revoked",account="bob",target="father",
+                               text="revoked",silent=True)
+        self.assertFalse(replay["ok"],replay)
+        self.assertNotIn(("native",900,"revoked"),self.provider.actions)
 
 
 class ConfigurationTests(unittest.TestCase):

@@ -8,6 +8,7 @@ import asyncio
 import json
 import os
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -93,6 +94,48 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.status("read"), result)
         self.assertEqual(await self.run_plan(payload), result)
         self.assertEqual(self.core.sessions["alice"].sent, [])
+
+    async def test_pending_backend_read_rechecks_method_before_recording_evidence(self):
+        from telyx.backend import read_evidence
+        full={"mode":"full_management"}
+        narrow={"mode":"custom_access","methods":["scenario_run","scenario_status"]}
+        async def cas(old,new):
+            r=await self.core.dispatch("operator_access_set",
+                {"network":"main","account":"alice","expected":old,"grant":new},
+                trusted_caller="operator")
+            self.assertTrue(r["ok"],r)
+        await cas(None,full)
+        secret="private evidence not authorized after CAS"
+        self.evidence({"state":secret})
+        entered=asyncio.Event()
+        release=threading.Event()
+        loop=asyncio.get_running_loop()
+        def delayed(*args):
+            evidence=read_evidence(*args)
+            loop.call_soon_threadsafe(entered.set)
+            if not release.wait(5):
+                raise RuntimeError("fixture timeout")
+            return evidence
+        payload=plan("revoked-read",assertion(equals="not the private value"))
+        with patch("telyx.backend.read_evidence",side_effect=delayed):
+            task=asyncio.create_task(self.run_plan(payload))
+            try:
+                await asyncio.wait_for(entered.wait(),2)
+                await cas(full,narrow)
+            finally:
+                release.set()
+                result=await task
+        self.assertFalse(result["ok"],result)
+        self.assertIn("authority_method_denied",json.dumps(result))
+        self.assertNotIn(secret,json.dumps(result))
+        self.assertNotIn(secret,str(self.core.journal.db.execute(
+            "SELECT * FROM scenario_steps").fetchall()))
+        self.assertEqual(await self.status("revoked-read"),result)
+        await cas(narrow,full)
+        self.assertEqual(await self.run_plan(payload),result)
+        allowed=await self.run_plan(plan("authorized-read",assertion(equals=secret)))
+        self.assertTrue(allowed["ok"],allowed)
+        self.assertEqual(allowed["steps"][0]["response"]["result"]["actual"],secret)
 
     async def test_source_can_be_published_during_correlated_journey(self):
         self.assertFalse(self.source.exists())

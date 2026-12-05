@@ -10,21 +10,13 @@ import os
 import tempfile
 from uuid import uuid4
 
-from .config import TelyxError, private_stat, read_private_json
+from .private_state import TelyxError, private_stat, read_private_json, sync_directory
 
 FIELDS = {
     "operation": {"network", "account", "target", "operation_id"},
     "scenario": {"run_id"},
     "enrollment": {"network", "session"},
 }
-
-
-def sync_directory(path):
-    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
 
 
 def valid(record):
