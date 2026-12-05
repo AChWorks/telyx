@@ -4,6 +4,7 @@
 # Additional attribution terms: see NOTICE.
 
 """Safety and evidence of the installed media fixture; no provider connection."""
+import asyncio
 import base64
 import hashlib
 import tempfile
@@ -12,7 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from probe_runtime import media_journey, save_evidence, QualificationError, read_private_json
+from probe_runtime import coordinated_journey, media_journey, save_evidence, QualificationError, read_private_json
 
 
 class MediaProbeTests(unittest.IsolatedAsyncioTestCase):
@@ -116,3 +117,155 @@ class MediaProbeTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(QualificationError, "media_evidence_exists_reconcile_first"):
             save_evidence(self.args, {"stage": "second"}, path.name, exclusive=True)
         self.assertEqual(read_private_json(path), {"stage": "first"})
+
+
+class CoordinatedProbeTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.args = SimpleNamespace(state=Path(self.temp.name), network="test", account="fixture",
+                                    target="bot", run_id="test-coordinated", seconds=1)
+        self.scope = {"network": "test", "account": "fixture", "target": "bot"}
+        self.challenge = "telyx-coord:" + hashlib.sha256(self.args.run_id.encode()).hexdigest()[:32]
+        self.calls = []
+        self.plans = {}
+        self.runs = {}
+        self.clicked = asyncio.Event()
+        self.answered = asyncio.Event()
+        self.unknown = False
+        self.ambiguous = False
+        self.old = {"kind": "message", "update_key": "a" * 64, "event_seq": 1,
+                    "message": {"chat_id": 101, "sender_id": 101, "text": "old", "message_id": 1}}
+        self.incoming = {"kind": "message", "update_key": "b" * 64, "event_seq": 2,
+                         "message": {"chat_id": 101, "sender_id": 101,
+                                     "text": self.challenge + ":request", "message_id": 12}}
+        self.callback = {"kind": "callback_query", "update_key": "c" * 64, "event_seq": 3,
+                         "sender_id": 101, "callback_data": self.challenge, "callback_query_id": "exact",
+                         "message": {"chat_id": 101, "message_id": 13}}
+        self.wrong = {**self.callback, "update_key": "d" * 64, "callback_query_id": "wrong",
+                      "message": {"chat_id": 101, "message_id": 99}}
+        self.effects = []
+
+    def result(self, result):
+        return {"ok": True, "result": result}
+
+    async def invoke(self, state, method, payload):
+        self.calls.append((method, payload))
+        self.assertEqual(state, self.args.state)
+        if method == "scenario_run":
+            from telyx.scenario import ScenarioRun
+            ScenarioRun.model_validate(payload)
+            rid = payload["run_id"]
+            if rid in self.runs:
+                self.assertEqual(payload, self.plans[rid])
+                return self.runs[rid]
+            self.plans[rid] = payload
+            is_user = rid.endswith(":user")
+            if is_user:
+                self.assertEqual(payload["steps"][0]["args"]["message_id"], 72)
+                self.clicked.set()
+                if self.ambiguous:
+                    await asyncio.sleep(.01)
+                else:
+                    await asyncio.wait_for(self.answered.wait(), 1)
+            else:
+                self.assertTrue(self.clicked.is_set(), "bot did not run concurrently with click")
+                args = payload["steps"][0]["args"]
+                self.assertEqual(args["update_key"], self.callback["update_key"])
+                self.assertEqual(args["callback_query_id"], "exact")
+                self.assertEqual(args["message_id"], 13)
+                self.assertEqual(args["chat_id"], 101)
+                self.answered.set()
+            passed = not (self.unknown or self.ambiguous)
+            result = {"ok": passed, "status": "passed" if passed else "failed", "run_id": rid,
+                      "steps": [{"id": "click" if is_user else "answer",
+                                 "response": {"ok": passed, "outcome": "confirmed" if passed else "outcome_unknown"},
+                                 "attempt_duration_ms": 10}]}
+            if passed and is_user:
+                result["steps"].append({"id": "edit", "response": self.result(
+                    {"message_id": 72, "text": self.challenge + ":done", "buttons": [], "seq": 4})})
+            self.runs[rid] = result
+            return result
+        expected_scope = {k: v for k, v in self.scope.items() if k != "target" or method != "account_identity"}
+        self.assertEqual({k: payload[k] for k in expected_scope}, expected_scope)
+        if method == "checkpoint":
+            return self.result({"cursor": 1, "user_id": 101, "bot_id": 202})
+        if method == "account_identity":
+            return self.result({"user_id": 101})
+        if method == "bot_actor_identity":
+            return self.result({"bot_id": 202})
+        if method == "bot_inspect":
+            return self.result({"settings": {"webhook": {"configured": False}}})
+        if method == "bot_actor_updates_peek":
+            return self.result({"updates": [self.old] if not self.answered.is_set()
+                                else [self.old, self.incoming, self.callback]})
+        if method == "bot_actor_updates_capture":
+            rows = [self.old, self.incoming]
+            if self.clicked.is_set():
+                rows += [self.wrong, self.callback]
+                if self.ambiguous:
+                    rows.append({**self.callback, "update_key": "e" * 64})
+            return self.result({"updates": rows})
+        if method == "wait_event":
+            self.assertEqual(payload["match"]["reply_to"], 71)
+            return self.result({"seq": 2, "message_id": 72, "buttons": [[
+                {"text": "Confirm", "callback_key": "v2:fixture"}]]})
+        if method == "history":
+            self.assertEqual(payload["limit"], 1)
+            self.assertIn(payload["before_id"], (72, 73))
+            return self.result([{"message_id": 8}])
+        if method in ("send", "bot_actor_send", "bot_actor_delete", "delete_message"):
+            self.effects.append((method, payload))
+            if method == "bot_actor_send":
+                self.assertEqual(payload["reply_to"], 12)
+                self.assertEqual(payload["inline_keyboard"][0][0]["callback_data"], self.challenge)
+            if method == "bot_actor_delete":
+                self.assertEqual(payload["message_id"], 13)
+            if method == "delete_message":
+                self.assertEqual(payload["message_id"], 71)
+            return {"ok": True, "outcome": "confirmed",
+                    "result": {"message_id": 71 if method == "send" else 13}}
+        self.fail("Unexpected method: " + method)
+
+    def evidence(self):
+        files = list(self.args.state.glob("coordinated-*.json"))
+        self.assertEqual(len(files), 1)
+        return read_private_json(files[0])
+
+    async def test_exact_concurrent_capture_replay_cleanup_and_one_shot(self):
+        with patch("probe_runtime.request", side_effect=self.invoke):
+            result = await coordinated_journey(self.args)
+            self.assertEqual(result["stage"], "complete")
+            self.assertTrue(result["prior_queue_keys_observed"])
+            self.assertTrue(result["cleanup_confirmed"])
+            self.assertEqual(result["callback"]["update_key"], self.callback["update_key"])
+            self.assertEqual(self.evidence(), result)
+            self.assertEqual([m for m, _ in self.effects],
+                             ["send", "bot_actor_send", "bot_actor_delete", "delete_message"])
+            self.assertEqual(sum(m == "scenario_run" for m, _ in self.calls), 4)
+            before = list(self.calls)
+            with self.assertRaisesRegex(QualificationError, "coordinated_evidence_exists_reconcile_first"):
+                await coordinated_journey(self.args)
+            self.assertEqual(before, self.calls)
+
+    async def test_uncertain_effect_drains_and_retains_exact_plans_without_cleanup(self):
+        self.unknown = True
+        with patch("probe_runtime.request", side_effect=self.invoke):
+            with self.assertRaisesRegex(QualificationError, "coordinated_user_not_passed"):
+                await coordinated_journey(self.args)
+        record = self.evidence()
+        self.assertEqual(record["failure"]["kind"], "coordinated_user_not_passed")
+        self.assertEqual(set(record["scenarios"]), {"user", "bot"})
+        self.assertEqual(record["scenarios"]["bot"]["steps"][0]["outcome"], "outcome_unknown")
+        self.assertEqual([m for m, _ in self.effects], ["send", "bot_actor_send"])
+        self.assertEqual(sum(m == "scenario_run" for m, _ in self.calls), 2)
+
+    async def test_ambiguous_callback_never_answers_or_deletes_and_drains_user(self):
+        self.ambiguous = True
+        with patch("probe_runtime.request", side_effect=self.invoke):
+            with self.assertRaisesRegex(QualificationError, "coordinated_callback_ambiguous"):
+                await coordinated_journey(self.args)
+        record = self.evidence()
+        self.assertEqual(set(record["scenarios"]), {"user"})
+        self.assertEqual(record["scenarios"]["user"]["status"], "failed")
+        self.assertEqual([m for m, _ in self.effects], ["send", "bot_actor_send"])
