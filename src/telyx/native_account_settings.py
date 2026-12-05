@@ -25,6 +25,7 @@ from .native_account_preferences import (PREFERENCE_READS,PREFERENCE_MUTATIONS,
     read_account_preference,change_account_preference)
 from .native_profile import PROFILE_READS,PROFILE_MUTATIONS,read_profile_setting,change_profile_setting,source_ids
 from .native_privacy import PRIVACY_READS,read_privacy_state
+from .native_appearance import APPEARANCE_READS, APPEARANCE_MUTATIONS, read_appearance, change_appearance
 from .native_saved import SAVED_READS,SAVED_MUTATIONS,change_saved
 from .native_usernames import username_inventory,check_name,change_name
 
@@ -388,10 +389,10 @@ async def change_close_friends(client,actor,req,check,authorize,progress):
 
 SETTINGS_READS={"account_authorizations_list","account_security_read","account_privacy_read","account_global_privacy_read","account_notification_read",
                 "account_preference_read","account_usernames_read","account_username_check","close_friends_read",
-                "account_notification_exceptions","account_status_read"} | BUSINESS_READS | ENTITLEMENT_READS | LINK_READS | MEDIA_READS | PREFERENCE_READS | SAVED_READS | PROFILE_READS | PRIVACY_READS
+                "account_notification_exceptions","account_status_read"} | BUSINESS_READS | ENTITLEMENT_READS | LINK_READS | MEDIA_READS | PREFERENCE_READS | SAVED_READS | PROFILE_READS | PRIVACY_READS | APPEARANCE_READS
 SETTINGS_MUTATIONS={"account_authorization_set","account_authorization_revoke","account_privacy_set","account_global_privacy_set","account_notification_set",
                     "account_preference_set","account_username_set","account_username_toggle",
-                    "account_username_order","close_friends_set","account_status_set"} | BUSINESS_MUTATIONS | LINK_MUTATIONS | MEDIA_MUTATIONS | PREFERENCE_MUTATIONS | SAVED_MUTATIONS | PROFILE_MUTATIONS
+                    "account_username_order","close_friends_set","account_status_set"} | BUSINESS_MUTATIONS | LINK_MUTATIONS | MEDIA_MUTATIONS | PREFERENCE_MUTATIONS | SAVED_MUTATIONS | PROFILE_MUTATIONS | APPEARANCE_MUTATIONS
 
 
 def setting_peer_ids(method,req):
@@ -414,6 +415,8 @@ def setting_peer_ids(method,req):
 
 
 async def read_account_setting(client,actor,req,method,check,*,current_key=None):
+    if method in APPEARANCE_READS:
+        return await read_appearance(client,req,method,check)
     if method in PRIVACY_READS:
         return await read_privacy_state(client,actor,req,method,check)
     if method in PROFILE_READS:
@@ -456,6 +459,8 @@ async def read_account_setting(client,actor,req,method,check,*,current_key=None)
 
 
 async def change_account_setting(client,actor,req,method,check,authorize,progress,*,current_key=None):
+    if method in APPEARANCE_MUTATIONS:
+        return await change_appearance(client,actor,req,method,check,authorize,progress)
     if method in PROFILE_MUTATIONS:
         return await change_profile_setting(client,actor,req,method,check,authorize,progress)
     if method in SAVED_MUTATIONS:

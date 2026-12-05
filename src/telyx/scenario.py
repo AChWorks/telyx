@@ -42,7 +42,7 @@ class ExpectedFailure(StrictModel):
         # test, even if the caller expected that particular failure code.
         error = response.get("error") or {}
         return (response.get("ok") is False
-                and response.get("outcome") in (None, "provider_rejected")
+                and response.get("outcome") in (None, "provider_rejected", "not_submitted")
                 and error.get("kind") not in ("outcome_unknown", "registry_commit_unconfirmed",
                                               "journal_write_failed", "interrupted_operation")
                 and error.get("kind") == self.kind

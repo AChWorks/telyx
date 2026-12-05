@@ -174,7 +174,9 @@ A step can declare `"expect_error":{"kind":"provider_rejected","provider_error":
 (the provider error class is optional). A matching definitive error passes
 that step, retains the real unsuccessful response and records the matched
 expectation. An unexpected success or nonmatching error fails the test.
-Pending and uncertain effects never satisfy an expected negative outcome;
+A recorded not_submitted appearance failure is also definitive;
+its error kind must match the expectation. Pending and uncertain effects
+never satisfy an expected negative outcome;
 inspect the same operation and actual state. A confirmed request for
 membership approval is a successful request, not a completed join.
 

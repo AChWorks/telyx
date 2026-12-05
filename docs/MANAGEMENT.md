@@ -108,6 +108,54 @@ same-operation replay checks apply. A native acknowledgement without matching
 readback remains outcome_unknown.
 
 
+### Native content policy and appearance
+
+Read the account's native sensitive-content preference and reported ability to
+change it via account_content_policy_read. Set an explicit boolean with
+account_content_policy_set. A reported capability is informational; the
+Telegram provider decides the actual permitted effect. No consent, content
+request or bypass is implicit. Acknowledgement and independent readback are
+separate; a lost response is not permission to repeat the write.
+For these appearance mutations, a failure definitely before the native
+sender is recorded as not_submitted, with operation_prepare and
+effect_dispatched=false. Preliminary provider rejection is distinct from
+rejection of the actual write. Correct the request using a new operation ID;
+the original ID retains its exact historical result and rejects changed
+input. Once submission starts, uncertain delivery or unconfirmed readback
+remains outcome_unknown. A submission milestone is not proof of delivery.
+An unrepresentable or oversized native write is rejected before the sender
+using the installed SDK's actual encoding and individual-request capacity,
+including its automatic wrapper; there is no separate field-length quota.
+
+The [cloud theme API](https://core.telegram.org/api/themes) keeps a list of
+themes for a particular native client format. Supply that format, rather than
+assuming a platform. List, save or remove a selected theme by its observed
+inventory ID or explicit native slug. The native [wallpaper API](https://core.telegram.org/api/wallpapers)
+likewise lists cloud wallpapers (including preinstalled entries). Save/remove
+an exact selected entry and optionally patch its settings. Omitted fields
+retain the native baseline; explicit null clears a TL optional field.
+The second background color and rotation share one native flag: setting
+a new second color defaults rotation to zero unless specified or already
+observed, clearing either alone clears both, and explicitly contradictory
+pairs are not representable. Other native settings remain unchanged. Fill
+wallpapers are client-local globally, but can be used for native chat wallpaper
+changes. Saving a cloud item does not prove installation or rendering in a
+particular client. Raw access hashes and file references remain internal.
+
+Use chat_themes_list to discover the provider's free chat emoji themes and
+available wallpaper variants. Use dialog_appearance_read for the exact
+registered peer state, dialog_theme_set with a native emoticon (null clears),
+and dialog_wallpaper_set to select a known native wallpaper ID/slug or a
+custom fill (id 0, native color settings). Clear selects no custom wallpaper;
+revert restores a provider-side override, not arbitrary prior history.
+The wallpaper_observable flag distinguishes peer representations without a
+wallpaper field. Changes can emit native service messages. Telegram decides
+peer/boost/entitlement and format eligibility; no Telyx allowlist, artificial
+usage limit or extra access mode is introduced. Ordinary explicit settings
+changes do not purchase or move a collectible gift, or override the other
+participant's wallpaper. Readback reports actual native state rather than
+claiming official-client visual behavior.
+
 ### Native account privacy and contact admission
 
 The native contact-ID vector distinguishes zero (unresolved, which can mean
@@ -121,9 +169,10 @@ For explicit known users, the native requirements vector is correlated to
 the original input order. It distinguishes no reported admission requirement,
 Premium and paid-message requirements, without sending a message, importing
 a contact or authorizing a charge. A result of none is not proof that a send
-will succeed. Native account consent/content-policy and default paid-reaction
-privacy are read-only observations; missing native privacy updates are not
-interpreted as default. Terms are never accepted implicitly.
+will succeed. Native account consent and default paid-reaction privacy are read-only
+observations; missing native privacy updates are not interpreted as default.
+Terms are never accepted implicitly. Content policy is independently managed
+through the explicit account setting described above.
 
 Private dialog reads use a verified full-user snapshot; group/channel action
 bars use the exact native peer request. Provider protection ownership flags

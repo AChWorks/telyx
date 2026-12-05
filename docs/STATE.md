@@ -93,7 +93,7 @@ reported partial outcome, not a rollback; rerun maintenance after correcting
 the failure. The apply result distinguishes whether journal changes were
 committed and reports actual removed counts.
 
-Confirmed/provider-rejected operations expire from their last update;
+Confirmed, provider-rejected and known not-submitted operations expire from their last update;
 settled runs from their final recorded step completion. Retain all operations
 linked to a retained run; retain unfinished/unknown runs and pending or
 unknown operations irrespective of age. Unfinished/uncertain runs hold event,

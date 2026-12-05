@@ -568,7 +568,7 @@ class Operator:
     def resolved(record, result):
         if record["kind"] == "operation":
             return (result.get("operation_id") == record["operation_id"]
-                    and result.get("outcome") in ("confirmed", "provider_rejected"))
+                    and result.get("outcome") in ("confirmed", "provider_rejected", "not_submitted"))
         return (result.get("run_id") == record["run_id"]
                 and result.get("status") == "passed" and result.get("ok") is True)
 

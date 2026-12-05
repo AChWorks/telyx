@@ -168,7 +168,7 @@ def source_paths(state,config):
         with closing(sqlite3.connect(journal.as_uri()+"?mode=ro",uri=True)) as db:
             columns={r[1] for r in db.execute("PRAGMA table_info(operations)")}
             if "intent" in columns:
-                for raw, in db.execute("SELECT intent FROM operations WHERE outcome NOT IN ('confirmed','provider_rejected') AND intent IS NOT NULL"):
+                for raw, in db.execute("SELECT intent FROM operations WHERE outcome NOT IN ('confirmed','provider_rejected','not_submitted') AND intent IS NOT NULL"):
                     intent=json.loads(raw)
                     for value in [*(intent.get("credential") or {}).values(),intent.get("webhook_secret_reference")]:
                         if isinstance(value,str) and Path(value).is_absolute():
