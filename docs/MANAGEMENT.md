@@ -397,7 +397,11 @@ administrator role. Statistics requests and their graph loads go to the
 provider-reported Stats DC through the same account's SDK connection
 lifecycle. A native STATS_MIGRATE response can identify a new statistics
 route for the initial read; repeated or invalid routes fail explicitly.
-Graph tokens are used only on the DC that supplied them. The result's
+Both primary and exported routes pin the existing SDK sender and verify
+the selected DC and resolved channel identity before submission and
+after native awaits. Generic SDK migration errors are not allowed to
+switch the primary session or retry scoped graph requests. Graph tokens
+are used only on the DC that supplied them. The result's
 `request_dc` identifies the DC that actually returned statistics; the
 `stats_dc` field preserves the verified ChannelFull value. The method
 does not move the account's primary session, change a role, mark a
@@ -418,8 +422,9 @@ By default, all supported graphs for the actual resource are selected.
 Use `graph_names` to select a subset (an empty list requests only the
 nongraph data), `dark` for the provider's dark-theme palette, and
 `load_async=false` to defer async graph loads. Graph names and request
-shapes are discoverable in the method schemas. A graph name must apply
-to the actual resource. Each selected chart returns ordered numerical
+shapes are discoverable in the method schemas. Every selected graph and requested zoom must apply to the actual
+resource, including when graph_names is omitted. Incompatible
+selections are rejected before the statistics request. Each selected chart returns ordered numerical
 series with native column ID and type, labels/colors where supplied,
 and documented modifiers/subchart metadata. The native x axis uses
 provider values (commonly UNIX milliseconds); do not convert it to a

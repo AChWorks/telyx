@@ -79,11 +79,17 @@ class StatisticsTests(ContextFixture, unittest.IsolatedAsyncioTestCase):
         self.client.session = SimpleNamespace(dc_id=2)
         self.client.get_input_entity.side_effect = utils.get_input_peer
         self.client.get_messages.return_value = native_message(CHANNEL)
-        self.sender = SimpleNamespace(send=AsyncMock())
+        self.primary = SimpleNamespace(_connection=SimpleNamespace(_dc_id=2),send=AsyncMock())
+        self.client._sender = self.primary
+        self.sender = SimpleNamespace(dc_id=4,_connection=SimpleNamespace(_dc_id=4),send=AsyncMock())
         self.client._borrow_exported_sender.return_value = self.sender
 
     def grant(self, mode="full_management", **fields):
         self.core.accounts["alice"].ai_access = AccountAccess(mode=mode, **fields)
+
+    def respond(self, invoke):
+        self.client.side_effect=invoke
+        self.primary.send.side_effect=invoke
 
     def direct(self, response, entity=CHANNEL, eligible=True, dc=2):
         async def invoke(req):
@@ -91,7 +97,7 @@ class StatisticsTests(ContextFixture, unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(peer_id(req.channel),peer_id(entity))
                 return snapshot(entity,eligible,dc)
             return response
-        self.client.side_effect=invoke
+        self.respond(invoke)
 
     async def read(self, method=CHAT, target="channel", **args):
         return await self.call(target,method,**args)
@@ -130,7 +136,7 @@ class StatisticsTests(ContextFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(chart["series"][1],{"id":"y0","type":"line","values":[0,5],"name":"Views","color":"blue#112233"})
         self.assertEqual(chart["subchart"],{"show":True,"default_zoom":[0,1]})
         self.assertEqual(v["selected_graphs"],["growth_graph"])
-        req=self.client.await_args.args[0]
+        req=self.primary.send.await_args.args[0]
         self.assertIsInstance(req,functions.stats.GetBroadcastStatsRequest)
         self.assertTrue(req.dark)
         self.assertEqual(peer_id(req.channel),peer_id(CHANNEL))
@@ -181,7 +187,7 @@ class StatisticsTests(ContextFixture, unittest.IsolatedAsyncioTestCase):
                 return snapshot(CHANNEL,dc=2)
             self.assertIsInstance(req,functions.stats.GetBroadcastStatsRequest)
             raise errors.StatsMigrateError(req,capture=4)
-        self.client.side_effect=invoke
+        self.respond(invoke)
         self.sender.send.side_effect=[broadcast(growth_graph=types.StatsGraphAsync(ASYNC)),graph()]
         r=await self.read(graph_names=["growth_graph"])
         self.assertTrue(r["ok"],r)
@@ -207,6 +213,115 @@ class StatisticsTests(ContextFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.client._return_exported_sender.await_count,3)
         self.assertNotIn(ASYNC,json.dumps(r))
 
+    async def test_default_zoom_selection_matches_actual_chat_before_stats_submission(self):
+        for target,entity,wrong in (("channel",CHANNEL,"members_graph"),
+                                    ("supergroup",SUPERGROUP,"followers_graph")):
+            with self.subTest(target=target):
+                self.client.reset_mock()
+                self.primary.send.reset_mock()
+                self.direct(broadcast() if entity is CHANNEL else supergroup(),entity=entity)
+                r=await self.read(target=target,zoom_points=[{"graph":wrong,"x":1}])
+                self.assertFalse(r["ok"],r)
+                self.assertEqual(r["error"]["kind"],"statistics_graph_not_for_peer")
+                self.assertEqual(self.client.await_count,1)
+                self.primary.send.assert_not_awaited()
+                self.client._borrow_exported_sender.assert_not_awaited()
+
+    async def test_valid_default_group_zoom_and_explicit_message_zoom(self):
+        cases=[
+            ("supergroup",SUPERGROUP,CHAT,{},supergroup(members_graph=graph(token=ZOOM)),"members_graph"),
+            ("channel",CHANNEL,MESSAGE,{"message_id":71,"graph_names":["views_graph"]},
+             types.stats.MessageStats(graph(token=ZOOM),graph()),"views_graph"),
+        ]
+        for target,entity,method,args,initial,name in cases:
+            with self.subTest(method=method):
+                self.primary.send.reset_mock()
+                async def invoke(req):
+                    if isinstance(req,functions.channels.GetFullChannelRequest):
+                        return snapshot(entity)
+                    if isinstance(req,functions.stats.LoadAsyncGraphRequest):
+                        self.assertEqual((req.token,req.x),(ZOOM,1767225600000))
+                        return graph()
+                    return initial
+                self.respond(invoke)
+                r=await self.read(method,target=target,zoom_points=[{"graph":name,"x":1767225600000}],**args)
+                self.assertTrue(r["ok"],r)
+                self.assertTrue(r["result"]["complete"])
+                self.assertEqual(r["result"]["graphs"][name]["zoom"][0]["status"],"available")
+                self.assertEqual(self.primary.send.await_count,2)
+
+    async def test_direct_graph_migration_rejection_retains_other_evidence(self):
+        native=broadcast(growth_graph=types.StatsGraphAsync(ASYNC),
+                         followers_graph=graph(token=ZOOM))
+        async def invoke(req):
+            if isinstance(req,functions.channels.GetFullChannelRequest):
+                return snapshot(CHANNEL)
+            if isinstance(req,functions.stats.LoadAsyncGraphRequest):
+                raise errors.UserMigrateError(req,capture=4)
+            return native
+        self.respond(invoke)
+        r=await self.read(graph_names=["growth_graph","followers_graph","mute_graph"],
+                          zoom_points=[{"graph":"followers_graph","x":1}])
+        self.assertTrue(r["ok"],r)
+        v=r["result"]
+        self.assertFalse(v["complete"])
+        self.assertEqual(v["status"],"partial")
+        self.assertEqual(v["request_dc"],2)
+        self.assertEqual(v["aggregates"]["followers"]["previous"],5)
+        self.assertEqual(v["graphs"]["growth_graph"]["provider_error"],"UserMigrateError")
+        self.assertEqual(v["graphs"]["followers_graph"]["status"],"available")
+        self.assertEqual(v["graphs"]["followers_graph"]["zoom"][0]["provider_error"],"UserMigrateError")
+        self.assertEqual(v["graphs"]["mute_graph"]["status"],"available")
+        self.assertEqual(self.primary.send.await_count,3)
+        self.assertEqual(self.client.await_count,1)
+        self.assertEqual(self.client.session.dc_id,2)
+        self.client._borrow_exported_sender.assert_not_awaited()
+        self.client._switch_dc.assert_not_awaited()
+        self.assertNotIn(ASYNC,json.dumps(r))
+        self.assertNotIn(ZOOM,json.dumps(r))
+
+    async def test_direct_sender_rejects_changed_resolved_channel(self):
+        self.direct(broadcast())
+        self.client.get_input_entity.return_value=utils.get_input_peer(OTHER_CHANNEL)
+        self.client.get_input_entity.side_effect=None
+        r=await self.read(graph_names=[])
+        self.assertEqual(r["error"]["kind"],"statistics_request_identity_mismatch")
+        self.primary.send.assert_not_awaited()
+        self.client._borrow_exported_sender.assert_not_awaited()
+
+    async def test_direct_route_changes_during_resolution_or_native_response(self):
+        for phase in ("resolve","response","error"):
+            with self.subTest(phase=phase):
+                self.client.session.dc_id=2
+                self.primary._connection._dc_id=2
+                self.primary.send.reset_mock()
+                self.direct(broadcast(growth_graph=types.StatsGraphAsync(ASYNC)))
+                async def resolve(entity):
+                    if phase=="resolve":
+                        self.client.session.dc_id=4
+                    return utils.get_input_peer(entity)
+                self.client.get_input_entity.side_effect=resolve
+                async def send(req):
+                    self.primary._connection._dc_id=4
+                    if phase=="error":
+                        raise errors.UserMigrateError(req,capture=4)
+                    return broadcast(growth_graph=types.StatsGraphAsync(ASYNC))
+                self.primary.send.side_effect=send
+                r=await self.read(graph_names=["growth_graph"])
+                self.assertFalse(r["ok"],r)
+                self.assertEqual(r["error"]["kind"],"statistics_dc_context_changed")
+                self.assertEqual(r["error"]["request_dc"],2)
+                self.assertEqual(self.primary.send.await_count,0 if phase=="resolve" else 1)
+                self.client._borrow_exported_sender.assert_not_awaited()
+
+    async def test_exported_sender_dc_mismatch_returns_sender_without_dispatch(self):
+        self.direct(None,dc=4)
+        self.sender._connection._dc_id=5
+        r=await self.read(graph_names=[])
+        self.assertEqual(r["error"]["kind"],"statistics_dc_context_changed")
+        self.sender.send.assert_not_awaited()
+        self.client._return_exported_sender.assert_awaited_once_with(self.sender)
+
     async def test_exported_sender_rejects_changed_resolved_channel(self):
         self.direct(None,dc=4)
         self.client.get_input_entity.return_value=utils.get_input_peer(OTHER_CHANNEL)
@@ -230,7 +345,7 @@ class StatisticsTests(ContextFixture, unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(req.token,ZOOM)
                 return graph()
             return native
-        self.client.side_effect=invoke
+        self.respond(invoke)
         r=await self.read(zoom_points=[{"graph":"growth_graph","x":x} for x in (1,2)])
         self.assertTrue(r["ok"],r)
         v=r["result"]
@@ -238,7 +353,8 @@ class StatisticsTests(ContextFixture, unittest.IsolatedAsyncioTestCase):
         self.assertTrue(v["complete"])
         self.assertEqual(len(v["graphs"]["growth_graph"]["chart"]["series"]),61)
         self.assertEqual([v["x"] for v in v["graphs"]["growth_graph"]["zoom"]],[1,2])
-        self.assertEqual(self.client.await_count,4)
+        self.assertEqual(self.client.await_count,1)
+        self.assertEqual(self.primary.send.await_count,3)
         self.assertNotIn(ZOOM,json.dumps(r))
         r=await self.read(graph_names=["members_graph"])
         self.assertEqual(r["error"]["kind"],"statistics_graph_not_for_peer")
@@ -257,7 +373,7 @@ class StatisticsTests(ContextFixture, unittest.IsolatedAsyncioTestCase):
             if isinstance(req,functions.stats.LoadAsyncGraphRequest):
                 return graph(token=ZOOM,payload=payload)
             return native
-        self.client.side_effect=invoke
+        self.respond(invoke)
         r=await self.read(graph_names=["growth_graph","followers_graph"])
         self.assertTrue(r["ok"],r)
         v=r["result"]
@@ -277,7 +393,7 @@ class StatisticsTests(ContextFixture, unittest.IsolatedAsyncioTestCase):
             if isinstance(req,functions.stats.LoadAsyncGraphRequest):
                 return graph(token=ZOOM) if req.x is None else types.StatsGraphError(ZOOM)
             return broadcast(growth_graph=types.StatsGraphAsync(ASYNC))
-        self.client.side_effect=invoke
+        self.respond(invoke)
         plan={"run_id":"statistics-graph","steps":[{"id":"stats","action":CHAT,"scope":SCOPE,
               "args":{"graph_names":["growth_graph"],"zoom_points":[{"graph":"growth_graph","x":1}]}}]}
         r=await self.core.dispatch("scenario_run",plan)
@@ -303,14 +419,15 @@ class StatisticsTests(ContextFixture, unittest.IsolatedAsyncioTestCase):
             "growth_graph":{"status":"deferred"},
             "followers_graph":{"status":"unavailable","reason":"graph_data_unconfirmed"}})
         self.assertEqual(r["result"]["aggregates"]["followers"]["current"],0)
-        self.assertEqual(self.client.await_count,2)
+        self.assertEqual(self.client.await_count,1)
+        self.primary.send.assert_awaited_once()
         async def invoke(req):
             if isinstance(req,functions.channels.GetFullChannelRequest):
                 return snapshot(CHANNEL)
             if isinstance(req,functions.stats.LoadAsyncGraphRequest):
                 raise errors.BadRequestError(request=req,message=ASYNC,code=400)
             return v
-        self.client.side_effect=invoke
+        self.respond(invoke)
         r=await self.read(graph_names=["growth_graph","followers_graph","mute_graph"])
         self.assertTrue(r["ok"],r)
         g=r["result"]["graphs"]["growth_graph"]
@@ -325,7 +442,7 @@ class StatisticsTests(ContextFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(r["result"]["message_id"],71)
         self.assertEqual(r["result"]["kind"],"message")
         self.assertNotIn("period",r["result"])
-        req=self.client.await_args.args[0]
+        req=self.primary.send.await_args.args[0]
         self.assertIsInstance(req,functions.stats.GetMessageStatsRequest)
         self.assertEqual(req.msg_id,71)
         self.assertEqual(peer_id(req.channel),peer_id(CHANNEL))
@@ -346,7 +463,7 @@ class StatisticsTests(ContextFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(r["result"]["leaders"]["top_posters"][0],
                          {"participant_id":HUMAN.id,"messages":3,"avg_chars":12})
         self.assertEqual(r["result"]["graphs"],{})
-        self.assertIsInstance(self.client.await_args.args[0],functions.stats.GetMegagroupStatsRequest)
+        self.assertIsInstance(self.primary.send.await_args.args[0],functions.stats.GetMegagroupStatsRequest)
         plan={"run_id":"stats-retained","steps":[{"id":"stats","action":CHAT,
                  "scope":{**SCOPE,"target":"supergroup"},"args":{"graph_names":[]}}]}
         retained=await self.core.dispatch("scenario_run",plan)
@@ -453,7 +570,7 @@ class StatisticsTests(ContextFixture, unittest.IsolatedAsyncioTestCase):
             if isinstance(req,functions.stats.GetMessageStatsRequest):
                 return types.stats.MessageStats(graph(),graph())
             return broadcast()
-        self.client.side_effect=invoke
+        self.respond(invoke)
         payloads={CHAT:{**SCOPE,"graph_names":["growth_graph"]},
                   MESSAGE:{**SCOPE,"message_id":71,"graph_names":["views_graph"]}}
         expected={name:await self.core.dispatch(name,payload) for name,payload in payloads.items()}
@@ -509,10 +626,68 @@ class StatisticsContractTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValidationError):
             MessageStatisticsRead.model_validate({**SCOPE,"message_id":1,"graph_names":["growth_graph"]})
 
+    async def test_primary_graph_rpc_cannot_trigger_sdk_session_migration(self):
+        # Actual SDK __call__/_call; in-memory session and sender only.
+        from telethon import TelegramClient
+        from telethon.sessions import MemorySession
+        client=TelegramClient(MemorySession(),1,"synthetic",request_retries=1,
+                              raise_last_call_error=True)
+        client.session.set_dc(2,"127.0.0.1",443)
+        sender=SimpleNamespace(_connection=SimpleNamespace(_dc_id=2),send=AsyncMock())
+        client._sender=sender
+        client._borrow_exported_sender=AsyncMock()
+        async def switch(dc):
+            client.session.set_dc(dc,"127.0.0.1",443)
+            sender._connection._dc_id=dc
+        client._switch_dc=AsyncMock(side_effect=switch)
+        initial=functions.stats.GetMessageStatsRequest(utils.get_input_channel(CHANNEL),71)
+        rpc=functions.stats.LoadAsyncGraphRequest(ASYNC)
+        response=types.stats.MessageStats(types.StatsGraphAsync(ASYNC),graph())
+        sender.send.side_effect=[response,errors.UserMigrateError(rpc,capture=4),graph()]
+        async with _stats_transport(client,2,lambda:None) as call:
+            self.assertIs(await call(initial),response)
+            with self.assertRaises(errors.UserMigrateError):
+                await call(rpc)
+        client._switch_dc.assert_not_awaited()
+        client._borrow_exported_sender.assert_not_awaited()
+        self.assertEqual([v.args[0] for v in sender.send.await_args_list],[initial,rpc])
+        self.assertEqual(client.session.dc_id,2)
+
+    async def test_direct_route_change_between_graph_calls_prevents_submission(self):
+        from telyx.config import TelyxError
+        for changed in ("session_dc","session_object","sender","connection_dc","disconnected"):
+            with self.subTest(changed=changed):
+                client=AsyncMock()
+                client.session=SimpleNamespace(dc_id=2)
+                client.get_input_entity.side_effect=utils.get_input_peer
+                sender=SimpleNamespace(_connection=SimpleNamespace(_dc_id=2),send=AsyncMock())
+                client._sender=sender
+                response=types.stats.MessageStats(types.StatsGraphAsync(ASYNC),graph())
+                sender.send.return_value=response
+                initial=functions.stats.GetMessageStatsRequest(utils.get_input_channel(CHANNEL),71)
+                async with _stats_transport(client,2,lambda:None) as call:
+                    self.assertIs(await call(initial),response)
+                    if changed=="session_dc":
+                        client.session.dc_id=4
+                    elif changed=="session_object":
+                        client.session=SimpleNamespace(dc_id=2)
+                    elif changed=="sender":
+                        client._sender=SimpleNamespace(_connection=SimpleNamespace(_dc_id=2),send=AsyncMock())
+                    elif changed=="connection_dc":
+                        sender._connection._dc_id=4
+                    else:
+                        sender._connection=None
+                    with self.assertRaises(TelyxError) as error:
+                        await call(functions.stats.LoadAsyncGraphRequest(ASYNC))
+                    self.assertEqual(error.exception.details["kind"],"statistics_dc_context_changed")
+                sender.send.assert_awaited_once_with(initial)
+                client.assert_not_awaited()
+                client._borrow_exported_sender.assert_not_awaited()
+
     async def test_sender_return_on_cancellation_and_failed_context(self):
         client=AsyncMock()
         client.session=SimpleNamespace(dc_id=2)
-        sender=SimpleNamespace(send=AsyncMock())
+        sender=SimpleNamespace(dc_id=4,_connection=SimpleNamespace(_dc_id=4),send=AsyncMock())
         client._borrow_exported_sender.return_value=sender
         started=asyncio.Event()
         async def pending(req):

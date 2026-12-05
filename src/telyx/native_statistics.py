@@ -160,32 +160,46 @@ def _graph_json(value):
 
 @asynccontextmanager
 async def _stats_transport(client, dc, verify):
-    """Use the SDK's existing same-account exported sender lifecycle."""
+    """Pin statistics and graph requests to one existing SDK sender/DC."""
     verify()
-    if client.session.dc_id == dc:
-        async def call(req):
-            verify()
-            result = await client(req)
-            verify()
-            return result
-        yield call
-        return
-    sender = await client._borrow_exported_sender(dc)
-    try:
+    session = client.session
+    direct = session.dc_id == dc
+    sender = client._sender if direct else await client._borrow_exported_sender(dc)
+
+    def verify_route():
         verify()
+        if (client.session is not session
+                or (direct and (session.dc_id != dc or client._sender is not sender))
+                or (not direct and sender.dc_id != dc)
+                or getattr(getattr(sender, "_connection", None), "_dc_id", None) != dc):
+            raise TelyxError("statistics_dc_context_changed", request_dc=dc)
+
+    try:
+        verify_route()
+
         async def call(req):
-            verify()
+            verify_route()
             selected_channel = peer_id(req.channel) if hasattr(req, "channel") else None
             await req.resolve(client, utils)
-            verify()
+            verify_route()
             if selected_channel is not None and peer_id(req.channel) != selected_channel:
                 raise TelyxError("statistics_request_identity_mismatch")
-            result = await sender.send(req)
-            verify()
+            # SDK client(req)/_call can switch the primary session and retry
+            # after a generic migration error. Use the verified sender for
+            # BOTH routes; only read_statistics handles initial STATS_MIGRATE.
+            # In particular, an already-issued graph token never uses _call.
+            try:
+                result = await sender.send(req)
+            except Exception:
+                verify_route()
+                raise
+            verify_route()
             return result
+
         yield call
     finally:
-        await client._return_exported_sender(sender)
+        if not direct:
+            await client._return_exported_sender(sender)
 
 
 def _graph_error(exc):
@@ -321,7 +335,8 @@ async def read_statistics(client, entity, actor, req, check, authorize):
     group = current.kind in ("supergroup", "gigagroup")
     names = MESSAGE_GRAPHS if message else GROUP_GRAPHS if group else BROADCAST_GRAPHS
     selection = tuple(req.graph_names) if req.graph_names is not None else names
-    if any(name not in names for name in selection):
+    if (any(name not in names for name in selection)
+            or any(point.graph not in selection for point in req.zoom_points)):
         raise TelyxError("statistics_graph_not_for_peer")
     result = {"peer": asdict(current), "marked_id": current.marked_id,
               "kind": "message" if message else "supergroup" if group else "broadcast",
