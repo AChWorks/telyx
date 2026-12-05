@@ -66,20 +66,21 @@ class Observations:
             if current != grant:
                 grant = current
                 cursor, scanned, rows = req.after, 0, []
-            exhausted = cursor >= upper
-            if not exhausted:
-                page = self.core.journal.events(key, cursor, 100)
-                for event in page:
-                    if event["seq"] > upper:
-                        exhausted = True
+            # Query even an empty snapshot to preserve journal failure
+            # diagnostics and cursor validation at the storage boundary.
+            page = self.core.journal.events(key, cursor, 100)
+            exhausted = False
+            for event in page:
+                if event["seq"] > upper:
+                    exhausted = True
+                    break
+                cursor = event["seq"]
+                scanned += 1
+                if self.core.authority.event_visible(req, method, event) and matches(event):
+                    rows.append(event)
+                    if len(rows) == req.limit:
                         break
-                    cursor = event["seq"]
-                    scanned += 1
-                    if self.core.authority.event_visible(req, method, event) and matches(event):
-                        rows.append(event)
-                        if len(rows) == req.limit:
-                            break
-                exhausted = exhausted or len(page) < 100 or cursor >= upper
+            exhausted = exhausted or len(page) < 100 or cursor >= upper
             if len(rows) == req.limit or exhausted:
                 # A related binding (e.g. an inline source) may have
                 # changed independently of the grant. Recheck the returned
