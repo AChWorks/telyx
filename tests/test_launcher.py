@@ -354,6 +354,30 @@ class DefaultCLITests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip(), "")
 
+    def test_call_help_and_unknown_method_use_focused_discovery(self):
+        from telyx.surface import PUBLIC_METHODS
+        for args, exit_code in ((["--help"], 0), (["not-a-real-method-xyz"], 2),
+                                (["operator_session_logout"], 2), (["status"], 2)):
+            with self.subTest(args=args):
+                result = subprocess.run([sys.executable, "-m", "telyx.cli", "call", *args],
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, exit_code, result.stderr)
+                diagnostic = result.stdout + result.stderr
+                self.assertIn("telyx call capabilities", diagnostic)
+                self.assertNotIn("account_authorization_revoke,", diagnostic)
+                self.assertNotIn("bot_actor_send_media,", diagnostic)
+                self.assertIn("METHOD", diagnostic)
+        # All public call methods still pass argparse unchanged, including
+        # the full catalog entry point; only the separate status is excluded.
+        for name in PUBLIC_METHODS.keys() - {"status"}:
+            with self.subTest(name=name), patch.object(sys, "argv", ["telyx", "--state", "/selected", "call", name]), \
+                    patch("telyx.cli.state_directory", return_value=Path("/selected")), \
+                    patch("telyx.cli.json.load", return_value={}), \
+                    patch("telyx.cli.request", return_value={"ok": True}) as request, \
+                    patch("builtins.print"):
+                self.assertEqual(cli.main(), 0)
+                request.assert_awaited_once_with(Path("/selected"), name, {})
+
     def test_empty_and_state_only_open_existing_menu(self):
         for args in ([], ["--state", "/selected"], ["interactive"]):
             with self.subTest(args=args), patch.object(sys, "argv", ["telyx", *args]), \

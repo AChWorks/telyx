@@ -35,7 +35,18 @@ def main():
     retention = sub.add_parser("retention", help="Preview or explicitly apply configured retention with the core stopped")
     retention.add_argument("--apply", action="store_true", help="Apply the previewed retention policy and reclaim storage")
     call = sub.add_parser("call", help="Invoke a method with a JSON object on stdin")
-    call.add_argument("method", choices=sorted(name for name in PUBLIC_METHODS if name != "status"))
+    methods = sorted(name for name in PUBLIC_METHODS if name != "status")
+    discovery = "Use 'telyx call capabilities' with a JSON query or method on stdin; {} lists all."
+
+    def public_method(name):
+        if name not in methods:
+            raise argparse.ArgumentTypeError("unknown public call method. " + discovery)
+        return name
+
+    # Preserve the exact registered choices, but do not emit the entire
+    # catalog twice in help or again for every unknown method.
+    call.add_argument("method", choices=methods, type=public_method, metavar="METHOD",
+                      help=discovery + " Use 'telyx status' for account discovery.")
     poll = sub.add_parser("poll-updates", help="Capture native bot updates into the Journal, optionally consume captured pages")
     poll.add_argument("--network", choices=("main","test"), required=True)
     poll.add_argument("--account", required=True)
