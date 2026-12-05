@@ -1,85 +1,68 @@
 # Telyx
 
-Telegram management, testing and automation toolkit for humans, software and AI agents.
+**Telegram management, testing and automation for humans, software and AI agents.**
 
-Manage authorized Telegram accounts, peers, chats and bots, interact with native messages and settings, and run reusable tests through a Linux terminal, machine CLI, private REST API or standalone MCP server. All paths share one Core; an existing AI Server Agent connection can use the toolkit without a second MCP connection. The [project specification](docs/PROJECT-SPEC.md) describes the product direction; [release notes](https://github.com/AChWorks/telyx/releases) and [capability roadmap](https://github.com/AChWorks/telyx/issues/22) distinguish implemented workflows, qualification and future opportunities. Native provider permissions, network support and account entitlements still apply.
+Manage authorized Main and Test Network accounts, bots, groups and channels; interact with native messages and settings; run repeatable tests with durable results and backend assertions. One shared Core owns the Telegram sessions, identities, grants, operations and evidence across all interfaces.
 
-Published versions are distributed through [GitHub Releases](https://github.com/AChWorks/telyx/releases).
-The `main` branch may include unreleased changes.
+| Interface | Use |
+| --- | --- |
+| Terminal | Guided account/session setup, AI access, peer and bot management, interactive chat, scenarios and recovery |
+| CLI / private REST | Typed machine-readable operations, reusable local automation and Agent workflows |
+| Standalone MCP | Direct AI access through an authorized connection, including the optional persistent Secure MCP Tunnel |
+
+Telyx works with an existing AI Server Agent without requiring a second MCP connection or Telegram session. Native provider permissions, account entitlements and network/client support still apply. See the [project specification](docs/PROJECT-SPEC.md) for scope and [GitHub Releases](https://github.com/AChWorks/telyx/releases) for the delivered features and qualification boundaries.
 
 ## Install or update on Linux
 
-With Bash, Git and curl installed, run the same command for installation or update:
+With Bash, Git and curl installed, run as the intended installation owner:
 
 ```bash
 BOOTSTRAP=$(curl -fsSL https://github.com/AChWorks/telyx/releases/latest/download/telyx-install.sh) && bash -c "$BOOTSTRAP" telyx
 ```
 
-The release installer is pinned to its published source commit and verifies
-the fetched Git commit before installing. For a specific release, use its
-`telyx-install.sh` asset instead of the latest-release URL. Review the selected
-source before executing it. Stop externally managed Core/adapters using the
-selected environment before updating; the installer pauses and restores its
-own configured tunnel services. Append `--no-menu` for headless use, or
-`--state PATH` / `--venv PATH` for an existing private setup.
+The release asset is pinned to its published source commit and verifies the fetched commit before installation. Review the selected source before executing it; use the asset from a particular [release](https://github.com/AChWorks/telyx/releases) for a pinned version. The same command updates the selected installation. Python 3.11+ with venv/ensurepip is required; the [installer guide](docs/TERMINAL.md#install-or-update) covers prerequisites, headless use (`--no-menu`), custom paths (`--state` / `--venv`), source installation (`bash install.sh`) and interrupted updates. Stop externally managed Core/adapters before updating; the installer pauses and restores its own configured tunnel services.
 
-Install or update as the intended installation owner. Type `telyx` to open
-the full-screen menu; explicit commands such as `telyx status` still work.
-The private environment and state selection are retained on subsequent
-updates. For use from both a root terminal and that owner, complete the
-[one-time shared launcher registration](docs/TERMINAL.md#shared-command-from-root-and-the-installation-owner).
-Root then runs the same private installation as its actual owner, not as root.
-Existing intentionally root-owned installations have an explicit
-[legacy upgrade path](docs/TERMINAL.md#existing-root-owned-installations).
-Interactive installation can
-optionally configure a persistent OpenAI Secure MCP Tunnel; manage it from
-**MCP Tunnel Management** without keeping a terminal open. Local/Agent use
-does not require this integration. See the [tunnel setup guide](docs/TERMINAL.md#optional-persistent-mcp-tunnel).
-For account setup, the [guided terminal menu](docs/TERMINAL.md#use-the-menu)
-supports Main/Test phone-code and QR sign-in and adoption, manages API applications and
-private credentials, and provides guided target, interaction, scenario and
-evidence workflows. AI-assisted dedicated bot provisioning uses the unified account authority
-(Full Management includes provisioning) and the same Core as the terminal. See
-[account and bot lifecycle](docs/LIFECYCLE.md). Use the [runtime guide](docs/RUNTIME.md) for the supported account, peer, chat,
-Business and native interaction contracts, including provider-dependent
-capabilities.
-The local installation owner can create, verify and recover private offline
-state snapshots using the [backup and restore commands](docs/RUNTIME.md#private-state-backup-and-restore).
-Python 3.11+ with venv/ensurepip
-is required; see [installer prerequisites and recovery](docs/TERMINAL.md#install-or-update)
-for details. A complete local source checkout can still run `bash install.sh`.
+Open `telyx` for the full-screen menu, or `telyx status` for machine-readable status. To reach the same installation from a root terminal, follow the [one-time shared launcher registration](docs/TERMINAL.md#shared-command-from-root-and-the-installation-owner). Root then runs the command as the selected owner, not as a second privileged runtime. Existing root-owned installations have their own [supported upgrade path](docs/TERMINAL.md#existing-root-owned-installations).
 
-## Your first test
+Published versions are distributed through GitHub Releases; `main` may contain unreleased changes.
 
-1. Open `telyx`. In **Accounts & sessions > Add account**, select Main or
-   Test Network and privately sign in to or adopt your dedicated test account.
-   Follow the [account setup guide](docs/TERMINAL.md#use-the-menu).
-2. Start or reuse the **Core service**. In **Targets & bot lifecycle**, register
-   your test bot or prepare and create a dedicated bot with the authorized
-   account; see [bot lifecycle](docs/LIFECYCLE.md).
-3. Select the active target and open **Interactive chat**. Send a test message,
-   inspect the response and use the available keyboard actions. The same
-   selected account/network/peer works for later tests.
-4. Open **Scenarios > Quick bot test** to send a test message and verify
-   its expected response or button; optionally save the definition. Build
-   more advanced scenarios using common actions, task-word search or the
-   full action list, or import a JSON plan. Inspect the actual result and
-   retained evidence; see [scenario execution](docs/SCENARIOS.md)
-   and [interactive test and diagnostics](docs/RUNTIME.md#interactive-test-and-diagnostics).
-5. For automation, use the CLI/private API, connect the standalone MCP server,
-   or use the existing AI Server Agent without another Telegram session.
-   See [MCP paths](docs/RUNTIME.md#mcp-paths). Discover only the relevant
-   contract when needed, e.g. `printf '%s\n' '{"query":"create bot"}' | telyx call capabilities`.
+## Get started
+
+1. Open `telyx`, then **Accounts & sessions > Add account**. Choose Main or Test Network and privately sign in to or adopt an existing authorized account. See [enrollment](docs/TERMINAL.md#account-enrollment).
+2. Start or reuse the **Core service**. Use **Accounts & sessions > Edit account / AI access > Configure AI access** to select the appropriate delegated access for that account. See [authority and scope](docs/RUNTIME.md#configured-authority).
+3. Use **Targets & bot lifecycle** to register or provision an authorized dedicated bot, or **Peers & membership** to select a verified peer. See [lifecycle](docs/LIFECYCLE.md) and [native management](docs/MANAGEMENT.md).
+4. For a first bot test, open **Interactive chat**, send a test message and inspect the response and buttons. Then use **Scenarios > Quick bot test** to verify an expected reply or button and retain the result. See [scenarios](docs/SCENARIOS.md).
+5. For a direct AI connection, configure **MCP Tunnel Management** if needed. Local CLI and Agent use do not require the tunnel. See [tunnel setup](docs/TERMINAL.md#optional-persistent-mcp-tunnel).
+
+Use dedicated accounts/bots and synthetic data for qualification; do not test consequential operations on unrelated live resources.
+
+## Software and AI
+
+Discover the relevant typed contract from the installed runtime without a Telegram call:
+
+```sh
+printf '%s\n' '{"query":"read selected account profile"}' | telyx call capabilities
+printf '%s\n' '{"method":"account_profile","include_schema":true}' | telyx call capabilities
+```
+
+Use the [runtime guide](docs/RUNTIME.md) for the delegated Unix-socket REST API, CLI, MCP and efficient Agent access. Discovery is not authorization or proof that the provider supports an effect.
 
 ## Documentation
 
-- [Project specification](docs/PROJECT-SPEC.md) — scope, integration paths and delivery criteria.
-- [Terminal & installer](docs/TERMINAL.md) — install/update, full-screen menu, guided session setup and recovery.
-- [Runtime guide](docs/RUNTIME.md) — CLI/API/MCP, private state and validation.
-- [Account and bot lifecycle](docs/LIFECYCLE.md) — private registry, dedicated bot management and recovery.
-- [Scenario execution](docs/SCENARIOS.md) — reusable definitions, results and recovery.
-- [Qualification](qualification/README.md) — independent bot-side evidence, project-owned workload and Mini App fixtures.
-- [Issues](https://github.com/AChWorks/telyx/issues) — current work and evidence.
+| Guide | Contents |
+| --- | --- |
+| [Terminal and installer](docs/TERMINAL.md) | Install/update, root/owner launcher, tunnel, operator menus |
+| [Runtime and integrations](docs/RUNTIME.md) | Shared Core, configured authority, CLI/REST/MCP and exact discovery |
+| [Native management](docs/MANAGEMENT.md) | Account settings, peers, memberships, chats and groups |
+| [Account and bot lifecycle](docs/LIFECYCLE.md) | Private registry, session ownership, dedicated bots and recovery |
+| [Interactions](docs/INTERACTIONS.md) | Native content, messages, media, bot actors, Business and observation |
+| [Scenarios](docs/SCENARIOS.md) | Reusable tests, backend assertions, run results and recovery |
+| [State and recovery](docs/STATE.md) | Uncertain operations, retention, private backup and restore |
+| [Selected method reference](docs/METHODS.md) | Usage notes; installed capabilities remain the exact schema source |
+| [Qualification](qualification/README.md) | Dedicated fixture, provider evidence, offline/fault and Mini App tests |
+| [Project specification](docs/PROJECT-SPEC.md) | Durable product direction, architecture and boundaries |
+
+Current work: [open Issues](https://github.com/AChWorks/telyx/issues?q=is%3Aissue+is%3Aopen). Historical delivery evidence: [releases](https://github.com/AChWorks/telyx/releases) and associated PRs. [Retained capability roadmap](https://github.com/AChWorks/telyx/issues/22) describes possible future packages, not a requirement for complete Telegram API parity.
 
 ## License and origin
 

@@ -1,10 +1,17 @@
 # Account configuration and dedicated bot lifecycle
 
-Development interface; see [the specification](PROJECT-SPEC.md) and
-[Issue #1](https://github.com/AChWorks/telyx/issues/1) for scope and live
-qualification status. Use only operator-authorized dedicated accounts/bots.
+The [project specification](PROJECT-SPEC.md) defines scope; [release notes](https://github.com/AChWorks/telyx/releases) link revision-bound qualification evidence. Use only operator-authorized dedicated accounts/bots.
 The shared API/MCP never handles login codes or passwords. The optional
 [operator terminal](TERMINAL.md) supports direct local login and adoption.
+
+**On this page**
+
+- [Adopt and manage enrolled sessions](#adopt-and-manage-enrolled-sessions)
+- [Current-session logout](#current-session-logout)
+- [AI-assisted dedicated target provisioning](#ai-assisted-dedicated-target-provisioning)
+- [Bot configuration and lifecycle](#bot-configuration-and-lifecycle)
+- [Recover a lifecycle operation](#recover-a-lifecycle-operation)
+- [Read-only installed qualification](#read-only-installed-qualification)
 
 ## Adopt and manage enrolled sessions
 
@@ -91,8 +98,7 @@ or credentials concurrently from another client.
 The private Core has a separate owner-only lifecycle for explicitly approved
 logout of its selected current native session. The ordinary
 `account_authorization_revoke` action continues to handle other authorizations
-and must not silently log out the acting session. Guided Terminal integration
-of the current-session lifecycle is not enabled yet.
+and must not silently log out the acting session. The trusted Terminal exposes this action under **Accounts & sessions > Sessions & security > Log out current Telyx session**. See the [operator guide](TERMINAL.md#use-the-menu).
 
 The private owner socket accepts `operator_session_logout` with `network`,
 `account`, `operation_id` and the freshly observed current
@@ -318,7 +324,7 @@ messages stop the sequence as uncertain, preserving the last durable stage and
 safe message correlation where available; no automatic cancel or retry occurs.
 A later unthreaded message with indistinguishable content or an external
 client changing the dialogue after the read-only check cannot be ruled out
-by Telegram's conversational protocol. See [Issue #1](https://github.com/AChWorks/telyx/issues/1)
+by Telegram's conversational protocol. See the [release evidence](https://github.com/AChWorks/telyx/releases)
 for operation- and network-specific live qualification; other prompt variants
 remain unqualified. The shared owner serializes lifecycle
 dialogs by verified user/network and token/settings operations by target

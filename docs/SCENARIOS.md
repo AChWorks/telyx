@@ -1,9 +1,19 @@
-# Declarative scenario execution (development interface)
+# Declarative scenario execution
 
 Telyx runs ordered steps through the same session owner, operation journal
 and event journal as ordinary CLI/API/MCP calls. A scenario is not a second
 Telegram client, a simulator or a shell script. Product-owned backend
 evidence is asserted only through explicitly configured read-only hooks.
+
+**On this page**
+
+- [Definition](#definition)
+- [Composed plans](#composed-plans)
+- [Typed predicates](#typed-predicates)
+- [Backend assertion hooks](#backend-assertion-hooks)
+- [Invoke and reconcile](#invoke-and-reconcile)
+- [Qualification](#qualification)
+- [Retention and scenario recovery](#retention-and-scenario-recovery)
 
 ## Definition
 
@@ -78,7 +88,7 @@ Supported actions:
 | membership_read | Read actual group/channel membership and role of the selected account. |
 | membership_join, membership_leave | Native ordinary membership change on a peer scope; runner derives its durable operation ID and preserves actual outcome. |
 | chat_create | Account scope, kind/title, optional about and explicit initial_member_ids; verified creation and marked_id for a later peer association. |
-| chat_inspect, chat_configure, chat_reactions_set | Peer scope; native metadata, typed setting or explicit reaction policy patch; see [runtime fields](RUNTIME.md#configured-authority). |
+| chat_inspect, chat_configure, chat_reactions_set | Peer scope; native metadata, typed setting or explicit reaction policy patch; see [management contracts](MANAGEMENT.md#membership-and-chat-management). |
 | chat_usernames_read, chat_username_check, chat_username_toggle, chat_username_order | Channel/supergroup scope; explicit native editable/collectible inventory and verified patch/order. |
 | chat_photo_read, chat_photo_history, chat_photo_upload, chat_photo_select, chat_photo_clear | Native current/photo service history; exact scoped bytes or artifact; select by retained message_id or compare-and-clear by returned current_photo_id. Community supports current-photo operations, not ordinary photo history. |
 | chat_convert, chat_links, chat_discussion_set | Peer scope; native conversion/link inventory or exact discussion link change. Conversion returns destination_marked_id for a later peer association. |
@@ -103,7 +113,7 @@ Supported actions:
 | forward_messages | Literal `source_target` in the destination account/network, ordered `message_ids`, optional mode (forward or copy), source_topic_id and destination topic_id; native acknowledgement and readback. |
 | edit_message | `message_id`, `text`, optional `entities`; exact outgoing message. |
 | delete_message | `message_id`, explicit `revoke`; exact outgoing message. |
-| send_media | `filename`, exactly one of `content_base64` or `artifact`, and optional caption/entities, document, voice/video, reply, topic_id and streaming options; same as the [runtime media method](RUNTIME.md#media-and-deletion-observations). |
+| send_media | `filename`, exactly one of `content_base64` or `artifact`, and optional caption/entities, document, voice/video, reply, topic_id and streaming options; same as the [runtime media method](INTERACTIONS.md#media-and-deletion-observations). |
 | send_album | Ordered `files` and optional topic_id and album options; same as the runtime media method. |
 | fixture | Local, unscoped literal JSON `value`; returns it as result for reuse by later references. |
 | download_media | `message_id`, optional `topic_id` or `thread_peer_id`; read the actual attachment and retain metadata, size and SHA-256 (not the attachment bytes). Compare the returned digest/size with an expected value using `assert`. |
@@ -502,7 +512,7 @@ inspectable; this error is not evidence that no previous effect occurred.
 Do not generate another run ID just to repeat an uncertain effect.
 
 A checkpoint and the original wait start time survive interruptions.
-Scenario waits reuse the [interactive observation engine](RUNTIME.md#interactive-test-and-diagnostics),
+Scenario waits reuse the [interactive observation engine](INTERACTIONS.md#interactive-test-and-diagnostics),
 including its timeout diagnostics and monotonic active-wait budget.
 A resumed wait retains its original recorded UTC start and deadline.
 Observation timeout is not proof that the bot did not act. History is the
@@ -537,14 +547,14 @@ Offline tests exercise the independently published backend fixture,
 strict assertion results, configuration and recovery, and the same
 CLI/REST/native MCP paths. They do not establish live Telegram qualification
 of a backend assertion journey. Live multi-account concurrency, richer media/delete behavior, interactive UX
-and actual remote ChatGPT acceptance are recorded separately in [Issue #1](https://github.com/AChWorks/telyx/issues/1).
+and actual remote ChatGPT acceptance are recorded separately in the [release evidence](https://github.com/AChWorks/telyx/releases).
 Synthetic scope coverage is not proof of live multi-account/Test Network
 behavior or every provider variant.
 
 
 ## Retention and scenario recovery
 
-Use the [local retention policy](RUNTIME.md#configurable-local-retention).
+Use the [local retention policy](STATE.md#configurable-local-retention).
 A retained terminal run returns its exact recorded result; a retained
 interrupted run can resume its original plan and ID, including deterministic
 operation identities from earlier replay generations. Unfinished or
@@ -689,7 +699,7 @@ An offline state restore preserves exact plans, step records and settled
 results but cannot establish effects after the snapshot. Unfinished restored
 runs require reconciliation before new work; use the current replay ID
 generation for explicitly authored remaining actions. See the
-[private backup and restore contract](RUNTIME.md#private-state-backup-and-restore).
+[private backup and restore contract](STATE.md#private-state-backup-and-restore).
 
 
 ### Delivery and receipt evidence

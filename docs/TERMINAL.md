@@ -1,8 +1,22 @@
 # Terminal and installer
 
-Telyx is a Linux development toolkit for authorized dedicated Telegram test
-accounts and bots. The terminal is an optional human client; the existing
-JSON CLI, private API, MCP tools and durable evidence contracts are unchanged.
+Telyx is a Linux toolkit for authorized Telegram management, testing and automation. The Terminal is the operator client of the same Core used by the machine CLI, private REST API and MCP. For delegated access and runtime contracts see the [runtime guide](RUNTIME.md).
+
+**On this page**
+
+- [Install or update](#install-or-update)
+- [Release installer asset](#release-installer-asset)
+- [Optional persistent MCP tunnel](#optional-persistent-mcp-tunnel)
+- [Use the menu](#use-the-menu)
+  - [Account enrollment](#account-enrollment)
+  - [Account, session and access management](#account-session-and-access-management)
+  - [Peer and membership management](#peer-and-membership-management)
+  - [Bot targets, settings and integrations](#bot-targets-settings-and-integrations)
+  - [Interactive messaging](#interactive-messaging)
+  - [Scenarios](#scenarios)
+  - [Evidence and retention](#evidence-and-retention)
+  - [Recovery after interruption or disconnect](#recovery-after-interruption-or-disconnect)
+  - [Bot actor and Managed Bot tasks](#bot-actor-and-managed-bot-tasks)
 
 ## Install or update
 
@@ -48,7 +62,7 @@ bash install.sh --state /private/telyx --venv /private/telyx-env
 The checkout installer operates on the **current checkout**, not a remote branch or
 automatically downloaded release. Select the intended source revision before
 rerunning it for an update. Stop owners using the selected environment before
-updating and follow the [journal migration and backup guidance](RUNTIME.md#existing-development-journal).
+updating and follow the [journal migration and backup guidance](STATE.md#journal-migration-and-recovery).
 The installer does not stop external services or change private Telegram
 runtime data; selected Telyx-managed tunnel services are paused and restored
 as described below.
@@ -161,7 +175,7 @@ BOOTSTRAP=$(curl -fsSL https://github.com/AChWorks/telyx/releases/latest/downloa
 Replace `USER` with the installation owner. This registration-only operation
 installs the protected root-owned `/usr/local/bin/telyx`; it does not run pip,
 open an enrollment session, create another Core, or require sudo for routine
-invocation. For an existing v0.1.1 installation without a launcher, select
+invocation. For an existing installation without a registered launcher, select
 its actual owner and pass its existing absolute `--venv PATH --state PATH`
 if customized. For a legacy custom user-service environment, first update as
 the owner with its original environment so the service selection is recorded.
@@ -200,7 +214,7 @@ paths and existing registration identity remain unchanged.
 
 ### Existing root-owned installations
 
-An intentional pre-existing root-owned v0.1.1 runtime is not forced to
+An intentional pre-existing root-owned runtime is not forced to
 change ownership. For that installation only, an administrator can upgrade
 it from a trusted root-owned checkout or pinned release by explicitly
 selecting the existing environment and intended private state:
@@ -336,7 +350,7 @@ selected network/account/target and local transport state. A connected
 transport is not proof that an account or target was just verified.
 The main menu provides Accounts & sessions, Targets & bot lifecycle,
 Interactive chat, Scenarios, Evidence & retention, Diagnostics, Core
-service, Select active target and MCP Tunnel Management.
+service, Select active target, MCP Tunnel Management and Peers & membership.
 
 - Choose numbered actions; 0 returns to the previous menu or exits at the
   main menu. Long lists and short terminals support n/p paging. Invalid
@@ -344,6 +358,9 @@ service, Select active target and MCP Tunnel Management.
   fields; optional blank fields say so. Ctrl+C cancels the current action
   or wait. NO_COLOR disables semantic colors; a non-TTY or TERM=dumb
   uses plain text without screen-control sequences.
+
+### Account enrollment
+
 - Select **Main Network** or **Test Network**, then **Sign in to existing
   account** or **Adopt existing authorized session** in the trusted operator
   terminal. Under Sign in, select **Phone code** or **QR code**. Select or create your
@@ -399,9 +416,10 @@ service, Select active target and MCP Tunnel Management.
   for Desktop and macOS entry points. A new Test session uses the native
   [Telethon Test DC bootstrap](https://docs.telethon.dev/en/stable/developing/test-servers.html);
   subsequent redirects are provider-directed and network-verified.
-  Never reuse a Main authorization key in Test or vice versa. Actual guided
-  Main enrollment is recorded in [Issue #1](https://github.com/AChWorks/telyx/issues/1);
-  new Test qualification is tracked in [Issue #20](https://github.com/AChWorks/telyx/issues/20).
+  Never reuse a Main authorization key in Test or vice versa. For actual enrollment and network-specific qualification boundaries see the [release evidence](https://github.com/AChWorks/telyx/releases).
+
+### Account, session and access management
+
 - In **Accounts & sessions**, use **Add account** to sign in or adopt, and
   **Remove account** to remove only the selected local registry entry. Review
   its target/backend-hook reference counts and confirm. The Telegram account,
@@ -432,6 +450,19 @@ service, Select active target and MCP Tunnel Management.
   before saving. A running Core applies this local access change without
   restarting its session; previously submitted effects are not cancelled.
   No change is made when cancelled. See [lifecycle](LIFECYCLE.md#ai-assisted-dedicated-target-provisioning).
+- **Accounts & sessions > Sessions & security > Log out current Telyx session**
+  reads the current verified device for the selected network and account.
+  Review the consequence and confirm or cancel. Only that exact authorization
+  is eligible. Telegram logout ends the remote authorization; the local session
+  file, registry, access grants and history are retained. Re-enroll or replace
+  with verified same-actor identity before reuse. A native acknowledgement is
+  shown separately from local disconnect and identity invalidation, which may
+  be unconfirmed. Recover an uncertain operation by its original operation ID
+  via the existing account-scoped recovery path; do not repeat it blindly.
+  This action is private to the local operator, not a public AI or scenario tool.
+
+### Peer and membership management
+
 - **Peers & membership** selects an enrolled account, browses or searches
   actual dialogs, and resolves an exact marked ID or public username.
   Native result pages and terminal display pages are distinct; partial
@@ -466,16 +497,9 @@ service, Select active target and MCP Tunnel Management.
   Community management. Select a newly created verified peer to associate it
   locally. Private invitations retain their existing explicit hidden-input
   and reference-based paths.
-- **Accounts & sessions > Sessions & security > Log out current Telyx session**
-  reads the current verified device for the selected network and account.
-  Review the consequence and confirm or cancel. Only that exact authorization
-  is eligible. Telegram logout ends the remote authorization; the local session
-  file, registry, access grants and history are retained. Re-enroll or replace
-  with verified same-actor identity before reuse. A native acknowledgement is
-  shown separately from local disconnect and identity invalidation, which may
-  be unconfirmed. Recover an uncertain operation by its original operation ID
-  via the existing account-scoped recovery path; do not repeat it blindly.
-  This action is private to the local operator, not a public AI or scenario tool.
+
+### Bot targets, settings and integrations
+
 - **Targets & bot lifecycle > Inventory > Manage target registrations** adds existing
   bots or explicit group/channel peers, edits selectors, and removes local
   registrations. Group/channel registration and changed selectors are
@@ -517,6 +541,9 @@ service, Select active target and MCP Tunnel Management.
   target before reusing it through the advanced file option. Media, public
   certificates, existing sessions, advanced registry imports and imported
   scenario plans still take real file inputs.
+
+### Interactive messaging
+
 - **Interactive chat** groups history/search, send/reply/media, forward/copy,
   draft/read/notifications and native interactions. The verified active forum
   topic or monoforum user thread is retained for the exact selected peer and
@@ -550,6 +577,9 @@ text/file/contact/location suggested-post proposal/read/decision; the existing
   action group by its labels, method names and descriptions. Search returns
   the original typed action in the same selected scope. Back returns to
   the full group, and existing numeric choices and paging remain available.
+
+### Scenarios
+
 - **Scenarios > Quick bot test** sends a message and verifies expected
   incoming text and/or a button at a selected row/column using an ordinary
   checkpoint/send/wait scenario. It shows the selected network/account/target
@@ -567,6 +597,9 @@ text/file/contact/location suggested-post proposal/read/decision; the existing
   definitions and original run inputs are kept separately from Core
   results; they contain no credential values. A new intent receives a new
   run ID; an interrupted intent keeps the original ID.
+
+### Evidence and retention
+
 - **Evidence & retention** searches scoped events and operations, browses
   scenario runs, downloads and manages private artifacts, and exports
   JSON or digest-verified attachment bytes into the private exports
