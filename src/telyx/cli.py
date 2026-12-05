@@ -13,7 +13,6 @@ import sys
 
 from .config import TelyxError, configure, state_directory, xdg_base_directory
 from .diagnostic import exception_details
-from .surface import PUBLIC_METHODS
 from .local_api import request
 
 
@@ -35,17 +34,18 @@ def main():
     retention = sub.add_parser("retention", help="Preview or explicitly apply configured retention with the core stopped")
     retention.add_argument("--apply", action="store_true", help="Apply the previewed retention policy and reclaim storage")
     call = sub.add_parser("call", help="Invoke a method with a JSON object on stdin")
-    methods = sorted(name for name in PUBLIC_METHODS if name != "status")
     discovery = "Use 'telyx call capabilities' with a JSON query or method on stdin; {} lists all."
 
     def public_method(name):
-        if name not in methods:
+        # Only a concrete call needs to load the typed public method registry.
+        from .surface import PUBLIC_METHODS
+        if name == "status" or name not in PUBLIC_METHODS:
             raise argparse.ArgumentTypeError("unknown public call method. " + discovery)
         return name
 
-    # Preserve the exact registered choices, but do not emit the entire
-    # catalog twice in help or again for every unknown method.
-    call.add_argument("method", choices=methods, type=public_method, metavar="METHOD",
+    # Validate against the exact registered methods only when one is supplied.
+    # Do not emit the catalog in help or for unknown methods.
+    call.add_argument("method", type=public_method, metavar="METHOD",
                       help=discovery + " Use 'telyx status' for account discovery.")
     poll = sub.add_parser("poll-updates", help="Capture native bot updates into the Journal, optionally consume captured pages")
     poll.add_argument("--network", choices=("main","test"), required=True)

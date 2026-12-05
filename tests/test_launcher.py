@@ -354,6 +354,29 @@ class DefaultCLITests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip(), "")
 
+    def test_help_and_status_do_not_load_typed_registry(self):
+        source = """
+import contextlib, io, sys, tempfile
+from pathlib import Path
+from telyx.cli import main
+with tempfile.TemporaryDirectory() as directory:
+    args = sys.argv[1:]
+    sys.argv = ['telyx', '--state', directory, *args]
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        try:
+            code = main()
+        except SystemExit as exc:
+            code = exc.code
+    assert code == (1 if args == ['status'] else 0), code
+    assert 'telyx.surface' not in sys.modules
+    assert 'telyx.models' not in sys.modules
+"""
+        for args in (("--help",), ("call", "--help"), ("status",)):
+            with self.subTest(args=args):
+                result = subprocess.run([sys.executable, "-c", source, *args],
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_call_help_and_unknown_method_use_focused_discovery(self):
         from telyx.surface import PUBLIC_METHODS
         for args, exit_code in ((["--help"], 0), (["not-a-real-method-xyz"], 2),

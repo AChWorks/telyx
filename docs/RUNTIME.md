@@ -371,9 +371,9 @@ savings. Do not create another MCP adapter solely to emulate these features.
 
 For multi-step Agent or software workflows on the Telyx host, reuse the
 existing delegated Unix-socket API (`api.sock`, not `operator.sock`) in a
-single execution when practical. A separate CLI process loads the full typed
-registry and runtime dependencies for each invocation; direct HTTP avoids
-that repeated startup without changing the Core or its grants. Use the
+single execution when practical. Each concrete CLI method call loads the existing typed
+registry; help and status do not need that registry. Direct HTTP avoids
+repeated CLI startup without changing the Core or its grants. Use the
 [local API example](#install-and-configure) or a normal reusable HTTP client
 over that Unix socket. Check the application `ok`, error and outcome fields,
 and correlate original operation/run IDs for mutations and recovery; HTTP
@@ -419,9 +419,39 @@ CLI/API/MCP.
 
 ## Validation
 
+Use the existing compatible virtual environment. For a narrow local change,
+run the affected modules, including shared fixture consumers; for example:
+
 ```sh
-.venv/bin/python -m unittest discover -s tests -v
-(cd qualification && ../.venv/bin/python -m unittest discover -v)
+PYTHONPATH=tests .venv/bin/python -m unittest -q test_launcher
+python3 scripts/ci_plan.py plan BASE_COMMIT HEAD_COMMIT
+```
+
+The Git-based planner compares actual committed trees (pass full commit SHAs).
+The same planner drives the single Offline validation workflow. Docs and
+verified Python comment-only changes skip install/build/test jobs. Audited
+static terminal copy changes run presentation-related tests on one Python
+version. Changed test/probe modules include reverse transitive fixture
+consumers; installer scripts select their dedicated tests. Shared/runtime
+code, dependency/configuration/CI changes, removed or uncertain inputs use
+full validation on Python 3.11 and 3.13. Do not use skip-CI commit messages
+to bypass impact selection. Manual runs and merge-queue checks are full.
+
+The planner always reports the selection. Only superseded PR runs cancel;
+main pushes remain independent. On a merge push, successful prior PR evidence
+can be reused only when the actual tested commit tree, both parents, expected
+jobs and test steps match and are successful. Missing evidence falls back to
+validation. The current repository has no required status checks; review the
+complete workflow result, not the planning job alone, before integration.
+Reassess check names and skip semantics if branch-protection requirements
+change. Source-bound reuse does not promise future dependency/runner versions
+are identical; use full validation when those conditions materially change.
+
+Full local offline validation (from repository root):
+
+```sh
+.venv/bin/python -m unittest discover -s tests -q
+.venv/bin/python -m unittest discover -s qualification -q
 ```
 
 The [installed-runtime qualification](../qualification/probe_runtime.py)
