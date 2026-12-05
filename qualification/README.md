@@ -51,6 +51,14 @@ subsequent Telegram feedback succeeded. Do not assume the two client ID
 namespaces are equal. Wait for correlated Telegram feedback separately,
 then assert the product-side fields in the same scenario.
 
+For a retained dedicated polling fixture with existing unacknowledged
+updates, select `--observe-only --user-id AUTHORIZED_NATIVE_USER_ID`.
+Use this as the sole native poller during the independent publisher
+journey (do not run Core Bot API capture concurrently). It observes
+without offset advancement or subscription changes and matches only the
+selected user; existing queue entries are preserved. A match hidden by
+the native page is a timeout, not a reason to acknowledge other updates.
+
 This one-shot publisher refuses to overwrite existing evidence; use a
 fresh file for each new fixture journey. Preserve any evidence after an
 uncertain or failed provider operation and inspect it before considering
@@ -108,6 +116,37 @@ journey; a local pass does not establish the same performance for
 separate hosted tool calls, client programmatic support, or an
 independent application/backend assertion. For the latter, use the
 actual scoped publisher and backend hook described above.
+
+## One-call hosted coordination
+
+For the existing dedicated polling fixture, `hosted_plan.native_plan`
+builds a deterministic plan for a fresh caller-owned run ID, with exact
+native user/bot identities, non-consuming initial capture, coordinated
+user and bot lanes, independent MTProto readback and task-only teardown.
+Submit the complete plan in **one** hosted `telyx_scenario_run` call, not
+separate calls between the provider-deadline steps. Save the original
+plan privately before submission, then verify the terminal response,
+exact plan replay, native history boundaries for deleted fixture messages
+and retained initial queue keys. The Core's durable journal remains the
+authority for interrupted or uncertain outcomes. No queue acknowledgement,
+new bot or credential transfer is part of the plan. Only use the optional
+inline variant on an existing eligible inline-enabled dedicated bot.
+
+The plan builder has no network access and does not execute or retry
+effects. For example, in the qualification checkout:
+
+```python
+from hosted_plan import native_plan
+
+plan = native_plan({"network": "test", "account": "test-lab",
+                    "target": "polling-lab-child"}, "fresh-run-id", 20)
+```
+
+Save and submit the exact plan via the authorized hosted connector. A
+successful local or private HTTP call is not proof of hosted delivery;
+verify the hosted client exposes the new schema. If the provider's queue
+page cannot expose a new matching update, preserve the timeout and queue,
+rather than consuming unrelated entries.
 
 ## Installed media and deletion qualification
 

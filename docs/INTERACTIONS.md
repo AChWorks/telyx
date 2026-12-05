@@ -805,7 +805,31 @@ The same capture/peek methods accept an optional nonnegative
 `wait_seconds` (native long-poll timeout). The transport timeout is
 additional. Waiting does not hold ordinary account/bot mutation locks;
 queue consumers are serialized within the Core and the identity and
-authority are checked again before persistence. The CLI can consume pages
+authority are checked again before persistence.
+
+Capture (not peek) also accepts an optional `wait_match` object with the
+same exclusive `after` cursor, `match` and/or typed `predicate`, and
+finite nonnegative `timeout_seconds` as `wait_event`. The filter applies
+to the scoped durable event envelope (kind `bot_update`, `update_kind`,
+`update_key`, and the projected `update`). Capture checks already retained
+matching evidence before issuing a native request and returns the first
+matching event within the original observation deadline as `matched_event`,
+with the corresponding single `updates` entry and `update_keys` list.
+It does not return an acknowledgement plan for the selected non-prefix row.
+
+If no retained match exists, the same serialized native capture path reads
+the visible queue page without advancing offsets or changing subscriptions.
+The existing optional `limit` and `wait_seconds` govern page size and native
+polling; the native wait is bounded by the remaining observation budget
+while an in-flight HTTP request still drains under its separate transport
+timeout. A nonmatching retained queue head is not consumed. Native page
+visibility is incomplete even on a successful match; a deadline with no
+match returns `bot_actor_update_timeout` with incomplete-visibility
+diagnostics, distinct from provider errors. In particular, a match beyond
+the provider's visible page is not proof of absence. Existing page-only
+capture and peek are unchanged. Scenarios retain the original step start
+on recovery, preserve cancellation/replay, and can pass the exact key and
+native identity to a subsequent bot-side step in the same lane. The CLI can consume pages
 through those same methods:
 
 ```sh

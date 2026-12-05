@@ -122,24 +122,25 @@ class Observations:
         return {"ok": True, "result": {"cursor": self.core.journal.event_cursor(key),
                                        **identity["result"]}}
 
-    async def wait(self, scope, args, *, stamp=None):
-        method = "wait_event" if isinstance(scope, Scope) else "account_wait_event"
-        task = asyncio.create_task(self._wait(scope, args, stamp if stamp is not None else now(), method))
+    async def track(self, observation):
+        task=asyncio.create_task(observation)
         self.active.add(task)
         try:
-            response = await task
-            # The child can finish before the caller resumes. A runnable
-            # operator CAS may change authority in that handoff, including
-            # for result-bearing timeout diagnostics. Do not return stale
-            # evidence or restart the original wait budget.
-            if "result" in response:
-                self.core.authority.check(scope, method)
-                self.checked_scope(scope)
-                if response["ok"]:
-                    self.core.authority.check_event(scope, method, response["result"])
-            return response
+            return await task
         finally:
             self.active.discard(task)
+
+    async def wait(self, scope, args, *, stamp=None):
+        method = "wait_event" if isinstance(scope, Scope) else "account_wait_event"
+        response=await self.track(self._wait(scope,args,stamp if stamp is not None else now(),method))
+        # The child can finish before the caller resumes. Revalidate a
+        # newly returned observation under current authority.
+        if "result" in response:
+            self.core.authority.check(scope,method)
+            self.checked_scope(scope)
+            if response["ok"]:
+                self.core.authority.check_event(scope,method,response["result"])
+        return response
 
     async def _establish(self, scope, remaining, method):
         # Both stop and timeout may cancel only the read-side identity

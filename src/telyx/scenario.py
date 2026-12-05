@@ -57,6 +57,8 @@ class Step(StrictModel):
     expect_error: ExpectedFailure | None = None
     phase: Literal["setup","main","compensation","teardown"] = "main"
     parallel_group: str | None = Field(default=None,min_length=1)
+    parallel_lane: str | None = Field(default=None,min_length=1,
+        description="Sequential lane within a parallel group; unnamed members remain independent.")
     when: dict[str,JsonValue] | None = Field(default=None,
         description="An Assertion comparison against literals or earlier step results; false skips the step.")
 
@@ -67,7 +69,7 @@ class Step(StrictModel):
             value.pop("expect_error", None)
         if self.phase=="main":
             value.pop("phase",None)
-        for key in ("parallel_group","when"):
+        for key in ("parallel_group","parallel_lane","when"):
             if value[key] is None:
                 value.pop(key,None)
         return value
@@ -115,6 +117,7 @@ class ScenarioRun(ScenarioStatus):
         group=None
         closed_groups=set()
         batch_ids=set()
+        lane_ids={}
         for step in self.steps:
             index=phases.index(step.phase)
             if index<phase:
@@ -124,10 +127,14 @@ class ScenarioRun(ScenarioStatus):
                     closed_groups.add(group)
                 known.update(batch_ids)
                 batch_ids=set()
+                lane_ids={}
                 group=step.parallel_group
                 if group in closed_groups:
                     raise ValueError("parallel group must be contiguous in one phase")
             phase=index
+            if step.parallel_lane is not None and group is None:
+                raise ValueError("parallel lane requires a parallel group")
+            available=known | lane_ids.get(step.parallel_lane,set()) if step.parallel_lane is not None else known
             if step.id in known or step.id in batch_ids:
                 raise ValueError("duplicate step id")
             if isinstance(step.scope, str):
@@ -142,7 +149,7 @@ class ScenarioRun(ScenarioStatus):
                 if isinstance(step.scope, PeerScopeReference):
                     source = prior_steps.get(step.scope.target_from)
                     if (account_only or spec is None or source is None
-                            or source.action != "peer_associate" or step.scope.target_from not in known
+                            or source.action != "peer_associate" or step.scope.target_from not in available
                             or source.scope.network != step.scope.network
                             or source.scope.account != step.scope.account):
                         raise ValueError("dynamic peer scope must refer to an earlier association on the same account and network")
@@ -159,11 +166,13 @@ class ScenarioRun(ScenarioStatus):
             if step.action == "fixture":
                 Fixture.model_validate(step.args)
             else:
-                check_references(step.args, known)
+                check_references(step.args, available)
             if step.when is not None:
-                check_references(step.when,known)
+                check_references(step.when,available)
                 validate_condition(step.when)
             batch_ids.add(step.id)
+            if step.parallel_lane is not None:
+                lane_ids.setdefault(step.parallel_lane,set()).add(step.id)
             prior_steps[step.id] = step
         return self
 
@@ -493,6 +502,23 @@ def validate_resolved_arguments(step, run_id, args):
         REQUESTS[step.action].model_validate(payload)
 
 
+def wait_literals(value):
+    if isinstance(value,dict) and "$ref" in value:
+        return {"after":0,"match":{"reference":True},"timeout_seconds":0}
+    if not isinstance(value,dict):
+        return value
+    literals=dict(value)
+    if "after" in literals:
+        literals["after"]=reference_placeholder(literals["after"],0)
+    if "timeout_seconds" in literals:
+        literals["timeout_seconds"]=reference_placeholder(literals["timeout_seconds"],0)
+    if "match" in literals:
+        literals["match"]=reference_placeholder(literals["match"],{"reference":True})
+    if "predicate" in literals:
+        literals["predicate"]=predicate_literals(literals["predicate"])
+    return literals
+
+
 def validate_literals(step, run_id):
     if step.action == "backend_assert":
         model = BackendAssertion
@@ -524,14 +550,7 @@ def validate_literals(step, run_id):
         Assertion.model_validate(literals)
         return
     elif step.action in ("wait_event","account_wait_event"):
-        literals = dict(step.args)
-        literals["after"] = reference_placeholder(literals["after"], 0)
-        literals["timeout_seconds"] = reference_placeholder(literals["timeout_seconds"], 0)
-        if "match" in literals:
-            literals["match"] = reference_placeholder(literals["match"], {"reference": True})
-        if "predicate" in literals:
-            literals["predicate"] = predicate_literals(literals["predicate"])
-        wait_args(literals)
+        wait_args(wait_literals(step.args))
         return
     elif step.action in CORE_METHODS and CORE_METHODS[step.action].scenario:
         model = REQUESTS[step.action]
@@ -578,6 +597,9 @@ def validate_literals(step, run_id):
                 validate_media_items([value],minimum=1)
                 continue
             field = model.model_fields[key]
+            if step.action=="bot_actor_updates_capture" and key=="wait_match" and value is not None:
+                wait_args(wait_literals(value))
+                continue
             notification = ((step.action=="account_notification_set" and key=="value")
                 or (step.action=="dialog_configure" and key=="value" and isinstance(value,dict))
                 or (step.action=="topic_notifications_set" and key=="notifications"))
@@ -1246,6 +1268,14 @@ class ScenarioRunner:
                     if not batch:
                         self.store.settle(plan.run_id,"failed",{"kind":"scenario_effect_unsettled"})
                         return self.status(plan.run_id,method="scenario_run")
+                if any(step.parallel_lane is not None for step in plan.steps[pos:end]):
+                    interrupted=await self.execute_lanes(plan.run_id,plan.steps,pos,end,
+                        prior,records,results,started,reason,failed,uncertain)
+                    if interrupted:
+                        self.store.interrupt(plan.run_id,interrupted)
+                        return self.status(plan.run_id,method="scenario_run")
+                    pos=end
+                    continue
                 tasks=[]
                 for i,step in batch:
                     recovering=self.store.has_operation(plan.run_id,step.id)
@@ -1305,6 +1335,96 @@ class ScenarioRunner:
                 return {"ok":False,"run_id":plan.run_id,"status":"outcome_unknown",
                         "error":{"kind":"scenario_journal_unavailable",**details,
                                  "recovery_error":exception_details(recovery)}}
+
+    async def execute_lanes(self,run_id,steps,start,end,prior,records,results,started,
+                            reason,failed,uncertain):
+        # Each named lane has an ordered dependency chain; unnamed members
+        # retain the independent sibling semantics of a legacy group.
+        lanes={}
+        for position in range(start,end):
+            step=steps[position]
+            key=("lane",step.parallel_lane) if step.parallel_lane is not None else ("step",step.id)
+            lanes.setdefault(key,[]).append((position,step))
+        interrupted=None
+        # On resumption, settle retained operation IDs before allowing any
+        # fresh lane work. An incomplete predecessor of a submitted step
+        # would violate the durable lane ordering invariant.
+        retained=set()
+        for items in lanes.values():
+            incomplete=False
+            for _,step in items:
+                if step.id in records:
+                    continue
+                if self.store.has_operation(run_id,step.id):
+                    if incomplete:
+                        raise TelyxError("scenario_recovery_order_invalid")
+                    retained.add(step.id)
+                incomplete=True
+        reconciled=asyncio.Event()
+        if not retained:
+            reconciled.set()
+
+        async def lane(items):
+            nonlocal interrupted
+            try:
+                await sequence(items)
+            except BaseException:
+                # Unexpected journal/identity errors must not launch more
+                # effects in other lanes while submitted work drains.
+                interrupted=interrupted or "scenario_lane_interrupted"
+                reconciled.set()
+                raise
+
+        async def sequence(items):
+            nonlocal interrupted
+            local=dict(prior)
+            lane_failed=False
+            for position,step in items:
+                if not self.core.accepting:
+                    raise asyncio.CancelledError()
+                record=records.get(step.id)
+                if record is None:
+                    recovering=step.id in retained
+                    if not recovering:
+                        await reconciled.wait()
+                    # An unresolved or interrupted sibling must never cause
+                    # a new effect, but already dispatched IDs still drain.
+                    if not recovering and (interrupted or any(uncertain(r) for r in records.values())):
+                        continue
+                    skip=None if recovering else reason
+                    if not recovering and skip is None and step.phase in ("setup","main"):
+                        if self.store.cancel_requested(run_id):
+                            skip="cancel_requested"
+                        elif lane_failed:
+                            skip="prior_step_failed"
+                    record=await self.execute_record(run_id,position,step,local,skip,
+                        started_scope=started.get(step.id),recovering=recovering,structured=True)
+                    if isinstance(record,str):
+                        interrupted=interrupted or record
+                    else:
+                        records[step.id]=record
+                        results[step.id]=record["response"]
+                    if recovering:
+                        retained.remove(step.id)
+                        if not retained:
+                            reconciled.set()
+                    if isinstance(record,str):
+                        continue
+                local[step.id]=record["response"]
+                lane_failed=lane_failed or failed(record)
+
+        tasks=[asyncio.create_task(lane(items)) for items in lanes.values()]
+        try:
+            completed=await asyncio.gather(*tasks,return_exceptions=True)
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks,return_exceptions=True)
+        for item in completed:
+            if isinstance(item,BaseException):
+                raise item
+        return interrupted
 
     async def execute_record(self,run_id,position,step,results,reason,*,started_scope=None,recovering=False,structured=True):
         # Evaluate the condition before resolving effect arguments or a
@@ -1386,6 +1506,8 @@ class ScenarioRunner:
             record["phase"]=step.phase
         if step.parallel_group is not None:
             record["parallel_group"]=step.parallel_group
+        if step.parallel_lane is not None:
+            record["parallel_lane"]=step.parallel_lane
         if reason is not None:
             record["disposition"]="skipped"
         elif step.expect_error is not None:
@@ -1408,22 +1530,13 @@ class ScenarioRunner:
         if step.action in ("checkpoint","account_checkpoint"):
             return await self.core.observations.checkpoint(step.scope)
         if step.action in ("wait_event","account_wait_event"):
-            signal=self.cancel_signals.get(run_id) if cancellable else None
-            if signal is None:
-                return await self.core.observations.wait(step.scope,wait_args(args),stamp=stamp)
-            waiting=asyncio.create_task(self.core.observations.wait(step.scope,wait_args(args),stamp=stamp))
-            cancelled=asyncio.create_task(signal.wait())
-            try:
-                done,_=await asyncio.wait((waiting,cancelled),return_when=asyncio.FIRST_COMPLETED)
-                if waiting in done:
-                    return waiting.result()
-                return {"ok":False,"error":{"kind":"scenario_wait_cancelled"}}
-            finally:
-                for task in (waiting,cancelled):
-                    if not task.done():
-                        task.cancel()
-                await asyncio.gather(waiting,cancelled,return_exceptions=True)
+            return await self.cancellable_wait(run_id,
+                self.core.observations.wait(step.scope,wait_args(args),stamp=stamp),cancellable)
         payload = {**scope, **args}
+        if step.action=="bot_actor_updates_capture" and args.get("wait_match") is not None:
+            return await self.cancellable_wait(run_id,
+                self.core.dispatch(step.action,payload,scenario_run_id=run_id,scenario_step_stamp=stamp),
+                cancellable)
         if step.action == "download_media":
             # Durable assertion evidence needs the hash and byte count, not
             # another copy of the attachment in the scenario journal.
@@ -1431,6 +1544,23 @@ class ScenarioRunner:
         if step.action in DURABLE_OPERATIONS:
             payload["operation_id"] = operation_id(run_id, step.id)
         return await self.core.dispatch(step.action, payload, scenario_run_id=run_id)
+
+    async def cancellable_wait(self,run_id,observation,cancellable):
+        signal=self.cancel_signals.get(run_id) if cancellable else None
+        if signal is None:
+            return await observation
+        waiting=asyncio.create_task(observation)
+        cancelled=asyncio.create_task(signal.wait())
+        try:
+            done,_=await asyncio.wait((waiting,cancelled),return_when=asyncio.FIRST_COMPLETED)
+            if waiting in done:
+                return waiting.result()
+            return {"ok":False,"error":{"kind":"scenario_wait_cancelled"}}
+        finally:
+            for task in (waiting,cancelled):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(waiting,cancelled,return_exceptions=True)
 
     async def close(self):
         tasks = list(self.tasks.values())

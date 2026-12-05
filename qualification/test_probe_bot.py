@@ -169,6 +169,23 @@ class ProbeTests(unittest.TestCase):
             self.assertEqual(unused.calls, [])
             self.assertEqual(path.read_bytes(), original)
 
+    def test_nonconsuming_backend_publisher_preserves_native_queue(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path=Path(directory)/"evidence.json"
+            original=command(2)
+            wrong=command()
+            wrong["update_id"]=1
+            wrong["message"]["from"]["id"]=21
+            wrong["message"]["chat"]["id"]=21
+            api=FixtureAPI([[wrong,original],[wrong,original,callback(7)]])
+            run_probe(api,"probe_bot","abc",10,lambda *a,**kw:None,
+                      evidence_file=path,observe_only=True,expected_user=20)
+            self.assertEqual(json.loads(path.read_text())["records"]["abc"]["callback_count"],1)
+            self.assertEqual([m for m,_ in api.calls].count("sendMessage"),1)
+            self.assertEqual([m for m,_ in api.calls].count("answerCallbackQuery"),1)
+            self.assertTrue(all("offset" not in p and "allowed_updates" not in p
+                                for m,p in api.calls if m=="getUpdates"))
+
     def test_backend_commit_is_not_provider_success(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "evidence.json"

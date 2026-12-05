@@ -269,3 +269,24 @@ class CoordinatedProbeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(set(record["scenarios"]), {"user"})
         self.assertEqual(record["scenarios"]["user"]["status"], "failed")
         self.assertEqual([m for m, _ in self.effects], ["send", "bot_actor_send"])
+
+
+class HostedPlanTests(unittest.TestCase):
+    def test_callback_and_inline_plans_are_valid_deterministic_contracts(self):
+        from hosted_plan import native_plan
+        from telyx.scenario import ScenarioRun,plan_fingerprint,validate_literals
+        sc={"network":"test","account":"fixture","target":"bot"}
+        for inline in (False,True):
+            raw=native_plan(sc,"hosted-fixture",10,inline=inline)
+            plan=ScenarioRun.model_validate(raw)
+            self.assertEqual(plan_fingerprint(plan),plan_fingerprint(ScenarioRun.model_validate(
+                native_plan(sc,"hosted-fixture",10,inline=inline))))
+            for step in plan.steps:
+                validate_literals(step,plan.run_id)
+            self.assertEqual({step.parallel_lane for step in plan.steps if step.parallel_group=="exchange"},
+                             {"user","bot"})
+            self.assertNotIn("bot_actor_updates_ack",{step.action for step in plan.steps})
+            captures=[step for step in plan.steps if step.action=="bot_actor_updates_capture" and
+                      step.args.get("wait_match")]
+            self.assertEqual(len(captures),1 if inline else 2)
+            self.assertTrue(all(step.args["wait_match"]["predicate"]["op"]=="all" for step in captures))

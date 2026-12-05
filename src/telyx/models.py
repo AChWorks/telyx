@@ -1977,6 +1977,18 @@ class BotActorUpdates(BotActorRead):
         return result
 
 
+class BotActorCapture(BotActorUpdates):
+    wait_match: WaitArgs | None = Field(default=None,
+        description="Observe a matching durable native bot_update after the exclusive cursor within the observation budget.")
+
+    @model_serializer(mode="wrap")
+    def compatible_wait(self,handler):
+        result=super().compatible_wait(handler)
+        if self.wait_match is None:
+            result.pop("wait_match",None)
+        return result
+
+
 class BotActorUpdatesAck(BotOperation):
     update_keys: list[Annotated[str,Field(pattern=r"^[0-9a-f]{64}$")]] = Field(
         min_length=1,max_length=100,
@@ -4155,7 +4167,7 @@ CORE_METHODS = {
     "bot_actor_join_query_webapp": MethodContract(BotActorJoinQueryWebApp, "Present an HTTPS Mini App for an exact captured guard-bot join request query; does not decide admission.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
     "bot_actor_business_read": MethodContract(BotActorBusiness, "Read exact native Business connection owner, rights and status through its bot.", scenario=True, token_reference=True, account_wide=True),
     "bot_actor_updates_peek": MethodContract(BotActorUpdates, "Observe one native unconfirmed update page without acknowledging, modifying subscriptions or deleting a webhook. For explicit testing, not a queue consumer.", scenario=True, token_reference=True, account_wide=True),
-    "bot_actor_updates_capture": MethodContract(BotActorUpdates, "Persist a deduplicated native update page as scoped Journal events without acknowledgement.", scenario=True, token_reference=True, account_wide=True),
+    "bot_actor_updates_capture": MethodContract(BotActorCapture, "Persist a deduplicated native update page or observe an exact matching retained/native event without acknowledgement.", scenario=True, token_reference=True, account_wide=True),
     "bot_actor_updates_ack": MethodContract(BotActorUpdatesAck, "Explicitly acknowledge the exact currently pending captured prefix; never acknowledge unseen or unauthorized updates.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
     "bot_actor_live_location_edit": MethodContract(BotActorLiveLocationEdit, "Update exact native live location coordinates and optional period/heading/radius as the configured bot.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
     "bot_actor_live_location_stop": MethodContract(BotActorLiveLocationStop, "Stop one exact native live-location message as the configured bot.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
