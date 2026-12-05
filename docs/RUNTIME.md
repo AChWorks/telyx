@@ -623,9 +623,12 @@ A grant change takes effect for pending read results and undispatched
 effects, including operations waiting for a resource lock or preparing
 provider content. Multi-page event reads and searches restart from the
 requested cursor within their original upper cursor if the effective
-grant changes while scanning. New backend assertion results and nested
-scenario reads are reauthorized before becoming durable evidence; already
-recorded scenario evidence retains its historical-access contract.
+grant changes while scanning. Direct and nested observation waits recheck
+current scope and method at the child-task result handoff, including
+timeout diagnostics, and recheck related authority for matching events
+without restarting the original wait budget. New backend assertion results
+and nested scenario reads are reauthorized before becoming durable evidence;
+already recorded scenario evidence retains its historical-access contract.
 Multi-step BotFather conversations recheck the grant before sending
 their next request. User message mutations targeting the resolved
 BotFather chat, including native delivery options, share its verified

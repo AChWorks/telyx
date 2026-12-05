@@ -123,10 +123,21 @@ class Observations:
                                        **identity["result"]}}
 
     async def wait(self, scope, args, *, stamp=None):
-        task = asyncio.create_task(self._wait(scope, args, stamp if stamp is not None else now()))
+        method = "wait_event" if isinstance(scope, Scope) else "account_wait_event"
+        task = asyncio.create_task(self._wait(scope, args, stamp if stamp is not None else now(), method))
         self.active.add(task)
         try:
-            return await task
+            response = await task
+            # The child can finish before the caller resumes. A runnable
+            # operator CAS may change authority in that handoff, including
+            # for result-bearing timeout diagnostics. Do not return stale
+            # evidence or restart the original wait budget.
+            if "result" in response:
+                self.core.authority.check(scope, method)
+                self.checked_scope(scope)
+                if response["ok"]:
+                    self.core.authority.check_event(scope, method, response["result"])
+            return response
         finally:
             self.active.discard(task)
 
@@ -149,7 +160,7 @@ class Observations:
                     task.cancel()
             await asyncio.gather(verify, stopping, return_exceptions=True)
 
-    async def _wait(self, scope, args, stamp):
+    async def _wait(self, scope, args, stamp, method):
         start = datetime.fromisoformat(stamp).timestamp()
         loop = asyncio.get_running_loop()
         # Retain the original wall-clock budget across a durable restart.
@@ -160,7 +171,6 @@ class Observations:
         cursor = args.after
         phase = "not_attempted"
         counts = {"scanned": 0, "identity_mismatch": 0, "after_deadline": 0, "nonmatching": 0}
-        method="wait_event" if isinstance(scope,Scope) else "account_wait_event"
         while not self.stopping.is_set():
             self.core.authority.check(scope,method)
             key = self.checked_scope(scope)

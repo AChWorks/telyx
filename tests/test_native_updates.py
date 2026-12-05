@@ -327,6 +327,98 @@ class NativeUpdateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(r["error"]["kind"],"authority_method_denied",r)
         self.assertNotIn("result",r)
 
+    async def test_wait_result_handoff_rechecks_actual_grant_cas(self):
+        await self.establish("group")
+        await self.account("account_checkpoint")
+        await self.emit(types.UpdateChatParticipantAdd(GROUP.id,HUMAN.id,101,NOW,1))
+        await self.emit(types.UpdateSavedDialogPinned(types.DialogPeer(types.PeerUser(HUMAN.id)),pinned=True))
+        methods=["wait_event","account_wait_event","identity","account_identity"]
+        broad={"mode":"custom_access","methods":methods,"peer_ids":[GID,HUMAN.id]}
+        async def cas(old,new):
+            r=await self.core.dispatch("operator_access_set",{**ACCOUNT,"expected":old,"grant":new},
+                                       trusted_caller="operator")
+            self.assertTrue(r["ok"],r)
+        await cas(None,broad)
+        for method,scope,kind in (
+                ("wait_event",{**ACCOUNT,"target":"group"},"participant_update"),
+                ("account_wait_event",ACCOUNT,"saved_dialog_pin_changed")):
+            params={**scope,"after":0,"match":{"kind":kind},"timeout_seconds":1}
+            allowed=await self.core.dispatch(method,params)
+            self.assertTrue(allowed["ok"],allowed)
+            timeout_params={**params,"match":{"kind":"absent"},"timeout_seconds":0}
+            timed_out=await self.core.dispatch(method,timeout_params)
+            self.assertEqual(timed_out["error"]["kind"],"event_timeout")
+            self.assertIn("diagnostics",timed_out["result"])
+            changes=[
+                ({"mode":"custom_access","methods":[m for m in methods if m!=method],
+                  "peer_ids":[GID,HUMAN.id]},"authority_method_denied",params),
+                ({"mode":"custom_access","methods":methods,"peer_ids":[GID]},
+                 "authority_peer_denied",params),
+                ({"mode":"custom_access","methods":[m for m in methods if m!=method],
+                  "peer_ids":[GID,HUMAN.id]},"authority_method_denied",
+                 timeout_params),
+            ]
+            if method=="wait_event":
+                changes.append(({"mode":"custom_access","methods":methods,"peer_ids":[HUMAN.id]},
+                                "authority_peer_denied",params))
+            for narrowed,error,request in changes:
+                with self.subTest(method=method,grant=narrowed,match=request["match"]):
+                    original=self.core.observations._wait
+                    tasks=[]
+                    child_results=[]
+                    async def change_after_child(child):
+                        # This is a real registry CAS, scheduled before the
+                        # task wakeup of the awaiting delegated caller.
+                        self.assertTrue(child.done())
+                        await cas(broad,narrowed)
+                    async def finish(*args,**kwargs):
+                        result=await original(*args,**kwargs)
+                        child_results.append(result)
+                        tasks.append(asyncio.create_task(change_after_child(asyncio.current_task())))
+                        return result
+                    with patch.object(self.core.observations,"_wait",side_effect=finish):
+                        result=await self.core.dispatch(method,request)
+                    handoff_grant=self.core.accounts["alice"].ai_access.model_dump(exclude_none=True)
+                    await asyncio.gather(*tasks)
+                    # Restore in every case, including a reproduced failure,
+                    # so subsequent cases independently exercise the race.
+                    try:
+                        self.assertEqual(handoff_grant,narrowed)
+                        self.assertEqual(len(child_results),1)
+                        if request["timeout_seconds"]==0:
+                            self.assertEqual(child_results[0]["error"]["kind"],"event_timeout")
+                            self.assertIn("diagnostics",child_results[0]["result"])
+                        else:
+                            self.assertEqual(child_results[0],allowed)
+                        # The local operator is not subject to the delegated grant.
+                        operator=await self.core.dispatch(method,params,trusted_caller="operator")
+                        self.assertEqual(operator,allowed)
+                        self.assertEqual(result.get("error",{}).get("kind"),error,result)
+                        self.assertNotIn("result",result)
+                        self.assertFalse(self.core.observations.active)
+                    finally:
+                        await cas(narrowed,broad)
+                    self.assertEqual(await self.core.dispatch(method,params),allowed)
+            entered,cancelled=asyncio.Event(),asyncio.Event()
+            async def blocked(*args):
+                entered.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    cancelled.set()
+            identity="identity" if method=="wait_event" else "account_identity"
+            with patch.object(self.session,identity,side_effect=blocked):
+                caller=asyncio.create_task(self.core.dispatch(method,{**timeout_params,
+                                                                    "timeout_seconds":60}))
+                try:
+                    await asyncio.wait_for(entered.wait(),2)
+                finally:
+                    caller.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await caller
+            self.assertTrue(cancelled.is_set())
+            self.assertFalse(self.core.observations.active)
+
     async def test_account_wait_scenario_reuses_observation_budget_and_durable_evidence(self):
         await self.establish()
         r=await self.account("account_checkpoint")
