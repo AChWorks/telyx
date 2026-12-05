@@ -9,10 +9,12 @@ from __future__ import annotations
 import asyncio
 import base64
 from collections import Counter
+from copy import deepcopy
 from contextlib import contextmanager
 import stat
 from importlib.metadata import version
 import json
+import hashlib
 import math
 import os
 from pathlib import Path
@@ -26,8 +28,9 @@ from uuid import uuid4
 
 from .artifacts import BUFFER, hash_stream
 from .bot_api import redact_json
-from .config import TelyxError, configure, private_stat, state_directory
+from .config import FileLease, TelyxError, configure, private_stat, state_directory, registry_bytes, validate_registry, session_replacement_matches
 from .local_api import request
+from .models import PRIVATE_DURABLE_OPERATIONS
 from .operator_credentials import CredentialFiles, hidden_value, secret_entry
 from .recovery import Recovery
 from .terminal import Back, EndInput, Terminal
@@ -52,10 +55,14 @@ ERRORS = {
     "user_identity_mismatch": "The connected user does not match the configured identity. Verify the account; do not reuse its alias for another user.",
     "identity_verification_required": "The stored identity needs verification. Check the selected account and target, then verify identity.",
     "identity_configuration_changed": "The stored identity association differs from the current configuration. Verify the intended account and target.",
-    "provisioning_not_authorized": "This account has no dedicated bot provisioning grant. The local operator can change the grant in Accounts & sessions.",
     "target_provisioning_pending": "This target is a preparation intent, not a verified bot. Complete bot creation or reconcile the original creation operation.",
     "target_registration_changed": "The selected registration has changed. Refresh target details before removing it.",
     "target_busy": "An operation or scenario is still using this target. Inspect its result, then retry the local change.",
+    "account_busy": "An operation, scenario or local lifecycle change is still using this account. Let it finish and retry the selected change.",
+    "application_in_use": "The application is referenced by a registered account or active private enrollment.",
+    "application_recovery_changed": "Enrollment recovery references changed. Reopen the application and review its current references before confirming removal.",
+    "application_changed": "The selected managed application changed. Reopen the current list before removing it.",
+    "application_removal_unconfirmed": "Local application removal could not be confirmed. Inspect the selected managed record before retrying.",
     "target_has_backend_hooks": "This target has operator-configured backend hooks. Use local target management to review and remove the registration and its hooks.",
     "creation_requires_reconciliation": "A previous creation is uncertain. Inspect its operation ID and reconcile retained credentials instead of creating again.",
     "credential_operation_required": "Use the original bot_create or bot_rotate operation ID to reconcile its private credentials.",
@@ -68,6 +75,14 @@ ERRORS = {
     "registry_commit_not_applied": "The original local change was not committed. Retry the same target method and operation ID with its original arguments; do not create a new intent.",
     "registry_transaction_conflict": "The registry changed after the original intent. Inspect the current registration and original operation; no stale change was applied.",
     "invalid_bot_username": "Enter the intended bot username using letters, digits and underscores.",
+    "authority_method_denied": "The configured AI access does not permit this method. The local operator can inspect the access settings.",
+    "authority_peer_denied": "The verified peer is outside the configured AI access.",
+    "account_management_grant_required": "This account has no account-wide AI grant. Configure its access in Accounts & sessions.",
+    "peer_association_unavailable": "Telegram did not return a complete usable identity. Resolve this peer again or use an authorized dialog.",
+    "membership_semantics_unqualified": "This peer type does not use the supported ordinary membership operation.",
+    "basic_group_invite_required": "A basic group requires a native invitation. Ordinary channel join is not applicable.",
+    "membership_readback_unavailable": "The request may have reached Telegram. Inspect the original operation and current membership before retrying.",
+    "operator_required": "Use the trusted local operator surface for this setting.",
     "unknown_target": "This target is not configured for the selected account. Select or configure a target.",
     "button_identity_changed": "The button no longer matches the observed message or identity. Refresh chat history and choose the current button.",
     "button_not_found": "The button is no longer present. Refresh history before selecting another button.",
@@ -85,14 +100,23 @@ ERRORS = {
     "provider_rejected": "Telegram rejected this request. Review the provider error and any retry-after value.",
     "core_stopping": "The core is shutting down. Reconnect after it is ready.",
     "invalid_recovery_locator": "The private recovery reference is invalid. Check the operation or run ID and local recovery files.",
-    "enrollment_cancelled": "Login was interrupted after submission. A private session was retained for inspection before another attempt.",
+    "enrollment_cancelled": "Login was interrupted. A private session was retained for inspection before another attempt.",
     "session_close_failed": "The native session did not close cleanly. Inspect the retained session and do not start a competing owner.",
     "enrollment_existing_account_required": "Telegram requires an existing registered user. Create the account in the official client for the selected network before signing in.",
     "enrollment_code_expired": "Telegram reports that the login code expired. No new code was requested. Inspect the retained session before starting another login.",
     "enrollment_restart_required": "Telegram requested a fresh authentication attempt. No new code was requested. Inspect the retained session before starting another login.",
     "enrollment_provider_payment_required": "Telegram returned a payment-required login response. No payment or additional authentication request was made. Inspect the provider requirements.",
+    "enrollment_qr_token_unavailable": "Telegram did not return a usable QR login token. Inspect the retained session before another login.",
+    "enrollment_qr_migration_unconfirmed": "Telegram QR login migration could not be confirmed. Inspect the retained session.",
+    "enrollment_qr_expiry_unavailable": "Telegram did not return a usable QR expiry. No QR was displayed.",
+    "enrollment_qr_expired_response": "Telegram returned an already-expired QR token. Inspect the retained session before another login.",
     "enrollment_code_unavailable": "Telegram did not return a usable login-code reference. Inspect the retained session and provider outcome.",
     "enrollment_failed": "Telegram login could not start. Check the API credentials, network access and provider error.",
+    "enrollment_recovery_unconfirmed": "The private recovery locator could not be confirmed. No login request was submitted; the session path was retained.",
+    "authorization_current_session_unconfirmed": "The current session could not be uniquely verified. No logout was submitted by this check.",
+    "authorization_reference_changed": "The session authorization changed. Inspect the current device again before attempting logout.",
+    "enrollment_authorization_unconfirmed": "Telegram did not return a usable authorization result. Inspect the retained session before another login.",
+    "enrollment_identity_mismatch": "The returned authorization and actual user differ. Inspect the retained session; it was not registered.",
     "enrollment_unconfirmed": "Login may have changed the new session. Inspect the retained private session; do not request another login blindly.",
     "account_alias_exists": "That account alias is already registered. Choose another alias or reuse the existing account.",
     "target_alias_exists": "That target alias is already registered. Choose another alias or edit the existing private registry.",
@@ -191,7 +215,7 @@ def describe(result):
     kind = error.get("kind", "unknown_error")
     text = ERRORS.get(kind, kind.replace("_", " ").capitalize() + ". Review the details below.")
     lines = [text, f"Code: {kind}"]
-    for key in ("stage", "provider_error", "provider_code", "retry_after", "type", "step_index", "retained_session"):
+    for key in ("stage", "provider_error", "provider_code", "retry_after", "type", "step_index", "retained_session", "retained_api_file", "application", "credential_unlinked"):
         if key in error:
             lines.append(f"{key.replace('_', ' ').capitalize()}: {error[key]}")
     if error.get("retained_credential_path"):
@@ -199,7 +223,7 @@ def describe(result):
                      error["retained_credential_path"])
     if error.get("issues"):
         lines.append("Invalid fields: " + json.dumps(error["issues"], ensure_ascii=False))
-    if result.get("outcome") in ("pending", "outcome_unknown"):
+    if result.get("outcome") in ("pending", "outcome_unknown", "local_effect_unknown"):
         lines.append("Result is not confirmed. Inspect this operation before any new attempt.")
     if result.get("status") in ("running", "interrupted", "outcome_unknown"):
         lines.append("Inspect the run and recover with its exact original plan and run ID.")
@@ -218,6 +242,8 @@ class Operator:
         self.owned = None
         self.service_log = None
         self.scope = None
+        self.topic_context = None
+        self.active_account = None
         self.notice = None
         self.recovery = Recovery(state)
         self.last_operation = None
@@ -234,10 +260,10 @@ class Operator:
         async def invoke():
             if method in ("status", "diagnostics"):
                 try:
-                    return await asyncio.wait_for(request(self.state, method, payload), timeout=5)
+                    return await asyncio.wait_for(request(self.state, method, payload, operator=True), timeout=5)
                 except TimeoutError:
                     return {"ok": False, "error": {"kind": "core_transport_unavailable", "stage": "local_health"}}
-            return await request(self.state, method, payload)
+            return await request(self.state, method, payload, operator=True)
         return asyncio.run(invoke())
 
     def call(self, method, payload=None):
@@ -280,6 +306,7 @@ class Operator:
             if (account is None or account["network"] != self.scope["network"] or
                     self.scope["target"] not in account["targets"]):
                 self.scope = None
+                self.topic_context = None
         self.connection = "Not verified" if self.running else "Core stopped / unavailable"
         if self.scope and self.running:
             value = self.call("diagnostics", self.scope)
@@ -295,7 +322,7 @@ class Operator:
         t = self.terminal
         t.line(f"Telyx  {self.version}  |  {section}", "title")
         if t.size().lines >= 18:
-            t.line("Telegram development and testing toolkit", "muted")
+            t.line("Telegram management, development & testing toolkit", "muted")
         t.line("github.com/AChWorks/telyx", "muted")
         core_label = ("Running (menu-owned)" if self.owned is not None and self.owned.poll() is None
                       else "Running (existing service)") if self.running else "Stopped / unavailable"
@@ -315,9 +342,21 @@ class Operator:
 
     def report(self, result, title="Result"):
         role = ("success" if result.get("ok") else
-                "warning" if result.get("outcome") in ("pending", "outcome_unknown") else "error")
+                "warning" if result.get("outcome") in ("pending", "outcome_unknown", "local_effect_unknown") else "error")
         if result.get("ok"):
-            summary = ["Completed successfully."]
+            state = result.get("result")
+            pending_approval = isinstance(state, dict) and state.get("state") == "pending_approval"
+            summary = (["Join request submitted. Membership is awaiting approval."] if pending_approval
+                       else ["Completed successfully."])
+            if pending_approval:
+                role = "warning"
+            if isinstance(state,dict) and state.get("basis")=="native_logout_acknowledgement" and state.get("remote_logout_acknowledged") is True:
+                summary = ["Telegram acknowledged logout of the selected session.",
+                           "Local disconnect: " + ("confirmed" if state.get("local_disconnect_confirmed") else "unconfirmed"),
+                           "Local identity invalidation: " + ("confirmed" if state.get("identity_invalidated") else "unconfirmed"),
+                           "Local session file and registry retained. Verify enrollment or replacement with the same actor before reuse."]
+                if not (state.get("local_disconnect_confirmed") and state.get("identity_invalidated")):
+                    role = "warning"
             for key in ("outcome", "status", "operation_id", "run_id"):
                 if key in result:
                     summary.append(f"{key.replace('_', ' ').capitalize()}: {result[key]}")
@@ -360,11 +399,144 @@ class Operator:
             raise Back()
         target = targets[self.terminal.choice(targets, prompt="Select a target")]
         self.scope = {"network": account["network"], "account": alias, "target": target}
+        if self.topic_context and self.topic_context[0]!=self.scope:
+            self.topic_context=None
+        self.active_account=alias
         return self.scope
 
     def scoped(self):
         self.ready()
         return self.scope or self.select_target()
+
+    def account_scope(self, *, choose=False):
+        self.ready()
+        if not choose:
+            alias=self.scope["account"] if self.scope else self.active_account
+            account=self.registry["accounts"].get(alias)
+            if account is not None:
+                self.active_account=alias
+                return {"network":account["network"],"account":alias}
+        alias,account=self.select_account()
+        self.active_account=alias
+        return {"network":account["network"],"account":alias}
+
+    def target_kind(self,scope):
+        try:
+            registry,_=self.read_registry()
+            return registry["accounts"][scope["account"]]["targets"][scope["target"]].get("kind","bot")
+        except (OSError,TelyxError,KeyError):
+            return None
+
+    def topic_arguments(self, scope=None):
+        scope=self.scope if scope is None else scope
+        if self.topic_context is not None and scope==self.topic_context[0]:
+            return dict(self.topic_context[1])
+        return {}
+
+    def select_topic(self):
+        t=self.terminal
+        scope=dict(self.scoped())
+        if self.target_kind(scope)=="monoforum":
+            self.select_user_thread(scope)
+            return
+        mode=t.choice(["Entire chat","Select forum topic by ID","Browse forum topics"],
+                      prompt="Chat context | "+"/".join(scope.values()))
+        if mode==0:
+            self.topic_context=None
+            return
+        if mode==1:
+            topic_id=t.ask("Forum topic ID",lambda v:integer(v,1))
+        else:
+            query=t.ask("Topic search (blank for all)",allow_empty=True,cancel=False)
+            offset=0
+            previous=[]
+            while True:
+                response=self.call("topic_list",{**scope,"offset":offset,"limit":20,**({"query":query} if query else {})})
+                if not response.get("ok"):
+                    self.report(response,"Forum topics")
+                    return
+                page=response["result"]
+                rows=[row for row in page["topics"] if row.get("state")=="active"]
+                actions=[(f"{row['title']} | #{row['topic_id']}",row["topic_id"]) for row in rows]
+                if page.get("next_offset") is not None:
+                    actions.append(("Next provider page","next"))
+                if previous:
+                    actions.append(("Previous provider page","previous"))
+                if not page.get("complete"):
+                    t.line("Provider results are incomplete or paged.","warning")
+                if not actions:
+                    t.line("No active topics on this page.","muted")
+                    t.pause()
+                    return
+                selected=actions[t.choice([label for label,_ in actions],prompt="Choose topic")][1]
+                if selected=="next":
+                    previous.append(offset);offset=page["next_offset"]
+                elif selected=="previous":
+                    offset=previous.pop()
+                else:
+                    topic_id=selected
+                    break
+        verified=self.call("topic_read",{**scope,"topic_id":topic_id})
+        if not verified.get("ok") or verified.get("result",{}).get("state")!="active":
+            self.report(verified if not verified.get("ok") else {"ok":False,"error":{"kind":"forum_topic_unavailable"}})
+            return
+        self.topic_context=(scope,{"topic_id":topic_id})
+        t.line(f"Selected topic #{topic_id}","success")
+        t.pause()
+
+    def select_user_thread(self,scope):
+        t=self.terminal
+        mode=t.choice(["Entire chat","Select user thread by ID","Browse user threads"],
+                      prompt="Chat context | "+"/".join(scope.values()))
+        if mode==0:
+            self.topic_context=None
+            return
+        if mode==1:
+            uid=t.ask("User thread ID",lambda v:integer(v,1))
+        else:
+            offset=0
+            previous=[]
+            while True:
+                response=self.call("monoforum_list",{**scope,"offset":offset,"limit":20})
+                if not response.get("ok"):
+                    self.report(response,"User threads")
+                    return
+                page=response["result"]
+                actions=[(f"User #{row['marked_id']} | {row['unread_count']} unread",row["marked_id"]) for row in page["peers"]]
+                if page.get("next_offset") is not None:
+                    actions.append(("Next provider page","next"))
+                if previous:
+                    actions.append(("Previous provider page","previous"))
+                if not page.get("complete"):
+                    t.line("Provider results are incomplete or paged.","warning")
+                if not actions:
+                    t.line("No user threads on this page.","muted")
+                    t.pause()
+                    return
+                selected=actions[t.choice([label for label,_ in actions],prompt="Choose user thread")][1]
+                if selected=="next":
+                    previous.append(offset);offset=page["next_offset"]
+                elif selected=="previous":
+                    offset=previous.pop()
+                else:
+                    uid=selected
+                    break
+        verified=self.call("monoforum_read",{**scope,"thread_peer_id":uid})
+        if not verified.get("ok") or verified.get("result",{}).get("thread_peer_id")!=uid:
+            self.report(verified if not verified.get("ok") else {"ok":False,"error":{"kind":"monoforum_thread_identity_unconfirmed"}})
+            return
+        self.topic_context=(scope,{"thread_peer_id":uid})
+        t.line(f"Selected user thread #{uid}","success")
+        t.pause()
+
+    def verify_topic_message(self, message_id):
+        topic=self.topic_arguments()
+        if topic:
+            result=self.call("message_interaction_read",{**self.scope,**topic,"message_id":message_id})
+            if not result.get("ok"):
+                self.report(result,"Message in selected conversation")
+                raise Back()
+
 
     def recovery_records(self, kind=None):
         entries, invalid = self.recovery.records(kind)
@@ -376,10 +548,13 @@ class Operator:
     def recovery_label(record):
         if record["kind"] == "operation":
             return (f"Operation {record['operation_id']} | "
-                    f"{record['network']} / {record['account']} / {record['target']}")
+                    f"{record['network']} / {record['account']} / {record.get('target', 'account scope')}")
         if record["kind"] == "scenario":
             return f"Scenario run {record['run_id']}"
-        return f"Session for verification/adoption ({record['network']}): {record['session']}"
+        label = f"Session for verification/adoption ({record['network']}): {record['session']}"
+        if record.get("api_file"):
+            label += f" | API application: {record['api_file']}"
+        return label
 
     def choose_recovery(self, kind):
         entries = self.recovery_records(kind)
@@ -399,7 +574,8 @@ class Operator:
 
     def inspect_recovery(self, entry):
         path, record = entry
-        method = "operation" if record["kind"] == "operation" else "scenario_status"
+        method = (("operation" if "target" in record else "account_operation")
+                  if record["kind"] == "operation" else "scenario_status")
         result = self.call(method, {key: value for key, value in record.items() if key != "kind"})
         if self.report(result):
             if self.resolved(record, result):
@@ -409,20 +585,23 @@ class Operator:
                 if self.terminal.choice(["Keep reference", "Remove reference (journal and evidence unchanged)"]) == 1:
                     self.recovery.forget(path)
 
-    def perform(self, method, payload):
-        discovery = self.call("capabilities", {"method": method})
+    def perform(self, method, payload, *, scope=None):
+        scope = self.scope if scope is None else scope
+        # The replay prefix is public metadata; private durable methods must
+        # not be added to the public capability registry to allocate an ID.
+        discovery = self.call("capabilities", {"method": "capabilities" if method in PRIVATE_DURABLE_OPERATIONS else method})
         if not discovery.get("ok"):
             self.report(discovery)
             return
         op = discovery["result"].get("replay", {}).get("new_id_prefix", "") + str(uuid4())
-        self.last_operation = {**self.scope, "operation_id": op}
+        self.last_operation = {**scope, "operation_id": op}
         # Persist the exact locator before dispatch, without duplicating
         # arguments, results or credentials from the core journal.
         path = self.recovery.remember("operation", **self.last_operation)
         self.terminal.line(f"Operation ID: {op}", "muted")
         self.terminal.line("Request in progress. Ctrl+C stops waiting, not necessarily the operation.", "warning")
         try:
-            result = self.call(method, {**self.scope, **payload, "operation_id": op})
+            result = self.call(method, {**scope, **payload, "operation_id": op})
         except KeyboardInterrupt:
             self.notice = (f"Wait interrupted. Inspect operation {op}; do not repeat blindly.", "warning")
             raise Back() from None
@@ -680,8 +859,39 @@ class Operator:
             if user_id is not None:
                 entry["user_id"] = user_id
             data["accounts"][alias] = entry
-        self.edit_registry(mutate, baseline=baseline)
-        # An offline adoption alone does not prove the retained login.
+        baseline=self.read_registry() if baseline is None else baseline
+        self.snapshot()
+        if self.running and baseline[1] is not None:
+            payload={
+                "network":network,"account":alias,"api_file":api,"session_file":session,
+                "user_id":user_id,
+                "expected_registry_sha256":hashlib.sha256(baseline[1]).hexdigest()}
+            response=self.call("operator_account_add",payload)
+            if response.get("outcome")=="local_effect_unknown":
+                # Inspect the durable exact entry before confirming the live
+                # registration. Only a matching committed registration can
+                # be reconciled; never request another login or replace a
+                # conflicting account after a lost local response.
+                try:
+                    current,_=self.read_registry()
+                    expected_entry={"network":network,"api_file":api,
+                                    "session_file":session,"targets":{}}
+                    if user_id is not None:
+                        expected_entry["user_id"]=user_id
+                    matches=current["accounts"].get(alias)==expected_entry
+                except (OSError,TelyxError):
+                    matches=False
+                if matches:
+                    response=self.call("operator_account_add",payload)
+            if not response.get("ok"):
+                error=dict(response.get("error") or {"kind":"registry_commit_unconfirmed"})
+                kind=error.pop("kind")
+                raise TelyxError(kind,**error)
+            self.notice=("Registry saved. Existing session and evidence files were preserved.","success")
+            self.snapshot()
+        else:
+            self.edit_registry(mutate, baseline=baseline)
+        # Adoption alone does not prove the retained login.
         # A fresh login has already verified both actual network and user.
         if user_id is not None:
             self.recovery.forget_session(network, Path(session).resolve())
@@ -710,10 +920,10 @@ class Operator:
         t.line("Add or reuse your API application; existing private files can also be imported.", "muted")
         baseline = self.read_registry()
         alias = self.alias_input("Account alias", baseline[0]["accounts"])
-        api = self.choose_api_file(baseline[0]["accounts"])
         for _, record in self.recovery_records("enrollment"):
             if record["network"] == network:
                 t.line(self.recovery_label(record), "warning")
+        api = self.choose_api_file(baseline[0]["accounts"])
         session = t.ask("Path to existing .session file", self.session_path)
         self.add_account(alias, network, api, session, baseline=baseline)
 
@@ -726,11 +936,10 @@ class Operator:
         if action == 1:
             self.adopt(network)
             return
-        # Do not begin a login when an external core prevents registry changes.
+        method=("phone","qr")[t.choice(["Phone code","QR code"],prompt="Sign in to existing account")]
+        # New sessions have independent private leases. The existing Core
+        # can register one via its operator-only live path after login.
         self.snapshot()
-        if (self.running and (self.owned is None or self.owned.poll() is not None)
-                and not self.tunnel.core_owned()):
-            raise TelyxError("session_owner_active")
         baseline = self.read_registry()
         alias = self.alias_input("New account alias", baseline[0]["accounts"])
         api = self.choose_api_file(baseline[0]["accounts"])
@@ -738,13 +947,17 @@ class Operator:
         if network == "test":
             t.line("Create your Test Network account in an official Telegram client first. Telyx signs in to existing accounts only.", "warning")
             t.line("iOS: tap Settings 10 times > Accounts > Login to another account > Test.", "muted")
-        t.line("Phone and login code are visible while you type in this trusted terminal; the two-step password remains hidden.", "muted")
+        if method=="qr":
+            t.line("Scan and approve the QR code in an already signed-in Telegram app on the selected network.", "muted")
+            t.line("The two-step password remains hidden. Enter or Ctrl+C cancels QR login.", "muted")
+        else:
+            t.line("Phone and login code are visible while you type in this trusted terminal; the two-step password remains hidden.", "muted")
         t.line("Never share authentication inputs or record the login terminal.", "warning")
         if t.choice(["Continue with operator login", "Cancel"]) != 0:
             return
         from .enrollment import enroll_existing
         try:
-            session, user_id = asyncio.run(enroll_existing(self.state, api, t, network=network))
+            session, user_id = asyncio.run(enroll_existing(self.state, api, t, network=network,method=method))
         except ValueError as exc:
             self.notice = (str(exc), "error")
             return
@@ -757,7 +970,106 @@ class Operator:
             # registry during the human login. Never overwrite or remove it.
             details = exc.details if isinstance(exc, TelyxError) else {"kind": "local_failure", "type": type(exc).__name__}
             self.report({"ok": False, "error": {**details, "retained_session": session}},
-                        "Login complete; registration not saved")
+                        "Login complete; registration not confirmed")
+
+    def live_registry_transition(self, method, payload, desired, *, matches=None):
+        response=self.call(method,payload)
+        if response.get("outcome")=="local_effect_unknown":
+            # Only an exact durable desired state permits response recovery.
+            # Never fall back to stopping Core or replay an uncommitted change.
+            try:
+                current=self.registry_bytes()
+                committed=(current==desired if matches is None else matches(current))
+            except (OSError,TelyxError,ValueError):
+                committed=False
+            if committed:
+                response=self.call(method,payload)
+        if not response.get("ok"):
+            error=dict(response.get("error") or {"kind":"registry_commit_unconfirmed"})
+            kind=error.pop("kind")
+            raise TelyxError(kind,**error)
+        self.notice=("Registry saved. Existing session and evidence files were preserved.","success")
+        self.snapshot()
+
+    def remove_application(self, name, identity, *, baseline, expected_recovery):
+        self.snapshot()
+        if self.running and baseline[1] is not None:
+            payload = {"application": name, "device": identity[0], "inode": identity[1],
+                       "expected_registry_sha256": hashlib.sha256(baseline[1]).hexdigest(),
+                       "expected_recovery": expected_recovery}
+            result = self.call("operator_application_remove", payload)
+            if result.get("outcome") == "local_effect_unknown":
+                # Exact committed absence allows confirmation/label cleanup,
+                # never another destructive attempt against a retained file.
+                directory = CredentialFiles(self.state).application_directory(name)
+                path = directory / "api.json"
+                if not path.exists() and not path.is_symlink():
+                    result = self.call("operator_application_remove", payload)
+            if not result.get("ok"):
+                error = dict(result.get("error") or {"kind": "application_removal_unconfirmed"})
+                kind = error.pop("kind")
+                raise TelyxError(kind, **error)
+            return
+        # No need to pause unrelated services to remove a credential.
+        lease = FileLease(self.state / "core.lock", create=True)
+        try:
+            current, raw = self.read_registry()
+            if raw != baseline[1]:
+                raise TelyxError("registry_changed")
+            CredentialFiles(self.state).remove_application(
+                name, validate_registry(current), identity=identity,
+                expected_recovery=expected_recovery)
+        finally:
+            lease.close()
+
+    def reassign_applications(self, assignments, *, baseline, retained_path=None):
+        def mutate(data):
+            for alias,api in assignments.items():
+                data["accounts"][alias]["api_file"]=api
+        self.snapshot()
+        if self.running and baseline[1] is not None:
+            candidate=deepcopy(baseline[0])
+            mutate(candidate)
+            desired=registry_bytes(validate_registry(candidate))
+            payload={"assignments":[{"network":baseline[0]["accounts"][alias]["network"],
+                                     "account":alias,"api_file":api}
+                                    for alias,api in assignments.items()],
+                     "expected_registry_sha256":hashlib.sha256(baseline[1]).hexdigest(),
+                     "desired_registry_sha256":hashlib.sha256(desired).hexdigest()}
+            try:
+                self.live_registry_transition("operator_applications_reassign",payload,desired)
+            except TelyxError as exc:
+                if retained_path is None:
+                    raise
+                details=dict(exc.details)
+                kind=details.pop("kind")
+                raise TelyxError(kind,**details,retained_credential_path=retained_path) from None
+        elif retained_path is not None:
+            self.edit_credential_registry(mutate,baseline=baseline,retained_path=retained_path)
+        else:
+            self.edit_registry(mutate,baseline=baseline)
+
+    def replace_account_session(self, alias, session_file, *, baseline, verify):
+        self.snapshot()
+        if self.running and baseline[1] is not None:
+            candidate=deepcopy(baseline[0])
+            account=candidate["accounts"][alias]
+            account["session_file"]=session_file
+            desired=registry_bytes(validate_registry(candidate))
+            payload={"network":account["network"],"account":alias,
+                     "session_file":session_file,"expected_user_id":account.get("user_id"),
+                     "expected_registry_sha256":hashlib.sha256(baseline[1]).hexdigest(),
+                     "desired_registry_sha256":hashlib.sha256(desired).hexdigest()}
+            def matches(raw):
+                return raw is not None and session_replacement_matches(
+                    validate_registry(json.loads(raw)),alias,account["network"],session_file,
+                    payload["expected_user_id"],payload["desired_registry_sha256"])
+            self.live_registry_transition("operator_account_replace_session",payload,desired,matches=matches)
+        else:
+            self.edit_registry(lambda data: data["accounts"][alias].update(session_file=session_file),
+                               baseline=baseline,verify=verify)
+        self.recovery.forget_session(baseline[0]["accounts"][alias]["network"],
+                                     (self.state / Path(session_file).expanduser()).resolve())
 
     def remove_account(self):
         baseline = self.read_registry()
@@ -784,8 +1096,18 @@ class Operator:
                 del registry["backend_hooks"][name]
             if not registry.get("backend_hooks"):
                 registry.pop("backend_hooks", None)
-        self.edit_registry(mutate, baseline=baseline)
         self.snapshot()
+        if self.running and baseline[1] is not None:
+            candidate=deepcopy(data)
+            mutate(candidate)
+            desired=registry_bytes(validate_registry(candidate))
+            self.live_registry_transition("operator_account_remove",
+                {"network":account["network"],"account":alias,
+                 "expected_registry_sha256":hashlib.sha256(baseline[1]).hexdigest(),
+                 "desired_registry_sha256":hashlib.sha256(desired).hexdigest()},desired)
+        else:
+            self.edit_registry(mutate, baseline=baseline)
+            self.snapshot()
 
     def add_target(self):
         baseline = self.read_registry()
@@ -829,8 +1151,10 @@ class Operator:
             try:
                 action = self.terminal.choice(["Add account", "Verify account identity",
                                                "Select active account and target", "Apply private registry JSON (advanced)",
-                                               "Remove account", "Edit account / provisioning authority",
-                                               "API applications"],
+                                               "Remove account", "Edit account / AI access",
+                                               "API applications", "Account profile & preferences",
+                                               "Contacts & folders", "Sessions & security", "Business & Quick Replies",
+                                               "Change active management account"],
                                               redraw=lambda: self.header("Accounts & sessions"))
             except Back:
                 return
@@ -847,6 +1171,25 @@ class Operator:
                     from .operator_management import ManagementMenu
                     menu = ManagementMenu(self)
                     (menu.account if action == 5 else menu.applications)()
+                elif action >= 7:
+                    from .operator_tasks import TaskMenu,PROFILE,CONTACTS,FOLDERS,SECURITY,BUSINESS
+                    scope=self.account_scope(choose=action==11)
+                    if action==11:
+                        if self.scope and self.scope["account"]!=scope["account"]:
+                            self.scope=None
+                            self.topic_context=None
+                        continue
+                    menu=TaskMenu(self)
+                    if action==8:
+                        menu.group("Contacts & folders",scope,(
+                            ("Contacts / Close Friends / blocklists",lambda:menu.group("Contacts",scope,CONTACTS)),
+                            ("Folders & shared invitations",lambda:menu.group("Folders",scope,FOLDERS))))
+                    else:
+                        title,entries={7:("Account profile & preferences",PROFILE),9:("Sessions & security",SECURITY),
+                                       10:("Business & Quick Replies",BUSINESS)}[action]
+                        if action==9:
+                            entries=(*entries,("Log out current Telyx session",lambda:menu.logout_current_session(scope)))
+                        menu.group(title,scope,entries)
                 else:
                     # Allow a complete, validated replacement to repair a
                     # malformed private registry; still compare exact bytes.
@@ -862,64 +1205,77 @@ class Operator:
             except TelyxError as exc:
                 self.report({"ok": False, "error": exc.details})
 
+    def peers(self):
+        from .operator_peers import PeerMenu
+        PeerMenu(self).run()
+
     def bots(self):
+        from .operator_tasks import TaskMenu
         from .operator_settings import BotSettingsMenu
-        t = self.terminal
-        settings = BotSettingsMenu(self)
+        from .operator_management import ManagementMenu
+        t=self.terminal
+        menu=TaskMenu(self)
+        settings=BotSettingsMenu(self)
+        management=ManagementMenu(self)
+        def selected_action(action):
+            # Local references can be prepared offline; remote settings need Core.
+            if action in ("webhook","reference"):
+                self.scope=self.scope or self.select_target()
+                (settings.webhook if action=="webhook" else lambda:settings.reference("token_file"))()
+            else:
+                scope=self.scoped()
+                if action=="inspect":
+                    settings.inspect()
+                elif action=="configure":
+                    settings.configure()
+                else:
+                    t.line(f"{'Rotate token for' if action in ('rotate','rotate_managed') else 'Permanently delete'}: {scope['target']}","warning")
+                    t.line(f"Account: {scope['account']} / Network: {scope['network']}","warning")
+                    if t.ask("Type the exact target alias to confirm")!=scope["target"]:
+                        self.notice=("Target confirmation did not match. Nothing was changed.","warning")
+                        return
+                    extra={"manager_target":management.manager_target(scope)} if action=="rotate_managed" else {}
+                    self.perform("bot_rotate" if action in ("rotate","rotate_managed") else "bot_delete",extra)
+        def owned():
+            menu.execute("account_owned_bots_list",self.account_scope(),label="Owned native bots")
+        def actor_operations():
+            from .operator_tasks import BOT_ACTOR
+            scope=self.scoped()
+            menu.group("Bot actor operations",scope,BOT_ACTOR)
+        def registrations():
+            self.snapshot()
+            menu.group("Inventory",lambda:self.scope or {},(
+                ("Add bot target",self.add_target),("Select bot target",self.select_target),
+                ("Manage target registrations",management.targets),("Owned native bots",owned)))
         while True:
             self.snapshot()
             self.header("Targets & bot lifecycle")
             try:
-                action = t.choice(["Add bot target", "Select bot target", "Inspect bot",
-                                   "Create dedicated bot", "Configure bot setting",
-                                   "Rotate dedicated bot token", "Delete dedicated bot",
-                                   "Webhook Management", "Private bot token reference",
-                                   "Manage target registrations"],
-                                  redraw=lambda: self.header("Targets & bot lifecycle"))
+                action=t.choice(["Inventory","Settings","Integrations","Lifecycle"],
+                                redraw=lambda:self.header("Targets & bot lifecycle"))
             except Back:
                 return
             try:
-                if action == 0:
-                    self.add_target()
-                    continue
-                if action == 1:
-                    self.select_target()
-                    continue
-                if action == 9:
-                    from .operator_management import ManagementMenu
-                    ManagementMenu(self).targets()
-                    continue
-                if action in (7, 8):
-                    self.scope = self.scope or self.select_target()
-                    if action == 7:
-                        settings.webhook()
-                    else:
-                        settings.reference("token_file")
-                    continue
-                if action == 3:
-                    from .operator_management import ManagementMenu
-                    ManagementMenu(self).create_bot()
-                    continue
-                scope = self.scoped()
-                if action == 2:
-                    settings.inspect()
-                elif action == 4:
-                    settings.configure()
+                if action==0:
+                    registrations()
+                elif action==1:
+                    menu.group("Settings",lambda:self.scope or {},(("Inspect bot",lambda:selected_action("inspect")),
+                        ("Configure bot setting",lambda:selected_action("configure"))))
+                elif action==2:
+                    menu.group("Integrations",lambda:self.scope or {},(("Webhook Management",lambda:selected_action("webhook")),
+                        ("Private bot token reference",lambda:selected_action("reference")),("Bot actor operations",actor_operations)))
                 else:
-                    # These are consequential dedicated-bot effects, not a
-                    # hidden implicit result of another menu action.
-                    t.line(f"{'Rotate token for' if action == 5 else 'Permanently delete'}: {scope['target']}", "warning")
-                    t.line(f"Account: {scope['account']} / Network: {scope['network']}", "warning")
-                    if t.ask("Type the exact target alias to confirm") != scope["target"]:
-                        self.notice = ("Target confirmation did not match. Nothing was changed.", "warning")
-                        continue
-                    self.perform("bot_rotate" if action == 5 else "bot_delete", {})
+                    menu.group("Lifecycle",lambda:self.scope or {},(("Create dedicated bot",management.create_bot),
+                        ("Rotate dedicated bot token",lambda:selected_action("rotate")),
+                        ("Delete dedicated bot",lambda:selected_action("delete")),
+                        ("Manage prepared target / reconcile creation",management.targets),("Create managed bot",lambda:management.create_bot(managed=True)),
+                        ("Rotate managed bot token",lambda:selected_action("rotate_managed"))))
             except Back:
                 continue
             except TelyxError as exc:
-                self.report({"ok": False, "error": exc.details})
+                self.report({"ok":False,"error":exc.details})
 
-    def stage_local_file(self, path, *, validator=None):
+    def stage_local_file(self, path, *, validator=None, context=None):
         """Stage an explicitly selected regular file using the scoped artifact API."""
         try:
             fd = os.open(Path(path).expanduser(), os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
@@ -935,7 +1291,7 @@ class Operator:
                     if not chunk and offset:
                         break
                     result = self.call("artifact_put", {
-                        **self.scope, "artifact": ref, "offset": offset,
+                        **self.scope, **(context or {}), "artifact": ref, "offset": offset,
                         "content_base64": base64.b64encode(chunk).decode("ascii"),
                     })
                     if not result.get("ok"):
@@ -954,105 +1310,136 @@ class Operator:
             raise Back() from None
 
     def chat(self):
-        t = self.terminal
+        from .operator_tasks import TaskMenu,INTERACTIONS,DIALOG,TOPIC_DIALOG,THREAD_DIALOG
+        t=self.terminal
         self.scoped()
+        menu=TaskMenu(self)
+        def old_actions(items):
+            return tuple((label,lambda action=action:self.chat_action(action)) for label,action in items)
         while True:
             self.snapshot()
-            self.header("Interactive chat")
             if not self.scope:
                 return
+            scope=dict(self.scope)
+            menu.heading("Interactive chat",scope)
             try:
-                action = t.choice(["Read chat history", "Send text / bot command", "Use observed button",
-                                   "Read observed events", "Wait for matching event", "Inspect operation",
-                                   "Send media file", "Inspect attachment digest", "Change active target",
-                                   "Reply to message", "Edit outgoing message", "Delete outgoing message",
-                                   "Formatted text / reply / edit", "Native media / albums / notes",
-                                   "Contact / location test data"],
-                                  redraw=lambda: self.header("Interactive chat"))
+                selector="Select entire chat / user thread" if self.target_kind(scope)=="monoforum" else "Select entire chat / forum topic"
+                action=t.choice(["History & search","Send / reply / media","Forward / Copy",
+                                 "Draft / read / notifications","Native interactions",
+                                 selector,"Change active target",
+                                 "Observation & operation evidence"],
+                                redraw=lambda:menu.heading("Interactive chat",scope))
             except Back:
                 return
             try:
-                scope = self.scoped()
-                if action in (0, 2):
-                    count = t.ask("Number of recent messages", lambda s: integer(s, 1))
-                    result = self.call("history", {**scope, "limit": count})
-                    if not result.get("ok"):
-                        self.report(result)
-                        continue
-                    messages = result["result"]
-                    if action == 0:
-                        lines = []
-                        for message in messages:
-                            lines.append(f"#{message['message_id']}  {'You' if message.get('outgoing') else 'Peer'}")
-                            lines.append(message.get("text", ""))
-                            if message.get("media"):
-                                lines.append("Attachment: " + json.dumps(message["media"], ensure_ascii=False))
-                            for row in message.get("buttons", []):
-                                lines.append("  " + " | ".join(button["text"] for button in row))
-                            lines.append("")
-                        t.show("Chat history (newest first)", lines)
-                    else:
-                        from .operator_content import ContentMenu
-                        ContentMenu(self).buttons(messages)
-                elif action == 1:
-                    self.perform("send", {"text": t.ask("Message (bot commands are sent verbatim)")})
-                elif action == 3:
-                    after = t.ask("Read events after sequence number (0 for first)", integer)
-                    self.report(self.call("events", {**scope, "after": after}))
-                elif action == 4:
-                    from .operator_content import ContentMenu
-                    ContentMenu(self).wait()
-                elif action == 5:
-                    self.inspect_operation()
-                elif action == 6:
-                    path = Path(t.ask("Local file path")).expanduser()
-                    caption = t.ask("Caption (optional)", allow_empty=True, cancel=False)
-                    document = t.choice(["Use provider media detection", "Send as document"]) == 1
-                    artifact = self.stage_local_file(path)
-                    self.perform("send_media", {"filename": path.name, "artifact": artifact,
-                                                "caption": caption, "force_document": document})
-                elif action == 7:
-                    msg = t.ask("Attachment message ID", lambda s: integer(s, 1))
-                    self.report(self.call("download_media", {**scope, "message_id": msg, "include_content": False}))
-                elif action == 8:
+                if action==0:
+                    menu.group("History & search",scope,old_actions((("Read chat history",0),("Use observed button",2),
+                        ("Inspect attachment digest",7)))+(("Search messages","message_search"),))
+                elif action==1:
+                    menu.group("Send / reply / media",scope,old_actions((("Send text / bot command",1),("Reply to message",9),
+                        ("Edit outgoing message",10),("Delete outgoing message",11),("Send media file",6),
+                        ("Formatted text / reply / edit",12),("Native media / albums / notes",13),("Native payload test data",14)))+
+                        (("Send text with native options","send"),("Send attachment with native options","send_media"),
+                         ("Send album with native options","send_album")))
+                elif action==2:
+                    menu.execute("forward_messages",scope,label="Native Forward / Copy")
+                elif action==3:
+                    context=self.topic_arguments(scope)
+                    menu.group("Draft / read / notifications",scope,THREAD_DIALOG if "thread_peer_id" in context
+                               else TOPIC_DIALOG if "topic_id" in context else DIALOG)
+                elif action==4:
+                    menu.group("Native interactions",scope,INTERACTIONS)
+                elif action==5:
+                    self.select_topic()
+                elif action==6:
                     self.select_target()
-                elif action in (9, 10, 11):
-                    msg = t.ask("Message ID in the selected chat", lambda s: integer(s, 1))
-                    if action == 9:
-                        self.perform("send", {"reply_to": msg, "text": t.ask("Reply text")})
-                    elif action == 10:
-                        self.perform("edit_message", {"message_id": msg, "text": t.ask("Replacement text")})
-                    else:
-                        revoke = t.choice(["Delete for me", "Delete for everyone"], prompt=f"Delete outgoing message #{msg}") == 1
-                        selected = f"{scope['network']} / {scope['account']} / {scope['target']}"
-                        audience = "for everyone" if revoke else "for me"
-                        if t.choice(["Confirm deletion", "Cancel"],
-                                    prompt=f"Delete message #{msg} {audience}? {selected}") == 0:
-                            self.perform("delete_message", {"message_id": msg, "revoke": revoke})
-                elif action in (12,13,14):
-                    from .operator_content import ContentMenu
-                    menu = ContentMenu(self)
-                    (menu.text, menu.media, menu.payload)[action - 12]()
+                else:
+                    menu.group("Observation & operation evidence (entire chat)",scope,old_actions((
+                        ("Read observed events",3),("Wait for matching event",4),("Inspect operation",5))))
             except Back:
                 continue
-            except KeyboardInterrupt:
-                self.notice = ("Wait cancelled. Check the previous operation before retrying.", "warning")
-                continue
             except TelyxError as exc:
-                self.report({"ok": False, "error": exc.details})
+                self.report({"ok":False,"error":exc.details})
+            except KeyboardInterrupt:
+                self.notice=("Wait cancelled. Check the previous operation before retrying.","warning")
 
-    def inspect_operation(self):
+    def chat_action(self, action):
+        t=self.terminal
+        scope = self.scoped()
+        if action in (0, 2):
+            count = t.ask("Number of recent messages", lambda s: integer(s, 1))
+            result = self.call("history", {**scope, **self.topic_arguments(scope), "limit": count})
+            if not result.get("ok"):
+                self.report(result)
+                return
+            messages = result["result"]
+            if action == 0:
+                lines = []
+                for message in messages:
+                    lines.append(f"#{message['message_id']}  {'You' if message.get('outgoing') else 'Peer'}")
+                    lines.append(message.get("text", ""))
+                    if message.get("media"):
+                        lines.append("Attachment: " + json.dumps(message["media"], ensure_ascii=False))
+                    for row in message.get("buttons", []):
+                        lines.append("  " + " | ".join(button["text"] for button in row))
+                    lines.append("")
+                t.show("Chat history (newest first)", lines)
+            else:
+                from .operator_content import ContentMenu
+                ContentMenu(self).buttons(messages)
+        elif action == 1:
+            self.perform("send", {**self.topic_arguments(scope),"text": t.ask("Message (bot commands are sent verbatim)")})
+        elif action == 3:
+            after = t.ask("Read events after sequence number (0 for first)", integer)
+            self.report(self.call("events", {**scope, "after": after}))
+        elif action == 4:
+            from .operator_content import ContentMenu
+            ContentMenu(self).wait()
+        elif action == 5:
+            self.inspect_operation()
+        elif action == 6:
+            path = Path(t.ask("Local file path")).expanduser()
+            caption = t.ask("Caption (optional)", allow_empty=True, cancel=False)
+            document = t.choice(["Use provider media detection", "Send as document"]) == 1
+            artifact = self.stage_local_file(path,context=self.topic_arguments(scope))
+            self.perform("send_media", {"filename": path.name, "artifact": artifact,
+                                        "caption": caption, "force_document": document, **self.topic_arguments(scope)})
+        elif action == 7:
+            msg = t.ask("Attachment message ID", lambda s: integer(s, 1))
+            self.report(self.call("download_media", {**scope,**self.topic_arguments(scope), "message_id": msg, "include_content": False}))
+        elif action in (9, 10, 11):
+            msg = t.ask("Message ID in the selected chat", lambda s: integer(s, 1))
+            if action == 9:
+                self.perform("send", {**self.topic_arguments(scope),"reply_to": msg, "text": t.ask("Reply text")})
+            elif action == 10:
+                self.verify_topic_message(msg)
+                self.perform("edit_message", {**self.topic_arguments(scope),"message_id": msg, "text": t.ask("Replacement text")})
+            else:
+                self.verify_topic_message(msg)
+                revoke = t.choice(["Delete for me", "Delete for everyone"], prompt=f"Delete outgoing message #{msg}") == 1
+                selected = f"{scope['network']} / {scope['account']} / {scope['target']}"
+                audience = "for everyone" if revoke else "for me"
+                if t.choice(["Confirm deletion", "Cancel"],
+                            prompt=f"Delete message #{msg} {audience}? {selected}") == 0:
+                    self.perform("delete_message", {**self.topic_arguments(scope),"message_id": msg, "revoke": revoke})
+        elif action in (12,13,14):
+            from .operator_content import ContentMenu
+            menu = ContentMenu(self)
+            (menu.text, menu.media, menu.payload)[action - 12]()
+
+    def inspect_operation(self, *, scope=None):
         self.ready()
         entry = self.choose_recovery("operation")
         if entry is not None:
             self.inspect_recovery(entry)
             return
-        scope = self.scope or self.select_target()
+        scope = scope or self.scope or self.select_target()
         t = self.terminal
-        if self.last_operation and all(self.last_operation[key] == value for key,value in scope.items()):
+        if self.last_operation and all(self.last_operation.get(key) == value for key,value in scope.items()):
             t.line(f"Last operation: {self.last_operation['operation_id']}", "muted")
         op = t.ask("Operation ID")
-        self.report(self.call("operation", {**scope, "operation_id": op}))
+        self.report(self.call("operation" if "target" in scope else "account_operation",
+                              {**scope, "operation_id": op}))
 
     def scenarios(self):
         from .operator_scenarios import ScenarioMenu
@@ -1061,7 +1448,8 @@ class Operator:
         t = self.terminal
         action = t.choice(["Execute or recover plan from JSON file", "Inspect saved run",
                            "Build reusable scenario", "Saved scenario definitions",
-                           "Browse recorded runs", "Recover exact saved plan"])
+                           "Browse recorded runs", "Recover exact saved plan", "Request cooperative cancellation",
+                           "Quick bot test"])
         if action == 0:
             self.ready()
             path = Path(t.ask("Scenario JSON path")).expanduser()
@@ -1081,6 +1469,14 @@ class Operator:
                 self.inspect_recovery(entry)
             else:
                 self.report(self.call("scenario_status", {"run_id": t.ask("Run ID")}))
+        elif action == 7:
+            menu.quick_test()
+        elif action==6:
+            self.ready()
+            run_id=t.ask("Exact run ID")
+            self.report(self.call("scenario_status",{"run_id":run_id}))
+            if t.choice(["Request cancellation; drain in-flight work", "Back"])==0:
+                self.report(self.call("scenario_cancel",{"run_id":run_id}))
         else:
             (menu.author,menu.plans,menu.saved_runs,menu.recover)[action - 2]()
 
@@ -1303,13 +1699,13 @@ class Operator:
                 try:
                     action = t.choice(["Accounts & sessions", "Targets & bot lifecycle", "Interactive chat",
                                        "Scenarios", "Evidence & retention", "Diagnostics",
-                                       "Core service", "Select active target", "MCP Tunnel Management"],
+                                       "Core service", "Select active target", "MCP Tunnel Management", "Peers & membership"],
                                       back="Exit", redraw=lambda: self.header("Main menu"))
                 except Back:
                     return 0
                 try:
                     (self.accounts, self.bots, self.chat, self.scenarios, self.evidence, self.diagnostics,
-                     self.service, self.select_target, self.tunnel_menu)[action]()
+                     self.service, self.select_target, self.tunnel_menu, self.peers)[action]()
                 except Back:
                     continue
                 except TelyxError as exc:

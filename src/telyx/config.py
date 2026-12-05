@@ -6,11 +6,8 @@
 """Private operator-owned state and explicit account/target selection."""
 from __future__ import annotations
 
-import fcntl
 import json
 import os
-import stat
-import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -20,58 +17,10 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 from .diagnostic import exception_details, validation_issues
 
 
-class TelyxError(Exception):
-    def __init__(self, kind: str, **details):
-        super().__init__(kind)
-        self.details = {"kind": kind, **details}
-
-
-def private_stat(path: Path, *, directory=False):
-    try:
-        info = path.lstat()
-    except OSError as exc:
-        raise TelyxError("private_state_missing", **exception_details(exc)) from None
-    expected_type = stat.S_ISDIR if directory else stat.S_ISREG
-    if not expected_type(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-        raise TelyxError("private_state_permissions")
-    return info
-
-
-def private_directory(path):
-    path.mkdir(parents=True, exist_ok=True, mode=0o700)
-    private_stat(path, directory=True)
-    return path
-
-
-def atomic_write(path, content, mode=0o600):
-    if path.exists() or path.is_symlink():
-        private_stat(path)
-    fd, tmp = tempfile.mkstemp(prefix=".telyx-", dir=path.parent)
-    try:
-        with os.fdopen(fd, "wb") as stream:
-            stream.write(content)
-            stream.flush()
-            os.fsync(stream.fileno())
-            os.fchmod(stream.fileno(), mode)
-        os.replace(tmp, path)
-    finally:
-        Path(tmp).unlink(missing_ok=True)
-
-
-def state_directory(path: Path, *, create=False) -> Path:
-    path = path.expanduser().absolute()
-    if create:
-        path.mkdir(mode=0o700, parents=True, exist_ok=True)
-    private_stat(path, directory=True)
-    return path.resolve()
-
-
-def read_private_json(path: Path):
-    private_stat(path)
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, ValueError) as exc:
-        raise TelyxError("invalid_private_json", **exception_details(exc)) from None
+# Re-export the shared dependency-free storage primitives for callers.
+from .private_state import (TelyxError, xdg_base_directory, private_stat,
+                            private_directory, atomic_write, state_directory,
+                            read_private_json, FileLease)
 
 
 class StrictModel(BaseModel):
@@ -82,9 +31,9 @@ Network = Literal["main", "test"]
 
 
 class TargetConfig(StrictModel):
-    kind: Literal["bot","group","channel"] = "bot"
+    kind: Literal["bot","group","channel","user","self","community","monoforum"] = "bot"
     username: str | None = Field(default=None, min_length=1)
-    peer_id: int | None = Field(default=None, lt=0)
+    peer_id: int | None = None
     bot_id: int | None = Field(default=None, gt=0)
     token_file: str | None = Field(default=None, min_length=1)
     webhook_secret_file: str | None = Field(default=None, min_length=1)
@@ -95,11 +44,19 @@ class TargetConfig(StrictModel):
         if self.provision_id is not None and (self.kind != "bot" or self.token_file is None):
             raise ValueError("provisioned target requires a managed bot token destination")
         if self.kind == "bot":
-            if self.username is None or self.peer_id is not None:
-                raise ValueError("bot target requires username, not a group/channel peer ID")
-        elif self.peer_id is None or any(value is not None for value in
-                                         (self.bot_id,self.token_file,self.webhook_secret_file)):
-            raise ValueError("group/channel context requires a marked peer ID, not bot credentials")
+            if self.peer_id is not None or (self.username is None and
+                    (self.bot_id is None or any(v is not None for v in
+                     (self.token_file, self.webhook_secret_file, self.provision_id)))):
+                raise ValueError("bot target requires a username or a verified ID-only association without credentials")
+        else:
+            if self.peer_id is None or any(value is not None for value in
+                                           (self.bot_id,self.token_file,self.webhook_secret_file)):
+                raise ValueError("non-bot target requires a marked peer ID, not bot credentials")
+            if self.kind in ("user", "self"):
+                if self.peer_id <= 0:
+                    raise ValueError("user context requires a positive native peer ID")
+            elif self.peer_id >= 0:
+                raise ValueError("group/channel context requires a negative marked peer ID")
         return self
 
     @model_serializer(mode="wrap")
@@ -111,13 +68,39 @@ class TargetConfig(StrictModel):
         return result
 
 
+class AccountAccess(StrictModel):
+    """Opt-in application-level delegation on one enrolled account.
+
+    Without an account-wide grant, access is scoped to registered peers.
+    Custom null peer_ids is account-wide; an empty list permits no peers.
+    """
+    mode: Literal["full_management", "custom_access", "read_only"]
+    methods: list[str] | None = None
+    peer_ids: list[int] | None = None
+
+    @model_validator(mode="after")
+    def validate_selection(self):
+        if self.mode != "custom_access":
+            if self.methods is not None or self.peer_ids is not None:
+                raise ValueError("method and peer selections belong to custom access")
+        else:
+            if self.methods is None or any(not name for name in self.methods):
+                raise ValueError("custom access requires an explicit method selection")
+            if len(set(self.methods)) != len(self.methods):
+                raise ValueError("duplicate method selection")
+            if self.peer_ids is not None and (any(mid == 0 for mid in self.peer_ids)
+                    or len(set(self.peer_ids)) != len(self.peer_ids)):
+                raise ValueError("peer selection requires distinct marked IDs")
+        return self
+
+
 class AccountConfig(StrictModel):
     network: Network
     api_file: str
     session_file: str
     user_id: int | None = Field(default=None, gt=0)
     targets: dict[str, TargetConfig]
-    allow_provisioning: bool | None = None
+    ai_access: AccountAccess | None = None
 
 
 class BackendHookConfig(StrictModel):
@@ -174,7 +157,21 @@ def config_validation_error(exc, model):
 
 def validate_registry(value) -> Config:
     try:
-        return Config.model_validate(value)
+        config = Config.model_validate(value)
+        # Local import avoids coupling the base configuration models to
+        # the action catalog at module import time.
+        from .models import CORE_METHODS
+        from .peers import peer_namespace
+        supported = set(CORE_METHODS) | {"scenario_run", "scenario_status",
+                                         "scenario_list", "scenario_cancel", "backend_assert", "status"}
+        for account in config.accounts.values():
+            grant = account.ai_access
+            if grant is not None and grant.mode == "custom_access":
+                if set(grant.methods) - supported:
+                    raise TelyxError("authority_method_unknown")
+                for marked in grant.peer_ids or ():
+                    peer_namespace(marked)
+        return config
     except ValidationError as exc:
         raise config_validation_error(exc, Config) from None
 
@@ -218,7 +215,7 @@ class Account:
     session: Path
     user_id: int | None
     targets: dict[str, TargetConfig]
-    allow_provisioning: bool = False
+    ai_access: AccountAccess | None = None
 
 
 def load_accounts(state: Path, config: Config | None = None) -> dict[str, Account]:
@@ -257,40 +254,28 @@ def load_accounts(state: Path, config: Config | None = None) -> dict[str, Accoun
                     target = target.model_copy(update={"webhook_secret_file": str(secret.parent.resolve() / secret.name)})
                 targets[alias] = target
             accounts[name] = Account(account.network, api, session.resolve(),
-                                     account.user_id, targets, bool(account.allow_provisioning))
+                                     account.user_id, targets, account.ai_access)
         return accounts
     except ValidationError as exc:
         raise config_validation_error(exc, Config) from None
 
 
-class FileLease:
-    """Advisory Linux flock on the actual file/inode, not on an alias."""
-    def __init__(self, path: Path, *, create=False):
-        flags = os.O_CLOEXEC | os.O_NOFOLLOW | os.O_RDWR
-        if create:
-            flags |= os.O_CREAT
-        self.fd = None
-        try:
-            self.fd = os.open(path, flags, 0o600)
-            info = os.fstat(self.fd)
-            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-                raise TelyxError("private_state_permissions")
-            try:
-                fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                raise TelyxError("session_owner_active") from None
-        except BaseException:
-            self.close()
-            raise
-
-    def close(self):
-        if self.fd is not None:
-            os.close(self.fd)
-            self.fd = None
-
-
 def registry_bytes(config):
     return (json.dumps(config.registry_data(), indent=2, ensure_ascii=False) + "\n").encode()
+
+
+def session_replacement_matches(config, alias, network, session_file,
+                                expected_user_id, desired_registry_sha256):
+    """Match a committed replacement allowing only the verified actor pin."""
+    account=config.accounts.get(alias)
+    if (account is None or account.network!=network or account.session_file!=session_file
+            or account.user_id is None
+            or (expected_user_id is not None and account.user_id!=expected_user_id)):
+        return False
+    intended=config.model_copy(deep=True)
+    intended.accounts[alias].user_id=expected_user_id
+    import hashlib
+    return hashlib.sha256(registry_bytes(intended)).hexdigest()==desired_registry_sha256
 
 
 def publish_registry(state, config):

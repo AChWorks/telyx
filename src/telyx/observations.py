@@ -11,7 +11,8 @@ import time
 from datetime import datetime
 
 from .config import TelyxError
-from .store import now
+from .store import now,encode
+from .models import Scope
 
 
 class Observations:
@@ -20,17 +21,23 @@ class Observations:
         self.stopping = asyncio.Event()
         self.active = set()
 
+    def selection(self,scope):
+        if isinstance(scope,Scope):
+            return self.core.select(scope)
+        return self.core.select_account(scope),encode([scope.network,scope.account,None])
+
     def checked_scope(self, scope):
-        _, key = self.core.select(scope)
-        self.core.guard_evidence(scope)
+        _, key = self.selection(scope)
+        (self.core.guard_evidence if isinstance(scope,Scope) else self.core.guard_account)(scope)
         return key
 
     def diagnostics(self, scope):
-        session, key = self.core.select(scope)
+        session, key = self.selection(scope)
+        account_only=not isinstance(scope,Scope)
         result = {"basis": "local_runtime", "scope": scope.model_dump(),
-                  "connection": session.local_status(scope.target)}
+                  "connection": session.local_status(getattr(scope,"target",None))}
         try:
-            self.core.guard_evidence(scope)
+            self.checked_scope(scope)
         except TelyxError as exc:
             result["association"] = "verification_required"
             result["association_error"] = exc.details
@@ -38,40 +45,77 @@ class Observations:
             # incompatible identity configuration.
             result["connection"].pop("last_observation_failure", None)
             return result
-        identity = self.core.journal.recorded_identity(key)
+        identity = self.core.journal.recorded_identity(key,account_only=account_only)
         result["association"] = "historical" if identity is not None else "unbound"
         if identity is not None:
             result["event_cursor"] = self.core.journal.event_cursor(key)
         return result
 
-    async def search(self, req):
+    async def scan(self, req, method, *, matches=lambda event: True):
         key = self.checked_scope(req)
-        cursor = req.after
         upper = self.core.journal.event_cursor(key)
-        matches, scanned = [], 0
-        while cursor < upper:
+        cursor, scanned, rows = req.after, 0, []
+        grant = self.core.authority.account(req).ai_access
+        while True:
             self.checked_scope(req)
+            self.core.authority.check(req, method)
+            current = self.core.authority.account(req).ai_access
+            # A grant change can remove accumulated evidence or make
+            # earlier skipped evidence visible. Restart within the original
+            # upper bound instead of filtering an incomplete prefix.
+            if current != grant:
+                grant = current
+                cursor, scanned, rows = req.after, 0, []
+            # Query even an empty snapshot to preserve journal failure
+            # diagnostics and cursor validation at the storage boundary.
             page = self.core.journal.events(key, cursor, 100)
-            if not page:
-                break
+            exhausted = False
             for event in page:
                 if event["seq"] > upper:
+                    exhausted = True
                     break
                 cursor = event["seq"]
                 scanned += 1
-                if req.matches(event):
-                    matches.append(event)
-                    if len(matches) == req.limit:
-                        return {"ok": True, "result": {"events": matches, "scanned": scanned,
-                            "next_after": cursor if cursor < upper else None, "upper_cursor": upper}}
-            if len(page) < 100:
-                break
+                if self.core.authority.event_visible(req, method, event) and matches(event):
+                    rows.append(event)
+                    if len(rows) == req.limit:
+                        break
+            exhausted = exhausted or len(page) < 100 or cursor >= upper
+            if len(rows) == req.limit or exhausted:
+                # A related binding (e.g. an inline source) may have
+                # changed independently of the grant. Recheck the returned
+                # rows once, not the whole accumulated prefix on every page.
+                if any(not self.core.authority.event_visible(req, method, row) for row in rows):
+                    cursor, scanned, rows = req.after, 0, []
+                    continue
+                next_after = cursor if len(rows) == req.limit and cursor < upper else None
+                return rows, scanned, next_after, upper
+            # Final construction is synchronous with the latest check.
             await asyncio.sleep(0)
-        return {"ok": True, "result": {"events": matches, "scanned": scanned,
-                "next_after": None, "upper_cursor": upper}}
+
+    async def page(self, req, method):
+        rows, _, _, _ = await self.scan(req, method)
+        return rows
+
+    async def search(self, req):
+        method = "event_search" if isinstance(req, Scope) else "account_event_search"
+        rows, scanned, next_after, upper = await self.scan(req, method, matches=req.matches)
+        return {"ok": True, "result": {"events": rows, "scanned": scanned,
+                "next_after": next_after, "upper_cursor": upper}}
+
+    async def recover(self,scope,method):
+        session,key=self.selection(scope)
+        self.checked_scope(scope)
+        before=self.core.journal.event_cursor(key)
+        result=await session.recover_observation(getattr(scope,"target",None))
+        self.checked_scope(scope)
+        self.core.authority.check(scope,method)
+        return {"ok":True,"result":{**result,"cursor_before":before,
+                    "cursor_after":self.core.journal.event_cursor(key)}}
 
     async def checkpoint(self, scope):
-        identity = await self.core.dispatch("identity", scope.model_dump())
+        method = "checkpoint" if isinstance(scope,Scope) else "account_checkpoint"
+        identity = await self.core.verify_identity(scope,method)
         if not identity["ok"]:
             return identity
         key = self.checked_scope(scope)
@@ -79,17 +123,28 @@ class Observations:
                                        **identity["result"]}}
 
     async def wait(self, scope, args, *, stamp=None):
-        task = asyncio.create_task(self._wait(scope, args, stamp if stamp is not None else now()))
+        method = "wait_event" if isinstance(scope, Scope) else "account_wait_event"
+        task = asyncio.create_task(self._wait(scope, args, stamp if stamp is not None else now(), method))
         self.active.add(task)
         try:
-            return await task
+            response = await task
+            # The child can finish before the caller resumes. A runnable
+            # operator CAS may change authority in that handoff, including
+            # for result-bearing timeout diagnostics. Do not return stale
+            # evidence or restart the original wait budget.
+            if "result" in response:
+                self.core.authority.check(scope, method)
+                self.checked_scope(scope)
+                if response["ok"]:
+                    self.core.authority.check_event(scope, method, response["result"])
+            return response
         finally:
             self.active.discard(task)
 
-    async def _establish(self, scope, remaining):
+    async def _establish(self, scope, remaining, method):
         # Both stop and timeout may cancel only the read-side identity
         # verification; no durable Telegram mutation is dispatched here.
-        verify = asyncio.create_task(self.core.dispatch("identity", scope.model_dump()))
+        verify = asyncio.create_task(self.core.verify_identity(scope,method))
         stopping = asyncio.create_task(self.stopping.wait())
         try:
             done, _ = await asyncio.wait((verify, stopping), timeout=remaining,
@@ -105,7 +160,7 @@ class Observations:
                     task.cancel()
             await asyncio.gather(verify, stopping, return_exceptions=True)
 
-    async def _wait(self, scope, args, stamp):
+    async def _wait(self, scope, args, stamp, method):
         start = datetime.fromisoformat(stamp).timestamp()
         loop = asyncio.get_running_loop()
         # Retain the original wall-clock budget across a durable restart.
@@ -117,11 +172,13 @@ class Observations:
         phase = "not_attempted"
         counts = {"scanned": 0, "identity_mismatch": 0, "after_deadline": 0, "nonmatching": 0}
         while not self.stopping.is_set():
+            self.core.authority.check(scope,method)
             key = self.checked_scope(scope)
-            identity = self.core.journal.recorded_identity(key)
+            identity = self.core.journal.recorded_identity(key,account_only=not isinstance(scope,Scope))
             upper = self.core.journal.event_cursor(key)
             while cursor < upper and not self.stopping.is_set():
                 self.checked_scope(scope)
+                self.core.authority.check(scope,method)
                 page = self.core.journal.events(key, cursor, 100)
                 if not page:
                     break
@@ -134,7 +191,7 @@ class Observations:
                         counts["identity_mismatch"] += 1
                     elif datetime.fromisoformat(event["observed_at"]).timestamp() - start > args.timeout_seconds:
                         counts["after_deadline"] += 1
-                    elif args.matches(event):
+                    elif self.core.authority.event_visible(scope,method,event) and args.matches(event):
                         return {"ok": True, "result": event}
                     else:
                         counts["nonmatching"] += 1
@@ -152,7 +209,7 @@ class Observations:
                                                    "identity_probe": phase, **counts,
                                                    "local": self.diagnostics(scope)}}}
             if phase == "not_attempted":
-                outcome, verified = await self._establish(scope, remaining)
+                outcome, verified = await self._establish(scope, remaining, method)
                 if outcome == "stopping":
                     break
                 if outcome == "timeout":

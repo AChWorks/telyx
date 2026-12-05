@@ -38,6 +38,7 @@ TEST = {**ALICE, "network": "test", "account": "test-user"}
 def native_message(bot, *, outgoing=False, text="ready", message_id=12):
     message = MagicMock(spec=types.Message)
     message.id, message.chat_id = message_id, bot.id
+    message.peer_id = types.PeerUser(bot.id)
     message.sender_id, message.out = (None if outgoing else bot.id), outgoing
     message.raw_text, message.reply_to_msg_id = text, None
     message.date = message.edit_date = message.media = None
@@ -54,7 +55,7 @@ class ProviderClient:
     def __init__(self, user_id, network):
         self.user_id, self.test_mode = user_id, network == "test"
         self.connected = False
-        self.bot = types.User(id=202, bot=True, username="synthetic_bot")
+        self.bot = types.User(id=202, access_hash=1, bot=True, username="synthetic_bot")
         self.message = native_message(self.bot)
         self.entered, self.release = asyncio.Event(), asyncio.Event()
         self.release.set()
@@ -150,7 +151,7 @@ class MultiAccountTests(unittest.IsolatedAsyncioTestCase):
         for provider in self.providers.values():
             provider.client.connect.assert_awaited_once()
             provider.client.get_me.assert_awaited_once()
-            self.assertEqual(provider.client.add_event_handler.call_count, 3)
+            self.assertEqual(provider.client.add_event_handler.call_count, 4)
         # Equal bot/chat/message numbers are deliberately used across all three
         # accounts. The actual native projection must still distinguish them.
         history = await asyncio.gather(*(self.core.dispatch("history", s)
@@ -178,6 +179,27 @@ class MultiAccountTests(unittest.IsolatedAsyncioTestCase):
         test.test_mode = True
         self.assertTrue((await self.core.dispatch("identity", TEST))["ok"])
         self.assertEqual((await self.core.dispatch("events", TEST))["result"][0]["identity"]["network"], "test")
+
+    async def test_registered_raw_handler_keeps_account_and_network_streams_isolated(self):
+        from telyx.config import AccountAccess
+        for scope,provider in zip((ALICE,BOB,TEST),self.providers.values()):
+            self.core.accounts[scope["account"]].ai_access=AccountAccess(mode="full_management")
+            self.assertTrue((await self.core.dispatch("identity",scope))["ok"])
+            raw_handler,builder=provider.client.add_event_handler.call_args_list[-1].args
+            self.assertEqual(type(builder).__name__,"Raw")
+            # Same user ID on Main and Test is deliberately possible.
+            await raw_handler(types.UpdateNewAuthorization(123,unconfirmed=True))
+            await raw_handler(types.UpdateUserTyping(202,types.SendMessageTypingAction()))
+        for scope,provider in zip((ALICE,BOB,TEST),self.providers.values()):
+            actor_scope={k:v for k,v in scope.items() if k!="target"}
+            own=(await self.core.dispatch("account_events",actor_scope))["result"]
+            peer=(await self.core.dispatch("events",scope))["result"]
+            self.assertEqual(len(own),1)
+            self.assertEqual(len(peer),1)
+            self.assertEqual(own[0]["kind"],"account_authorization_changed")
+            self.assertEqual(peer[0]["kind"],"typing")
+            self.assertEqual(own[0]["identity"],{**actor_scope,"target":None,"bot_id":None,"user_id":provider.user_id})
+            self.assertEqual(peer[0]["identity"],{**scope,"bot_id":202,"user_id":provider.user_id})
 
     async def test_provider_boundary_rejection_and_lost_acknowledgement(self):
         # A narrow native-boundary fixture, not a simulated Telegram service.

@@ -23,7 +23,7 @@ from telyx.operator import Operator
 from telyx.operator_content import ContentMenu
 from telyx.operator_evidence import EvidenceMenu
 from telyx.operator_management import ManagementMenu
-from telyx.operator_scenarios import ScenarioFiles, ScenarioMenu
+from telyx.operator_scenarios import ScenarioFiles, ScenarioMenu, quick_bot_plan
 from telyx.operator_values import GuidedValues
 from telyx.terminal import Back
 from test_core import config, SCOPE, private_write
@@ -34,7 +34,7 @@ from telyx.core import Core
 from telyx.local_api import PrivateSocket, api_app
 from telyx.operator_credentials import CredentialFiles
 from telyx.recovery import Recovery, sync_directory
-from telyx.scenario import SCENARIO_ACTIONS
+from telyx.scenario import SCENARIO_ACTIONS, ARGUMENTS, step_model
 from telyx.provider_catalog import span_entity_kinds
 import uvicorn
 
@@ -50,11 +50,102 @@ class WorkflowTests(unittest.TestCase):
         t, output = scripted(inputs)
         return Operator(self.state,t,**kwargs),output
 
+    def test_grouped_task_account_form_and_cancel(self):
+        from telyx.operator_tasks import TaskMenu
+        account={"network":"main","account":"alice"}
+        op,out=self.operator("1\n1\nFixture\n3\n1\n")
+        op.perform=Mock(return_value={"ok":True})
+        TaskMenu(op).execute("account_profile_update",account,label="Edit name / bio")
+        op.perform.assert_called_once_with("account_profile_update",{"first_name":"Fixture"},scope=account)
+        self.assertIn("main / alice",out.getvalue())
+        op,_=self.operator("1\n2\n")
+        op.topic_context=(SCOPE,{"topic_id":73})
+        op.perform=Mock()
+        TaskMenu(op).execute("topic_pin",SCOPE,label="Pin topic")
+        op.perform.assert_not_called()
+
+    def test_current_session_logout_exact_preview_confirm_and_cancel(self):
+        from telyx.operator_tasks import TaskMenu
+        account={"network":"main","account":"alice"}
+        current={"current":True,"authorization_ref":"a"*64,"device_model":"Lab Device","platform":"Linux"}
+        snapshot={"ok":True,"result":{"kind":"session","complete":True,"basis":"native_authorizations",
+            "authorizations":[{"current":False,"authorization_ref":"b"*64},current]}}
+        for choice in ("1","2"):
+            op,out=self.operator("\n"+choice+"\n")
+            op.call=Mock(return_value=snapshot)
+            op.perform=Mock(return_value={"ok":True})
+            TaskMenu(op).logout_current_session(account)
+            op.call.assert_called_once_with("account_authorizations_list",{**account,"kind":"session"})
+            self.assertIn("Lab Device",out.getvalue())
+            self.assertIn("main / alice",out.getvalue())
+            self.assertIn("access grants",out.getvalue())
+            if choice=="1":
+                op.perform.assert_called_once_with("operator_session_logout",{"authorization_ref":"a"*64},scope=account)
+            else:
+                op.perform.assert_not_called()
+        op,_=self.operator()
+        op.call=Mock(return_value={"ok":True,"result":{**snapshot["result"],"authorizations":[]}})
+        op.perform=Mock()
+        with self.assertRaises(TelyxError):
+            TaskMenu(op).logout_current_session(account)
+        op.perform.assert_not_called()
+
+    def test_private_logout_uses_public_replay_metadata_and_reports_partial_cleanup(self):
+        account={"network":"main","account":"alice"}
+        op,out=self.operator("\n")
+        def invoke(method,payload):
+            if method=="capabilities":
+                self.assertEqual(payload,{"method":"capabilities"})
+                return {"ok":True,"result":{"replay":{"new_id_prefix":"audit:"}}}
+            self.assertEqual(method,"operator_session_logout")
+            self.assertEqual(payload["authorization_ref"],"a"*64)
+            self.assertTrue(payload["operation_id"].startswith("audit:"))
+            return {"ok":True,"outcome":"confirmed","operation_id":payload["operation_id"],
+                    "result":{"basis":"native_logout_acknowledgement","remote_logout_acknowledged":True,
+                              "local_disconnect_confirmed":False,"identity_invalidated":True}}
+        op.call=Mock(side_effect=invoke)
+        result=op.perform("operator_session_logout",{"authorization_ref":"a"*64},scope=account)
+        self.assertTrue(result["ok"])
+        self.assertIn("Telegram acknowledged logout",out.getvalue())
+        self.assertIn("Local disconnect: unconfirmed",out.getvalue())
+        self.assertIn("Local identity invalidation: confirmed",out.getvalue())
+
+    def test_grouped_topic_context_verification_and_scope(self):
+        from telyx.operator_tasks import TaskMenu
+        op,out=self.operator("2\n73\n\n")
+        op.scope=dict(SCOPE)
+        op.scoped=Mock(return_value=op.scope)
+        op.call=Mock(return_value={"ok":True,"result":{"state":"active"}})
+        op.select_topic()
+        op.call.assert_called_once_with("topic_read",{**SCOPE,"topic_id":73})
+        self.assertEqual(op.topic_arguments(SCOPE),{"topic_id":73})
+        self.assertEqual(op.topic_arguments({**SCOPE,"target":"other"}),{})
+        self.assertIn("Selected topic #73",out.getvalue())
+        op.terminal,_=scripted("1\n1\n")
+        op.perform=Mock(return_value={"ok":True})
+        TaskMenu(op).execute("topic_pin",SCOPE)
+        op.perform.assert_called_once_with("topic_pin",{"topic_id":73,"pinned":True},scope=SCOPE)
+        op.terminal,_=scripted("1\n")
+        op.select_topic()
+        self.assertEqual(op.topic_arguments(SCOPE),{})
+
+    def test_grouped_create_associates_verified_peer(self):
+        from telyx.operator_tasks import TaskMenu
+        account={"network":"main","account":"alice"}
+        op,_=self.operator("4\nPrivate fixture\n3\n1\n1\n\n")
+        op.perform=Mock(return_value={"ok":True,"result":{"marked_id":-1000000000102}})
+        op.call=Mock(return_value={"ok":True,"result":{"target":"forum"}})
+        op.snapshot=Mock()
+        TaskMenu(op).execute("chat_create",account,select_created=True)
+        op.perform.assert_called_once_with("chat_create",{"kind":"forum","title":"Private fixture"},scope=account)
+        op.call.assert_called_once_with("peer_associate",{**account,"marked_id":-1000000000102})
+        self.assertEqual(op.scope,{**account,"target":"forum"})
+
     def test_account_grant_and_wrong_identity_replacement_preserves_registry(self):
         op,_ = self.operator("1\n3\n1\n1\n")
         ManagementMenu(op).account()
         data = json.loads((self.state/"config.json").read_text())
-        self.assertIs(data["accounts"]["alice"]["allow_provisioning"],True)
+        self.assertEqual(data["accounts"]["alice"]["ai_access"], {"mode":"full_management"})
         old = (self.state/"config.json").read_bytes()
         replacement = self.state/"replacement.session"
         replacement.touch(mode=0o600)
@@ -72,6 +163,42 @@ class WorkflowTests(unittest.TestCase):
             with self.assertRaisesRegex(TelyxError,"network_mismatch"):
                 ManagementMenu(op).account()
         self.assertEqual((self.state/"config.json").read_bytes(),old)
+
+    def test_offline_grant_picker_and_cancel(self):
+        op,_ = self.operator("1\n3\n3\n1\n")
+        ManagementMenu(op).account()
+        data = json.loads((self.state/"config.json").read_text())
+        self.assertEqual(data["accounts"]["alice"]["ai_access"], {"mode":"read_only"})
+        op,_ = self.operator("1\n3\n1\n2\n")
+        ManagementMenu(op).account()
+        self.assertEqual(json.loads((self.state/"config.json").read_text()),data)
+
+    def test_peer_menu_pagination_selection_and_membership_pending(self):
+        from telyx.operator_peers import PeerMenu
+        first = {"marked_id":77,"kind":"user","label":"First"}
+        second = {"marked_id":-1000000000088,"kind":"broadcast","label":"Second"}
+        op,out = self.operator("2\n1\n\n")
+        account = {"network":"main","account":"alice"}
+        def call(method,payload=None):
+            if method == "peer_discover":
+                if payload.get("after") is None:
+                    return {"ok":True,"result":{"peers":[first],"complete":False,"next_after":77}}
+                self.assertEqual(payload["after"],77)
+                return {"ok":True,"result":{"peers":[second],"complete":True,"next_after":None}}
+            if method == "peer_associate":
+                self.assertEqual(payload["marked_id"],second["marked_id"])
+                return {"ok":True,"result":{"target":"peer:88"}}
+            raise AssertionError(method)
+        op.call = call
+        op.snapshot = Mock()
+        PeerMenu(op).browse(account)
+        self.assertEqual(op.scope,{**account,"target":"peer:88"})
+        self.assertIn("Next provider page",out.getvalue())
+        self.assertIn("membership was not changed",out.getvalue())
+        op,out = self.operator("\n")
+        op.report({"ok":True,"outcome":"confirmed","result":{"state":"pending_approval","is_member":None}})
+        self.assertIn("awaiting approval",out.getvalue())
+        self.assertNotIn("Completed successfully",out.getvalue())
 
     def test_application_selection_reassignment_in_use_removal_and_failure(self):
         files = CredentialFiles(self.state)
@@ -145,8 +272,67 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(account["user_id"],101)
         self.assertEqual(account["targets"]["room"],{"kind":"group","peer_id":-42})
 
+    def test_guided_topic_field_in_existing_send_form(self):
+        index=1  # Common Send a message shortcut.
+        optional=[n for n in step_model("send").model_json_schema()["properties"] if n in ARGUMENTS["send"][1]]
+        op,out=self.operator(f"{index}\nforum-send\n1\nFixture\n{optional.index('topic_id')+1}\n1\n42\n{len(optional)}\n")
+        op.scope=dict(SCOPE)
+        step=ScenarioMenu(op).step([])
+        self.assertEqual(step["args"],{"text":"Fixture","topic_id":42})
+        self.assertEqual(step["scope"],SCOPE)
+        self.assertIn("topic_id",out.getvalue())
+
+    def test_group_search_preserves_scope_and_exact_action(self):
+        from telyx.operator_tasks import TaskMenu
+        op, out = self.operator("s\nshow recent messages\n1\n0\n")
+        menu = TaskMenu(op)
+        menu.execute = Mock()
+        menu.group("Existing actions", SCOPE,
+                   (("Send a message", "send"), ("Read history", "history"),
+                    ("Other action", "click")))
+        menu.execute.assert_called_once_with("history", SCOPE, label="Read history", select_created=False)
+        self.assertIn("Find an action", out.getvalue())
+        self.assertIn("Matching actions", out.getvalue())
+        op, _ = self.operator("s\nno-such-task-xyz\n2\n0\n")
+        menu = TaskMenu(op)
+        menu.execute = Mock()
+        menu.group("Existing actions", SCOPE, (("Send", "send"), ("History", "history")))
+        menu.execute.assert_called_once_with("history", SCOPE, label="History", select_created=False)
+
+    def test_scenario_action_search_and_complete_catalog(self):
+        op, out = self.operator("9\nsend a message to a bot\n1\n")
+        self.assertEqual(ScenarioMenu(op).choose_action(), "send")
+        self.assertIn("Matching scenario actions", out.getvalue())
+        index = sorted(SCENARIO_ACTIONS).index("account_profile_update") + 1
+        op, _ = self.operator(f"9\nnot-a-real-method-xyz\n10\n{index}\n")
+        self.assertEqual(ScenarioMenu(op).choose_action(), "account_profile_update")
+        op, _ = self.operator("9\n\n1\n")
+        self.assertEqual(ScenarioMenu(op).choose_action(), "send")
+
+    def test_quick_bot_test_uses_runner_and_explicit_correlation(self):
+        op, out = self.operator("/start\nReady\nConfirm\n\n\n1\n\n1\n")
+        op.scope = dict(SCOPE)
+        op.scoped = Mock(return_value=op.scope)
+        menu = ScenarioMenu(op)
+        menu.new_run = Mock(return_value={"ok": True})
+        self.assertEqual(menu.quick_test(), {"ok": True})
+        plan = menu.new_run.call_args.args[0]
+        self.assertEqual(menu.new_run.call_args.kwargs, {"confirm": False})
+        self.assertEqual(plan, quick_bot_plan(SCOPE, "/start", "Ready", 30, reply=True,
+                                               button=(0, 0, "Confirm")))
+        self.assertEqual(plan["steps"][2]["args"]["match"]["reply_to"],
+                         {"$ref": "send", "path": ["result", "message_id"]})
+        self.assertIn("Quick bot test", out.getvalue())
+        op, out = self.operator("/start\nReady\n\n2\n1.5\n3\n")
+        op.scoped = Mock(return_value=dict(SCOPE))
+        menu = ScenarioMenu(op)
+        menu.new_run = Mock()
+        menu.quick_test()
+        menu.new_run.assert_not_called()
+        self.assertIn("not proof", out.getvalue())
+
     def test_guided_scenario_values_references_and_exact_recovery(self):
-        op,_ = self.operator("9\nfixture1\n2\n42\n")
+        op,_ = self.operator("8\nfixture1\n2\n42\n")
         step = ScenarioMenu(op).step([])
         self.assertEqual(step,{"id":"fixture1","action":"fixture","args":{"value":42}})
         # Guided JSON scalar and prior-step reference (no manual JSON).
@@ -280,8 +466,8 @@ class ConnectedWorkflowTests(unittest.IsolatedAsyncioTestCase):
         bold = str(span_entity_kinds().index("MessageEntityBold")+1)
         # First span splits the surrogate pair; the editor rejects it and
         # then builds an exact valid native span through the existing schema.
-        op,out = await self.run_menu(["3","13","1","A\U0001f600B",
-            "1","1","2","1",bold,"1","1","1","2",bold,"2","","0","0"])
+        op,out = await self.run_menu(["3","2","6","1","A\U0001f600B",
+            "1","1","2","1",bold,"1","1","1","2",bold,"2","","0","0","0"])
         self.assertIn("Invalid formatting span",out)
         self.assertIn("Completed successfully",out)
         self.assertEqual(self.client.send_message.await_count,1)
@@ -295,12 +481,12 @@ class ConnectedWorkflowTests(unittest.IsolatedAsyncioTestCase):
 
         path = self.state/"fixture.bin"
         path.write_bytes(CONTENT)
-        media = ["3","14","1",str(path),"File","2","1","1","0","4",bold,"2","2","1"]
+        media = ["3","2","7","1",str(path),"File","2","1","1","0","4",bold,"2","2","1"]
         # Cancelling at the final prompt may retain a staged artifact but must
         # not send it. The same file can then be used through the real API.
-        await self.run_menu([*media,"2","0","0"])
+        await self.run_menu([*media,"2","0","0","0"])
         self.assertFalse(self.uploads)
-        op,out = await self.run_menu([*media,"1","","0","0"])
+        op,out = await self.run_menu([*media,"1","","0","0","0"])
         self.assertIn("Completed successfully",out)
         self.assertEqual(len(self.uploads),1)
         filename,content,options = self.uploads[0]
@@ -315,7 +501,7 @@ class ConnectedWorkflowTests(unittest.IsolatedAsyncioTestCase):
 
         # Real terminal report on a provider rejection; no unknown retry.
         self.client.send_message.side_effect = errors.ChatWriteForbiddenError(request=None)
-        op,out = await self.run_menu(["3","13","1","rejected","2","","0","0"])
+        op,out = await self.run_menu(["3","2","6","1","rejected","2","","0","0","0"])
         self.assertIn("provider_rejected",out)
         self.assertEqual((await self.core.dispatch("operation",op.last_operation))["outcome"],"provider_rejected")
         self.assertEqual(Recovery(self.state).records("operation"),([],0))
@@ -325,7 +511,7 @@ class ConnectedWorkflowTests(unittest.IsolatedAsyncioTestCase):
             wrong.entities = result.entities
             return wrong
         self.client.send_file.side_effect = mismatched
-        op,out = await self.run_menu([*media,"1","","0","0"])
+        op,out = await self.run_menu([*media,"1","","0","0","0"])
         self.assertIn("unconfirmed_media_send_result",out)
         self.assertEqual((await self.core.dispatch("operation",op.last_operation))["outcome"],"outcome_unknown")
         entries,_ = Recovery(self.state).records("operation")
@@ -334,11 +520,12 @@ class ConnectedWorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.uploads),2)
 
     async def test_guided_author_execute_interrupt_and_exact_restart_recovery(self):
-        send_index = str(sorted(SCENARIO_ACTIONS).index("send")+1)
-        assert_index = str(sorted(SCENARIO_ACTIONS).index("assert")+1)
+        send_index = "1"
+        assert_index = "6"
         # Complete a guided plan, with an actual typed reference to the
         # response of a previous native send. Fail only the step-state write.
-        inputs = ["4","3","Connected journey","1",send_index,"first","1","scenario text","3",
+        optional=[n for n in step_model("send").model_json_schema()["properties"] if n in ARGUMENTS["send"][1]]
+        inputs = ["4","3","Connected journey","1",send_index,"first","1","scenario text",str(len(optional)+1),
                   "1",assert_index,"check","2","1","1","result","1","text","3",
                   "1","1","1","scenario text","2","4","","1","","0"]
         with patch.object(self.core.scenarios.store,"finish_step",side_effect=OSError(errno.EIO,"synthetic")):

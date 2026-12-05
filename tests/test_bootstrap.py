@@ -117,6 +117,31 @@ class BootstrapTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertEqual(result.stdout, "")
 
+    def test_inherited_repository_environment_isolated_from_caller(self):
+        caller = self.root / "caller"
+        caller.mkdir()
+        def git(*args):
+            return subprocess.check_output(["git", "-C", str(caller), *args],
+                                           env=self.env, text=True).strip()
+        git("init", "--quiet")
+        (caller / "sentinel").write_text("caller data")
+        git("add", "sentinel")
+        git("commit", "--quiet", "-m", "unrelated caller")
+        head = git("rev-parse", "HEAD")
+        config = (caller / ".git/config").read_bytes()
+        index = (caller / ".git/index").read_bytes()
+        self.env.update(GIT_DIR=str(caller / ".git"), GIT_WORK_TREE=str(caller),
+                        GIT_INDEX_FILE=str(caller / ".git/index"))
+        result = self.bootstrap("--revision", self.first, "--no-menu")
+        for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
+            self.env.pop(key)
+        self.assertEqual((caller / ".git/config").read_bytes(), config)
+        self.assertEqual((caller / ".git/index").read_bytes(), index)
+        self.assertEqual(git("rev-parse", "HEAD"), head)
+        self.assertEqual(git("status", "--porcelain"), "")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(self.result.exists())
+
     def test_relative_paths_and_repeat(self):
         args = ("--revision", self.first, "--state", "state with spaces",
                 "--venv", "existing env", "--no-menu")

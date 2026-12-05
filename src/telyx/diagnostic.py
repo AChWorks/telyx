@@ -49,6 +49,22 @@ def exception_details(exc):
     return details
 
 
+def native_readback_error(kind, exc):
+    from telethon import errors
+    from .config import TelyxError
+    details = exception_details(exc)
+    if isinstance(exc,errors.RPCError):
+        details["provider_error"] = type(exc).__name__
+        if type(exc.code) is int:
+            details["provider_code"] = exc.code
+        if type(getattr(exc,"seconds",None)) is int:
+            details["retry_after"] = exc.seconds
+        if getattr(exc,"request",None) is not None:
+            details["provider_request"] = type(exc.request).__name__
+    return TelyxError(kind, **details,
+                      reason=exc.details["kind"] if isinstance(exc,TelyxError) else "native_readback_failed")
+
+
 def failure_log(event, error, *, method=None, correlation=None):
     """Emit failure metadata to the process log; never duplicate request/results."""
     def project(value):
@@ -58,7 +74,7 @@ def failure_log(event, error, *, method=None, correlation=None):
         for key in ("stage", "error_type", "provider_error", "provider_code",
                     "http_status", "retry_after", "errno", "errno_name",
                     "sqlite_errorcode", "sqlite_errorname", "origin", "transport_phase",
-                    "provider_request", "json_line", "json_column", "method", "response_problem"):
+                    "provider_request", "provider_identifier", "json_line", "json_column", "method", "response_problem"):
             if key in value:
                 fields[key] = value[key]
         for key in ("readback_error", "recovery_error", "cleanup_error"):

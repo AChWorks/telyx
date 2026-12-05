@@ -82,6 +82,8 @@ class GuidedValues:
             if action == 1:
                 step = self.references[t.choice(self.references, prompt="Earlier step")]
                 return {"$ref":step,"path":self.path("Path in step response (empty selects whole response)")}
+        if schema.get("writeOnly") and schema.get("type") == "string":
+            return t.secret(title + " (hidden)")
         if self.artifact and schema.get("title") == "ArtifactRef":
             if t.choice(["Stage local file", "Enter existing artifact reference"], prompt=title) == 0:
                 return self.artifact(t.ask("Local file path"))

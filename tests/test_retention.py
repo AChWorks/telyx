@@ -83,7 +83,7 @@ class RetentionTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(expired_ref.exists())
         self.assertTrue(kept_ref.exists())
         with self.database() as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 2)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 3)
             self.assertEqual(db.execute("PRAGMA integrity_check").fetchone()[0], "ok")
         self.assertFalse(cleanup(self.state, stamp=STAMP, apply=True)["result"]["replay_generation_will_change"])
         await self.restart()
@@ -239,6 +239,132 @@ class RetentionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["ok"], result)
         self.assertTrue(result["result"]["artifact_cleanup_held"])
         self.assertTrue(store.paths(refs[1])[0].exists())
+
+    async def test_unresolved_bot_actor_upload_protects_exact_artifact(self):
+        contents=(b"required bot media",b"unrelated media")
+        refs=[ArtifactRef(sha256=hashlib.sha256(raw).hexdigest(),size=len(raw)) for raw in contents]
+        store=ArtifactStore(self.state,"a"*64)
+        for ref,raw in zip(refs,contents):
+            store.put(ref,0,raw)
+            stamp=(STAMP-timedelta(days=100)).timestamp()
+            os.utime(store.paths(ref)[0],(stamp,stamp))
+        await self.core.sessions["alice"].identity("probe")
+        self.core.journal.begin("bot-media",SCOPE_KEY,"fingerprint",
+            {"action":"bot_actor_send_media","artifact":refs[0].model_dump()})
+        self.core.journal.finish("bot-media",{"ok":False,"outcome":"outcome_unknown"})
+        await self.stop()
+        result=cleanup(self.state,stamp=STAMP,apply=True)
+        self.assertTrue(result["ok"],result)
+        self.assertTrue(store.paths(refs[0])[0].exists())
+        self.assertFalse(store.paths(refs[1])[0].exists())
+
+    async def test_unresolved_chat_photo_preserves_staged_content(self):
+        refs=[ArtifactRef(sha256=hashlib.sha256(raw).hexdigest(),size=len(raw)) for raw in (b"photo",b"other")]
+        store=ArtifactStore(self.state,"a"*64)
+        for ref,raw in zip(refs,(b"photo",b"other")):
+            store.put(ref,0,raw)
+            stamp=(STAMP-timedelta(days=100)).timestamp()
+            os.utime(store.paths(ref)[0],(stamp,stamp))
+        await self.core.sessions["alice"].identity("probe")
+        self.core.journal.begin("chat-photo",SCOPE_KEY,"fingerprint",
+            {"action":"chat_photo_upload","content_sha256":refs[0].sha256,"content_size":refs[0].size})
+        self.core.journal.finish("chat-photo",{"ok":False,"outcome":"outcome_unknown"})
+        await self.stop()
+        result=cleanup(self.state,stamp=STAMP,apply=True)
+        self.assertTrue(result["ok"],result)
+        self.assertTrue(store.paths(refs[0])[0].exists())
+        self.assertFalse(store.paths(refs[1])[0].exists())
+
+    async def test_unresolved_album_and_replacement_keep_every_referenced_artifact(self):
+        contents=(b"album one",b"album two",b"edit",b"unrelated")
+        refs=[ArtifactRef(sha256=hashlib.sha256(raw).hexdigest(),size=len(raw)) for raw in contents]
+        store=ArtifactStore(self.state,"a"*64)
+        for ref,raw in zip(refs,contents):
+            store.put(ref,0,raw)
+            stamp=(STAMP-timedelta(days=100)).timestamp()
+            os.utime(store.paths(ref)[0],(stamp,stamp))
+        await self.core.sessions["alice"].identity("probe")
+        for op,intent in (("album",{"action":"bot_actor_send_album","files":[
+                {"artifact":refs[0].model_dump()},{"artifact":None},{"artifact":refs[1].model_dump()}]}),
+                ("edit",{"action":"bot_actor_edit_media","artifact":refs[2].model_dump()})):
+            self.core.journal.begin(op,SCOPE_KEY,"fingerprint",intent)
+            self.core.journal.finish(op,{"ok":False,"outcome":"outcome_unknown"})
+        await self.stop()
+        result=cleanup(self.state,stamp=STAMP,apply=True)
+        self.assertTrue(result["ok"],result)
+        self.assertTrue(all(store.paths(ref)[0].exists() for ref in refs[:3]))
+        self.assertFalse(store.paths(refs[3])[0].exists())
+
+    async def test_unresolved_rich_and_live_photo_keep_nested_artifacts(self):
+        contents=(b"rich photo",b"live motion",b"unrelated")
+        refs=[ArtifactRef(sha256=hashlib.sha256(raw).hexdigest(),size=len(raw)) for raw in contents]
+        store=ArtifactStore(self.state,"a"*64)
+        for ref,raw in zip(refs,contents):
+            store.put(ref,0,raw)
+            stamp=(STAMP-timedelta(days=100)).timestamp()
+            os.utime(store.paths(ref)[0],(stamp,stamp))
+        await self.core.sessions["alice"].identity("probe")
+        for i,action in enumerate(("bot_actor_rich_send","bot_actor_live_photo_edit")):
+            op="advanced-content-"+str(i)
+            self.core.journal.begin(op,SCOPE_KEY,"fingerprint",{"action":action,
+                "content_files":[{"artifact":refs[i].model_dump()},{"artifact":None}]})
+            self.core.journal.finish(op,{"ok":False,"outcome":"outcome_unknown"})
+        await self.stop()
+        result=cleanup(self.state,stamp=STAMP,apply=True)
+        self.assertTrue(result["ok"],result)
+        self.assertTrue(all(store.paths(ref)[0].exists() for ref in refs[:2]))
+        self.assertFalse(store.paths(refs[2])[0].exists())
+
+    async def test_unknown_ack_observations_survive_epoch_rotation(self):
+        await self.core.sessions["alice"].identity("probe")
+        journal=self.core.journal
+        keys=["1"*64,"2"*64,"3"*64]
+        journal.capture_bot_updates(SCOPE_KEY,[
+            {"kind":"message","update_key":key,"update_id":i,"related_peer_ids":[]}
+            for i,key in enumerate(keys,1)])
+        bot_id=journal.recorded_identity(SCOPE_KEY,verified=True)["bot_id"]
+        operation=journal.bot_ack_plan(SCOPE_KEY,bot_id,keys[1:])["ack_operation_id"]
+        journal.begin(operation,SCOPE_KEY,"fingerprint",{"action":"bot_actor_updates_ack","update_keys":keys[1:]})
+        journal.progress(operation,{"stage":"bot_actor_queue_ack_intent","offset":4})
+        journal.finish(operation,{"ok":False,"outcome":"outcome_unknown"})
+        journal.begin("settled",SCOPE_KEY,"settled",{"action":"send"})
+        journal.finish("settled",{"ok":True,"outcome":"confirmed"})
+        with journal.db:
+            journal.db.execute("UPDATE operations SET updated_at=?", (OLD,))
+            journal.db.execute("UPDATE events SET observed_at=?", (OLD,))
+        await self.stop()
+        report=cleanup(self.state,stamp=STAMP,apply=True)
+        self.assertTrue(report["ok"],report)
+        self.assertEqual(report["result"]["events"],1)
+        await self.restart()
+        journal=self.core.journal
+        self.assertIsNone(journal.bot_update(SCOPE_KEY,keys[0]))
+        self.assertIsNotNone(journal.bot_update(SCOPE_KEY,keys[1]))
+        self.assertEqual(journal.bot_ack_plan(SCOPE_KEY,bot_id,keys[1:]),{"ack_operation_id":operation})
+        self.assertEqual(journal.bot_ack_plan(SCOPE_KEY,bot_id,keys[1:2]),{"ack_recovery_required":True})
+        fresh=journal.bot_ack_plan(SCOPE_KEY,bot_id,["4"*64])["ack_operation_id"]
+        self.assertTrue(fresh.startswith(report["result"]["new_id_prefix"]))
+        journal.require_new_id(fresh)
+
+    async def test_unresolved_rich_media_keeps_exact_artifact(self):
+        contents=(b"scheduled",b"quick reply",b"suggestion",b"unrelated")
+        refs=[ArtifactRef(sha256=hashlib.sha256(raw).hexdigest(),size=len(raw)) for raw in contents]
+        store=ArtifactStore(self.state,"a"*64)
+        for ref,raw in zip(refs,contents):
+            store.put(ref,0,raw)
+            stamp=(STAMP-timedelta(days=100)).timestamp()
+            os.utime(store.paths(ref)[0],(stamp,stamp))
+        await self.core.sessions["alice"].identity("probe")
+        for i,action in enumerate(("scheduled_create_media","quick_reply_append_media","suggested_post_propose_media_free")):
+            op="rich-"+str(i)
+            self.core.journal.begin(op,SCOPE_KEY,"fingerprint",{"action":action,
+                "content_sha256":refs[i].sha256,"content_size":refs[i].size})
+            self.core.journal.finish(op,{"ok":False,"outcome":"outcome_unknown"})
+        await self.stop()
+        result=cleanup(self.state,stamp=STAMP,apply=True)
+        self.assertTrue(result["ok"],result)
+        self.assertTrue(all(store.paths(ref)[0].exists() for ref in refs[:3]))
+        self.assertFalse(store.paths(refs[3])[0].exists())
 
     async def test_artifacts_disabled_policy_and_exact_age_boundary(self):
         content = b"synthetic artifact"

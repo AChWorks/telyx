@@ -11,7 +11,10 @@ from telethon.tl.alltlobjects import LAYER
 from telyx.message_content import TextContent, native_entities, projected_entities, TYPED_ENTITIES
 from telyx.provider_catalog import span_entity_kinds, native_type_catalog
 from telyx.models import Capabilities
-from telyx.surface import describe_methods, runtime_identity
+from telyx.surface import PUBLIC_METHODS, CompactSchema, describe_methods, method_schema, runtime_identity, search_methods, search_entries
+from pydantic import BaseModel, Field, TypeAdapter
+from telyx.bot_settings import SETTINGS
+from telyx.scenario import SCENARIO_ACTIONS
 
 
 class CatalogTests(unittest.TestCase):
@@ -47,6 +50,131 @@ class CatalogTests(unittest.TestCase):
         self.assertIn("can_read_all_group_messages",r["bot_settings"]["features"]["value_schema"]["properties"])
         self.assertTrue(all(native_type_catalog(category,typed_entities=TYPED_ENTITIES)["types"]
                             for category in ("entities","buttons","media","document_attributes")))
+
+    def test_schema_compaction_removes_only_automatic_annotations(self):
+        def compare(original, compact):
+            if isinstance(original, dict):
+                self.assertIsInstance(compact, dict)
+                self.assertFalse(compact.keys() - original.keys())
+                for key, value in original.items():
+                    if key not in compact:
+                        self.assertEqual(key, "title")
+                        self.assertIsInstance(value, str)
+                    else:
+                        compare(value, compact[key])
+            elif isinstance(original, list):
+                self.assertIsInstance(compact, list)
+                self.assertEqual(len(original), len(compact))
+                for a, b in zip(original, compact):
+                    compare(a, b)
+            else:
+                self.assertEqual(original, compact)
+
+        for name, spec in PUBLIC_METHODS.items():
+            if spec.model is not None:
+                with self.subTest(method=name):
+                    compare(spec.model.model_json_schema(), method_schema(spec))
+        for name, spec in SETTINGS.items():
+            with self.subTest(setting=name):
+                adapter = TypeAdapter(spec.value_type)
+                compare(adapter.json_schema(), adapter.json_schema(schema_generator=CompactSchema))
+
+        class ExplicitTitle(BaseModel):
+            title: str = Field(title="Useful explicit label")
+            plain: int
+
+        schema = ExplicitTitle.model_json_schema(schema_generator=CompactSchema)
+        self.assertEqual(schema["properties"]["title"]["title"], "Useful explicit label")
+        self.assertNotIn("title", schema["properties"]["plain"])
+        self.assertEqual(schema["required"], ["title", "plain"])
+
+    def test_task_search_and_exact_schema_are_compact(self):
+        runtime = {}
+        full = describe_methods(Capabilities(), runtime)
+        self.assertEqual({a["method"] for a in full["actions"]}, set(PUBLIC_METHODS))
+        self.assertEqual(set(full["scenario_actions"]), SCENARIO_ACTIONS)
+        exact = describe_methods(Capabilities(method="send", include_schema=True), runtime)
+        self.assertEqual(exact["scenario_actions"], ["send"])
+        self.assertEqual(exact["actions"][0]["input_schema"], method_schema(PUBLIC_METHODS["send"]))
+        search = describe_methods(Capabilities(query="CREATE BOT"), runtime)
+        self.assertEqual(search["actions"][0]["method"], "bot_create")
+        for query, expected in (
+            ("send message", "send"), ("click button", "click"),
+            ("recover operation", "operation"), ("list chats", "peer_discover"),
+            ("wait event", "wait_event"), ("run scenario", "scenario_run"),
+            ("group members", "participant_list"), ("webhook", "bot_configure"),
+            ("send a message to a bot", "send"), ("send message to bot", "send"),
+            ("send as bot", "bot_actor_send"), ("show recent messages", "history"),
+            ("create an invite link", "invite_admin_create"), ("download photo", "download_media"),
+            ("change bot commands", "bot_configure"), ("inspect failed test", "scenario_status"),
+            ("telyx_send", "send"), ("read message history", "history"),
+            ("list pending join requests", "participant_request_list"),
+            ("please list my chats", "peer_discover"),
+            ("send message as bot", "bot_actor_send"), ("send message from bot", "bot_actor_send"),
+            ("read bot commands", "bot_inspect"), ("read history", "history"),
+            ("list owned bots", "account_owned_bots_list"),
+            ("list native sessions", "account_authorizations_list"),
+            ("wait for response", "wait_event"), ("find media", "message_search"),
+            ("create group", "chat_create"), ("inspect scenario run", "scenario_status"),
+            ("download artifact", "download_artifact"),
+            ("send a photo", "send_media"), ("download a file", "download_media"),
+            ("what is my account identity", "account_identity"), ("find my bots", "account_owned_bots_list"),
+            ("recover uncertain send", "operation"), ("cancel a running scenario", "scenario_cancel"),
+            ("edit bot commands", "bot_configure"), ("set webhook", "bot_configure"),
+            ("send a message to a group", "send"), ("read history of a chat", "history"),
+            ("reply to a message", "send"),
+            ("send a photo as a bot", "bot_actor_send_media"),
+            ("send a live photo as a bot", "bot_actor_live_photo_send"),
+            ("reply with media as bot", "bot_actor_send_media"),
+            ("check session security", "account_security_read"),
+            ("find a chat by username", "peer_resolve"),
+            ("show devices", "account_authorizations_list"),
+            ("get recent messages", "history"),
+            ("inspect security status", "account_security_read"),
+            ("configure account privacy", "account_privacy_set"),
+            ("search messages by text", "message_search"),
+            ("recover interrupted scenario", "scenario_run"),
+            ("run bot test", "scenario_run"),
+        ):
+            with self.subTest(query=query):
+                result = describe_methods(Capabilities(query=query), runtime)
+                self.assertEqual(result["actions"][0]["method"], expected)
+        self.assertTrue(all("description" in a and "input_schema" not in a for a in search["actions"]))
+        self.assertTrue(set(search["scenario_actions"]) <=
+                        {a["method"] for a in search["actions"]} | {"assert", "backend_assert", "fixture"})
+        self.assertNotIn("bot_settings", search)
+        settings = describe_methods(Capabilities(query="bot_configure", include_schema=True), runtime)
+        self.assertEqual(settings["actions"][0]["method"], "bot_configure")
+        self.assertIn("bot_settings", settings)
+        self.assertIn("fixture", describe_methods(Capabilities(query="fixture"), runtime)["scenario_actions"])
+        for query in ("operator_session_logout", "not-a-real-method-xyz", "___", "please can you"):
+            miss = describe_methods(Capabilities(query=query), runtime)
+            self.assertEqual(miss["actions"], [])
+            self.assertEqual(miss["scenario_actions"], [])
+        self.assertEqual(describe_methods(Capabilities(method="status"), runtime)["scenario_actions"], [])
+        self.assertEqual(search_methods("fixture", scenario=True)[0], "fixture")
+        self.assertEqual(search_methods("check backend state", scenario=True)[0], "backend_assert")
+        self.assertNotIn("fixture", search_methods("fixture"))
+        self.assertEqual(set(search_methods("send", scenario=True)) - SCENARIO_ACTIONS, set())
+
+    def test_read_synonym_fallback_uses_effect_not_incidental_mutation_text(self):
+        entries=[("reader","inventory_read","List devices",True),
+                 ("writer","device_read_state","Mark device state as read",False)]
+        self.assertEqual(search_entries("show devices",entries),["reader"])
+        self.assertEqual(search_entries("device_read_state",entries),["writer"])
+        self.assertEqual(search_entries("unrelated xyz",entries),[])
+
+    def test_discovery_schema_cache_preserves_independent_results(self):
+        request=Capabilities(method="send",include_schema=True)
+        first=describe_methods(request,{})
+        first["actions"][0]["input_schema"]["properties"].clear()
+        second=describe_methods(request,{})
+        self.assertEqual(second["actions"][0]["input_schema"],method_schema(PUBLIC_METHODS["send"]))
+        request=Capabilities(method="bot_configure",include_schema=True)
+        first=describe_methods(request,{})
+        expected=describe_methods(request,{})
+        first["bot_settings"].clear()
+        self.assertEqual(describe_methods(request,{}),expected)
 
     def test_native_date_normalization(self):
         req = TextContent(text="x",entities=[{"kind":"MessageEntityFormattedDate","offset":0,

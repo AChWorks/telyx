@@ -131,7 +131,10 @@ class BotSettingsMenu:
             return []
         value = []
         while True:
-            value.append({"command": t.ask("Command (without slash)"), "description": t.ask("Description")})
+            item={"command":t.ask("Command (without slash)"),"description":t.ask("Description")}
+            if t.choice(["Ordinary command","Ephemeral command"],prompt="Command delivery")==1:
+                item["is_ephemeral"]=True
+            value.append(item)
             if t.choice(["Add another command", "Finish command list"]) == 1:
                 return value
 

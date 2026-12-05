@@ -29,9 +29,9 @@ REFERENCE = {"sha256": hashlib.sha256(DATA).hexdigest(), "size":len(DATA)}
 
 
 class ArtifactSession(FakeSession):
-    async def prepare(self, action, req):
+    async def prepare(self, action, req, *, authorize=lambda: None):
         if action != "send_media":
-            return await super().prepare(action, req)
+            return await super().prepare(action, req, authorize=authorize)
         await self.identity(req.target)
         async def invoke():
             async with req.open_content() as stream:
@@ -165,6 +165,8 @@ class NativeArtifactTests(unittest.IsolatedAsyncioTestCase):
         bot = types.User(id=202,bot=True,username="fixture_bot")
         client = AsyncMock()
         session.resolve = AsyncMock(return_value=(client,bot))
+        session.client=client
+        session.targets["probe"]=bot
         native = message(document(size=len(DATA)),mid=71,text="")
         client.get_messages.return_value = native
         async def native_download(msg, file, **options):

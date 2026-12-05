@@ -71,7 +71,7 @@ class FakeSession:
         await self.identity(target)
         return [{"text": target, "limit": limit, "before_id": before_id}]
 
-    async def prepare(self, action, req):
+    async def prepare(self, action, req, *, authorize=lambda: None):
         await self.identity(req.target)
         async def invoke():
             self.sent.append(req.operation_id)
@@ -82,6 +82,9 @@ class FakeSession:
             self.observe(req.target, {"kind": "message", "message_id": 12})
             return {"message_id": 12, "text": getattr(req, "text", "")}
         return invoke
+
+    async def prepare_context_click(self,req,authorize,*,progress):
+        return await self.prepare("click",req),{}
 
     async def close(self):
         self.closed = True
@@ -471,8 +474,7 @@ class KeyboardTests(unittest.IsolatedAsyncioTestCase):
                           Path("unused.session"), None, {"probe": TargetConfig(username="probe_bot")})
         session = TelegramAccount(account, MagicMock(), MagicMock(), MagicMock(), MagicMock())
         session.user_id = 101
-        bot = MagicMock(spec=types.User)
-        bot.id = 202
+        bot = types.User(id=202, bot=True, username="probe_bot", access_hash=123)
         message = MagicMock(spec=types.Message)
         message.id, message.chat_id, message.sender_id, message.out = 12, 202, 202, False
         message.reply_markup = types.ReplyInlineMarkup(rows=[

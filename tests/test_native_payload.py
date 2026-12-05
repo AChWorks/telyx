@@ -63,6 +63,27 @@ class PayloadTests(unittest.IsolatedAsyncioTestCase):
                 await self.session.prepare("send_payload",req)
             self.client.send_file.assert_not_awaited()
 
+    async def test_venue_live_location_and_dice_native_media(self):
+        from telyx.native_payload import native_media,verify_payload,payload_metadata
+        geo=types.GeoPoint(lat=0.125,long=-0.25,access_hash=9)
+        cases=[
+            ({"kind":"venue","latitude":0.125,"longitude":-0.25,"title":"Fixture","address":"Synthetic"},
+             types.InputMediaVenue,types.MessageMediaVenue(geo,"Fixture","Synthetic","","","")),
+            ({"kind":"live_location","latitude":0.125,"longitude":-0.25,"period":600,"heading":90},
+             types.InputMediaGeoLive,types.MessageMediaGeoLive(geo,600,heading=90)),
+            ({"kind":"dice","emoji":"🎲"},types.InputMediaDice,types.MessageMediaDice(4,"🎲"))]
+        for i,(payload,expected,observed) in enumerate(cases):
+            req=SendPayload.model_validate({**SCOPE,"operation_id":"special-"+str(i),"payload":payload})
+            self.assertIsInstance(native_media(req.payload),expected)
+            self.client.send_file.return_value=message(observed,mid=71,text="")
+            result=await (await self.session.prepare("send_payload",req))()
+            self.assertTrue(result["payload_verified"],result)
+            self.assertEqual(result["media"]["kind"],payload["kind"])
+            self.assertNotIn("access_hash",encode(result))
+            if payload["kind"]=="dice":
+                self.assertEqual(result["native_random_value"],4)
+                self.assertEqual(payload_metadata(observed)["value"],4)
+
     async def test_location_readback_distinguishes_confirmed_effect_from_exact_fields(self):
         req = SendPayload.model_validate({**SCOPE,"operation_id":"send","payload":LOCATION})
         # Observed on the real Test Network: valid native message, coordinates

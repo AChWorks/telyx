@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
 import json
 import os
 import signal
@@ -16,18 +17,15 @@ import stat
 from pathlib import Path
 
 import httpx2 as httpx
-import uvicorn
-from starlette.applications import Starlette
-from starlette.responses import JSONResponse
-from starlette.routing import Route
 
-from .config import TelyxError, state_directory
-from .core import Core
+from .config import TelyxError, state_directory, load_config
 from .diagnostic import exception_details
-from .models import DURABLE_OPERATIONS, CORE_METHODS
+from .models import DURABLE_OPERATIONS, PRIVATE_DURABLE_OPERATIONS, CORE_METHODS
 
 API_SOCKET = "api.sock"
+OPERATOR_SOCKET = "operator.sock"
 MCP_SOCKET = "mcp.sock"
+WEBHOOK_SOCKET = "webhook.sock"
 
 
 class PrivateSocket:
@@ -79,9 +77,15 @@ class PrivateSocket:
                 pass
 
 
-def api_app(core):
+def api_app(core, *, operator=False):
+    from starlette.applications import Starlette
+    from starlette.responses import JSONResponse
+    from starlette.routing import Route
+
+    role = "operator" if operator else "delegated"
+
     async def status(request):
-        return JSONResponse(await core.dispatch("status", {}))
+        return JSONResponse(await core.dispatch("status", {}, trusted_caller=role))
 
     async def invoke(request):
         try:
@@ -90,7 +94,7 @@ def api_app(core):
                 raise ValueError()
         except (ValueError, UnicodeError):
             return JSONResponse({"ok": False, "error": {"kind": "invalid_request"}}, status_code=400)
-        return JSONResponse(await core.dispatch(request.path_params["method"], payload))
+        return JSONResponse(await core.dispatch(request.path_params["method"], payload, trusted_caller=role))
 
     return Starlette(routes=[
         Route("/v1/status", status, methods=["GET"]),
@@ -98,43 +102,63 @@ def api_app(core):
     ])
 
 
-async def run_private_http(app, path, *, lifespan="auto", on_shutdown=None):
+async def run_private_http(app, path, *, lifespan="auto", on_shutdown=None, additional=()):
+    import uvicorn
+
     class Server(uvicorn.Server):
+        @contextmanager
+        def capture_signals(self):
+            # One process owns the shutdown of every private listener.
+            yield
+
         async def shutdown(self, sockets=None):
-            # Release read-only observation waits before Uvicorn drains
-            # requests; never cancel already dispatched durable mutations.
             if on_shutdown is not None:
                 on_shutdown()
             await super().shutdown(sockets)
 
-    server = Server(uvicorn.Config(app, lifespan=lifespan,
-                                   log_level="warning", access_log=False))
-    # Uvicorn restores and re-raises a captured termination signal after its
-    # own shutdown. A default SIGTERM would kill the process before our
-    # outer socket/core/session cleanup. Give that signal a graceful owner.
-    previous = None
-    listener = None
-    if threading.current_thread() is threading.main_thread():
-        def terminate(_signal, _frame):
+    endpoints = ((app, path, lifespan), *additional)
+    servers = [Server(uvicorn.Config(endpoint, lifespan=life,
+                                     log_level="warning", access_log=False))
+               for endpoint, _, life in endpoints]
+    listeners, tasks, previous = [], [], {}
+
+    def terminate(_signal=None, _frame=None):
+        for server in servers:
             server.should_exit = True
-        previous = signal.signal(signal.SIGTERM, terminate)
+
     try:
-        listener = PrivateSocket(path)
-        await server.serve(sockets=[listener.sock])
-        if not server.started:
+        if threading.current_thread() is threading.main_thread():
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                previous[sig] = signal.signal(sig, terminate)
+        for _, socket_path, _ in endpoints:
+            listeners.append(PrivateSocket(socket_path))
+        tasks = [asyncio.create_task(server.serve(sockets=[listener.sock]))
+                 for server, listener in zip(servers, listeners)]
+        await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        terminate()
+        await asyncio.gather(*tasks)
+        if not all(server.started for server in servers):
             raise TelyxError("http_service_not_started")
     finally:
-        if listener is not None:
+        terminate()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        for listener in listeners:
             listener.close()
-        if previous is not None:
-            signal.signal(signal.SIGTERM, previous)
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
 
 
 async def serve(state):
+    from .core import Core
+    from .webhook_ingress import webhook_app
     core = Core(state)
     try:
         await run_private_http(api_app(core), core.state / API_SOCKET, lifespan="off",
-                               on_shutdown=core.begin_shutdown)
+                               on_shutdown=core.begin_shutdown,
+                               additional=((api_app(core, operator=True),
+                                            core.state / OPERATOR_SOCKET, "off"),
+                                           (webhook_app(core),core.state / WEBHOOK_SOCKET,"off")))
     finally:
         await core.close()
 
@@ -158,16 +182,83 @@ def verify_response(method, payload, status, value):
     if ("error" in value and (not isinstance(error, dict) or not isinstance(error.get("kind"), str))
             or not value["ok"] and not any(key in value for key in ("error", "outcome", "status"))):
         raise ResponseMismatch("invalid_envelope")
-    if method in DURABLE_OPERATIONS or method == "operation":
+    if method=="operator_account_add" and value["ok"]:
+        result=value.get("result")
+        if (not isinstance(result,dict) or result.get("network")!=payload.get("network")
+                or result.get("account")!=payload.get("account")
+                or type(result.get("changed")) is not bool
+                or result.get("native_identity_verified") is not False
+                or result.get("basis")!="local_registry"):
+            raise ResponseMismatch("account_registration_mismatch")
+    if method == "operator_application_remove" and value["ok"]:
+        result=value.get("result")
+        if (not isinstance(result,dict) or result.get("application")!=payload.get("application")
+                or type(result.get("changed")) is not bool or result.get("basis")!="local_registry"):
+            raise ResponseMismatch("application_removal_mismatch")
+    if method in ("operator_account_remove","operator_applications_reassign","operator_account_replace_session") and value["ok"]:
+        result=value.get("result")
+        if (not isinstance(result,dict) or type(result.get("changed")) is not bool
+                or result.get("basis")!="local_registry"):
+            raise ResponseMismatch("account_lifecycle_mismatch")
+        if method=="operator_account_remove":
+            if (result.get("account")!=payload.get("account")
+                    or result.get("network")!=payload.get("network")
+                    or result.get("remote_logout") is not False):
+                raise ResponseMismatch("account_lifecycle_mismatch")
+        elif method=="operator_account_replace_session":
+            if (result.get("account")!=payload.get("account")
+                    or result.get("network")!=payload.get("network")
+                    or result.get("native_identity_verified") is not result["changed"]):
+                raise ResponseMismatch("account_lifecycle_mismatch")
+        else:
+            selected=[{key:item.get(key) for key in ("network","account")}
+                      for item in payload.get("assignments",[]) if isinstance(item,dict)]
+            if result.get("accounts")!=selected or result.get("native_identity_verified") is not False:
+                raise ResponseMismatch("account_lifecycle_mismatch")
+    if method in DURABLE_OPERATIONS | PRIVATE_DURABLE_OPERATIONS or method in ("operation", "account_operation"):
         recorded = value["ok"] or "outcome" in value or "operation_id" in value
         if recorded:
             if value.get("operation_id") != payload.get("operation_id") or not isinstance(value.get("operation_id"), str):
                 raise ResponseMismatch("operation_id_mismatch")
             if value["ok"] != (value.get("outcome") == "confirmed"):
                 raise ResponseMismatch("operation_outcome_mismatch")
+    if method=="operator_session_logout" and value["ok"]:
+        result=value.get("result")
+        if (not isinstance(result,dict)
+                or result.get("authorization_ref")!=payload.get("authorization_ref")
+                or result.get("remote_logout_acknowledged") is not True
+                or result.get("session_file_retained") is not True
+                or result.get("registry_retained") is not True
+                or type(result.get("local_disconnect_confirmed")) is not bool
+                or type(result.get("identity_invalidated")) is not bool
+                or result.get("basis")!="native_logout_acknowledgement"):
+            raise ResponseMismatch("session_logout_mismatch")
     if method == "target_reconcile" and (value["ok"] or "operation_id" in value):
         if value.get("operation_id") != payload.get("operation_id") or not isinstance(value.get("operation_id"), str):
             raise ResponseMismatch("operation_id_mismatch")
+    if method=="scenario_matrix_run" and (value["ok"] or "result" in value):
+        from .bot_api import redact
+        cases=payload.get("cases")
+        rows=(value.get("result") or {}).get("cases") if isinstance(value.get("result"),dict) else None
+        if not isinstance(cases,list) or not isinstance(rows,list) or len(cases)!=len(rows):
+            raise ResponseMismatch("scenario_matrix_cases_mismatch")
+        for case,row in zip(cases,rows):
+            expected=case.get("run_id") if isinstance(case,dict) else None
+            if (not isinstance(expected,str) or not isinstance(row,dict)
+                    or row.get("run_id") not in (expected,redact(expected))
+                    or not isinstance(row.get("response"),dict)
+                    or row["status"]!=row["response"].get("status","rejected")):
+                raise ResponseMismatch("scenario_matrix_case_mismatch")
+        if value["ok"]!=all(row["status"]=="passed" and row["response"].get("ok") is True for row in rows):
+            raise ResponseMismatch("scenario_matrix_outcome_mismatch")
+    if method=="scenario_cancel" and value["ok"]:
+        from .bot_api import redact
+        result=value.get("result")
+        expected=payload.get("run_id")
+        if (not isinstance(expected,str) or not isinstance(result,dict)
+                or result.get("run_id") not in (expected,redact(expected))
+                or type(result.get("cancel_requested")) is not bool):
+            raise ResponseMismatch("scenario_cancel_mismatch")
     if method in ("scenario_run", "scenario_status"):
         recorded = value["ok"] or "status" in value or "run_id" in value
         if recorded:
@@ -181,16 +272,26 @@ def verify_response(method, payload, status, value):
                 raise ResponseMismatch("scenario_status_mismatch")
 
 
-async def request(state, method, payload=None):
+async def request(state, method, payload=None, *, operator=False):
     payload = payload if payload is not None else {}
     fields = payload if isinstance(payload, dict) else {}
     # No retries across transport uncertainty. Mutations must retain their operation ID.
-    unknown = method in DURABLE_OPERATIONS
+    unknown = method in DURABLE_OPERATIONS | PRIVATE_DURABLE_OPERATIONS
     phase = "request"
     status = None
+    socket_name = OPERATOR_SOCKET if operator else API_SOCKET
+    if operator and not (state / OPERATOR_SOCKET).exists():
+        # Old, unconfigured installations can still serve the local operator.
+        # Never downgrade to the delegated surface after an opt-in grant.
+        try:
+            config = load_config(state / "config.json")
+            if all(account.ai_access is None for account in config.accounts.values()):
+                socket_name = API_SOCKET
+        except TelyxError:
+            pass
     try:
         async with httpx.AsyncClient(
-            transport=httpx.AsyncHTTPTransport(uds=str(state / API_SOCKET), retries=0),
+            transport=httpx.AsyncHTTPTransport(uds=str(state / socket_name), retries=0),
             base_url="http://localhost", timeout=httpx.Timeout(None, connect=5.0),
             trust_env=False,
         ) as client:
@@ -215,10 +316,13 @@ async def request(state, method, payload=None):
         value = {"ok": False, "error": error}
         if unknown:
             value.update(outcome="outcome_unknown", operation_id=fields.get("operation_id"))
-        if not unknown and method in CORE_METHODS and CORE_METHODS[method].effect == "local_write":
+        if not unknown and (method in ("operator_account_add","operator_account_remove","operator_applications_reassign","operator_account_replace_session","operator_application_remove","operator_access_set","scenario_cancel") or
+                            method in CORE_METHODS and CORE_METHODS[method].effect == "local_write"):
             value.update(outcome="local_effect_unknown")
             if method == "target_reconcile":
                 value["operation_id"] = fields.get("operation_id")
         if method == "scenario_run":
             value.update(status="outcome_unknown", run_id=fields.get("run_id"))
+        if method=="scenario_matrix_run":
+            value.update(status="outcome_unknown",case_run_ids=[case.get("run_id") for case in fields.get("cases",[]) if isinstance(case,dict)] if isinstance(fields.get("cases"),list) else [])
         return value

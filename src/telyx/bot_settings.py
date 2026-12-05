@@ -13,7 +13,7 @@ import re
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
-from pydantic import ConfigDict, Field, TypeAdapter, model_validator
+from pydantic import ConfigDict, Field, TypeAdapter, model_validator, model_serializer
 
 from .config import StrictModel, TelyxError
 from .artifacts import ArtifactRef
@@ -24,6 +24,14 @@ from .values import digest, same_json
 class BotCommand(StrictModel):
     command: str
     description: str
+    is_ephemeral: bool | None = None
+
+    @model_serializer(mode="wrap")
+    def optional_ephemeral(self,handler):
+        value=handler(self)
+        if self.is_ephemeral is None:
+            value.pop("is_ephemeral",None)
+        return value
 
 
 class StandardMenu(StrictModel):
@@ -232,7 +240,9 @@ def read_value(setting, result):
             if (not isinstance(item, dict) or not isinstance(item.get("command"), str)
                     or not isinstance(item.get("description"), str)):
                 raise TelyxError("unconfirmed_bot_setting")
-            projected.append({key: item[key] for key in ("command", "description")})
+            if "is_ephemeral" in item and type(item["is_ephemeral"]) is not bool:
+                raise TelyxError("unconfirmed_bot_setting")
+            projected.append({key:item[key] for key in ("command","description","is_ephemeral") if key in item})
         return projected
     if not isinstance(result, dict):
         raise TelyxError("unconfirmed_bot_setting")
@@ -311,6 +321,10 @@ def setter_params(req, user_id):
 
 
 def verify_setting(setting, expected, observed):
+    if setting=="commands":
+        def normalized(items):
+            return [{**item,"is_ephemeral":bool(item.get("is_ephemeral"))} for item in items]
+        return same_json(normalized(expected),normalized(observed))
     if setting in ("features", "admin_rights"):
         return all(key in observed and same_json(value, observed[key]) for key, value in expected.items())
     if setting == "webhook":

@@ -168,7 +168,7 @@ class OperatorSettingTests(unittest.TestCase):
     def test_token_destination_offline_via_bot_menu(self):
         self.close_core()
         self.op.ready = Mock(side_effect=AssertionError("Reference change requires no active Core"))
-        menu, out = self.menu("9\n3\nnew-token-file\n1\n0\n", "test")
+        menu, out = self.menu("3\n2\n3\nnew-token-file\n1\n0\n0\n", "test")
         self.op.bots()
         data = json.loads((self.state / "config.json").read_text())
         self.assertEqual(data["accounts"]["bob"]["targets"]["probe"]["token_file"], str(self.state / "new-token-file"))
@@ -181,12 +181,16 @@ class OperatorSettingTests(unittest.TestCase):
         menu, _ = self.menu("1\n\nUpdated name\n1\n\n")
         menu.configure()
         self.assertEqual(self.assert_confirmed()["result"]["value"], "Updated name")
-        menu, _ = self.menu("4\nfa\n5\n1\nstart\nStart here\n2\n1\n\n")
+        menu, _ = self.menu("4\nfa\n5\n1\nstart\nStart here\n1\n2\n1\n\n")
         menu.configure()
         result = self.assert_confirmed()["result"]
         self.assertEqual(result["selector"]["scope"], {"type": "chat", "chat_id": 101})
         self.assertEqual(result["language_code"], "fa")
         self.assertEqual(result["value"], [{"command": "start", "description": "Start here"}])
+        menu, _ = self.menu("4\nfa\n5\n1\npreview\nPreview privately\n2\n2\n1\n\n")
+        menu.configure()
+        self.assertEqual(self.assert_confirmed()["result"]["value"],
+                         [{"command":"preview","description":"Preview privately","is_ephemeral":True}])
 
     def test_mini_app_and_native_feature_patch(self):
         menu, _ = self.menu("5\n2\n3\nOpen\nhttps://example.invalid/app\n1\n\n")
@@ -286,7 +290,7 @@ class ChatMenuTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             state = Path(root)
             config(state)
-            t, _ = scripted("10\n17\nA reply\n11\n18\nChanged text\n12\n19\n2\n2\n12\n20\n1\n1\n0\n")
+            t, _ = scripted("2\n2\n17\nA reply\n3\n18\nChanged text\n4\n19\n2\n2\n4\n20\n1\n1\n0\n0\n")
             op = Operator(state, t)
             op.scope = {"network": "test", "account": "bob", "target": "probe"}
             op.snapshot = Mock()

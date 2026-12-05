@@ -102,7 +102,7 @@ class EvidenceMenu:
         self.pages("event_search",args,"events","after","next_after",select)
 
     def download(self):
-        result = self.op.call("download_artifact",{**self.op.scope,
+        result = self.op.call("download_artifact",{**self.op.scope,**self.op.topic_arguments(),
                             "message_id":self.t.ask("Attachment message ID",lambda v:integer(v,1))})
         if self.op.report(result,"Download to private artifact store") and result.get("ok"):
             if self.t.choice(["Keep in artifact store","Export local file"]) == 1:
@@ -111,7 +111,7 @@ class EvidenceMenu:
     def export_artifact(self,ref):
         op,t = self.op,self.t
         if ref["size"] == 0:
-            info = op.call("artifact_info", {**op.scope, "artifact": ref})
+            info = op.call("artifact_info", {**op.scope,**op.topic_arguments(), "artifact": ref})
             if not info.get("ok") or info.get("result", {}).get("status") != "complete":
                 op.report(info, "Artifact unavailable")
                 return
@@ -122,7 +122,7 @@ class EvidenceMenu:
                 offset = 0
                 digest = hashlib.sha256()
                 while offset < ref["size"]:
-                    response = op.call("artifact_read",{**op.scope,"artifact":ref,
+                    response = op.call("artifact_read",{**op.scope,**op.topic_arguments(),"artifact":ref,
                                                        "offset":offset,"length":BUFFER})
                     if not response.get("ok"):
                         op.report(response,"Artifact read")
@@ -162,7 +162,7 @@ class EvidenceMenu:
                 return f"{ref['sha256']} | {ref['size']} bytes | {row['status']}"
             action = self.t.choice(["Inspect","Export verified bytes","Delete exact local artifact"])
             if action == 0:
-                self.op.report(self.op.call("artifact_info",{**self.op.scope,"artifact":ref}))
+                self.op.report(self.op.call("artifact_info",{**self.op.scope,**self.op.topic_arguments(),"artifact":ref}))
             elif action == 1:
                 if row["status"] != "complete":
                     self.t.line("Artifact upload is incomplete.","warning")
@@ -170,8 +170,8 @@ class EvidenceMenu:
                 else:
                     self.export_artifact(ref)
             elif self.t.choice(["Delete local artifact bytes (journal retained)","Cancel"]) == 0:
-                self.op.report(self.op.call("artifact_delete",{**self.op.scope,"artifact":ref}))
-        self.pages("artifact_list",{},"artifacts","after","next_after",select)
+                self.op.report(self.op.call("artifact_delete",{**self.op.scope,**self.op.topic_arguments(),"artifact":ref}))
+        self.pages("artifact_list",self.op.topic_arguments(),"artifacts","after","next_after",select)
 
     def policy(self):
         op,t = self.op,self.t

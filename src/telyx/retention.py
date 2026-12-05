@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from .artifacts import ArtifactRef, ArtifactStore, NAME
 from .config import FileLease, RetentionConfig, TelyxError, load_config, private_stat
-from .models import MESSAGE_MUTATIONS
+from .models import DURABLE_OPERATIONS, FILE_MUTATIONS
 from .peers import identity_peer
 from .scenario import operation_id
 from .store import encode, digest
@@ -45,12 +45,12 @@ def plan_journal(db, policy, stamp):
     for run_id, status in runs:
         records = steps.get(run_id, [])
         linked = {operation_id(run_id, step_id) for step_id, action, *_ in records
-                  if action in MESSAGE_MUTATIONS}
-        unsettled = (status not in ("passed", "failed")
+                  if action in DURABLE_OPERATIONS}
+        unsettled = (status not in ("passed", "failed", "cancelled")
                      or any(record[2] for record in records)
                      or any(ops[op] not in ("confirmed", "provider_rejected")
                             for op in linked if op in ops)
-                     or any(record[4] in ("pending", "outcome_unknown") for record in records))
+                     or any(record[4] in ("pending", "outcome_unknown", "local_effect_unknown") for record in records))
         # created_at is not a completion time; an unknown completion is retained.
         completion = records[-1][3] if records else None
         if (not unsettled and run_cutoff is not None and completion is not None
@@ -81,6 +81,32 @@ def plan_journal(db, policy, stamp):
                 AND (k.first_kept IS NULL OR e.seq<k.first_kept)
             GROUP BY e.scope
         """, (event_cutoff, event_cutoff)).fetchall()
+    if floors:
+        # Preserve exact observations needed to reconcile unsettled effects.
+        protected={}
+        for scope,identity,raw in db.execute("""
+            SELECT scope,identity,intent FROM operations
+            WHERE outcome NOT IN ('confirmed','provider_rejected')
+        """):
+            intent=json.loads(raw) if raw else {}
+            keys=list(intent.get("update_keys",[]))
+            keys.extend(intent[k] for k in ("update_key","source_update_key","direct_messages_update_key") if intent.get(k))
+            for key in keys:
+                seq=db.execute("""
+                    SELECT MIN(seq) FROM events
+                    WHERE scope=? AND identity=? AND json_extract(payload,'$.kind')='bot_update'
+                      AND json_extract(payload,'$.update_key')=?
+                """,(scope,identity,key)).fetchone()[0]
+                if seq is not None:
+                    protected[scope]=min(seq,protected.get(scope,seq))
+        safe_floors=[]
+        for scope,seq in floors:
+            if scope in protected and seq>=protected[scope]:
+                seq=db.execute("SELECT MAX(seq) FROM events WHERE scope=? AND seq<?",
+                               (scope,protected[scope])).fetchone()[0]
+            if seq is not None:
+                safe_floors.append((scope,seq))
+        floors=safe_floors
     peer_cutoff = cutoff(stamp, policy.message_peers_days)
     peers = []
     if peer_cutoff is not None and not unresolved_runs:
@@ -97,13 +123,33 @@ def plan_journal(db, policy, stamp):
         intent = json.loads(raw_intent) if raw_intent else None
         if not intent:
             hold_artifacts = True
-        elif intent.get("action") in ("send_media", "send_album"):
+        elif "content_files" in intent:
+            files=intent["content_files"]
+            if not isinstance(files,list):
+                hold_artifacts=True
+                continue
+            for item in files:
+                if not isinstance(item,dict) or "artifact" not in item:
+                    hold_artifacts=True
+                elif item["artifact"] is not None:
+                    protected_artifacts.add(ArtifactRef.model_validate(item["artifact"]).name)
+        elif intent.get("action") in FILE_MUTATIONS:
             for item in intent.get("files", [intent]):
                 sha, size = item.get("content_sha256"), item.get("content_size")
                 if not isinstance(sha, str) or type(size) is not int:
                     hold_artifacts = True
                     continue
                 protected_artifacts.add(ArtifactRef(sha256=sha, size=size).name)
+        elif intent.get("action") in ("bot_actor_send_media","bot_actor_edit_media","bot_actor_send_album"):
+            files=intent.get("files") if intent["action"]=="bot_actor_send_album" else [intent]
+            if not isinstance(files,list) or not files:
+                hold_artifacts=True
+                continue
+            for item in files:
+                if not isinstance(item,dict) or "artifact" not in item:
+                    hold_artifacts=True
+                elif item["artifact"] is not None:
+                    protected_artifacts.add(ArtifactRef.model_validate(item["artifact"]).name)
         elif intent.get("action") == "bot_configure" and intent.get("setting") in (
                 "webhook", "profile_photo"):
             if "artifact" not in intent:
@@ -156,7 +202,7 @@ def preserve_ownership(db, row):
     result = response.get("result")
     if not isinstance(result, dict):
         return
-    if action == "send_album":
+    if action in ("send_album", "forward_messages"):
         messages = result.get("messages", [])
     elif action in ("send", "send_media", "send_payload") or (
             action == "click" and result.get("button_action") == "reply_text"):
@@ -195,7 +241,7 @@ def cleanup(state, *, apply=False, stamp=None, expected_preview=None):
             db.execute("PRAGMA synchronous=FULL")
         version = db.execute("PRAGMA user_version").fetchone()[0]
         tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        if version not in (1, 2) or not {
+        if version not in (1, 2, 3, 4) or not {
             "scenario_runs", "scenario_steps", "scenario_hook_bindings", "retention_epoch",
             "event_floors", "message_peer_activity", "owned_messages"
         }.issubset(tables):
@@ -274,7 +320,7 @@ def cleanup(state, *, apply=False, stamp=None, expected_preview=None):
                 db.execute("DELETE FROM message_peer_activity WHERE network=? AND account=? AND user_id=? AND message_id=?", group)
             if expired_ops or runs or floors or peers:
                 # Older binaries must not ignore the replay/cursor boundary.
-                db.execute("PRAGMA user_version=2")
+                db.execute("PRAGMA user_version=" + str(max(version, 2)))
         report["journal_applied"] = True
         removed, removed_bytes = 0, 0
         from .artifacts import sync_dir

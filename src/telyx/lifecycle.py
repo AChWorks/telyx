@@ -16,7 +16,7 @@ import os
 import re
 from pathlib import Path
 
-from telethon import functions, types
+from telethon import functions, types, utils, errors
 
 from .bot_api import (BotAPI, TOKEN_FIELD_PATTERN, TOKEN_PATTERN, read_token,
                       redact, redact_json, stage_token, sync_directory, read_private_text,
@@ -32,7 +32,7 @@ from .bot_settings import (SETTINGS, LEGACY_SETTINGS, setting_params, setter_par
 
 
 def username_key(value):
-    return value.lstrip("@").casefold()
+    return (value or "").lstrip("@").casefold()
 
 
 async def resolve_botfather(client, network):
@@ -136,9 +136,10 @@ CONFIRM_DELETE = "Yes, I am totally sure."
 
 
 class BotFather:
-    def __init__(self, client, entity, conversation, progress):
+    def __init__(self, client, entity, conversation, progress, authorize):
         self.client, self.entity, self.conversation = client, entity, conversation
         self.progress = progress
+        self.authorize = authorize
 
     @staticmethod
     def unexpected(kind, message):
@@ -173,6 +174,7 @@ class BotFather:
     async def exchange(self, stage, text, *, prompt=None):
         if prompt is not None:
             await self.require_current(prompt)
+        self.authorize()
         self.progress(stage)
         sent = await self.conversation.send_message(text, parse_mode=None)
         if (sent.chat_id != self.entity.id or not sent.out or sent.raw_text != text
@@ -262,6 +264,7 @@ class BotFather:
                 raise self.unexpected("unsupported_bot_delete_confirmation", confirm)
             peer = await self.client.get_input_entity(self.entity)
             await self.require_current(confirm)
+            self.authorize()
             self.progress("delete_confirmation_intent")
             answer = await self.client(functions.messages.GetBotCallbackAnswerRequest(
                 peer=peer, msg_id=confirm.id, data=buttons[0].type.data))
@@ -347,6 +350,9 @@ class Lifecycle:
     def webhook_secret(self, req):
         if req.setting != "webhook" or not req.value.get("use_configured_secret"):
             return None
+        return self.configured_webhook_secret(req)
+
+    def configured_webhook_secret(self,req):
         target = self.target(req)
         if target.webhook_secret_file is None:
             raise TelyxError("private_webhook_secret_required")
@@ -361,15 +367,19 @@ class Lifecycle:
     async def inspect(self, req, session):
         await session.connect()
         account_lock, bot_lock = self.locks(req, session)
+        authorize = self.core.route_authorizer(req, "bot_inspect")
         async with account_lock, bot_lock:
-            self.core.check_session_file(req.account)
+            authorize()
             token, api, bot = await self.existing(req, session)
+            authorize()
             keys = (req.setting,) if req.setting is not None else LEGACY_SETTINGS
             settings = {}
             for key in keys:
+                authorize()
                 observed = await self.read_setting(api, key, setting_params(req, key, session.user_id),
                                                    req=req, bot=bot)
                 settings[key] = public_setting(key, observed)
+            authorize()
             result = {**bot, "settings": settings, "language_code": req.language_code}
             if req.setting is not None:
                 result["selector"] = setting_params(req, req.setting, session.user_id)
@@ -386,7 +396,7 @@ class Lifecycle:
                 req.network, session.user_id, username_key(username)):
             if record["operation_id"] == req.operation_id:
                 continue
-            if not managed and not record["intent"].get("provision_id"):
+            if not managed and not record["intent"].get("provision_id") and not record["intent"].get("manager_target"):
                 # Keep the existing operator-owned legacy lifecycle contract.
                 continue
             if record.get("progress") == "creation_reconciled":
@@ -424,17 +434,152 @@ class Lifecycle:
             raise TelyxError("creation_requires_reconciliation",
                              operation_id=prior[1]["operation_id"])
 
+    async def managed_manager(self, req, session, alias, method, expected_id=None):
+        from .models import BotActorRead
+        manager = BotActorRead(network=req.network,account=req.account,target=alias,
+                               timeout_seconds=req.timeout_seconds)
+        self.core.select(manager)
+        if self.target(manager).kind!="bot":
+            raise TelyxError("bot_target_required")
+        if alias == req.target or username_key(self.target(manager).username)==username_key(self.target(req).username):
+            raise TelyxError("managed_bot_manager_conflict")
+        self.core.authority.check(manager, method)
+        self.core.guard_evidence(manager)
+        _,api,bot = await self.existing(manager,session)
+        if expected_id is not None and bot["bot_id"] != expected_id:
+            raise TelyxError("managed_bot_manager_changed")
+        entity = await session.client.get_entity(bot["bot_id"])
+        if not isinstance(entity,types.User) or not entity.bot or entity.id!=bot["bot_id"]:
+            raise TelyxError("managed_bot_manager_unconfirmed")
+        self.core.authority.check(manager,method,marked_id=entity.id)
+        self.core.guard_evidence(manager)
+        return manager,api,entity
+
+    async def managed_child(self, req, session, manager_id, expected_id=None):
+        # Native ownership and manager relationship are separate evidence.
+        rows = await session.client(functions.bots.GetAdminedBotsRequest())
+        matches = [row for row in rows if isinstance(row,types.User) and row.bot
+                   and username_key(row.username)==username_key(self.target(req).username)]
+        if len(matches)!=1 or (expected_id is not None and matches[0].id!=expected_id):
+            raise TelyxError("managed_bot_ownership_unconfirmed")
+        child = matches[0]
+        full = await session.client(functions.users.GetFullUserRequest(utils.get_input_user(child)))
+        if full.full_user.id!=child.id or full.full_user.bot_manager_id!=manager_id:
+            raise TelyxError("managed_bot_relationship_unconfirmed")
+        return child.id
+
+    async def managed_stage(self,req,session,alias,manager_id,stage,progress,*,expected_id=None,create=False,method="bot_create"):
+        manager = req.model_copy(update={"target":alias})
+        self.core.select(manager)
+        if alias==req.target or username_key(self.target(manager).username)==username_key(self.target(req).username):
+            raise TelyxError("managed_bot_manager_conflict")
+        if self.target(manager).kind!="bot":
+            raise TelyxError("bot_target_required")
+        _,manager_lock=self.locks(manager,session)
+        async with manager_lock:
+            manager,api,entity=await self.managed_manager(req,session,alias,method,manager_id)
+            if create:
+                if not entity.bot_can_manage_bots:
+                    raise TelyxError("managed_bot_manager_permission_missing")
+                username=self.target(req).username.lstrip("@")
+                if await session.client(functions.bots.CheckUsernameRequest(username)) is not True:
+                    raise TelyxError("managed_bot_username_unavailable")
+                self.core.authority.check(manager,method,marked_id=manager_id)
+                self.core.guard_evidence(manager)
+                self.core.authority.check(req,method)
+                self.check_create(req,self.target(req),self.token_path(req))
+                progress({"stage":"managed_create_intent","manager_bot_id":manager_id})
+                try:
+                    child=await session.client(functions.bots.CreateBotRequest(
+                        name=req.name,username=username,manager_id=utils.get_input_user(entity)))
+                except errors.RPCError as exc:
+                    if exc.code in (400,403,420) and exc.message in (
+                            "BOT_CREATE_LIMIT_EXCEEDED","MANAGER_INVALID","MANAGER_PERMISSION_MISSING",
+                            "NAME_INVALID","USERNAME_INVALID","USERNAME_OCCUPIED","USERNAME_SUFFIX_MISSING",
+                            "FLOOD_WAIT"):
+                        raise ConfigurationRejected("provider_rejected",provider_code=exc.code,
+                                                    provider_message=exc.message) from None
+                    raise
+                if not isinstance(child,types.User) or not child.bot or username_key(child.username)!=username_key(username):
+                    raise TelyxError("managed_bot_creation_unconfirmed")
+                expected_id=child.id
+                progress({"stage":"managed_bot_created","manager_bot_id":manager_id,"bot_id":expected_id})
+            child_id=await self.managed_child(req,session,manager_id,expected_id)
+            self.core.authority.check(manager,method,marked_id=manager_id)
+            self.core.authority.check(req,method,marked_id=child_id)
+            self.core.guard_evidence(manager)
+            if not absent(stage) or not absent(self.token_path(req)):
+                raise TelyxError("private_token_changed")
+            token=await api.call("getManagedBotToken",user_id=child_id)
+            if not isinstance(token,str) or not TOKEN_PATTERN.fullmatch(token):
+                raise TelyxError("unconfirmed_token_format")
+            stage_token(stage,token)
+            progress({"stage":"managed_token_staged","manager_bot_id":manager_id,"bot_id":child_id})
+            return token,child_id
+
+    async def managed_rotation_stage(self,req,session,alias,manager_id,child_id,stage,old,progress,*,replace,method):
+        manager=req.model_copy(update={"target":alias})
+        self.core.select(manager)
+        if alias==req.target or self.target(manager).kind!="bot" or username_key(self.target(manager).username)==username_key(self.target(req).username):
+            raise TelyxError("managed_bot_manager_conflict")
+        _,manager_lock=self.locks(manager,session)
+        async with manager_lock:
+            manager,api,entity=await self.managed_manager(req,session,alias,method,manager_id)
+            await self.managed_child(req,session,manager_id,child_id)
+            self.core.authority.check(req,method,marked_id=child_id)
+            self.core.authority.check(manager,method,marked_id=manager_id)
+            self.core.guard_evidence(manager)
+            path=self.token_path(req)
+            if not absent(stage) or read_token(path)!=old:
+                raise TelyxError("private_token_changed")
+            if replace:
+                current=await api.call("getManagedBotToken",user_id=child_id)
+                if current!=old:
+                    raise TelyxError("managed_bot_current_token_changed",effect_dispatched=False)
+                self.core.authority.check(req,method,marked_id=child_id)
+                self.core.authority.check(manager,method,marked_id=manager_id)
+                self.core.guard_evidence(manager)
+                if read_token(path)!=old or not absent(stage):
+                    raise TelyxError("private_token_changed")
+                progress({"stage":"managed_rotate_intent","manager_bot_id":manager_id,"bot_id":child_id})
+                try:
+                    token=await api.call("replaceManagedBotToken",user_id=child_id)
+                except TelyxError as exc:
+                    if exc.details["kind"]=="provider_rejected":
+                        raise ConfigurationRejected(**exc.details) from None
+                    raise
+            else:
+                # Non-rotating recovery after an uncertain replacement.
+                token=await api.call("getManagedBotToken",user_id=child_id)
+            if not isinstance(token,str) or not TOKEN_PATTERN.fullmatch(token):
+                raise TelyxError("unconfirmed_token_format")
+            if token==old:
+                raise TelyxError("managed_rotation_not_confirmed")
+            # Retain the returned credential before independent getMe and
+            # old-token rejection, exactly as ordinary BotFather rotation.
+            stage_token(stage,token)
+            progress({"stage":"managed_replacement_staged","manager_bot_id":manager_id,"bot_id":child_id})
+            return token
+
     async def prepare(self, method, req, session):
         target = self.target(req)
         path = self.token_path(req)
         stage = token_stage_path(path, req.operation_id)
         await session.connect()
         known_tokens = ()
+        manager_id = None
         if method == "bot_create":
             self.check_create(req, target, path)
+            if req.manager_target is not None:
+                _,_,manager=await self.managed_manager(req,session,req.manager_target,method)
+                manager_id=manager.id
         else:
             token, api, bot = await self.existing(req, session)
             known_tokens = (token,)
+            if method=="bot_rotate" and req.manager_target is not None:
+                _,_,manager=await self.managed_manager(req,session,req.manager_target,method)
+                manager_id=manager.id
+                await self.managed_child(req,session,manager_id,bot["bot_id"])
             if method == "bot_configure" and req.setting == "features":
                 if req.value.keys() - Features.model_fields.keys():
                     current = await self.read_setting(api, "features", {}, req=req, bot=bot)
@@ -454,55 +599,75 @@ class Lifecycle:
         if method in ("bot_create", "bot_rotate") and not absent(stage):
             raise TelyxError("staged_token_requires_reconciliation")
         intent = lifecycle_intent(method, req, target, known_tokens=known_tokens)
+        if manager_id is not None:
+            intent.update(manager_target=req.manager_target,manager_bot_id=manager_id)
+            if method=="bot_rotate":
+                intent["old_credential_sha256"]=digest(token)
 
         def progress(value):
             self.core.journal.progress(req.operation_id, value)
 
+        authorize = self.core.route_authorizer(req, method)
         async def invoke():
             account_lock, bot_lock = self.locks(req, session)
             async with account_lock, bot_lock:
-                self.core.guard_evidence(req)
+                authorize()
                 await session.connect()
+                authorize()
                 if method == "bot_create":
                     self.check_create(req, target, path)
                     old, api, bot = None, None, None
                 else:
                     old, api, bot = await self.existing(req, session)
+                authorize()
                 if method == "bot_configure":
                     if self.webhook_secret(req) != webhook_secret:
                         raise TelyxError("private_webhook_secret_changed")
                     return await self.configure(req, api, bot, session.user_id, progress,
-                                                (*known_tokens, old), webhook_secret=webhook_secret, upload=upload)
+                                                (*known_tokens, old), authorize=authorize,
+                                                webhook_secret=webhook_secret, upload=upload)
                 if method in ("bot_create", "bot_rotate") and not absent(stage):
                     raise TelyxError("staged_token_requires_reconciliation")
-                client = session.client
-                bf = await resolve_botfather(client, req.network)
-                username = target.username.lstrip("@")
-                async with client.conversation(bf, timeout=req.timeout_seconds, exclusive=True) as conv:
-                    father = BotFather(client, bf, conv, progress)
-                    if method == "bot_delete":
-                        await father.delete(username)
-                        await self.rejected_token(api, (401, 404))
-                        progress("deletion_verified")
-                        # Preserve historical bindings, but do not keep serving
-                        # the deleted entity as a currently resolved target.
-                        for alias, other in self.core.sessions.items():
-                            if self.core.accounts[alias].network == req.network:
-                                for key, entity in list(other.targets.items()):
-                                    if self.core.accounts[alias].targets[key].kind == "bot" and entity.id == bot["bot_id"]:
-                                        other.targets.pop(key, None)
-                        if read_token(path) != old:
+                child_id=None
+                if manager_id is not None:
+                    if method=="bot_create":
+                        token,child_id=await self.managed_stage(req,session,req.manager_target,
+                            manager_id,stage,progress,create=True)
+                    else:
+                        if digest(old)!=intent["old_credential_sha256"]:
                             raise TelyxError("private_token_changed")
-                        path.unlink()
-                        sync_directory(path.parent)
-                        return {**bot, "deleted": True}
-                    token = (await father.create(username, req.name) if method == "bot_create"
-                             else await father.rotate(username, old))
-                    # Persist privately before any subsequent remote verification.
-                    stage_token(stage, token)
-                    progress("replacement_token_staged" if old else "created_token_staged")
+                        child_id=bot["bot_id"]
+                        token=await self.managed_rotation_stage(req,session,req.manager_target,
+                            manager_id,child_id,stage,old,progress,replace=True,method=method)
+                else:
+                    client = session.client
+                    bf = await resolve_botfather(client, req.network)
+                    username = target.username.lstrip("@")
+                    async with client.conversation(bf, timeout=req.timeout_seconds, exclusive=True) as conv:
+                        father = BotFather(client, bf, conv, progress, authorize)
+                        if method == "bot_delete":
+                            await father.delete(username)
+                            await self.rejected_token(api, (401, 404))
+                            progress("deletion_verified")
+                            # Preserve historical bindings, but do not keep serving
+                            # the deleted entity as a currently resolved target.
+                            for alias, other in self.core.sessions.items():
+                                if self.core.accounts[alias].network == req.network:
+                                    for key, entity in list(other.targets.items()):
+                                        if self.core.accounts[alias].targets[key].kind == "bot" and entity.id == bot["bot_id"]:
+                                            other.targets.pop(key, None)
+                            if read_token(path) != old:
+                                raise TelyxError("private_token_changed")
+                            path.unlink()
+                            sync_directory(path.parent)
+                            return {**bot, "deleted": True}
+                        token = (await father.create(username, req.name) if method == "bot_create"
+                                 else await father.rotate(username, old))
+                        # Persist privately before any subsequent remote verification.
+                        stage_token(stage, token)
+                        progress("replacement_token_staged" if old else "created_token_staged")
                 fresh = await self.verified_bot(self.client(token, req), target,
-                                                bot["bot_id"] if bot else None)
+                                                bot["bot_id"] if bot else child_id)
                 if old is not None:
                     await self.rejected_token(api, (401,))
                     progress("rotation_verified")
@@ -519,10 +684,13 @@ class Lifecycle:
                 sync_directory(path.parent)
                 if method == "bot_create" and target.provision_id is not None:
                     self.core.registry.promote(req, fresh["bot_id"])
-                return {**fresh, "token_retained": True, "credential_basis": "historical"}
+                return {**fresh, "token_retained": True, "credential_basis": "historical",
+                        **({"manager_bot_id":manager_id,
+                            ("creation_flow" if method=="bot_create" else "rotation_flow"):"managed_bot"}
+                           if manager_id is not None else {})}
         return invoke, intent
 
-    async def configure(self, req, api, bot, user_id, progress, known_tokens, *, webhook_secret=None, upload=None):
+    async def configure(self, req, api, bot, user_id, progress, known_tokens, *, authorize, webhook_secret=None, upload=None):
         params = setting_params(req, req.setting, user_id)
         value = req.model_dump()["value"]
         arguments = setter_params(req, user_id)
@@ -551,6 +719,7 @@ class Lifecycle:
 
         try:
             if upload is None:
+                authorize()
                 progress("configuration_intent")
                 result = await api.call(setter, **arguments)
             else:
@@ -564,6 +733,7 @@ class Lifecycle:
                     else:
                         file_field = "profile"
                         filename = "profile.jpg" if value["type"] == "static" else "profile.mp4"
+                    authorize()
                     progress("configuration_intent")
                     result = await api.call_file(setter, file_field, filename, stream, ref.size, **arguments)
         except TelyxError as exc:
@@ -596,6 +766,11 @@ class Lifecycle:
                 # Telegram processes uploads and returns new file identities,
                 # not a digest of the supplied bytes.
                 photo_verification = "acknowledged_current_photo_changed"
+        elif req.setting == "features" and set(value)-set(observed):
+            # Some documented setters do not expose the corresponding fields
+            # in getMe. Acknowledgement is not independently observed state.
+            raise TelyxError("bot_configuration_readback_unavailable",
+                             acknowledged=True,unobservable_fields=sorted(set(value)-set(observed)))
         elif not verify_setting(req.setting, value, observed):
             raise TelyxError("bot_configuration_readback_mismatch")
         response = {**bot, "setting": req.setting, "value": public_setting(req.setting, observed),

@@ -43,6 +43,12 @@ if (( EUID == 0 )); then
     unset PYTHONPATH PYTHONHOME
 fi
 command -v git >/dev/null || fail "Install Git using your distribution, then rerun."
+# Git hooks and callers may export repository-local paths. The temporary
+# checkout must be independent of that repository, index and object store.
+# Keep normal user/system Git configuration, including proxies and mirrors.
+unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY
+unset GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_GRAFT_FILE GIT_SHALLOW_FILE GIT_PREFIX
+unset GIT_IMPLICIT_WORK_TREE GIT_REPLACE_REF_BASE GIT_QUARANTINE_PATH
 # Administrative registration executes only the pinned, root-owned source,
 # not a checkout under another user's temporary-directory override.
 scratch="${TMPDIR:-/tmp}"

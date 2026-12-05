@@ -44,7 +44,7 @@ class Journal:
         self.db = sqlite3.connect(path)
         try:
             private_stat(path)
-            if self.db.execute("PRAGMA user_version").fetchone()[0] not in (0, 1, 2):
+            if self.db.execute("PRAGMA user_version").fetchone()[0] not in (0, 1, 2, 3, 4):
                 raise TelyxError("unsupported_journal_version")
             self.db.executescript("""
                 PRAGMA journal_mode=WAL;
@@ -64,6 +64,10 @@ class Journal:
                 CREATE INDEX IF NOT EXISTS operations_scope_updated ON operations(scope, updated_at, id);
             """)
             self._migrate()
+            # Continuous capture must not scan all retained events per item.
+            self.db.execute("""CREATE INDEX IF NOT EXISTS events_bot_update_key
+                ON events(scope,identity,json_extract(payload,'$.update_key'))
+                WHERE json_extract(payload,'$.kind')='bot_update'""")
             self._initialize_retention()
             self._initialize_message_peers()
             with self.db:
@@ -85,7 +89,16 @@ class Journal:
 
     def _migrate(self):
         version = self.db.execute("PRAGMA user_version").fetchone()[0]
+        if version in (3, 4):
+            if version==4 and not self.db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='restored_session_anchors'").fetchone():
+                raise TelyxError("restored_journal_anchor_missing")
+            return
         if version in (1, 2):
+            self.db.execute("BEGIN IMMEDIATE")
+            with self.db:
+                self.db.execute("ALTER TABLE identities ADD COLUMN peer_kind TEXT")
+                self.db.execute("PRAGMA user_version=3")
             return
         if version != 0:
             raise TelyxError("unsupported_journal_version")
@@ -97,6 +110,7 @@ class Journal:
             for sql in (
                 "ALTER TABLE identities ADD COLUMN config_key TEXT",
                 "ALTER TABLE identities ADD COLUMN invalid INTEGER NOT NULL DEFAULT 0",
+                "ALTER TABLE identities ADD COLUMN peer_kind TEXT",
                 "ALTER TABLE operations ADD COLUMN identity TEXT",
                 "ALTER TABLE operations ADD COLUMN intent TEXT",
                 "ALTER TABLE operations ADD COLUMN submitted_at TEXT",
@@ -111,10 +125,13 @@ class Journal:
                         self.db.execute(f"UPDATE {table} SET identity=? WHERE scope=?",
                                         (encode(identity), scope))
             self.db.execute("UPDATE operations SET submitted_at=updated_at WHERE outcome='pending'")
-            self.db.execute("PRAGMA user_version=1")
+            self.db.execute("PRAGMA user_version=3")
 
     def _initialize_retention(self):
         self.db.executescript("""
+            CREATE INDEX IF NOT EXISTS events_bot_update_key
+            ON events(scope,identity,json_extract(payload,'$.update_key'))
+            WHERE json_extract(payload,'$.kind')='bot_update';
             CREATE TABLE IF NOT EXISTS retention_epoch (
                 singleton INTEGER PRIMARY KEY CHECK(singleton=1), prefix TEXT NOT NULL
             );
@@ -130,7 +147,27 @@ class Journal:
                 scope TEXT NOT NULL, identity TEXT NOT NULL, message_id INTEGER NOT NULL,
                 PRIMARY KEY(scope,identity,message_id)
             );
+            CREATE TABLE IF NOT EXISTS restored_session_anchors (
+                scope TEXT PRIMARY KEY, file_key TEXT NOT NULL, namespace_key TEXT NOT NULL
+            );
         """)
+
+    def session_artifact_key(self, scope, file_key):
+        # An exact restored file can retain its old artifact namespace. A
+        # subsequently adopted/replaced session must never inherit that key.
+        row = self.db.execute(
+            "SELECT namespace_key FROM restored_session_anchors WHERE scope=? AND file_key=?",
+            (scope,file_key)).fetchone()
+        return row[0] if row else file_key
+
+    def restore_session_binding(self, scope, old_key, new_key):
+        anchor = self.session_artifact_key(scope, old_key)
+        self.db.execute("INSERT OR REPLACE INTO restored_session_anchors VALUES (?,?,?)",
+                        (scope,new_key,anchor))
+        # Preserve invalidation and mismatched historical associations.
+        # Only the exact file association captured in the backup is rebased.
+        self.db.execute("UPDATE identities SET config_key=? WHERE scope=? AND config_key=?",
+                        (new_key,scope,old_key))
 
     def replay_policy(self):
         row = self.db.execute("SELECT prefix FROM retention_epoch WHERE singleton=1").fetchone()
@@ -200,7 +237,7 @@ class Journal:
     def _remember_mutation_messages(self, scope, identity, action, result):
         if not isinstance(result, dict):
             return
-        if action == "send_album":
+        if action in ("send_album", "forward_messages", "quick_reply_send"):
             for message in result.get("messages", []):
                 if isinstance(message, dict):
                     self._remember_message(scope, identity, message.get("message_id"))
@@ -244,15 +281,18 @@ class Journal:
         return self.db.execute("SELECT remote_id,config_key,invalid FROM identities WHERE scope=?",
                                (scope,)).fetchone()
 
-    def bind_identity(self, scope, remote_id, config_key=None):
+    def bind_identity(self, scope, remote_id, config_key=None, peer_kind=None):
         row = self.binding(scope)
-        if row is not None and row[0] != remote_id:
-            self.invalidate(scope)
-            raise TelyxError("identity_changed")
+        if row is not None:
+            previous_kind = self.db.execute("SELECT peer_kind FROM identities WHERE scope=?",
+                                            (scope,)).fetchone()[0]
+            if row[0] != remote_id or previous_kind != peer_kind:
+                self.invalidate(scope)
+                raise TelyxError("identity_changed")
         with self.db:
             if row is None:
-                self.db.execute("INSERT INTO identities(scope,remote_id,config_key) VALUES (?,?,?)",
-                                (scope, remote_id, config_key))
+                self.db.execute("INSERT INTO identities(scope,remote_id,config_key,peer_kind) VALUES (?,?,?,?)",
+                                (scope, remote_id, config_key, peer_kind))
             else:
                 self.db.execute("UPDATE identities SET config_key=?,invalid=0 WHERE scope=?",
                                 (config_key, scope))
@@ -270,8 +310,11 @@ class Journal:
             if verified:
                 raise TelyxError("identity_verification_required")
             return None
+        kind = None if account_only else self.db.execute(
+            "SELECT peer_kind FROM identities WHERE scope=?",
+            (binding_scope(network, account, ("target", target)),)).fetchone()[0]
         return {"network": network, "account": account, "target": target,
-                "user_id": user[0], **peer_fields(None if account_only else bot[0])}
+                "user_id": user[0], **peer_fields(None if account_only else bot[0], kind)}
 
     @staticmethod
     def _metadata(identity, intent, submitted_at):
@@ -330,12 +373,12 @@ class Journal:
             SELECT 1 FROM operations
             WHERE scope=? AND outcome='confirmed' AND identity=?
               AND (
-                (json_extract(intent,'$.action') IN ('send','send_media','send_payload')
+                (json_extract(intent,'$.action') IN ('send','send_media','send_payload','poll_create','scheduled_send','inline_result_send','bot_start')
                  OR (json_extract(intent,'$.action')='click'
                      AND json_extract(response,'$.result.button_action')='reply_text'))
                 AND json_extract(response,'$.result.message_id')=?
                 AND json_type(response,'$.result.outgoing')='true'
-                OR (json_extract(intent,'$.action')='send_album'
+                OR (json_extract(intent,'$.action') IN ('send_album','forward_messages','quick_reply_send')
                     AND EXISTS (SELECT 1 FROM json_each(response,'$.result.messages') m
                         WHERE json_extract(m.value,'$.message_id')=?
                           AND json_type(m.value,'$.outgoing')='true'))
@@ -344,7 +387,7 @@ class Journal:
         """,(scope,encode(identity),message_id,message_id)).fetchone()
         return row is not None
 
-    def list_operations(self, scope, req, username):
+    def list_operations(self, scope, req, username, *, visible_intent=None, visible_record=None):
         # Scope association is guarded by Core. Keep summaries lightweight;
         # the exact operation method retrieves complete historical evidence.
         filters, parameters = ["scope=?"], [scope]
@@ -357,13 +400,20 @@ class Journal:
         if req.updated_before is not None:
             filters.append("julianday(updated_at)<julianday(?)")
             parameters.append(req.updated_before)
-        query = ("SELECT id,outcome,submitted_at,updated_at,intent FROM operations WHERE "
+        query = ("SELECT id,outcome,submitted_at,updated_at,intent,"
+                 + ("response" if visible_record is not None else "NULL") + " FROM operations WHERE "
                  + " AND ".join(filters) + " ORDER BY updated_at,id LIMIT ? OFFSET ?")
         rows = self.db.execute(query, (*parameters, req.limit, req.offset)).fetchall()
         results, skipped = [], 0
-        for op_id, outcome, submitted, updated, raw in rows:
+        for op_id, outcome, submitted, updated, raw, response in rows:
             intent = json.loads(raw) if raw else {}
             if intent.get("action") in LIFECYCLE_MUTATIONS and intent.get("username") != username:
+                skipped += 1
+                continue
+            if visible_intent is not None and not visible_intent(intent):
+                skipped += 1
+                continue
+            if visible_record is not None and not visible_record(intent, json.loads(response)):
                 skipped += 1
                 continue
             results.append({"operation_id": op_id, "outcome": outcome, "submitted_at": submitted,
@@ -426,8 +476,8 @@ class Journal:
                                     (row[1], row[2], json.loads(row[3]).get("message_id")))
         return value
 
-    def observe(self, scope, payload):
-        identity = self.recorded_identity(scope, verified=True)
+    def observe(self, scope, payload, *, account_only=False):
+        identity = self.recorded_identity(scope, verified=True,account_only=account_only)
         with self.db:
             self.db.execute("INSERT INTO events(scope,payload,observed_at,identity) VALUES (?,?,?,?)",
                             (scope, encode(payload), now(), encode(identity)))
@@ -436,6 +486,97 @@ class Journal:
             elif payload.get("kind") == "delete":
                 self.db.execute("DELETE FROM owned_messages WHERE scope=? AND identity=? AND message_id=?",
                                 (scope, encode(identity), payload.get("message_id")))
+
+    def inline_query(self,scope,reference):
+        identity=encode(self.recorded_identity(scope,verified=True))
+        row=self.db.execute("""
+            SELECT payload FROM events
+            WHERE scope=? AND identity=? AND json_extract(payload,'$.kind')='inline_query_results'
+              AND json_extract(payload,'$.query_ref')=?
+            ORDER BY seq DESC LIMIT 1
+        """,(scope,identity,reference)).fetchone()
+        # Keep the native opaque result ID exact for the selected send.
+        # Public reads use the ordinary redacted evidence projection.
+        return json.loads(row[0]) if row is not None else None
+
+    def bot_update(self,scope,key):
+        identity=encode(self.recorded_identity(scope,verified=True))
+        row=self.db.execute("""
+            SELECT seq,payload FROM events
+            WHERE scope=? AND identity=? AND json_extract(payload,'$.kind')='bot_update'
+              AND json_extract(payload,'$.update_key')=?
+            ORDER BY seq LIMIT 1
+        """,(scope,identity,key)).fetchone()
+        if row is None:
+            return None
+        return {"seq":row[0],**historical_message(json.loads(row[1]))}
+
+    def bot_ack_plan(self, scope, bot_id, keys):
+        """Choose a replay-safe automatic ack ID for the captured prefix."""
+        identity=encode(self.recorded_identity(scope,verified=True))
+        exact=None
+        for op_id,outcome,raw in self.db.execute("""
+            SELECT id,outcome,intent FROM operations
+            WHERE scope=? AND identity=?
+              AND json_extract(intent,'$.action')='bot_actor_updates_ack'
+              AND (outcome IN ('pending','confirmed') OR
+                   (outcome IN ('outcome_unknown','local_effect_unknown') AND
+                    json_extract(response,'$.error.effect_dispatched') IS NOT 0))
+              AND EXISTS (SELECT 1 FROM json_each(intent,'$.update_keys') a
+                          JOIN json_each(?) b ON a.value=b.value)
+            ORDER BY submitted_at DESC,id DESC
+        """,(scope,identity,encode(keys))):
+            prior=json.loads(raw).get("update_keys",[])
+            if outcome in ("pending","outcome_unknown","local_effect_unknown"):
+                if prior!=keys or exact is not None:
+                    return {"ack_recovery_required":True}
+                exact=op_id
+            elif outcome=="confirmed":
+                return {"ack_recovery_required":True}
+        if exact is not None:
+            return {"ack_operation_id":exact}
+        prefix=self.replay_policy()["new_id_prefix"]
+        return {"ack_operation_id":prefix+"bot-poll-"+digest([scope,bot_id,keys])}
+
+    def bot_poll_context(self,scope,poll_id):
+        identity=encode(self.recorded_identity(scope,verified=True))
+        rows=self.db.execute("""
+            SELECT json_extract(response,'$.result.chat_id'),
+                   json_extract(response,'$.result.affected_peer_ids')
+              FROM operations WHERE scope=? AND identity=? AND outcome='confirmed'
+                AND json_extract(intent,'$.action')='bot_actor_poll_send'
+                AND json_extract(response,'$.result.poll.poll_id')=?
+            UNION ALL
+            SELECT json_extract(payload,'$.update.message.chat_id'),
+                   json_extract(payload,'$.related_peer_ids')
+              FROM events WHERE scope=? AND identity=?
+                AND json_extract(payload,'$.kind')='bot_update'
+                AND json_extract(payload,'$.update.message.poll.poll_id')=?
+        """,(scope,identity,poll_id,scope,identity,poll_id)).fetchall()
+        chats={row[0] for row in rows if type(row[0]) is int}
+        if len(chats)!=1:
+            return None
+        related=set(chats)
+        for _,value in rows:
+            if value:
+                related.update(mid for mid in json.loads(value) if type(mid) is int)
+        return sorted(related)
+
+    def capture_bot_updates(self,scope,rows):
+        identity=encode(self.recorded_identity(scope,verified=True))
+        results=[]
+        with self.db:
+            for row in rows:
+                stored=self.bot_update(scope,row["update_key"])
+                if stored is None:
+                    payload={"kind":"bot_update","update_kind":row["kind"],"update_key":row["update_key"],
+                             "related_peer_ids":row["related_peer_ids"],"update":row}
+                    cursor=self.db.execute(
+                        "INSERT INTO events(scope,payload,observed_at,identity) VALUES (?,?,?,?)",
+                        (scope,encode(payload),now(),identity))
+                    stored={"seq":cursor.lastrowid,**payload}
+                results.append(stored)
+        return results
 
     def event_cursor(self, scope):
         return max(self.event_floor(scope), self.db.execute(

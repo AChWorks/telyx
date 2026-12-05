@@ -10,7 +10,7 @@ from pathlib import Path
 from pydantic import TypeAdapter, ValidationError
 
 from .message_content import FormattingEntity, validate_text_spans
-from .native_payload import ContactPayload, LocationPayload
+from .native_payload import ContactPayload, LocationPayload, VenuePayload, LiveLocationPayload, DicePayload
 from .predicates import Predicate
 from .operator_values import GuidedValues
 from .operator import integer, seconds, json_object
@@ -46,24 +46,29 @@ class ContentMenu:
             payload["reply_to" if mode == 1 else "message_id"] = t.ask("Message ID", lambda v: integer(v,1))
         payload["text"] = t.ask("Message text")
         payload["entities"] = self.entities(payload["text"])
+        if mode==2:
+            self.op.verify_topic_message(payload["message_id"])
+        payload.update(self.op.topic_arguments())
         self.op.perform("edit_message" if mode == 2 else "send", payload)
 
     def payload(self, button=None):
         t = self.t
-        kind = (button["kind"] if button else
-                ("ButtonTypeRequestPhone", "ButtonTypeRequestGeoLocation")[t.choice(["Contact test data", "Location test data"])])
-        model = ContactPayload if kind == "ButtonTypeRequestPhone" else LocationPayload
+        models=(ContactPayload,LocationPayload,VenuePayload,LiveLocationPayload,DicePayload)
+        kinds=("contact","location","venue","live_location","dice")
+        index=(0 if button["kind"]=="ButtonTypeRequestPhone" else 1) if button else t.choice(
+            ["Contact test data","Location test data","Venue test data","Live location test data","Native dice"])
+        model=models[index]
         schema = model.model_json_schema()
         names = list(schema["properties"])
         value = GuidedValues(t, schema).fields(names, set(schema.get("required",[])),
-                    initial={"kind":"contact" if model is ContactPayload else "location"}, title="Optional test data fields")
+                    initial={"kind":kinds[index]}, title="Optional test data fields")
         try:
             value = model.model_validate(value).model_dump(exclude_none=True)
         except ValidationError:
-            t.line("Invalid contact or location values. Check the supplied test data.", "error")
+            t.line("Invalid native payload values. Check the supplied test data.", "error")
             t.pause()
             return
-        payload = {"payload":value}
+        payload = {"payload":value,**self.op.topic_arguments()}
         if button:
             payload["button"] = {k:button[k] for k in ("message_id","row","column","button_key")}
         t.line("Only the explicitly entered test data will be sent to the active target.", "warning")
@@ -81,11 +86,12 @@ class ContentMenu:
         message, button = items[t.choice([f"#{m['message_id']}  {b['text']} [{b.get('kind','callback')}]"
                                           for m,b in items], prompt="Choose observed button")]
         selected = {"message_id":message["message_id"],"row":button["row"],"column":button["column"]}
+        context=self.op.topic_arguments()
         kind = button.get("kind")
         if button.get("callback_key") and not button.get("requires_password"):
-            self.op.perform("click", {**selected,"callback_key":button["callback_key"]})
+            self.op.perform("click", {**selected,**context,"callback_key":button["callback_key"]})
         elif kind == "ButtonTypeDefault" and button.get("button_key"):
-            self.op.perform("click", {**selected,"button_key":button["button_key"]})
+            self.op.perform("click", {**selected,**context,"button_key":button["button_key"]})
         elif kind in ("ButtonTypeRequestPhone","ButtonTypeRequestGeoLocation") and button.get("button_key"):
             self.payload({**button,**selected})
         else:
@@ -100,7 +106,7 @@ class ContentMenu:
         t = self.t
         path = Path(t.ask("Local file path")).expanduser()
         caption = t.ask("Caption (optional)", allow_empty=True, cancel=False)
-        value = {"filename":path.name, "artifact":self.op.stage_local_file(path), "caption":caption}
+        value = {"filename":path.name, "artifact":self.op.stage_local_file(path,context=self.op.topic_arguments()), "caption":caption}
         if caption and t.choice(["Plain caption", "Formatted caption"]) == 1:
             value["entities"] = self.entities(caption)
         return value
@@ -122,7 +128,7 @@ class ContentMenu:
         if t.choice(["Send to selected target", "Reply to message"]) == 1:
             payload["reply_to"] = t.ask("Message ID", lambda v:integer(v,1))
         if t.choice(["Send media", "Cancel"]) == 0:
-            self.op.perform("send_album" if mode == 1 else "send_media", payload)
+            self.op.perform("send_album" if mode == 1 else "send_media", {**payload,**self.op.topic_arguments()})
 
     def filter(self, *, optional=False):
         t = self.t

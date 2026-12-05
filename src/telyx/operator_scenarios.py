@@ -12,12 +12,13 @@ from pydantic import ValidationError
 
 from .config import FileLease, TelyxError, private_directory, private_stat, read_private_json, atomic_write
 from .operator_values import GuidedValues
-from .scenario import ScenarioRun, SCENARIO_ACTIONS, ARGUMENTS, step_model, validate_literals, plan_fingerprint
+from .scenario import ScenarioRun, ScenarioMatrix, SCENARIO_ACTIONS, ARGUMENTS, step_model, validate_literals, plan_fingerprint
 from .store import digest
 from .bot_api import contains_token, redact_json
 from .recovery import sync_directory
 from .terminal import Back
-from .operator import nonempty, integer
+from .operator import nonempty, integer, seconds
+from .surface import search_methods
 from .diagnostic import validation_issues
 
 
@@ -138,6 +139,57 @@ def validate_plan(payload):
         raise TelyxError("invalid_scenario_plan") from None
 
 
+def display_plan(plan):
+    # Preserve the exact private recovery input on disk; review/inspection
+    # screens must not echo an invitation credential.
+    value = json.loads(json.dumps(plan,ensure_ascii=False))
+    for step in value.get("steps",[]):
+        if step.get("action") in ("invite_inspect","invite_join") and "invite_hash" in step.get("args",{}):
+            step["args"]["invite_hash"] = "[private invitation input]"
+        if step.get("action") in ("folder_invite_inspect","folder_invite_join") and "invite_slug" in step.get("args",{}):
+            step["args"]["invite_slug"] = "[private invitation input]"
+    return redact_json(value)
+
+
+# These are shortcuts for frequent jobs, not an alternate action catalog.
+COMMON_ACTIONS = (
+    ("Send a message", "send"),
+    ("Wait for a response", "wait_event"),
+    ("Start observation", "checkpoint"),
+    ("Click an observed button", "click"),
+    ("Read message history", "history"),
+    ("Assert an expected value", "assert"),
+    ("Check backend evidence", "backend_assert"),
+    ("Provide fixture data", "fixture"),
+)
+
+
+def quick_bot_plan(scope, text, expected_text, timeout, *, reply, button=None, context=None):
+    """Build an ordinary recoverable scenario from a simple test form."""
+    context = dict(context or {})
+    match = {"kind": "message", "outgoing": False, **context}
+    if expected_text is not None:
+        match["text"] = expected_text
+    if reply:
+        match["reply_to"] = {"$ref": "send", "path": ["result", "message_id"]}
+    wait = {"after": {"$ref": "before", "path": ["result", "cursor"]},
+            "match": match, "timeout_seconds": timeout}
+    if button is not None:
+        row, column, label = button
+        wait["predicate"] = {"op": "equals", "path": ["buttons", row, column, "text"],
+                             "value": label}
+    if expected_text is None and button is None:
+        raise TelyxError("invalid_scenario_plan")
+    plan = {"steps": [
+        {"id": "before", "action": "checkpoint", "scope": dict(scope)},
+        {"id": "send", "action": "send", "scope": dict(scope),
+         "args": {"text": text, **context}},
+        {"id": "response", "action": "wait_event", "scope": dict(scope), "args": wait},
+    ]}
+    validate_plan({"run_id": "draft", **plan})
+    return plan
+
+
 class ScenarioMenu:
     def __init__(self, op):
         self.op, self.t = op, op.terminal
@@ -145,6 +197,18 @@ class ScenarioMenu:
 
     def execute(self, payload, *, retain=True):
         op, t = self.op, self.t
+        if "cases" in payload:
+            try:
+                matrix=ScenarioMatrix.model_validate(payload)
+            except ValidationError as exc:
+                raise TelyxError("invalid_scenario_plan",issues=validation_issues(exc,ScenarioMatrix)) from None
+            plans=matrix.plans()
+            for plan in plans:
+                self.files.retain_run(plan.model_dump(mode="json"))
+            t.line("Matrix case inputs retained for exact individual recovery.","muted")
+            result=op.call("scenario_matrix_run",payload)
+            op.report(result)
+            return result
         try:
             ScenarioRun.model_validate(payload)
         except ValidationError as exc:
@@ -167,30 +231,103 @@ class ScenarioMenu:
             op.notice = ("Wait interrupted. Inspect the original run ID; do not repeat with a new ID.", "warning")
             raise Back() from None
 
-    def new_run(self, plan):
+    def new_run(self, plan, *, confirm=True):
         op, t = self.op, self.t
         op.ready()
-        discovery = op.call("capabilities", {})
+        discovery = op.call("capabilities", {"method": "scenario_run"})
         if not discovery.get("ok"):
             op.report(discovery)
             return
         run_id = discovery["result"]["replay"]["new_id_prefix"] + str(uuid4())
         payload = {"run_id":run_id, **plan}
         validate_plan(payload)
-        if t.choice(["Run new scenario", "Cancel"], prompt=f"{len(plan['steps'])} steps | New run {run_id}") == 0:
-            self.execute(payload)
+        if not confirm or t.choice(["Run new scenario", "Cancel"], prompt=f"{len(plan['steps'])} steps | New run {run_id}") == 0:
+            return self.execute(payload)
+
+    def quick_test(self):
+        op, t = self.op, self.t
+        scope = dict(op.scoped())
+        context = op.topic_arguments(scope)
+        t.line(f"Quick bot test | {scope['network']} / {scope['account']} / {scope['target']}", "title")
+        for key, value in context.items():
+            t.line(f"{key}: {value}")
+        text = t.ask("Message to send")
+        while True:
+            expected = t.ask("Exact expected response text (empty for button-only test)", allow_empty=True, cancel=False)
+            label = t.ask("Expected button text (optional)", allow_empty=True, cancel=False)
+            if expected or label:
+                break
+            t.line("Enter response text or a button to verify.", "warning")
+        button = None
+        if label:
+            row = t.ask("Button row (1-based; default 1)", lambda v: integer(v or "1", 1), allow_empty=True, cancel=False)
+            column = t.ask("Button column (1-based; default 1)", lambda v: integer(v or "1", 1), allow_empty=True, cancel=False)
+            button = (row-1, column-1, label)
+        reply = t.choice(["Match an exact reply to this message",
+                          "Match incoming text/button after observation (unthreaded)"],
+                         prompt="Response correlation") == 0
+        if not reply:
+            t.line("An unthreaded match is not proof that the sent message caused it. Use a unique test response when chats are concurrent.", "warning")
+        timeout = t.ask("Timeout seconds (default 30)", lambda v: seconds(v or "30"), allow_empty=True, cancel=False)
+        plan = quick_bot_plan(scope, text, expected or None, timeout, reply=reply,
+                              button=button, context=context)
+        selection = t.choice(["Run once", "Save reusable definition and run", "Cancel"],
+                             prompt=f"Send to {scope['target']} and verify response?")
+        if selection == 2:
+            return
+        if selection == 1:
+            self.files.save(t.ask("Plan name", nonempty), plan)
+            t.line("Reusable plan saved privately.", "success")
+        return self.new_run(plan, confirm=False)
+
+    def choose_action(self):
+        t = self.t
+        shortcuts = [(label, action) for label, action in COMMON_ACTIONS if action in SCENARIO_ACTIONS]
+        while True:
+            selected = t.choice([label for label, _ in shortcuts] + ["Find an action", "Browse all actions"],
+                                prompt="Scenario action")
+            if selected < len(shortcuts):
+                return shortcuts[selected][1]
+            try:
+                if selected == len(shortcuts):
+                    query = t.ask("Find an action (name or task words)")
+                    actions = search_methods(query, scenario=True)
+                    if not actions:
+                        t.line("No matching actions. Try shorter task words or browse all actions.", "warning")
+                        continue
+                else:
+                    actions = sorted(SCENARIO_ACTIONS)
+                return actions[t.choice(actions, prompt="Matching scenario actions" if selected == len(shortcuts)
+                                        else "All scenario actions")]
+            except Back:
+                continue
 
     def step(self, prior):
         op, t = self.op, self.t
-        actions = sorted(SCENARIO_ACTIONS)
-        action = actions[t.choice(actions, prompt="Scenario action")]
+        action = self.choose_action()
         step_id = op.alias_input("Step ID", [s["id"] for s in prior])
         scope = None
+        from .models import CORE_METHODS, Scope
         if action not in ("assert","fixture"):
-            if op.scope and t.choice(["Use active target", "Select target for this step"]) == 0:
-                scope = dict(op.scope)
+            spec = CORE_METHODS.get(action)
+            if spec is not None and not issubclass(spec.model, Scope):
+                alias, account = op.select_account()
+                scope = {"network": account["network"], "account": alias}
             else:
-                scope = dict(op.select_target())
+                sources = [item for item in prior if item["action"] == "peer_associate"
+                           and isinstance(item.get("scope"), dict)]
+                if sources and action != "backend_assert":
+                    mode = t.choice(["Use configured target", "Use a prior peer association"])
+                else:
+                    mode = 0
+                if mode == 1:
+                    source = sources[t.choice([f"{item['id']} | {item['scope']['account']} / {item['scope']['network']}"
+                                               for item in sources])]
+                    scope = {**source["scope"], "target_from": source["id"]}
+                elif op.scope and t.choice(["Use active target", "Select target for this step"]) == 0:
+                    scope = dict(op.scope)
+                else:
+                    scope = dict(op.select_target())
         model = step_model(action)
         schema = model.model_json_schema()
         required, optional = ARGUMENTS[action]
@@ -204,7 +341,7 @@ class ScenarioMenu:
             finally:
                 op.scope = old
         editor = GuidedValues(t,schema,references=[s["id"] for s in prior] if action != "fixture" else (),
-                              artifact=stage if scope else None)
+                              artifact=stage if scope and "target" in scope else None)
         args = editor.fields(names, required, title=f"{action} optional fields")
         step = {"id":step_id,"action":action,"args":args}
         if scope is not None:
@@ -233,24 +370,38 @@ class ScenarioMenu:
             if action == 0:
                 try:
                     steps.append(self.step(steps))
+                except Back:
+                    pass
                 except TelyxError as exc:
                     op.report({"ok":False,"error":exc.details})
                 continue
             if action == 1:
                 index = t.choice([f"{s['id']} | {s['action']}" for s in steps])
-                edit = t.choice(["Replace step", "Remove step", "Cancel"])
+                edit = t.choice(["Replace step", "Remove step", "Cancel", "Set expected error / success"])
                 if edit == 2:
                     continue
                 try:
-                    updated = steps[:index] + ([self.step(steps[:index])] if edit == 0 else []) + steps[index+1:]
+                    if edit == 3:
+                        step = dict(steps[index])
+                        if t.choice(["Expect success", "Expect an exact error"]) == 0:
+                            step.pop("expect_error", None)
+                        else:
+                            kind = t.ask("Expected Telyx error kind", nonempty)
+                            provider = t.ask("Provider error class (optional)", allow_empty=True, cancel=False).strip()
+                            step["expect_error"] = {"kind": kind, **({"provider_error": provider} if provider else {})}
+                        updated = steps[:index] + [step] + steps[index+1:]
+                    else:
+                        updated = steps[:index] + ([self.step(steps[:index])] if edit == 0 else []) + steps[index+1:]
                     if updated:
                         validate_plan({"run_id":"draft","steps":updated})
                     steps = updated
+                except Back:
+                    pass
                 except TelyxError as exc:
                     op.report({"ok":False,"error":exc.details}, "Invalid step change - previous plan kept")
                 continue
             plan = {"steps":steps}
-            if not t.show("Review scenario plan",json.dumps(redact_json(plan),ensure_ascii=False,indent=2).splitlines()):
+            if not t.show("Review scenario plan",json.dumps(display_plan(plan),ensure_ascii=False,indent=2).splitlines()):
                 continue
             self.files.save(name, plan, record[0] if record else None,
                             expected=record[1] if record else None)
@@ -273,7 +424,7 @@ class ScenarioMenu:
         elif action == 1:
             self.author((path,value))
         elif action == 2:
-            t.show(value["name"],json.dumps(value["plan"],ensure_ascii=False,indent=2).splitlines())
+            t.show(value["name"],json.dumps(display_plan(value["plan"]),ensure_ascii=False,indent=2).splitlines())
         else:
             if t.choice(["Remove reusable definition only", "Cancel"]) == 0:
                 self.files.remove(path, value)

@@ -192,13 +192,65 @@ class EnrollmentRecoveryTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(invalid, 0)
                 self.assertEqual(len(entries), 1)
                 path, record = entries[0]
-                self.assertEqual(record, {"kind": "enrollment", "network": "main", "session": session})
+                self.assertEqual(record, {"kind": "enrollment", "network": "main", "session": session, "api_file": str(self.api.resolve())})
                 self.assertEqual(path.stat().st_mode & 0o777, 0o600)
                 self.client.disconnect.assert_awaited_once()
                 self.client.send_code_request.assert_awaited_once()
                 self.assertEqual(self.client.sign_in.await_count, 0 if stage == "send_code_request" else 1)
                 member.side_effect = None
                 Recovery(self.state).forget(path)
+
+    async def test_locator_publication_failure_preserves_session_without_login(self):
+        for committed in (False,True):
+            self.client.reset_mock()
+            terminal=Mock()
+            terminal.secret.return_value="+10000000000"
+            remember=Recovery.remember
+            def fail(record,*args,**kwargs):
+                if committed:
+                    remember(record,*args,**kwargs)
+                raise OSError("private recovery failure")
+            with patch.object(Recovery,"remember",fail):
+                with self.assertRaisesRegex(TelyxError,"enrollment_recovery_unconfirmed") as caught:
+                    await enroll_existing(self.state,self.api,terminal,network="main",factory=self.factory)
+            details=caught.exception.details
+            self.assertFalse(details["login_submitted"])
+            self.assertNotIn("private recovery failure",str(details))
+            session=Path(details["retained_session"])
+            self.assertTrue(session.is_file())
+            self.client.send_code_request.assert_not_awaited()
+            self.client.sign_in.assert_not_awaited()
+            self.client.disconnect.assert_awaited_once()
+            entries,invalid=Recovery(self.state).records("enrollment")
+            self.assertEqual(invalid,0)
+            self.assertEqual(len(entries),int(committed))
+            if committed:
+                self.assertEqual(entries[0][1]["session"],str(session))
+                Recovery(self.state).forget(entries[0][0])
+
+    async def test_immediate_native_authorization_and_identity_mismatch(self):
+        from telyx.config import FileLease
+        terminal=Mock()
+        terminal.secret.return_value="+10000000000"
+        for acknowledged,kind in ((types.auth.Authorization(types.User(101,is_self=True)),None),
+            (types.auth.Authorization(types.User(999,is_self=True)),"enrollment_identity_mismatch"),
+            (types.auth.Authorization(types.UserEmpty(101)),"enrollment_identity_mismatch"),
+            (types.auth.AuthorizationSignUpRequired(),"enrollment_existing_account_required")):
+            self.client.reset_mock()
+            self.client.send_code_request.return_value=types.auth.SentCodeSuccess(acknowledged)
+            if kind:
+                with self.assertRaisesRegex(TelyxError,kind) as caught:
+                    await enroll_existing(self.state,self.api,terminal,network="main",factory=self.factory)
+                session=caught.exception.details["retained_session"]
+            else:
+                session,uid=await enroll_existing(self.state,self.api,terminal,network="main",factory=self.factory)
+                self.assertEqual(uid,101)
+            self.client.sign_in.assert_not_awaited()
+            self.client.send_code_request.assert_awaited_once()
+            self.client.disconnect.assert_awaited_once()
+            FileLease(Path(session)).close()
+            self.assertTrue(Path(session).is_file())
+            Recovery(self.state).forget_session("main",session)
 
 
 class RegistrationRecoveryTests(unittest.TestCase):
@@ -210,7 +262,7 @@ class RegistrationRecoveryTests(unittest.TestCase):
             client.return_value = SimpleNamespace(test_mode=False)
             client.get_me.return_value = SimpleNamespace(id=101, bot=False)
             client.send_code_request.return_value = SimpleNamespace(phone_code_hash="synthetic")
-            t, output = scripted("1\n1\nalice\n2\napi.json\n1\n", tty=True)
+            t, output = scripted("1\n1\n1\nalice\n2\napi.json\n1\n", tty=True)
             t.secret = Mock(side_effect=["+10000000000", "synthetic-code"])
             op = Operator(state, t)
             async def login(*args, **kwargs):
@@ -306,7 +358,7 @@ class TerminationRecoveryTests(unittest.IsolatedAsyncioTestCase):
                         self.assertIsNone(proc.returncode)
                         await asyncio.sleep(.02)
                 if kind == "operation":
-                    inputs = "8\n1\n1\n3\n2\nsynthetic-payload\n"
+                    inputs = "8\n1\n1\n3\n2\n1\nsynthetic-payload\n"
                 else:
                     plan = state / "plan.json"
                     plan.write_text(json.dumps({"run_id": "retained-run", "steps": [

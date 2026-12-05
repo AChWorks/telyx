@@ -11,17 +11,16 @@ import os
 from pathlib import Path
 import sys
 
-from .config import TelyxError, configure, state_directory
+from .config import TelyxError, configure, state_directory, xdg_base_directory
 from .diagnostic import exception_details
 from .surface import PUBLIC_METHODS
-from .local_api import request, serve
-from .mcp_adapter import serve_stdio, serve_mcp
+from .local_api import request
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state", type=Path,
-                        default=Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "telyx")
+                        default=xdg_base_directory("XDG_STATE_HOME", ".local/state") / "telyx")
     sub = parser.add_subparsers(dest="command")
     sub.add_parser("serve", help="Run the shared session core and private HTTP API")
     sub.add_parser("status", help="Discover the running core and configured identities")
@@ -30,10 +29,23 @@ def main():
     sub.add_parser("enroll", help="Guided operator login or adoption of an enrolled account")
     edit = sub.add_parser("configure", help="Validate and install a private account configuration with the core stopped")
     edit.add_argument("file", type=Path)
+    backup = sub.add_parser("backup",help="Create, verify or restore a private offline state snapshot")
+    backup.add_argument("action",choices=("create","verify","restore"))
+    backup.add_argument("snapshot",type=Path)
     retention = sub.add_parser("retention", help="Preview or explicitly apply configured retention with the core stopped")
     retention.add_argument("--apply", action="store_true", help="Apply the previewed retention policy and reclaim storage")
     call = sub.add_parser("call", help="Invoke a method with a JSON object on stdin")
     call.add_argument("method", choices=sorted(name for name in PUBLIC_METHODS if name != "status"))
+    poll = sub.add_parser("poll-updates", help="Capture native bot updates into the Journal, optionally consume captured pages")
+    poll.add_argument("--network", choices=("main","test"), required=True)
+    poll.add_argument("--account", required=True)
+    poll.add_argument("--target", required=True)
+    poll.add_argument("--limit", type=int)
+    poll.add_argument("--wait-seconds", type=int, default=20)
+    poll.add_argument("--timeout-seconds", type=float, default=30.0)
+    poll.add_argument("--follow", action="store_true", help="Keep polling while pages can be processed")
+    poll.add_argument("--acknowledge", action="store_true",
+                      help="Own polling and acknowledge every complete authorized captured page after emitting it")
     mcp = sub.add_parser("mcp", help="Run an independent MCP adapter to the local core")
     mcp.add_argument("--transport", choices=("stdio", "streamable-http"), default="stdio")
     tunnel = sub.add_parser("tunnel", help="Manage the optional local Secure MCP Tunnel")
@@ -49,6 +61,12 @@ def main():
             from .operator import interactive
             return interactive(args.state, enroll=args.command == "enroll",
                                offer_tunnel=getattr(args, "offer_tunnel", False))
+        if args.command=="backup":
+            from .backup import create, verify, restore
+            result=(create(args.state,args.snapshot) if args.action=="create" else
+                    verify(args.snapshot) if args.action=="verify" else restore(args.state,args.snapshot))
+            print(json.dumps(result,ensure_ascii=False),flush=True)
+            return 0 if result.get("ok") else 1
         state = state_directory(args.state, create=args.command == "configure")
         if args.command == "configure":
             print(json.dumps(configure(state, args.file.expanduser().absolute()), ensure_ascii=False))
@@ -66,10 +84,28 @@ def main():
             result = cleanup(state, apply=args.apply)
             print(json.dumps(result, ensure_ascii=False))
             return 0 if result.get("ok") else 1
+        if args.command == "poll-updates":
+            from .polling import consume_updates
+            from pydantic import ValidationError
+            options={key:getattr(args,key) for key in
+                ("network","account","target","limit","wait_seconds","timeout_seconds")}
+            def emit(value):
+                print(json.dumps(value,ensure_ascii=False),flush=True)
+            try:
+                result=asyncio.run(consume_updates(state,options,follow=args.follow,
+                                                   acknowledge=args.acknowledge,emit=emit))
+            except ValidationError as exc:
+                from .models import BotActorUpdates
+                from .diagnostic import validation_issues
+                raise TelyxError("invalid_request",issues=validation_issues(exc,BotActorUpdates)) from None
+            emit({"phase":"finished",**result})
+            return 0 if result.get("ok") else 1
         if args.command == "serve":
+            from .local_api import serve
             asyncio.run(serve(state))
             return 0
         if args.command == "mcp":
+            from .mcp_adapter import serve_stdio, serve_mcp
             if args.transport == "stdio":
                 asyncio.run(serve_stdio(state))
             else:

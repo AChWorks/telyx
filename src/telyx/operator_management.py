@@ -11,7 +11,7 @@ import os
 import asyncio
 import sqlite3
 
-from .config import FileLease, TelyxError, atomic_write, private_stat
+from .config import TelyxError, atomic_write, private_stat
 from .operator import nonempty, integer
 from .operator_credentials import CredentialFiles, hidden_value
 from .recovery import sync_directory
@@ -111,10 +111,8 @@ class ManagementMenu:
                 affected = refs.get(str(path), [])
                 if affected and t.choice(["Use new application for " + ", ".join(affected),
                                           "Keep both applications without changing accounts"]) == 0:
-                    def mutate(data):
-                        for alias in affected:
-                            data["accounts"][alias]["api_file"] = replacement
-                    op.edit_credential_registry(mutate, baseline=baseline, retained_path=replacement)
+                    op.reassign_applications({alias:replacement for alias in affected},
+                                             baseline=baseline,retained_path=replacement)
                 t.line("Previous credentials retained; the old application can be removed when unused.", "success")
                 t.pause()
             elif selected == 1:
@@ -127,30 +125,19 @@ class ManagementMenu:
                     t.line("Application is in use. Reassign its accounts before removing it.", "warning")
                     t.pause()
                     continue
+                info = private_stat(path.parent, directory=True)
+                recovery = self.files.application_recovery(path.parent.name)
+                if recovery["related"]:
+                    t.line(f"{recovery['related']} retained enrollment reference(s) use this application. "
+                           "Session files and references are kept; recovery may require another application.",
+                           "warning")
+                if recovery["legacy"] or recovery["invalid"]:
+                    t.line("Some retained recovery references have unknown application associations.",
+                           "warning")
                 if t.choice(["Remove this unused local application", "Cancel"]) != 0:
                     continue
-                # Recheck references under the same ownership as configure.
-                with op.offline_owner():
-                    lease = FileLease(op.state / "core.lock", create=True)
-                    try:
-                        accounts = op.read_registry()[0]["accounts"]
-                        if any((op.state / Path(a["api_file"]).expanduser()).resolve() == path.resolve()
-                               for a in accounts.values()):
-                            raise TelyxError("registry_changed")
-                        current, _ = self.files.applications()
-                        if str(path) not in current:
-                            raise TelyxError("registry_changed")
-                        private_stat(path.parent, directory=True)
-                        if set(p.name for p in path.parent.iterdir()) != {"name", "api.json"}:
-                            raise TelyxError("credential_storage_failed")
-                        for item in (path, path.parent / "name"):
-                            private_stat(item)
-                        path.unlink()
-                        (path.parent / "name").unlink()
-                        path.parent.rmdir()
-                        sync_directory(path.parent.parent)
-                    finally:
-                        lease.close()
+                op.remove_application(path.parent.name, (info.st_dev, info.st_ino),
+                                      baseline=baseline, expected_recovery=recovery["signature"])
                 t.line("Unused application removed locally.", "success")
                 t.pause()
 
@@ -169,25 +156,101 @@ class ManagementMenu:
         baseline = op.read_registry()
         alias, account = self.select_account(baseline)
         t.line(f"Account: {alias} ({account['network']})", "title")
-        t.line("Dedicated bot provisioning: " + ("Granted" if account.get("allow_provisioning") else "Not granted"))
+        grant = account.get("ai_access")
+        t.line("AI access: " + (grant["mode"].replace("_", " ").title() if grant
+                                 else "Registered peers only"))
         action = t.choice(["Change API application", "Adopt replacement authorized session",
-                           "Change dedicated bot provisioning grant"])
+                           "Configure AI access"])
+        if action == 2:
+            self.access(alias, account, baseline)
+            return
         updates = {}
         if action == 0:
             updates["api_file"] = op.choose_api_file(baseline[0]["accounts"])
         elif action == 1:
             t.line("Use only a session for this same account and network. Existing session is retained.", "warning")
             updates["session_file"] = t.ask("Path to authorized session", op.session_path)
-        else:
-            t.line("Grant permits AI to prepare and manage new dedicated bot intents on this account; existing target access is unchanged.")
-            grant = t.choice(["Grant dedicated bot provisioning", "Revoke future provisioning"]) == 0
-            updates["allow_provisioning"] = grant
         if all(account.get(key) == value for key, value in updates.items()):
             return
         if t.choice(["Save account changes", "Cancel"]) != 0:
             return
-        op.edit_registry(lambda data: data["accounts"][alias].update(updates), baseline=baseline,
-                         verify=self.verify_registration(alias) if action == 1 else None)
+        if action==0:
+            op.reassign_applications({alias:updates["api_file"]},baseline=baseline)
+        else:
+            op.replace_account_session(alias,updates["session_file"],baseline=baseline,
+                                       verify=self.verify_registration(alias))
+
+    def access(self, alias, account, baseline):
+        from .surface import PUBLIC_METHODS
+        from .config import AccountAccess
+        op, t = self.op, self.t
+        scope = {"network": account["network"], "account": alias}
+        previous = account.get("ai_access")
+        t.line("The local operator remains separate from delegated AI access.", "muted")
+        choice = t.choice(["Full Management - all supported methods, including bot creation",
+                           "Custom Access - choose methods and peers",
+                           "Read Only - no delegated write or mutation",
+                           "Registered peers only - remove account-wide grant"])
+        if choice == 3:
+            grant = None
+        elif choice != 1:
+            grant = {"mode": "full_management" if choice == 0 else "read_only"}
+        else:
+            methods = sorted(set(PUBLIC_METHODS) | {"backend_assert"})
+            selected = set(previous.get("methods") or []) if previous else set()
+            def redraw():
+                t.clear()
+                t.line(f"Custom methods | {alias} / {account['network']}", "title")
+                t.line(f"{len(selected)} of {len(methods)} selected", "muted")
+            while True:
+                redraw()
+                index = t.choice(["Done", "Select all", "Clear selection"] +
+                                 [f"[{'x' if m in selected else ' '}] {m}" for m in methods],
+                                 redraw=redraw)
+                if index == 0:
+                    break
+                if index == 1:
+                    selected = set(methods)
+                elif index == 2:
+                    selected.clear()
+                else:
+                    method = methods[index - 3]
+                    selected.symmetric_difference_update({method})
+            def parse_ids(value):
+                try:
+                    ids = [int(part.strip()) for part in value.split(",") if part.strip()]
+                except ValueError:
+                    raise ValueError("Enter comma-separated signed Telegram peer IDs.") from None
+                if 0 in ids or len(ids) != len(set(ids)):
+                    raise ValueError("Use distinct nonzero marked peer IDs.")
+                return ids
+            t.line("Choose which native identities the selected methods may access.")
+            peers = None
+            if t.choice(["All peers on this account", "Specific peer IDs only"]) == 1:
+                current = previous.get("peer_ids") if previous else None
+                if current is not None:
+                    t.line("Current IDs: " + ", ".join(map(str, current)), "muted")
+                peers = t.ask("Marked peer IDs, comma separated (blank = none)",
+                              parse_ids, allow_empty=True, cancel=False)
+            grant = {"mode": "custom_access", "methods": sorted(selected), "peer_ids": peers}
+        normalized = AccountAccess.model_validate(grant).model_dump(exclude_none=True) if grant is not None else None
+        t.line(f"Account: {alias} / {account['network']}", "title")
+        t.line("Requested: " + (normalized["mode"].replace("_", " ").title() if normalized else
+                                 "Registered peers only"))
+        if grant and grant["mode"] == "custom_access":
+            t.line("Methods: " + (", ".join(grant["methods"]) or "None"))
+            t.line("Peers: " + ("All" if grant["peer_ids"] is None else
+                               ", ".join(map(str, grant["peer_ids"])) or "None"))
+        t.line("Already submitted Telegram operations are not undone by an access change.", "muted")
+        if t.choice(["Save access", "Cancel"]) != 0:
+            return
+        op.snapshot()
+        if op.running:
+            op.report(op.call("operator_access_set", {**scope, "expected": previous, "grant": grant}),
+                      "AI access")
+        else:
+            op.edit_registry(lambda data: data["accounts"][alias].update(ai_access=grant), baseline=baseline)
+        op.snapshot()
 
     def targets(self):
         op, t = self.op, self.t
@@ -214,7 +277,7 @@ class ManagementMenu:
             alias, account = self.select_account(baseline)
             names = list(account["targets"])
             target = names[t.choice([f"{name} | {account['targets'][name].get('kind','bot')} | "
-                                     f"{account['targets'][name].get('username') or account['targets'][name].get('peer_id')}"
+                                     f"{account['targets'][name].get('username') or account['targets'][name].get('peer_id') or account['targets'][name].get('bot_id')}"
                                      for name in names], prompt="Select local registration")]
             entry = account["targets"][target]
             scope = {"network":account["network"],"account":alias,"target":target}
@@ -223,15 +286,11 @@ class ManagementMenu:
                 # are checked against the journal on actual verification.
                 t.line("The original identity remains bound. For a different peer use a new alias.", "warning")
                 if entry.get("provision_id") and not entry.get("bot_id"):
-                    if account.get("allow_provisioning"):
-                        username = t.ask("Correct intended bot username", nonempty)
-                        if t.choice(["Save prepared username", "Cancel"]) == 0:
-                            op.ready()
-                            op.scope = scope
-                            op.perform("target_update", {"provision_id":entry["provision_id"],"username":username})
-                    else:
-                        t.line("Pending creation: restore the provisioning grant or remove this registration locally.", "warning")
-                        t.pause()
+                    username = t.ask("Correct intended bot username", nonempty)
+                    if t.choice(["Save prepared username", "Cancel"]) == 0:
+                        op.ready()
+                        op.scope = scope
+                        op.perform("target_update", {"provision_id":entry["provision_id"],"username":username})
                     continue
                 name = t.ask("New username (blank keeps numeric peer selector)",
                              allow_empty=True, cancel=False)
@@ -255,7 +314,7 @@ class ManagementMenu:
             t.line("Telegram peer, bot, token files and journal evidence are retained.")
             if t.choice(["Remove local registration", "Cancel"]) != 0:
                 continue
-            if entry.get("provision_id") and account.get("allow_provisioning") and not hooks:
+            if entry.get("provision_id") and not hooks:
                 op.ready()
                 op.scope = scope
                 op.perform("target_remove", {"provision_id":entry["provision_id"]})
@@ -296,10 +355,6 @@ class ManagementMenu:
         target = op.alias_input("New target alias", account["targets"])
         username = t.ask("Intended bot username", nonempty)
         scope = {"network":account["network"],"account":alias,"target":target}
-        if not account.get("allow_provisioning"):
-            t.line("The selected account has no provisioning grant. Set it in Edit account / provisioning authority.", "warning")
-            t.pause()
-            raise Back()
         op.ready()
         op.scope = scope
         result = op.perform("target_prepare", {"username":username})
@@ -308,7 +363,15 @@ class ManagementMenu:
             return scope, username
         raise Back()
 
-    def create_bot(self):
+    def manager_target(self,scope):
+        account=self.op.read_registry()[0]["accounts"][scope["account"]]
+        managers=[alias for alias,entry in account["targets"].items()
+                  if alias!=scope["target"] and entry.get("token_file") and entry.get("kind","bot")=="bot"]
+        if not managers:
+            raise TelyxError("managed_bot_manager_target_required")
+        return managers[self.t.choice(managers,prompt="Select the configured manager bot")]
+
+    def create_bot(self, *, managed=False):
         op, t = self.op, self.t
         action = t.choice(["Create from prepared target", "Prepare and create new dedicated bot"])
         if action == 0:
@@ -320,5 +383,8 @@ class ManagementMenu:
         else:
             scope, username = self.prepare_bot()
         name = t.ask("New bot display name", nonempty)
+        extra={}
+        if managed:
+            extra["manager_target"]=self.manager_target(scope)
         if t.choice(["Create " + username + " on " + scope["network"], "Cancel"]) == 0:
-            op.perform("bot_create", {"username":username,"name":name})
+            op.perform("bot_create", {"username":username,"name":name,**extra})

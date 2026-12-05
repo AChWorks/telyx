@@ -15,6 +15,9 @@ remote entry point; no global Python package install is performed. The remote
 bootstrap downloads an exact Git commit into a temporary source directory,
 checks the fetched commit identity, calls the existing checkout installer,
 and removes only that temporary source on normal exit or handled interruption.
+The bootstrap discards inherited Git repository/index/object-store selectors
+so that a caller's existing checkout is not changed; ordinary Git network
+configuration remains available.
 The persistent environment defaults to `${XDG_DATA_HOME:-$HOME/.local/share}/telyx/venv`;
 `--venv` can reuse another compatible environment. The initial default private state
 remains `${XDG_STATE_HOME:-$HOME/.local/state}/telyx`; an explicit `--state`
@@ -65,14 +68,47 @@ cases it reports what must be installed rather than guessing or elevating.
 
 For Python packages it uses the declared requirements and pip's normal
 only-if-needed strategy, not forced dependency reinstall/upgrade. Missing
-pip in an existing environment is bootstrapped locally if possible. A
-matching source fingerprint, installed source parity, dependency check
+pip in an existing environment is bootstrapped locally if possible. Before
+an actual package install, the installer asks pip to satisfy the advisory
+remediation recommendation (pip >= 26.2) in the selected virtual environment,
+without upgrading already sufficient pip or any runtime dependency for this
+check. This covers the reviewed installation-tool advisories, including
+[CVE-2026-8643](https://github.com/advisories/GHSA-wf93-45jw-7689) and
+[CVE-2026-13346](https://github.com/advisories/GHSA-qwm4-qh6w-59xr).
+The check uses the existing configured index, wheelhouse and constraints;
+it does not bypass offline or private sources. If the recommended pip
+wheel is unavailable, the installer warns and may continue with the
+existing functional pip. The operator can install a reviewed pip wheel
+using the selected environment's Python and existing trusted sources,
+or prepopulate the offline wheelhouse before retrying. This is not a
+minimum runtime version or a guarantee that arbitrary packages/indexes
+are trustworthy. Use trusted source and package repositories; pip can
+execute package build/install code. A no-op installation performs no
+tooling upgrade. A matching source fingerprint, installed source parity, dependency check
 and CLI smoke test skip package installation entirely. A changed checkout
 updates Telyx and only the dependencies needed to meet its requirements.
 An incompatible or damaged existing environment is not deleted; choose
 another path with --venv or repair it. A failed package update is reported;
 private account state is not reset and a failed environment is not claimed
 ready. Build isolation may fetch the declared build requirements when needed.
+The installer holds an OS-released exclusive lease on the selected venv
+directory across package installation, recovery and launcher registration.
+Concurrent installers for that same environment must finish separately;
+a failure or normal exit releases the lease without stale lock files.
+A new environment is published with its lease already held and a
+private initialization record for the selected path. If initialization
+is interrupted, retry the same verified installer and path; only a
+matching installer-owned initialization can be resumed. Unrelated
+directories and damaged user-managed environments are preserved.
+The lease is released before the interactive menu. A failed install may leave
+partially updated packages; correct the reported failure and rerun the
+verified installer. The existing managed-service recovery record is
+retained until package verification and service restoration succeed.
+When a previous package replacement left the installed CLI unusable,
+the trusted source installer can reestablish the stopped/disabled
+state using the same verified managed-unit transaction, without loading
+the damaged runtime or changing private account state. Conflicting unit
+ownership, setup state or an invalid recovery record stops that repair.
 
 On a capable TTY, successful installation/update (including an already-ready
 environment) opens the full-screen menu, clearing the visible screen and
@@ -153,6 +189,14 @@ service files.
 Re-register from the trusted release if a later release changes the shared
 launcher itself. Routine package updates as the selected owner retain the
 same system command, state and user service identity.
+The installer and launcher select the current owner's XDG service context,
+even when invoked through an administrator's inherited login environment.
+Usable custom XDG directories are preserved; a relative or inaccessible
+foreign base directory is not used as an owner default. The effective
+runtime is selected again on each invocation because the user manager's
+runtime may be absent until login/linger starts it. A foreign D-Bus address
+is never inherited for the managed service operation. Explicit installation
+paths and existing registration identity remain unchanged.
 
 ### Existing root-owned installations
 
@@ -302,7 +346,7 @@ service, Select active target and MCP Tunnel Management.
   uses plain text without screen-control sequences.
 - Select **Main Network** or **Test Network**, then **Sign in to existing
   account** or **Adopt existing authorized session** in the trusted operator
-  terminal. Select or create your
+  terminal. Under Sign in, select **Phone code** or **QR code**. Select or create your
   Telegram API application from [my.telegram.org](https://my.telegram.org): choose
   **Add new API application**, enter its name and positive API ID, then the
   hidden API Hash. Telyx creates and saves its private files automatically.
@@ -311,21 +355,43 @@ service, Select active target and MCP Tunnel Management.
   existing API JSON file (advanced)** to use an already prepared owner-only
   file in place. The registry continues to store references; application
   credentials are not exposed through the Core API or MCP.
-  New login uses a unique private session directory, visible local entry of
-  the phone and login code, hidden two-step verification password, actual
-  network/user verification and no automatic code resend or network fallback.
-  Use a trusted, unrecorded terminal: entered values are not written to
-  application logs, recovery references, API or MCP responses.
+  New login uses a unique private session directory, actual network/user
+  verification and hidden two-step verification password in both methods.
+  Phone-code login uses visible local phone/code entry, without automatic
+  resend. QR login uses a local pure-Python QR encoder (no image files or
+  external QR service), renders the code in the trusted terminal's screen
+  and listens for the native Telegram login-token update. In an already
+  signed-in Telegram app on the chosen network, open Settings > Devices >
+  Link Desktop Device, scan the code and approve the requested session.
+  Follow the terminal's resize guidance if needed. The QR refreshes on
+  native token expiry, not on transport uncertainty; Enter or Ctrl+C
+  cancels the wait. The code is cleared on expiry, acceptance or cancel.
+  Screen-capable interactive TTYs are required for this visual method;
+  use Phone code if unavailable. NO_COLOR continues to disable semantic
+  colors, not the black/white QR symbol. Neither method falls back to the
+  other network. Use a trusted, unrecorded terminal: authentication values
+  and QR tokens are never written to application logs, recovery references,
+  API or MCP responses.
   Explicit provider-directed DC migration continues the same rejected
   request after native Telethon switches DC; ambiguous server or transport
   failures are not retried by the enrollment layer. Provider rejection
   permits the operator to correct the code/password; expired or uncertain
-  login is not silently retried. The private session locator is saved
-  before the first login-code request and remains available after
-  interruption, including before registry registration. Adopt only after
+  phone-code login is not silently retried. QR expiry refresh follows the
+  [native QR protocol](https://core.telegram.org/api/qr-login); an ambiguous
+  export/import response is not retried. The private session locator is saved
+  before the first code request or QR export and remains available after
+  interruption, including before registry registration. A local locator
+  publication failure retains the session and reports that no login was
+  submitted; an inconsistent native authorization/user result is not
+  registered. Adopt only after
   verifying the intended session. A verified fresh login clears its recovery
-  reference after registration. Offline adoption keeps the reference until
+  reference after registration. Adoption keeps the reference until
   **Verify account identity** confirms the selected network and user.
+  When the current Core is running, adding an independent account uses its
+  existing private operator socket and acquires the new session lease
+  without interrupting other accounts. An exact registry version is checked;
+  a lost commit response is reconciled against the exact saved entry,
+  never by requesting a new Telegram login.
   For Test Network, create the account using the official Telegram client
   first; Telyx does not register Telegram accounts. On iOS, tap Settings ten
   times, then Accounts > Login to another account > Test. See the
@@ -340,16 +406,77 @@ service, Select active target and MCP Tunnel Management.
   **Remove account** to remove only the selected local registry entry. Review
   its target/backend-hook reference counts and confirm. The Telegram account,
   session file, credentials, backend evidence and journal remain intact.
-  Adopt the retained session again if needed; use the original alias only
-  for the same identity. Existing ownership and atomic registry checks apply.
+  A running Core disconnects and releases only the selected idle account;
+  other accounts and their active operations remain available. Adopt the
+  retained session again if needed; use the original alias only for the same
+  identity. Existing ownership and atomic registry checks apply.
   **API applications** lists saved/imported applications and their account
   references, supports new applications, replacement/reassignment, rename,
   and removal of unused managed applications. Existing referenced
-  credentials are preserved. **Edit account / provisioning authority**
+  credentials are preserved. Removing an unused managed application uses the
+  existing live Core and the existing confirmation. Active enrollment and
+  registered accounts retain their application; retained recovery references
+  are shown before confirmation and are not discarded by removal.
+  Application reassignment uses the running
+  Core without restarting unrelated accounts; a changed application
+  reconnects only its selected idle session on the next native request.
+  **Edit account / AI access**
   changes the selected account's API application, verifies a replacement
-  authorized session before publishing it, and grants/revokes dedicated
-  AI-assisted bot provisioning. See [lifecycle](LIFECYCLE.md#ai-assisted-dedicated-target-provisioning).
-- **Targets & bot lifecycle > Manage target registrations** adds existing
+  authorized session before publishing it, and configures unified AI access.
+  Session replacement preserves the previous file, transfers only the selected
+  idle account owner and does not restart Core; verification failure preserves
+  the existing registration.
+  **Configure AI access** selects Full Management (including bot creation),
+  Custom Access (methods and native marked peer IDs), Read Only
+  or existing registered-peer access. Review the selected account and grant
+  before saving. A running Core applies this local access change without
+  restarting its session; previously submitted effects are not cancelled.
+  No change is made when cancelled. See [lifecycle](LIFECYCLE.md#ai-assisted-dedicated-target-provisioning).
+- **Peers & membership** selects an enrolled account, browses or searches
+  actual dialogs, and resolves an exact marked ID or public username.
+  Native result pages and terminal display pages are distinct; partial
+  provider results are labeled. Selecting a verified peer automatically
+  reuses or creates its local association and makes it the active target;
+  this does not change remote membership. **Selected peer membership**
+  verifies identity, reads own role/membership, joins an ordinary
+  channel/supergroup or leaves a group/channel. Pending approval and
+  uncertain provider outcomes are shown separately. The original operation
+  ID is retained for recovery. **Inspect private invitation** accepts a
+  hidden private invite hash/link and previews the actual provider response.
+  Cancel leaves membership unchanged; joining explicitly submits the
+  invitation and shows the verified, pending or uncertain result. Paid
+  subscription invitations do not trigger purchases. After verified join,
+  the peer can be selected as a local association. **Inspect account
+  operation** recovers the original account-scoped operation ID without
+  requiring a target. The **Accounts & sessions** task groups expose profile/preferences,
+  privacy/security/session authorizations, contacts, Close Friends, blocklists,
+  folders/shared invitations, Business configuration, connected bot/peer
+  state, owned Business chat links and text, file and contact/location Quick Replies,
+  native autosave and autodownload settings, transient own presence, profile
+  photo/video inventory and lifecycle, saved notification sound inventory and
+  upload/removal, notification category/peer/topic sound choice and native
+  exception inventory, entitlement and Stars
+  inspection using the same typed Core contracts. Account-owned file operations
+  accept inline content or an existing staged artifact and its explicit source
+  scope. Paid operations are not
+  triggered by inspection. Dialog, topic and user-thread read/notification
+  groups expose their exact native unread alert actions. They work without a target when account-scoped.
+  **Peers & membership** additionally exposes native creation, chat settings,
+  participants, invite administration, forum topics, monoforum reads and
+  Community management. Select a newly created verified peer to associate it
+  locally. Private invitations retain their existing explicit hidden-input
+  and reference-based paths.
+- **Accounts & sessions > Sessions & security > Log out current Telyx session**
+  reads the current verified device for the selected network and account.
+  Review the consequence and confirm or cancel. Only that exact authorization
+  is eligible. Telegram logout ends the remote authorization; the local session
+  file, registry, access grants and history are retained. Re-enroll or replace
+  with verified same-actor identity before reuse. A native acknowledgement is
+  shown separately from local disconnect and identity invalidation, which may
+  be unconfirmed. Recover an uncertain operation by its original operation ID
+  via the existing account-scoped recovery path; do not repeat it blindly.
+  This action is private to the local operator, not a public AI or scenario tool.
+- **Targets & bot lifecycle > Inventory > Manage target registrations** adds existing
   bots or explicit group/channel peers, edits selectors, and removes local
   registrations. Group/channel registration and changed selectors are
   verified before publication. Local removal preserves remote peers,
@@ -357,7 +484,7 @@ service, Select active target and MCP Tunnel Management.
   Prepared bot targets can be created and corrected through the live Core;
   retained creation/rotation credentials can be reconciled using the
   original operation ID.
-- **Targets & bot lifecycle > Inspect bot / Configure bot setting**
+- **Targets & bot lifecycle > Settings > Inspect bot / Configure bot setting**
   provides guided forms for the supported typed settings: names and
   descriptions (language selection), commands (audience and language),
   Menu Button & Mini App (default or selected account), native features,
@@ -366,7 +493,7 @@ service, Select active target and MCP Tunnel Management.
   patches include native observed compatible boolean fields; omitted
   fields are not intentionally changed. Command lists are replacements,
   with guided entry, JSON entry or explicit clear.
-- **Webhook Management** is available on both configured networks, with
+- **Targets & bot lifecycle > Integrations > Webhook Management** is available on both configured networks, with
   inspection, configuration, removal, delivery diagnostics and a local
   private secret entry/reference. The selected account determines the
   provider network; the terminal does not choose another route. The
@@ -390,11 +517,26 @@ service, Select active target and MCP Tunnel Management.
   target before reusing it through the advanced file option. Media, public
   certificates, existing sessions, advanced registry imports and imported
   scenario plans still take real file inputs.
-- Chat history displays message IDs, text, media summaries and keyboard
+- **Interactive chat** groups history/search, send/reply/media, forward/copy,
+  draft/read/notifications and native interactions. The verified active forum
+  topic or monoforum user thread is retained for the exact selected peer and
+  passed to supported operations; switching peers clears it. Peer-wide
+  operations are identified separately. Draft/read controls match the
+  conversation kind. Native-options send forms allow selection of an eligible
+  Send As identity for the operation. Telegram may persist the choice as
+  its chat default; inspect or intentionally set that default through the
+  existing Native interactions actions.
+  Chat history displays message IDs, text, media summaries and keyboard
   labels. Select a current observed inline callback or ordinary reply-keyboard
   button, or explicitly enter contact/location test data for a supported
   request button. Client-only buttons (for example URL and Mini App) display
-  their metadata rather than pretending to invoke a client. Send
+  their metadata rather than pretending to invoke a client. The selected
+  topic or user thread is also carried into attachment capture/read/staging,
+  artifact management and current keyboard actions. Native interactions
+  includes scheduled file and contact/location creation/replacement and free
+text/file/contact/location suggested-post proposal/read/decision; the existing
+  confirmation distinguishes approval that can publish or schedule content.
+  Send
   text/slash commands verbatim, reply, edit/delete an exact outgoing message,
   construct native UTF-16 formatting spans, send media/album/voice/video
   notes, inspect an attachment digest, read events or wait with exact
@@ -404,8 +546,22 @@ service, Select active target and MCP Tunnel Management.
 - Token rotation/deletion retains the existing exact-target confirmation
   and lifecycle checks. All new settings and chat forms use the same
   mutation/recovery path, not a second network client.
-- **Scenarios** builds reusable typed plans with explicit scopes, native
-  action arguments, assertions and prior-step result references. Save, edit,
+- In native task menus, use `s` (Find an action) to search the current
+  action group by its labels, method names and descriptions. Search returns
+  the original typed action in the same selected scope. Back returns to
+  the full group, and existing numeric choices and paging remain available.
+- **Scenarios > Quick bot test** sends a message and verifies expected
+  incoming text and/or a button at a selected row/column using an ordinary
+  checkpoint/send/wait scenario. It shows the selected network/account/target
+  and any selected topic/thread, supports a user-chosen timeout, exact reply
+  correlation or an explicitly unthreaded observation, and can save the
+  definition for later runs. Unthreaded evidence does not prove causality;
+  use a unique expected response for concurrent chats. No button is clicked
+  by this test. Inspect the original run after interruption.
+- **Scenarios > Build reusable scenario** presents common actions, Find an
+  action (shared task-word search) and Browse all actions. The existing
+  typed forms, explicit scopes, native action arguments, assertions and
+  prior-step result references remain. Save, edit,
   inspect and run definitions, browse recorded runs and recover the
   exact retained run plan. JSON import remains available. Private authored
   definitions and original run inputs are kept separately from Core
@@ -470,3 +626,27 @@ PTY termination tests with delayed local responses verify operation/run
 lookup after reopening without repeating the original effect.
 No synthetic account or local client test proves live Telegram enrollment,
 second-account behavior or actual ChatGPT connection.
+
+### Bot actor and Managed Bot tasks
+
+Use **Targets & bot lifecycle > Integrations > Bot actor operations** to
+verify an actor, inspect chat/member/Business state, observe pending updates
+without acknowledgement, capture scoped Journal observations, explicitly
+acknowledge a captured queue prefix, send text/contact/location/media,
+edit/delete exact messages, forward/copy, edit captions/keyboards, send
+and close polls, pin/react, send chat actions, answer observed inline
+queries/callbacks, manage verified Business messages or inspect/modify
+managed-bot access. Queue acknowledgement is a native effect: use it only
+for a polling workflow you own, after inspecting the captured projections.
+It does not take over or change existing webhooks or subscriptions. The acting bot appears in the
+existing scope header; destination chat/message IDs are separate native
+arguments. **Lifecycle > Create managed bot** reuses the prepared-target
+workflow and selects a configured manager bot in the same account. Use
+existing operation recovery for an uncertain creation, not another create
+request. No credentials are displayed.
+
+**Lifecycle > Rotate managed bot token** requires the exact target alias
+and an existing configured manager. Recover an uncertain replacement
+with the original operation ID. **Scenarios > Request cooperative
+cancellation** requests a stop at a safe runner boundary; see
+[composed plans](SCENARIOS.md#composed-plans) for cleanup and recovery.

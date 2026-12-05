@@ -8,10 +8,42 @@ The shared API/MCP never handles login codes or passwords. The optional
 
 ## Adopt and manage enrolled sessions
 
-The existing private configuration is the single registry. The operator
-menu provides Add account (login/adoption with optional reuse of an
+The existing private configuration is the single registry. Managed unused
+API applications can be removed by the private operator through the live
+Core (or under the offline registry lease), without pausing unrelated
+accounts. The existing removal confirmation includes known enrollment
+recovery dependencies. An active enrollment holds a shared lease on its
+application file; removal requires exclusive ownership and a fresh
+registry/recovery snapshot. Intentional removal of an unregistered
+application remains possible after reviewing retained references. It does
+not discard any enrollment locator or session. If the credential unlink
+committed but label cleanup was interrupted, exact reconciliation can
+finish local cleanup without unlinking another credential.
+
+The operator menu provides Add account (login/adoption with optional reuse of an
 existing API application) and Remove account (local registration and
 dependent registry references only, without deleting sessions or evidence).
+While Core is running, removing a local account disconnects only its idle
+native owner before publishing the registry and releasing that session's
+lease; it does not log out of Telegram. In-flight requests, scenarios and
+shielded effects retain their owner until completion. Changing the API
+application of one or several selected accounts also uses the live registry:
+unchanged credentials retain the adapter; changed credentials retire only
+the affected idle adapters and reuse their existing session leases. Grants,
+targets, other accounts, backend references and evidence remain unchanged
+(except the removed account's registry references). Local changes are bound
+to exact before/after registry snapshots; uncertain publication is reconciled
+only against the exact desired state. Re-adopt a retained session with the
+original alias only for the same native identity. Replacing an authorized
+session verifies the candidate on the selected network before retiring the
+prior owner, with a separate lease for a distinct physical file and no
+changes to the registered identity on verification failure. The historical
+or configured actor must match; if neither exists, verification establishes
+the first pin as in offline adoption. The previous session file is retained.
+A failed provisional disconnect retains ownership for retry or shutdown.
+After adoption, native verification of the same actor under the new session
+association restores normal access to historical evidence. These private
+operator actions do not change grants or log out of Telegram.
 For machine-oriented changes, prepare a
 mode-0600 JSON candidate using the [runtime configuration format](RUNTIME.md).
 An account may have an empty targets object. Add/remove aliases or update
@@ -53,16 +85,63 @@ exclusive offline configuration transaction. Dedicated target provisioning
 uses the live Core registry transaction below. Do not edit active sessions
 or credentials concurrently from another client.
 
+
+## Current-session logout
+
+The private Core has a separate owner-only lifecycle for explicitly approved
+logout of its selected current native session. The ordinary
+`account_authorization_revoke` action continues to handle other authorizations
+and must not silently log out the acting session. Guided Terminal integration
+of the current-session lifecycle is not enabled yet.
+
+The private owner socket accepts `operator_session_logout` with `network`,
+`account`, `operation_id` and the freshly observed current
+`authorization_ref` from `account_authorizations_list`. It is not registered
+in public capabilities, the delegated API/MCP/CLI or scenario actions.
+The caller must select the exact enrolled actor and session and explicitly
+authorize the consequential native effect before invoking it. The selected
+idle account is reserved during submission and retirement; unrelated accounts
+remain available. The intent and native acknowledgement use the existing
+durable operation journal.
+
+The lifecycle uses [auth.logOut](https://core.telegram.org/method/auth.logOut)
+and requires the native `auth.LoggedOut` response. The Telethon high-level
+logout helper deletes the local SQLite file, so this lifecycle instead retires
+the native connection using the ordinary adapter retirement mechanism.
+Local registration, grants, session file, and historical evidence are retained.
+The result separates positive remote acknowledgement from confirmation of
+local identity invalidation and disconnect; a failed disconnect retains
+native ownership for recovery. Returned future-auth tokens are not retained,
+exposed or used to bypass the existing private human enrollment flows.
+
+An ambiguous provider outcome is not proof of logout. The original operation
+ID can be replayed on the private socket, or inspected via private
+`account_operation` while the account is registered. A durable exact native
+acknowledgement permits journal-only recovery even after an interrupted
+final write or layout restore. If both acknowledgement and final writes fail,
+the still-running Core retains its sanitized receipt in the existing
+unfinalized recovery state until a successful journal write; after process
+loss without durable evidence, the outcome remains unknown.
+If the cleanup result was not retained, it
+remains unconfirmed; the evidence does not describe the authorization state
+of a later replacement session. Do not repeat the native request for recovery.
+To resume native work, use the existing verified same-actor session replacement
+or private enrollment/adoption flow. Actual logout on an authorized live
+account and authenticated recovery must be qualified separately.
+
+
 ## AI-assisted dedicated target provisioning
 
-In the trusted terminal, grant dedicated-bot provisioning to the selected
-account under **Accounts & sessions > Edit account / provisioning authority**.
-The private account setting is `allow_provisioning: true`; it is not
-enabled implicitly for existing accounts. This grants the intended
-dedicated-bot workflow, not access to additional accounts or existing
-unregistered peers. Existing explicitly registered targets keep their
-established capabilities. Revocation affects new provisioning, not already
-authorized established targets.
+In the trusted terminal, configure the selected account under
+**Accounts & sessions > Edit account / AI access > Configure AI access**.
+Full Management includes dedicated bot preparation, creation, management and
+reconciliation without a separate switch. Custom Access selects the needed
+methods and peer scope; Read Only cannot provision or change bots. The local
+operator retains its separate trusted surface. These grants never confer
+Telegram ownership, bypass native eligibility or authorize unrelated accounts.
+Revocation is evaluated by the same authority as other delegated actions;
+already submitted effects are not undone. See the
+[unified authority contract](RUNTIME.md#configured-authority-development-candidate).
 
 Use `target_list` with network/account to discover registrations, even
 when the account has zero targets. Through the same CLI/API/MCP contracts:
@@ -71,7 +150,7 @@ when the account has zero targets. Through the same CLI/API/MCP contracts:
 | --- | --- |
 | target_prepare | target alias, operation_id, intended username; creates a pending registration with private token storage or reattaches a retained creation intent |
 | target_update | target, operation_id, provision_id, corrected username; changes a prepared intent before an uncertain/confirmed creation effect |
-| bot_create | target, operation_id, username, name; creates the dedicated bot and verifies its retained token before enabling interaction |
+| bot_create | target, operation_id, username, name, optional manager_target; creates the dedicated bot and verifies its retained token before enabling interaction |
 | target_reconcile | target, original bot_create or bot_rotate operation_id, optional timeout_seconds; verifies retained credential state without repeating BotFather |
 | target_remove | target, operation_id, exact provision_id; removes only the managed local registration, retaining remote bot, credentials and evidence |
 
@@ -149,9 +228,9 @@ intended action.
 | Method | Additional arguments and result |
 | --- | --- |
 | account_identity | account/network only; verified user ID |
-| target_list | account/network only; target metadata and provisioning grant, no credential paths |
+| target_list | account/network only; target metadata and effective account authority, no credential paths |
 | bot_inspect | optional setting and its selectors; token getMe matched with the native user-client bot identity; without setting, returns the original name, description, short_description and default-scope commands |
-| bot_create | username matching the configured target, name; verified bot ID and username, token retained locally |
+| bot_create | username matching the configured target, name, optional manager_target; verified bot ID and username, token retained locally |
 | bot_configure | setting, typed value and applicable selectors; provider acknowledgement and actual readback |
 | bot_rotate | replacement token must resolve the same bot and old token must be rejected; new token replaces the old file atomically |
 | bot_delete | irreversible deletion of the exact confirmed dedicated bot; after provider acknowledgement and old-token rejection, remove the now-invalid token file |
@@ -217,11 +296,11 @@ or animated upload or removal. Telegram may transform image/video bytes;
 a changed current photo identity or confirmed removal is read back, not
 a hash match to the uploaded source bytes. An unchanged identity does
 not establish a successful change. Chat-specific selectors beyond the
-selected account and Managed Bots are not implemented here. Provider
+selected account remain separate from bot configuration. Provider
 mutations in new setting families require actual qualification on dedicated
 targets.
 
-Creation, rotation and deletion use the verified BotFather identity on the
+Ordinary creation, rotation and deletion use the verified BotFather identity on the
 selected network and the English command flow established by the earlier
 provider-feasibility experiments. Main Network retains the verified-account
 requirement. On the provider-confirmed Test Network, native fresh resolution
@@ -325,3 +404,30 @@ identity, the four original/default settings and matching results through CLI,
 local API, stdio and Streamable HTTP MCP. It does not create, configure,
 rotate or delete anything, and it does not print identity values or secrets.
 It is not a substitute for live qualification of the new mutation paths.
+
+### Native Managed Bots
+
+Prepare the dedicated child target using the existing registry flow, then use
+`bot_create` with its username, display name, and `manager_target` naming an
+existing verified manager bot in the same enrolled account. Omit the manager
+selector to retain ordinary BotFather creation. The selected manager must
+have the native management capability enabled. The user session checks the
+username and calls the native creation method; the manager retrieves the
+child credential with the non-rotating token getter. Verify actual owner
+inventory, the child's native manager relationship and its token identity
+before publishing the private credential and promoting the target. Reuse the
+existing operation and credential stage; no token is returned in API/MCP
+output. If the creation response or token retrieval was interrupted, use
+`target_reconcile` with the original operation ID. The native child and its
+manager must match the recorded intent before retrieving the token; do not
+send another creation request. A confirmed prior remote effect remains
+historical, and successful reconciliation is separately recorded. The
+existing owner-authorized BotFather rotation/deletion flow remains separate.
+Use `bot_rotate` with the explicit `manager_target` to replace a managed
+child credential using its native manager. The Core verifies manager,
+child identity, native relationship and current credential, stages the
+replacement privately, checks the new identity and rejection of the old
+credential before replacing the local file. On an uncertain response,
+`target_reconcile` uses the non-rotating native getter and verifies the
+same original intent instead of repeating replacement. No token is
+returned. Native client creation requests remain separately qualified. See [native Managed Bots](https://core.telegram.org/api/bots/managed-bots).

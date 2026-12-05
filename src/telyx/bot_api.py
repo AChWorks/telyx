@@ -161,34 +161,48 @@ def stage_token(path: Path, token: str):
     sync_directory(path.parent)
 
 
-class MultipartFile:
-    """One explicit native InputFile, with known size and streamed content."""
-    def __init__(self, params, field, filename, stream, size):
-        boundary = secrets.token_hex(24)
-        self.content_type = "multipart/form-data; boundary=" + boundary
-        start = b""
-        for name, value in params.items():
+class MultipartFiles:
+    """Native multipart fields with known sizes and streamed file content."""
+    def __init__(self,params,files):
+        boundary=secrets.token_hex(24)
+        self.content_type="multipart/form-data; boundary="+boundary
+        start=b""
+        for name,value in params.items():
             if value is None:
                 continue
-            data = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
-            start += (f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n'
-                      + data + "\r\n").encode("utf-8")
-        start += (f'--{boundary}\r\nContent-Disposition: form-data; name="{field}"; filename="{filename}"\r\n'
-                  "Content-Type: application/octet-stream\r\n\r\n").encode("ascii")
-        self.start, self.end = start, f"\r\n--{boundary}--\r\n".encode("ascii")
-        self.stream, self.size = stream, size
-        self.length = len(self.start) + size + len(self.end)
+            data=value if isinstance(value,str) else json.dumps(value,ensure_ascii=False)
+            start+=(f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n'
+                    +data+"\r\n").encode("utf-8")
+        self.start=start
+        self.parts=[]
+        fields=set(params)
+        for index,(field,filename,stream,size) in enumerate(files):
+            if field in fields:
+                raise TelyxError("duplicate_multipart_field")
+            fields.add(field)
+            if any(ord(char)<32 or ord(char)==127 for char in filename):
+                raise TelyxError("invalid_multipart_filename")
+            filename=filename.replace(chr(92),chr(92)*2).replace('"',chr(92)+'"')
+            header=((b"\r\n" if index else b"")+
+                (f'--{boundary}\r\nContent-Disposition: form-data; name="{field}"; filename="{filename}"\r\n'
+                "Content-Type: application/octet-stream\r\n\r\n").encode("utf-8"))
+            self.parts.append((header,stream,size))
+        self.end=f"\r\n--{boundary}--\r\n".encode("ascii")
+        self.length=len(self.start)+sum(len(header)+size for header,_,size in self.parts)+len(self.end)
 
     def __iter__(self):
         yield self.start
-        remaining = self.size
-        while remaining:
-            chunk = self.stream.read(min(BUFFER, remaining))
-            if not chunk:
-                raise TelyxError("artifact_read_incomplete")
-            remaining -= len(chunk)
-            yield chunk
+        for header,stream,size in self.parts:
+            yield header
+            remaining=size
+            while remaining:
+                chunk=stream.read(min(BUFFER,remaining))
+                if not chunk:
+                    raise TelyxError("artifact_read_incomplete")
+                remaining-=len(chunk)
+                yield chunk
         yield self.end
+
 
 
 class BotAPI:
@@ -202,16 +216,28 @@ class BotAPI:
     async def call(self, method, **params):
         # The shared owner waits for mutation tasks on shutdown. No application
         # retries or redirects; http.client does not log token-bearing paths.
+        # A cancelled observation must not release the consumer lock while
+        # its native getUpdates HTTP request is still running in a thread.
+        if method=="getUpdates":
+            return await disk_io(self._request,method,params)
         return await asyncio.to_thread(self._request, method, params)
 
     async def call_file(self, method, field, filename, stream, size, **params):
         # No caller-supplied HTTP method, URL, filename or arbitrary file
         # path. The lifecycle contracts choose these multipart fields.
-        return await disk_io(self._request, method, params,
-                             MultipartFile(params, field, filename, stream, size))
+        return await self.call_files(method,[(field,filename,stream,size)],**params)
+
+    async def call_files(self,method,files,**params):
+        # Files are opened by the typed actor/setting contract, not by an
+        # arbitrary local path or provider URL. Keep streams alive until the
+        # native HTTP request actually exits, including cancellation.
+        return await disk_io(self._request,method,params,MultipartFiles(params,files))
 
     def _request(self, method, params, upload=None):
-        conn = http.client.HTTPSConnection("api.telegram.org", timeout=self.timeout)
+        # A provider long poll can legitimately occupy the socket for its
+        # full native wait. Preserve the caller's separate transport budget.
+        wait=params.get("timeout",0) if method=="getUpdates" else 0
+        conn = http.client.HTTPSConnection("api.telegram.org", timeout=self.timeout+wait)
         phase = "request"
         status = None
         try:

@@ -1,0 +1,1531 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (c) 2026 AChWorks contributors.
+# Original project: https://github.com/AChWorks/telyx
+# Additional attribution terms: see NOTICE.
+
+import asyncio
+import copy
+import json
+import base64
+import hashlib
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+from telyx.peers import NativePeer,ResolvedNativePeer
+from telyx.native_bot_membership import ADMIN_FIELDS,PERMISSION_FIELDS,effective_admin,effective_permissions
+
+from telyx.config import AccountAccess, TelyxError
+from telyx.store import encode
+from test_core import SCOPE
+from test_lifecycle import LifecycleFixture
+
+
+class BotActorTests(LifecycleFixture):
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.secret=self.token()
+        self.mid=self.provider.bots["synthetic_bot"]
+        self.account=self.core.accounts["alice"]
+        self.account.ai_access=AccountAccess(mode="full_management")
+        self.calls=[]
+        self.messages={}
+        self.updates=[]
+        self.offset_calls=[]
+        self.ack_response_lost=False
+        self.poll_entered=asyncio.Event()
+        self.poll_release=None
+        self.uploads=[]
+        self.restricted=False
+        self.added=[]
+        self.reject=None
+        self.bad_reply=False
+        self.readback_failure=False
+        self.business_owner=405
+        self.business_enabled=True
+        self.native_id=30
+        self.transfer_partial=False
+        self.album_fault=None
+        self.destination_bot_id=707
+        self.member_states={}
+        self.default_permissions={}
+        self.member_read_error=False
+        original=self.provider.api
+        def make_api(token,network,timeout):
+            fallback=original(token,network,timeout)
+            async def call(method,**params):
+                self.calls.append((method,copy.deepcopy(params)))
+                if method==self.reject:
+                    raise TelyxError("provider_rejected",provider_code=400)
+                if method=="getChat":
+                    return {"id":params["chat_id"],"type":"supergroup" if params["chat_id"]<0 else "private",
+                            "first_name":"Fixture","username":"destination_fixture","permissions":self.default_permissions}
+                if method=="getChatMember":
+                    if self.member_read_error:
+                        raise TelyxError("provider_rejected",provider_code=400)
+                    return copy.deepcopy(self.member_states.get((params["chat_id"],params["user_id"]),
+                           {"user":{"id":params["user_id"]},"status":"administrator","can_delete_messages":True}))
+                if method in ("answerChatJoinRequestQuery","sendChatJoinRequestWebApp"):
+                    return True
+                if method=="setChatPermissions":
+                    self.default_permissions=effective_permissions(params["permissions"],params["use_independent_chat_permissions"])
+                    return True
+                if method in ("approveChatJoinRequest","declineChatJoinRequest","promoteChatMember","restrictChatMember",
+                              "banChatMember","unbanChatMember","setChatMemberTag","setChatAdministratorCustomTitle"):
+                    key=(params["chat_id"],params["user_id"])
+                    member=self.member_states.setdefault(key,{"user":{"id":params["user_id"]},"status":"member"})
+                    if method=="promoteChatMember":
+                        rights=effective_admin({k:params[k] for k in ADMIN_FIELDS})
+                        member={"user":member["user"],"status":"administrator" if any(rights.values()) else "member"}
+                        if member["status"]=="administrator":
+                            member.update(rights)
+                    elif method=="restrictChatMember":
+                        rights=effective_permissions(params["permissions"],params["use_independent_chat_permissions"])
+                        member={"user":member["user"],"status":"member" if all(rights.values()) else "restricted"}
+                        if member["status"]=="restricted":
+                            member.update(rights,is_member=True,until_date=params.get("until_date",0))
+                    elif method=="banChatMember":
+                        member={"user":member["user"],"status":"kicked","until_date":params.get("until_date",0)}
+                    elif method=="unbanChatMember":
+                        if member["status"]=="kicked" or not params["only_if_banned"]:
+                            member={"user":member["user"],"status":"left"}
+                    elif method=="approveChatJoinRequest":
+                        member={"user":member["user"],"status":"member"}
+                    elif method=="declineChatJoinRequest":
+                        member={"user":member["user"],"status":"left"}
+                    elif method=="setChatMemberTag":
+                        member["tag"]=params["tag"]
+                    else:
+                        member["custom_title"]=params["custom_title"]
+                    self.member_states[key]=member
+                    return True
+                if method=="getBusinessConnection":
+                    return {"id":params["business_connection_id"],"user":{"id":self.business_owner},
+                            "user_chat_id":self.business_owner,"is_enabled":self.business_enabled,
+                            "rights":{"can_reply":True}}
+                if method=="getUpdates":
+                    self.assertNotIn("allowed_updates",params)
+                    if params.get("timeout") and self.poll_release is not None:
+                        self.poll_entered.set()
+                        await self.poll_release.wait()
+                    if "offset" in params:
+                        self.offset_calls.append(params["offset"])
+                        self.updates=[row for row in self.updates if row["update_id"]>=params["offset"]]
+                        if self.ack_response_lost:
+                            raise TelyxError("outcome_unknown")
+                    return copy.deepcopy(self.updates[:params.get("limit",100)])
+                if method in ("editMessageText","editMessageCaption","editMessageReplyMarkup","editMessageMedia") and "inline_message_id" in params:
+                    return True
+                if method.startswith("editEphemeralMessage") or method in (
+                        "deleteEphemeralMessage","closeForumTopic","reopenForumTopic","deleteForumTopic","unpinAllForumTopicMessages"):
+                    return True
+                if "ephemeral_message_parameters" in params:
+                    route=params["ephemeral_message_parameters"]
+                    self.native_id+=1
+                    row={"message_id":0,"ephemeral_message_id":self.native_id,
+                        "chat":{"id":params.get("chat_id",-1000000000101),"type":"supergroup"},
+                        "receiver_user":{"id":999 if self.bad_reply else route.get("receiver_user_id",101)},
+                        "from":{"id":self.mid}}
+                    if "text" in params:
+                        row["text"]=params["text"]
+                    if "rich_message" in params:
+                        row["rich_message"]={"blocks":params["rich_message"].get("blocks",[{"type":"paragraph","text":"parsed"}])}
+                    if "reply_parameters" in params:
+                        row["reply_to_message"]={"message_id":0,"chat":row["chat"],
+                            "receiver_user":row["receiver_user"],
+                            "ephemeral_message_id":params["reply_parameters"]["ephemeral_message_id"]}
+                    if "reply_markup" in params:
+                        row["reply_markup"]=params["reply_markup"]
+                    if "entities" in params:
+                        row["entities"]=params["entities"]
+                    return row
+                if method=="sendLivePhoto" or (method=="editMessageMedia" and params.get("media",{}).get("type")=="live_photo"):
+                    self.native_id+=1
+                    data=params if method=="sendLivePhoto" else params["media"]
+                    static={"file_unique_id":"static-fixture","file_id":"not-in-projection","width":100,"height":100}
+                    row={"message_id":params.get("message_id",self.native_id),
+                         "chat":{"id":params["chat_id"],"type":"private"},"from":{"id":self.mid},
+                         "photo":[static],"live_photo":{"file_unique_id":"motion-fixture","file_id":"not-in-projection",
+                         "photo":[static],"duration":2,"width":100,"height":100},"caption":data.get("caption","")}
+                    if "caption_entities" in data:
+                        row["caption_entities"]=data["caption_entities"]
+                    return row
+                if method in ("sendWidget","sendSharedWidget"):
+                    self.native_id+=1
+                    widget={"html":params.get("html","<p>Fixture</p>")}
+                    if params.get("is_shared") or method=="sendSharedWidget":
+                        widget["id"]=params.get("widget_id","shared-fixture")
+                    for k in ("public_data","chat_data","width","height"):
+                        if k in params:
+                            widget[k]=params[k]
+                    value={"message_id":self.native_id,
+                        "chat":{"id":params["chat_id"],"type":"private"},"from":{"id":self.mid},
+                        "widget":widget}
+                    if "caption" in params:
+                        value["caption"]=params["caption"]
+                    if "message_thread_id" in params:
+                        value["message_thread_id"]=params["message_thread_id"]
+                    return value
+                if method in ("answerWidgetQuery","editMessageWidgetData","editSharedWidgetData"):
+                    return True
+                if method=="answerGuestQuery":
+                    return {"inline_message_id":"guest-result"}
+                if method in ("sendMessageDraft","sendRichMessageDraft","editForumTopic"):
+                    return True
+                if method=="createForumTopic":
+                    return {"message_thread_id":70,"name":params["name"],"icon_color":7322096}
+                if method=="sendRichMessage" or method=="editMessageText" and "rich_message" in params:
+                    self.native_id+=1
+                    value={"message_id":params.get("message_id",self.native_id),
+                           "chat":{"id":params["chat_id"],"type":"private"},"from":{"id":self.mid},
+                           "rich_message":{"blocks":params["rich_message"].get("blocks",[{"type":"paragraph","text":"parsed"}])}}
+                    if "message_thread_id" in params:
+                        value["message_thread_id"]=params["message_thread_id"]
+                    if "reply_markup" in params:
+                        value["reply_markup"]=params["reply_markup"]
+                    return value
+                if method in ("sendMessage","editMessageText"):
+                    if method=="sendMessage":
+                        self.native_id+=1
+                    mid=params.get("message_id",self.native_id)
+                    native_chat=self.destination_bot_id if isinstance(params["chat_id"],str) else params["chat_id"]
+                    value={"message_id":mid,"chat":{"id":native_chat,"type":"private"},
+                           "from":{"id":self.mid},"text":params["text"]}
+                    if "business_connection_id" in params:
+                        value.update(business_connection_id=params["business_connection_id"],
+                            sender_business_bot={"id":self.mid},**{"from":{"id":self.business_owner}})
+                    if "message_thread_id" in params:
+                        value["message_thread_id"]=params["message_thread_id"]
+                    if "reply_parameters" in params:
+                        value["reply_to_message"]={"message_id":params["reply_parameters"]["message_id"],
+                                                   "chat":value["chat"]}
+                    if "entities" in params:
+                        value["entities"]=params["entities"]
+                    if "reply_markup" in params:
+                        value["reply_markup"]=params["reply_markup"]
+                    if "direct_messages_topic_id" in params:
+                        value["chat"]["type"]="supergroup"
+                        value["direct_messages_topic"]={"topic_id":params["direct_messages_topic_id"],"user":{"id":707}}
+                    if "message_effect_id" in params:
+                        value["effect_id"]=params["message_effect_id"]
+                    if "protect_content" in params:
+                        value["has_protected_content"]=params["protect_content"]
+                    if "link_preview_options" in params:
+                        value["link_preview_options"]=params["link_preview_options"]
+                    reply=params.get("reply_parameters",{})
+                    if "quote" in reply:
+                        value["quote"]={"text":reply["quote"],"position":reply.get("quote_position",0),
+                                        "entities":reply.get("quote_entities",[])}
+                    self.messages[(params["chat_id"],mid)]=copy.deepcopy(value)
+                    if self.bad_reply:
+                        value["chat"]["id"]=999
+                    return value
+                if method in ("sendContact","sendLocation","sendVenue","sendDice","editMessageLiveLocation","stopMessageLiveLocation"):
+                    self.native_id+=1
+                    row={"message_id":self.native_id,"chat":{"id":params["chat_id"],"type":"private"},
+                         "from":{"id":self.mid}}
+                    if "business_connection_id" in params:
+                        row.update(business_connection_id=params["business_connection_id"],
+                            sender_business_bot={"id":self.mid},**{"from":{"id":self.business_owner}})
+                    if "message_thread_id" in params:
+                        row["message_thread_id"]=params["message_thread_id"]
+                    if "reply_parameters" in params:
+                        row["reply_to_message"]={"message_id":params["reply_parameters"]["message_id"],"chat":row["chat"]}
+                    if "reply_markup" in params:
+                        row["reply_markup"]=params["reply_markup"]
+                    if method=="sendContact":
+                        row["contact"]={key:params[key] for key in ("phone_number","first_name","last_name","vcard")}
+                    elif method=="sendDice":
+                        row["dice"]={"emoji":params["emoji"],"value":4}
+                    elif method=="sendVenue":
+                        row["venue"]={**{k:params[k] for k in ("title","address","foursquare_id","foursquare_type",
+                            "google_place_id","google_place_type") if k in params},
+                            "location":{k:params[k] for k in ("latitude","longitude")}}
+                        row["location"]=row["venue"]["location"]
+                    elif method=="stopMessageLiveLocation":
+                        row=copy.deepcopy(self.messages[(params["chat_id"],params["message_id"])])
+                        for key in ("live_period","heading","proximity_alert_radius"):
+                            row["location"].pop(key,None)
+                    else:
+                        row["location"]={key:params[key] for key in ("latitude","longitude","horizontal_accuracy",
+                            "live_period","heading","proximity_alert_radius") if key in params}
+                        if method=="editMessageLiveLocation":
+                            original=self.messages[(params["chat_id"],params["message_id"])]
+                            row["message_id"]=params["message_id"]
+                            row["location"]={**original["location"],**row["location"]}
+                    self.messages[(params["chat_id"],row["message_id"])]=copy.deepcopy(row)
+                    return row
+                if method in ("forwardMessage","copyMessage","forwardMessages","copyMessages"):
+                    source=params.get("message_ids",[params.get("message_id")])
+                    if self.transfer_partial and len(source)>1:
+                        source=source[:-1]
+                    rows=[]
+                    for mid in source:
+                        original=self.messages[(params["from_chat_id"],mid)]
+                        self.native_id+=1
+                        value=copy.deepcopy(original)
+                        value.update(message_id=self.native_id,chat={"id":params["chat_id"],"type":"private"},**{"from":{"id":self.mid}})
+                        if method.startswith("forward"):
+                            value["forward_origin"]={"type":"user","sender_user":{"id":self.mid},"date":1}
+                        if "message_thread_id" in params:
+                            value["message_thread_id"]=params["message_thread_id"]
+                        self.messages[(params["chat_id"],self.native_id)]=copy.deepcopy(value)
+                        rows.append(value if method=="forwardMessage" else {"message_id":self.native_id})
+                    return rows[0] if method in ("forwardMessage","copyMessage") else rows
+                if method=="sendPoll":
+                    self.native_id+=1
+                    poll={"id":"poll-"+str(self.native_id),"question":params["question"],
+                          "options":[{**item,"voter_count":0} for item in params["options"]],
+                          "is_closed":False,"is_anonymous":params["is_anonymous"],
+                          "allows_multiple_answers":params["allows_multiple_answers"],"type":params["type"],
+                          "total_voter_count":0}
+                    for key in ("correct_option_ids","explanation","explanation_entities","question_entities","open_period","close_date"):
+                        if key in params:
+                            poll[key]=params[key]
+                    value={"message_id":self.native_id,"chat":{"id":params["chat_id"],"type":"private"},
+                           "from":{"id":self.mid},"poll":poll}
+                    if "reply_markup" in params:
+                        value["reply_markup"]=params["reply_markup"]
+                    self.messages[(params["chat_id"],self.native_id)]=copy.deepcopy(value)
+                    return value
+                if method=="stopPoll":
+                    poll=self.messages[(params["chat_id"],params["message_id"])]["poll"]
+                    poll["is_closed"]=True
+                    return copy.deepcopy(poll)
+                if method in ("editMessageCaption","editMessageReplyMarkup"):
+                    value=self.messages[(params["chat_id"],params["message_id"])]
+                    if method=="editMessageCaption":
+                        value.update(caption=params["caption"],caption_entities=params.get("caption_entities",[]))
+                    if "reply_markup" in params:
+                        value["reply_markup"]=params["reply_markup"]
+                    return copy.deepcopy(value)
+                if method in ("pinChatMessage","unpinChatMessage","setMessageReaction","sendChatAction",
+                              "readBusinessMessage","deleteBusinessMessages","answerInlineQuery"):
+                    return True
+                if method=="deleteMessage":
+                    self.messages.pop((params["chat_id"],params["message_id"]),None)
+                    return True
+                if method=="answerCallbackQuery":
+                    return True
+                if method=="getManagedBotAccessSettings":
+                    if self.readback_failure and self.restricted:
+                        raise TelyxError("provider_rejected",provider_code=429)
+                    return {"is_access_restricted":self.restricted,
+                            "added_users":[{"id":i} for i in self.added]}
+                if method=="setManagedBotAccessSettings":
+                    self.restricted=params["is_access_restricted"]
+                    self.added=params["added_user_ids"]
+                    return True
+                return await fallback.call(method,**params)
+            async def call_file(method,field,filename,stream,size,**params):
+                raw=stream.read()
+                self.assertEqual(len(raw),size)
+                self.uploads.append((method,field,filename,raw,copy.deepcopy(params)))
+                self.native_id+=1
+                row={"message_id":self.native_id,"chat":{"id":params["chat_id"],"type":"private"},
+                     "from":{"id":self.mid},field:{"file_id":"not-in-projection","file_unique_id":"fixture-media",
+                     "file_name":filename,"file_size":size}}
+                if "caption" in params:
+                    row["caption"]=params["caption"]
+                if "caption_entities" in params:
+                    row["caption_entities"]=params["caption_entities"]
+                if "reply_markup" in params:
+                    row["reply_markup"]=params["reply_markup"]
+                self.messages[(params["chat_id"],self.native_id)]=copy.deepcopy(row)
+                if self.bad_reply:
+                    row["chat"]["id"]=999
+                return row
+            async def call_files(method,files,**params):
+                if method in ("sendRichMessage","editMessageText","sendLivePhoto") or method.startswith("editEphemeralMessage") or (
+                        method=="editMessageMedia" and params.get("media",{}).get("type")=="live_photo"):
+                    for field,filename,stream,size in files:
+                        raw=stream.read()
+                        self.assertEqual(len(raw),size)
+                        self.assertIn("attach://"+field,json.dumps(params))
+                        self.uploads.append((method,field,filename,raw,copy.deepcopy(params)))
+                    return await call(method,**params)
+                self.calls.append((method,copy.deepcopy(params)))
+                if method==self.reject:
+                    raise TelyxError("provider_rejected",provider_code=400)
+                items=params["media"] if method=="sendMediaGroup" else [params["media"]]
+                rows=[]
+                for item,(field,filename,stream,size) in zip(items,files):
+                    raw=stream.read()
+                    self.assertEqual(len(raw),size)
+                    self.assertEqual(item["media"],"attach://"+field)
+                    self.uploads.append((method,field,filename,raw,copy.deepcopy(params)))
+                    if method=="sendMediaGroup":
+                        self.native_id+=1
+                    mid=params.get("message_id",self.native_id)
+                    row={"message_id":mid,"chat":{"id":params["chat_id"],"type":"private"},
+                         "from":{"id":self.mid},"caption":item["caption"],
+                         item["type"]:{"file_id":"not-in-projection","file_unique_id":"fixture-"+str(mid),
+                                       "file_name":filename,"file_size":size}}
+                    if method=="sendMediaGroup":
+                        row["media_group_id"]="fixture-group"
+                    if item["type"]=="photo":
+                        row["photo"]=[row["photo"]]
+                    if "caption_entities" in item:
+                        row["caption_entities"]=item["caption_entities"]
+                    if "business_connection_id" in params:
+                        row.update(business_connection_id=params["business_connection_id"],
+                                   sender_business_bot={"id":self.mid},**{"from":{"id":self.business_owner}})
+                    if "message_thread_id" in params:
+                        row["message_thread_id"]=params["message_thread_id"]
+                    if "reply_parameters" in params:
+                        row["reply_to_message"]={"message_id":params["reply_parameters"]["message_id"],"chat":row["chat"]}
+                    if "reply_markup" in params:
+                        row["reply_markup"]=params["reply_markup"]
+                    self.messages[(params["chat_id"],mid)]=copy.deepcopy(row)
+                    rows.append(row)
+                if method=="editMessageMedia":
+                    return rows[0]
+                if self.album_fault=="partial":
+                    return rows[:1]
+                if self.album_fault=="wrong_group":
+                    rows[1]["media_group_id"]="other-group"
+                if self.album_fault=="wrong_route":
+                    rows[1]["chat"]["id"]=999
+                if self.album_fault=="duplicate":
+                    rows[1]["message_id"]=rows[0]["message_id"]
+                if self.album_fault=="wrong_caption":
+                    rows[1]["caption"]="unexpected"
+                return rows
+            async def upload(method,field,filename,stream,size,**params):
+                if method=="editMessageMedia":
+                    return await call_files(method,[(field,filename,stream,size)],**params)
+                return await call_file(method,field,filename,stream,size,**params)
+            return SimpleNamespace(call=call,call_file=upload,call_files=call_files)
+        self.core.lifecycle.api=make_api
+
+    async def good(self,method,op=None,**params):
+        response=await self.call(method,op,**params)
+        self.assertTrue(response["ok"],response)
+        return response["result"]
+
+    def count(self,method):
+        return sum(m==method for m,_ in self.calls)
+
+    async def test_reply_markup_send_native_request_and_non_echo(self):
+        keyboard={"kind":"keyboard","keyboard":[[
+            {"text":"Share","request_users":{"request_id":-17,"user_is_bot":True,"max_quantity":2}},
+            {"text":"Select chat","request_chat":{"request_id":18,"chat_is_channel":False}}],
+            [{"text":"Location","request_location":True}]],"one_time_keyboard":True}
+        req={**SCOPE,"operation_id":"request-peers","chat_id":101,"text":"Choose","reply_markup":keyboard}
+        r=await self.core.dispatch("bot_actor_send_reply_markup",req)
+        self.assertTrue(r["ok"],r)
+        params=next(p for method,p in self.calls if method=="sendMessage")
+        self.assertEqual(params["reply_markup"],{k:v for k,v in keyboard.items() if k!="kind"})
+        self.assertFalse(r["result"]["reply_markup_verified"])
+        self.assertEqual(r["result"]["reply_markup_kind"],"keyboard")
+        count=len(self.calls)
+        self.assertEqual(await self.core.dispatch("bot_actor_send_reply_markup",req),r)
+        self.assertEqual(len(self.calls),count)
+        for kind,expected in (("remove",{"remove_keyboard":True}),
+                              ("force_reply",{"force_reply":True})):
+            r=await self.core.dispatch("bot_actor_send_reply_markup",{**req,"operation_id":kind,
+                    "reply_markup":{"kind":kind}})
+            self.assertTrue(r["ok"],r)
+            self.assertEqual(self.calls[-1][1]["reply_markup"],expected)
+        invalid=await self.core.dispatch("bot_actor_send_reply_markup",{**req,"operation_id":"invalid",
+             "reply_markup":{"kind":"keyboard","keyboard":[[{"text":"x","request_location":True,"request_contact":True}]]}})
+        self.assertFalse(invalid["ok"],invalid)
+
+    async def test_exact_delivery_and_direct_topic_identity(self):
+        chat=-1000000000101
+        self.updates=[{"update_id":1,"message":{"message_id":3,"chat":{"id":chat,"type":"supergroup"},
+            "from":{"id":707},"direct_messages_topic":{"topic_id":77,"user":{"id":707}},"text":"fixture"}}]
+        captured=await self.good("bot_actor_updates_capture")
+        key=captured["updates"][0]["update_key"]
+        args=dict(chat_id=chat,text="answer",direct_messages_topic_id=77,direct_messages_update_key=key,
+                  reply_to=3,reply_quote={"text":"fixture","position":0},
+                  message_effect_id="5107584321108051014",protect_content=True,silent=True,
+                  link_preview_options={"is_disabled":True})
+        self.account.ai_access=AccountAccess(mode="custom_access",methods=["bot_actor_send","operation"],
+                                            peer_ids=[self.mid,chat,707])
+        sent=await self.call("bot_actor_send","direct",**args)
+        self.assertTrue(sent["ok"],sent)
+        self.assertTrue(sent["result"]["direct_topic_verified"])
+        self.assertEqual(sent["result"]["thread_peer_id"],707)
+        self.assertEqual(sent["result"]["delivery_verification"],
+                         {"message_effect_id":"matched","protect_content":"matched","silent":"not_observed",
+                          "reply_quote":"matched","link_preview_options":"matched"})
+        self.assertEqual(self.calls[-1][1]["message_effect_id"],"5107584321108051014")
+        self.assertEqual(await self.call("bot_actor_send","direct",**args),sent)
+        self.assertEqual(self.count("sendMessage"),1)
+        wrong=await self.call("bot_actor_send","wrong-topic",**{**args,"direct_messages_topic_id":78})
+        self.assertFalse(wrong["ok"],wrong)
+        unbound=await self.call("bot_actor_send","unbound-topic",**{**args,"direct_messages_update_key":None})
+        self.assertFalse(unbound["ok"],unbound)
+        self.account.ai_access=AccountAccess(mode="custom_access",methods=["bot_actor_send","operation"],
+                                            peer_ids=[self.mid,chat])
+        denied=await self.call("bot_actor_send","direct",**args)
+        self.assertFalse(denied["ok"],denied)
+        self.assertEqual(self.count("sendMessage"),1)
+
+    async def test_private_bot_username_transport_rechecks_native_identity(self):
+        destination=ResolvedNativePeer(NativePeer(707,"user","bot","full"),"fixture_bot",("fixture_bot",))
+        session=self.core.sessions["alice"]
+        session.resolve_native_peer=AsyncMock(return_value=destination)
+        args=dict(chat_id=707,destination_bot_username="@Fixture_Bot",text="private fixture")
+        sent=await self.call("bot_actor_send","bot-name",**args)
+        self.assertTrue(sent["ok"],sent)
+        self.assertEqual(sent["result"]["destination_bot_id"],707)
+        self.assertFalse(sent["result"]["recipient_delivery_verified"])
+        self.assertEqual(self.calls[-1][1]["chat_id"],"@fixture_bot")
+        session.resolve_native_peer.assert_awaited_once_with(username="@fixture_bot")
+        self.assertEqual(await self.call("bot_actor_send","bot-name",**args),sent)
+        self.assertEqual(self.count("sendMessage"),1)
+        session.resolve_native_peer.return_value=ResolvedNativePeer(NativePeer(708,"user","bot","full"),
+                                                                    "fixture_bot",("fixture_bot",))
+        wrong=await self.call("bot_actor_send","wrong-name",**args)
+        self.assertFalse(wrong["ok"],wrong)
+        self.assertEqual(self.count("sendMessage"),1)
+        self.account.ai_access=AccountAccess(mode="custom_access",methods=["bot_actor_send","operation"],
+                                             peer_ids=[self.mid])
+        denied=await self.call("bot_actor_send","bot-name",**args)
+        self.assertFalse(denied["ok"],denied)
+        self.assertEqual(self.count("sendMessage"),1)
+
+    async def test_advanced_keyboard_native_shape_and_replay(self):
+        keyboard=[[{"text":"Copy","copy_text":{"text":"synthetic"},"style":"success"},
+                   {"text":"Disabled","disabled":{},"style":"danger"}],
+                  [{"text":"Inline","switch_inline_query":""},
+                   {"text":"Here","switch_inline_query_current_chat":"fixture"}],
+                  [{"text":"Choose","switch_inline_query_chosen_chat":{"query":"fixture","allow_user_chats":True}},
+                   {"text":"App","web_app":{"url":"https://example.test/fixture"},"icon_custom_emoji_id":"5123456789012345678"}]]
+        args=dict(chat_id=101,text="Keyboard",inline_keyboard=keyboard,inline_force_reply=True)
+        sent=await self.call("bot_actor_send","advanced",**args)
+        self.assertTrue(sent["ok"],sent)
+        self.assertEqual(self.calls[-1][1]["reply_markup"],{"inline_keyboard":keyboard,"force_reply":True})
+        self.assertEqual(sent["result"]["inline_keyboard"],keyboard)
+        self.assertTrue(sent["result"]["inline_force_reply"])
+        self.assertEqual(await self.call("bot_actor_send","advanced",**args),sent)
+        invalid=await self.call("bot_actor_send","invalid-actions",chat_id=101,text="bad",inline_keyboard=[[
+            {"text":"Bad","disabled":{},"callback_data":"x"}]])
+        self.assertFalse(invalid["ok"],invalid)
+        self.assertEqual(self.count("sendMessage"),1)
+        reply={"kind":"keyboard","keyboard":[[{"text":"New Bot","request_managed_bot":{
+            "request_id":19,"suggested_name":"Fixture"},"style":"primary"}],
+            [{"text":"App","web_app":{"url":"https://example.test/fixture"}}]],"force_reply":True}
+        sent=await self.call("bot_actor_send_reply_markup","managed-button",chat_id=101,text="Fixture",reply_markup=reply)
+        self.assertTrue(sent["ok"],sent)
+        self.assertEqual(self.calls[-1][1]["reply_markup"],{k:v for k,v in reply.items() if k!="kind"})
+        self.assertFalse(sent["result"]["reply_markup_verified"])
+
+    async def test_join_requests_and_exact_guard_query(self):
+        chat=-1000000000101
+        uid=707
+        self.updates=[{"update_id":1,"chat_join_request":{"chat":{"id":chat,"type":"supergroup"},
+                        "from":{"id":uid},"user_chat_id":uid,"date":1,"query_id":"guard-fixture"}}]
+        captured=await self.good("bot_actor_updates_capture")
+        key=captured["updates"][0]["update_key"]
+        args=dict(chat_id=chat,user_id=uid,update_key=key)
+        web=await self.call("bot_actor_join_query_webapp","guard-app",**args,web_app_url="https://example.test/fixture")
+        self.assertTrue(web["ok"],web)
+        self.assertFalse(web["result"]["decision_made"])
+        self.assertEqual(self.calls[-1][1]["chat_join_request_query_id"],"guard-fixture")
+        queued=await self.call("bot_actor_join_query_answer","guard-queue",**args,decision="queue")
+        self.assertTrue(queued["ok"],queued)
+        self.assertFalse(queued["result"]["membership_verified"])
+        self.assertEqual(self.calls[-1][1],{"chat_join_request_query_id":"guard-fixture","result":"queue"})
+        self.assertEqual(await self.call("bot_actor_join_query_answer","guard-queue",**args,decision="queue"),queued)
+        wrong=await self.call("bot_actor_join_query_answer","guard-wrong",**{**args,"user_id":708},decision="approve")
+        self.assertFalse(wrong["ok"],wrong)
+        self.assertEqual(self.count("answerChatJoinRequestQuery"),1)
+        joined=await self.call("bot_actor_join_request_decide","approve",chat_id=chat,user_id=uid,decision="approve")
+        self.assertTrue(joined["ok"],joined)
+        self.assertTrue(joined["result"]["membership_verified"])
+        declined=await self.call("bot_actor_join_request_decide","decline",chat_id=chat,user_id=uid,decision="decline")
+        self.assertTrue(declined["ok"],declined)
+        self.assertFalse(declined["result"]["membership_verified"])
+        self.assertFalse(declined["result"]["is_member"])
+        self.member_read_error=True
+        observed=await self.call("bot_actor_join_request_decide","approve-read-lost",chat_id=chat,user_id=uid,decision="approve")
+        self.assertTrue(observed["ok"],observed)
+        self.assertTrue(observed["result"]["effect_acknowledged"])
+        self.assertFalse(observed["result"]["readback_available"])
+
+    async def test_native_member_roles_permissions_tags_and_ban_semantics(self):
+        chat=-1000000000101
+        uid=707
+        args=dict(chat_id=chat,user_id=uid)
+        promoted=await self.call("bot_actor_member_admin_set","promote",**args,rights={"can_delete_messages":True})
+        self.assertTrue(promoted["ok"],promoted)
+        self.assertTrue(promoted["result"]["rights_verified"])
+        self.assertTrue(promoted["result"]["member"]["rights"]["can_manage_chat"])
+        self.assertFalse(promoted["result"]["member"]["rights"]["can_restrict_members"])
+        title=await self.call("bot_actor_member_label_set","admin-title",**args,kind="admin_title",label="Fixture")
+        self.assertTrue(title["result"]["label_verified"],title)
+        demoted=await self.call("bot_actor_member_admin_set","demote",**args,rights={})
+        self.assertTrue(demoted["result"]["rights_verified"],demoted)
+        tag=await self.call("bot_actor_member_label_set","tag",**args,kind="tag",label="Fixture")
+        self.assertTrue(tag["result"]["label_verified"],tag)
+        member=await self.good("bot_actor_member_read",**args)
+        self.assertEqual(member["tag"],"Fixture")
+        permissions={"can_send_other_messages":True}
+        r=await self.call("bot_actor_member_permissions_set","restrict",**args,permissions=permissions,independent=False,until_date=1000)
+        self.assertTrue(r["result"]["permissions_verified"],r)
+        self.assertTrue(r["result"]["member"]["rights"]["can_send_messages"])
+        self.assertTrue(r["result"]["until_date_verified"])
+        r=await self.call("bot_actor_chat_permissions_set","defaults",chat_id=chat,permissions=permissions,independent=True)
+        self.assertTrue(r["result"]["permissions_verified"],r)
+        self.assertFalse(r["result"]["permissions"]["can_send_messages"])
+        blocked=await self.call("bot_actor_member_ban_set","preserve-history",**args,banned=True,revoke_messages=False)
+        self.assertFalse(blocked["ok"],blocked)
+        self.assertEqual(self.count("banChatMember"),0)
+        r=await self.call("bot_actor_member_ban_set","ban",**args,banned=True,revoke_messages=True)
+        self.assertTrue(r["result"]["ban_verified"],r)
+        r=await self.call("bot_actor_member_ban_set","unban",**args,banned=False)
+        self.assertTrue(r["result"]["ban_verified"],r)
+        self.assertTrue(next(p for m,p in self.calls if m=="unbanChatMember")["only_if_banned"])
+        self.assertEqual(r["result"]["membership_state"],"left")
+
+    async def test_membership_ack_survives_readback_failure_and_replay(self):
+        args=dict(chat_id=-1000000000101,user_id=707,rights={"can_delete_messages":True})
+        self.member_read_error=True
+        r=await self.call("bot_actor_member_admin_set","uncertain-admin",**args)
+        self.assertEqual(r["outcome"],"outcome_unknown",r)
+        self.assertEqual(r["error"]["kind"],"bot_actor_membership_readback_unconfirmed")
+        self.assertEqual(r["progress"]["stage"],"native_membership_acknowledged")
+        self.assertTrue(r["progress"]["effect_acknowledged"])
+        self.assertEqual(r["progress"]["affected_peer_ids"],[-1000000000101,707])
+        self.assertFalse(r["progress"]["readback"]["readback_available"])
+        self.assertEqual(await self.call("bot_actor_member_admin_set","uncertain-admin",**args),r)
+        self.assertEqual(self.count("promoteChatMember"),1)
+
+    async def test_actor_text_keyboard_reply_edit_delete_and_replay(self):
+        bot=await self.good("bot_actor_identity")
+        self.assertEqual(bot["bot_id"],self.mid)
+        chat=await self.good("bot_actor_chat_read",chat_id=101)
+        self.assertEqual(chat["username"],"synthetic_bot")
+        self.assertEqual(chat["chat_username"],"destination_fixture")
+        self.assertEqual(chat["chat_first_name"],"Fixture")
+        member=await self.good("bot_actor_member_read",chat_id=101,user_id=self.mid)
+        self.assertTrue(member["rights"]["can_delete_messages"])
+        args={"chat_id":101,"text":"Fixture","entities":[{"kind":"MessageEntityBold","offset":0,"length":7}],
+              "inline_keyboard":[[{"text":"Confirm","callback_data":"synthetic-action"}]],"topic_id":7,"reply_to":9}
+        first=await self.call("bot_actor_send","actor-send",**args)
+        self.assertTrue(first["ok"],first)
+        self.assertEqual(first["result"]["topic_id"],7)
+        self.assertEqual(first["result"]["reply_to"],9)
+        self.assertEqual(first["result"]["sender_id"],self.mid)
+        self.assertEqual(first["result"]["entities"],[{"type":"bold","offset":0,"length":7}])
+        self.assertEqual(await self.call("bot_actor_send","actor-send",**args),first)
+        self.assertEqual(self.count("sendMessage"),1)
+        mid=first["result"]["message_id"]
+        self.assertEqual((await self.good("bot_actor_edit","actor-edit",chat_id=101,message_id=mid,text="Edited",
+                                         inline_keyboard=[]))["text"],"Edited")
+        self.assertTrue((await self.good("bot_actor_delete","actor-delete",chat_id=101,message_id=mid))["deleted"])
+        # Bot API IDs are from a different actor/chat namespace, not
+        # user-side owned-message or deletion-association evidence.
+        self.assertFalse(self.core.journal.has_confirmed_send(encode(["main","alice","probe"]),mid))
+        self.assertEqual(self.core.journal.db.execute("SELECT count(*) FROM message_peers").fetchone()[0],0)
+
+    async def test_updates_callback_no_ack_no_subscription_change(self):
+        sent=await self.good("bot_actor_send","keyboard",chat_id=101,text="Click",
+                            inline_keyboard=[[{"text":"Confirm","callback_data":"fixture"}]])
+        message=self.messages[(101,sent["message_id"])]
+        self.updates=[
+            {"update_id":1,"message":{"message_id":6,"chat":{"id":101,"type":"private"},
+                                      "from":{"id":101},"text":"Hello"}},
+            {"update_id":2,"callback_query":{"id":"callback-1","from":{"id":101},"message":message,"data":"fixture"}},
+            {"update_id":3,"managed_bot":{"user":{"id":101},"bot":{"id":409}}},
+            {"update_id":4,"business_connection":{"id":"biz","user":{"id":405},"user_chat_id":405,
+                                                  "is_enabled":True,"rights":{"can_reply":True}}},
+        ]
+        page=await self.good("bot_actor_updates_peek")
+        self.assertFalse(page["acknowledged"])
+        self.assertFalse(page["complete"])
+        self.assertEqual([u["kind"] for u in page["updates"]],["message","callback_query","managed_bot","business_connection"])
+        self.assertEqual(page["updates"][1]["callback_data"],"fixture")
+        denied=await self.call("bot_actor_answer_callback","wrong-message",chat_id=101,message_id=999,
+                               callback_query_id="callback-1")
+        self.assertEqual(denied["error"]["kind"],"bot_actor_callback_not_observed")
+        self.assertEqual(self.count("answerCallbackQuery"),0)
+        args={"chat_id":101,"message_id":sent["message_id"],"callback_query_id":"callback-1","text":"OK"}
+        reply=await self.call("bot_actor_answer_callback","answer",**args)
+        self.assertTrue(reply["ok"],reply)
+        self.assertEqual(await self.call("bot_actor_answer_callback","answer",**args),reply)
+        self.assertEqual(self.count("answerCallbackQuery"),1)
+        self.assertTrue(all("offset" not in p and "allowed_updates" not in p for m,p in self.calls if m=="getUpdates"))
+        self.account.ai_access=AccountAccess(mode="custom_access",methods=["bot_actor_updates_peek"],
+                                             peer_ids=[self.mid,101])
+        filtered=await self.good("bot_actor_updates_peek")
+        self.assertTrue(filtered["peer_selection_partial"])
+        self.assertEqual([u["update_id"] for u in filtered["updates"]],[1,2])
+
+    async def test_business_connection_scope_and_retained_authority(self):
+        info=await self.good("bot_actor_business_read",business_connection_id="biz")
+        self.assertEqual(info["owner_id"],405)
+        args={"chat_id":101,"text":"Business fixture","business_connection_id":"biz"}
+        effect=await self.call("bot_actor_send","business-send",**args)
+        self.assertTrue(effect["ok"],effect)
+        self.assertEqual(effect["result"]["sender_business_bot_id"],self.mid)
+        self.assertEqual(effect["result"]["affected_peer_ids"],[101,405])
+        self.account.ai_access=AccountAccess(mode="custom_access",
+            methods=["bot_actor_send","operation","operation_list"],peer_ids=[self.mid,101])
+        denied=await self.call("operation","business-send")
+        self.assertEqual(denied["error"]["kind"],"authority_peer_denied")
+        self.assertEqual((await self.good("operation_list"))["operations"],[])
+        before=self.count("sendMessage")
+        denied=await self.call("bot_actor_send","business-denied",**args)
+        self.assertEqual(denied["error"]["kind"],"authority_peer_denied")
+        self.assertEqual(self.count("sendMessage"),before)
+        self.account.ai_access=AccountAccess(mode="full_management")
+        self.business_enabled=False
+        disabled=await self.call("bot_actor_send","business-disabled",**args)
+        self.assertEqual(disabled["error"]["kind"],"bot_actor_business_connection_disabled")
+        self.assertEqual(self.count("sendMessage"),before)
+
+    async def test_managed_access_readback_replacement_and_unknown(self):
+        self.assertFalse((await self.good("managed_bot_access_read",managed_bot_id=409))["is_access_restricted"])
+        args={"managed_bot_id":409,"is_access_restricted":True,"added_user_ids":[101,405]}
+        r=await self.call("managed_bot_access_set","access",**args)
+        self.assertTrue(r["ok"],r)
+        self.assertEqual(r["result"]["added_user_ids"],[101,405])
+        self.assertEqual(await self.call("managed_bot_access_set","access",**args),r)
+        self.assertEqual(self.count("setManagedBotAccessSettings"),1)
+        self.account.ai_access=AccountAccess(mode="custom_access",methods=["managed_bot_access_set"],
+                                             peer_ids=[self.mid,409,101])
+        denied=await self.call("managed_bot_access_set","denied-remove",managed_bot_id=409,
+                               is_access_restricted=False)
+        self.assertEqual(denied["error"]["kind"],"authority_peer_denied")
+        self.assertEqual(self.count("setManagedBotAccessSettings"),1)
+        self.account.ai_access=AccountAccess(mode="full_management")
+        await self.good("managed_bot_access_set","clear",managed_bot_id=409,is_access_restricted=False)
+        self.readback_failure=True
+        r=await self.call("managed_bot_access_set","uncertain",**args)
+        self.assertEqual(r["outcome"],"outcome_unknown",r)
+        self.assertEqual(await self.call("managed_bot_access_set","uncertain",**args),r)
+        self.assertEqual(self.count("setManagedBotAccessSettings"),3)
+
+    async def test_rejection_uncertain_acknowledgement_and_redacted_tokens(self):
+        self.reject="sendMessage"
+        rejected=await self.call("bot_actor_send","rejected",chat_id=101,text="Fixture")
+        self.assertEqual(rejected["outcome"],"provider_rejected",rejected)
+        self.reject=None
+        self.bad_reply=True
+        args={"chat_id":101,"text":"Fixture"}
+        uncertain=await self.call("bot_actor_send","wrong-ack",**args)
+        self.assertEqual(uncertain["outcome"],"outcome_unknown",uncertain)
+        self.assertEqual(await self.call("bot_actor_send","wrong-ack",**args),uncertain)
+        self.assertEqual(self.count("sendMessage"),2)
+        self.bad_reply=False
+        r=await self.good("bot_actor_send","redact",chat_id=101,text=self.secret)
+        self.assertNotIn(self.secret,json.dumps(r))
+        self.assertNotIn(self.secret,str(self.core.journal.db.execute("SELECT response,intent FROM operations").fetchall()))
+
+    async def test_scenario_preflight_and_replay_related_destination(self):
+        await self.good("bot_actor_identity")
+        plan={"run_id":"actor-workflow","steps":[
+            {"id":"send","action":"bot_actor_send","scope":SCOPE,"args":{"chat_id":101,"text":"Fixture"}},
+            {"id":"edit","action":"bot_actor_edit","scope":SCOPE,"args":{"chat_id":101,
+             "message_id":{"$ref":"send","path":["result","message_id"]},"text":"Edited"}},
+        ]}
+        result=await self.core.dispatch("scenario_run",plan)
+        self.assertTrue(result["ok"],result)
+        self.assertEqual(await self.core.dispatch("scenario_run",plan),result)
+        self.assertEqual(self.count("sendMessage"),1)
+        self.account.ai_access=AccountAccess(mode="custom_access",
+            methods=["scenario_run","scenario_status","bot_actor_send","bot_actor_edit"],peer_ids=[self.mid])
+        hidden=await self.core.dispatch("scenario_status",{"run_id":"actor-workflow"})
+        self.assertEqual(hidden["error"]["kind"],"authority_peer_denied")
+        other=copy.deepcopy(plan);other["run_id"]="denied-workflow"
+        blocked=await self.core.dispatch("scenario_run",other)
+        self.assertEqual(blocked["error"]["kind"],"authority_peer_denied")
+        self.assertEqual(self.count("sendMessage"),1)
+
+    def update_message(self,uid,chat=101,text="Fixture"):
+        return {"update_id":uid,"message":{"message_id":uid,"chat":{"id":chat,"type":"private"},
+                                           "from":{"id":chat},"text":text}}
+
+    async def test_capture_deduplicates_and_acknowledges_only_retained_prefix(self):
+        self.updates=[self.update_message(11),self.update_message(12),self.update_message(13)]
+        first=await self.good("bot_actor_updates_capture",limit=2)
+        again=await self.good("bot_actor_updates_capture",limit=2)
+        self.assertEqual(first,again)
+        self.assertFalse(first["acknowledged"])
+        self.assertEqual(self.offset_calls,[])
+        keys=[row["update_key"] for row in first["updates"]]
+        events=await self.good("events",after=0)
+        self.assertEqual([row["kind"] for row in events],["bot_update","bot_update"])
+        self.assertEqual([row["seq"] for row in events],[row["event_seq"] for row in first["updates"]])
+        self.assertEqual(self.core.journal.db.execute("SELECT count(*) FROM message_peers").fetchone()[0],0)
+        denied=await self.call("bot_actor_updates_ack","not-captured",update_keys=["0"*64])
+        self.assertEqual(denied["error"]["kind"],"bot_actor_update_not_captured")
+        denied=await self.call("bot_actor_updates_ack","nonprefix",update_keys=keys[1:])
+        self.assertEqual(denied["error"]["kind"],"bot_actor_queue_prefix_changed")
+        self.assertEqual(self.offset_calls,[])
+        args={"update_keys":keys}
+        result=await self.call("bot_actor_updates_ack","ack",**args)
+        self.assertTrue(result["ok"],result)
+        self.assertTrue(result["result"]["next_page_pending"])
+        self.assertEqual(result["result"]["acknowledged_count"],2)
+        self.assertEqual(await self.call("bot_actor_updates_ack","ack",**args),result)
+        self.assertEqual(self.offset_calls,[13])
+        self.assertEqual([row["update_id"] for row in self.updates],[13])
+        retained=await self.good("events",after=0)
+        self.assertEqual(retained,events)
+        from telyx.store import Journal
+        # The stored event keys and original cursor remain usable on reopen.
+        with __import__("contextlib").closing(Journal(self.state/"journal.sqlite3")) as reopened:
+            self.assertEqual(reopened.bot_update(encode(["main","alice","probe"]),keys[0])["seq"],events[0]["seq"])
+
+    async def test_ack_authority_prefix_change_and_lost_response(self):
+        self.updates=[self.update_message(1),self.update_message(2,405),self.update_message(3)]
+        full=await self.good("bot_actor_updates_capture")
+        keys=[row["update_key"] for row in full["updates"]]
+        self.account.ai_access=AccountAccess(mode="custom_access",
+            methods=["bot_actor_updates_capture","bot_actor_updates_ack","events"],peer_ids=[self.mid,101])
+        page=await self.good("bot_actor_updates_capture")
+        self.assertTrue(page["peer_selection_partial"])
+        self.assertEqual([row["update_id"] for row in page["updates"]],[1,3])
+        events=await self.good("events",after=0)
+        self.assertEqual([row["update"]["update_id"] for row in events],[1,3])
+        blocked=await self.call("bot_actor_updates_ack","denied-peer",update_keys=keys)
+        self.assertEqual(blocked["error"]["kind"],"authority_peer_denied")
+        blocked=await self.call("bot_actor_updates_ack","skip-peer",update_keys=[keys[0],keys[2]])
+        self.assertEqual(blocked["error"]["kind"],"bot_actor_queue_prefix_changed")
+        self.assertEqual(self.offset_calls,[])
+        self.account.ai_access=AccountAccess(mode="full_management")
+        self.updates[0]["message"]["text"]="Changed"
+        stale=await self.call("bot_actor_updates_ack","changed",update_keys=keys)
+        self.assertEqual(stale["error"]["kind"],"bot_actor_queue_prefix_changed")
+        page=await self.good("bot_actor_updates_capture")
+        args={"update_keys":[row["update_key"] for row in page["updates"]]}
+        self.ack_response_lost=True
+        result=await self.call("bot_actor_updates_ack","lost-ack",**args)
+        self.assertEqual(result["outcome"],"outcome_unknown")
+        self.assertEqual(result["progress"]["offset"],4)
+        self.assertEqual(await self.call("bot_actor_updates_ack","lost-ack",**args),result)
+        self.assertEqual(self.offset_calls,[4])
+        self.assertEqual(self.updates,[])
+        self.assertEqual(len(await self.good("events",after=0)),4)
+
+    async def test_long_poll_releases_account_and_bot_locks_but_serializes_queue(self):
+        self.updates=[self.update_message(51)]
+        initial=await self.good("bot_actor_updates_capture")
+        key=initial["update_keys"][0]
+        self.poll_release=asyncio.Event()
+        waiting=asyncio.create_task(self.call("bot_actor_updates_capture",wait_seconds=7,limit=3))
+        ack=None
+        try:
+            await asyncio.wait_for(self.poll_entered.wait(),2)
+            ack=asyncio.create_task(self.call("bot_actor_updates_ack","concurrent-ack",update_keys=[key]))
+            await asyncio.sleep(0)
+            self.assertEqual(self.offset_calls,[])
+            # An unrelated actor effect using the same bot/account locks
+            # must complete even while the native getUpdates request waits.
+            sent=await asyncio.wait_for(self.good("bot_actor_send","during-wait",chat_id=101,text="fixture"),2)
+            self.assertGreater(sent["message_id"],0)
+            self.assertFalse(ack.done())
+        finally:
+            self.poll_release.set()
+        page=await waiting
+        self.assertTrue(page["ok"],page)
+        self.assertEqual(page["result"]["updates"][0]["event_seq"],initial["updates"][0]["event_seq"])
+        result=await ack
+        self.assertTrue(result["ok"],result)
+        self.assertEqual(self.offset_calls,[52])
+        self.assertIn(("getUpdates",{"limit":3,"timeout":7}),self.calls)
+        self.assertEqual(self.updates,[])
+
+    async def test_long_poll_rechecks_authority_before_journal_commit(self):
+        self.updates=[self.update_message(52)]
+        self.poll_release=asyncio.Event()
+        task=asyncio.create_task(self.call("bot_actor_updates_capture",wait_seconds=9))
+        try:
+            await asyncio.wait_for(self.poll_entered.wait(),2)
+            self.account.ai_access=AccountAccess(mode="custom_access",methods=["bot_actor_updates_peek"])
+        finally:
+            self.poll_release.set()
+        result=await task
+        self.assertFalse(result["ok"],result)
+        self.assertEqual(result["error"]["kind"],"authority_method_denied")
+        self.assertEqual(self.core.journal.db.execute("SELECT count(*) FROM events").fetchone()[0],0)
+        self.assertEqual(self.offset_calls,[])
+
+    async def test_specialized_update_projection_and_private_metadata(self):
+        from telyx.bot_actor import update_projection
+        from telyx.values import digest
+        chat={"id":-101,"type":"group"}
+        member={"user":{"id":205},"status":"member"}
+        message={"message_id":12,"chat":chat,"from":{"id":101},
+                 "users_shared":{"request_id":7,"users":[{"user_id":205},{"user_id":206}]},
+                 "forward_origin":{"type":"channel","chat":{"id":-202,"type":"channel"},"message_id":8,"date":1},
+                 "web_app_data":{"button_text":"Fixture","data":"private_app_data"}}
+        raw=[
+            {"message":message},
+            {"chat_member":{"chat":chat,"from":{"id":101},"date":2,"old_chat_member":member,
+                "new_chat_member":{**member,"status":"administrator","can_delete_messages":True}}},
+            {"chat_join_request":{"chat":chat,"from":{"id":205},"user_chat_id":205,"date":3,
+                "invite_link":{"invite_link":"https://t.me/+privatefixture","creator":{"id":101},"is_primary":False}}},
+            {"message_reaction":{"chat":chat,"message_id":12,"user":{"id":206},"date":4,
+                "old_reaction":[],"new_reaction":[{"type":"emoji","emoji":"heart"}]}},
+            {"message_reaction_count":{"chat":chat,"message_id":12,"date":5,
+                "reactions":[{"type":{"type":"custom_emoji","custom_emoji_id":"7"},"total_count":3}]}},
+            {"chat_boost":{"chat":chat,"boost":{"boost_id":"b","add_date":6,"expiration_date":8,
+                "source":{"source":"premium","user":{"id":207}}}}},
+            {"pre_checkout_query":{"id":"q","from":{"id":205},"currency":"XTR","total_amount":123,
+                "invoice_payload":"private_invoice","order_info":{"name":"private_name"}}},
+            {"shipping_query":{"id":"s","from":{"id":205},"invoice_payload":"private_invoice",
+                "shipping_address":{"street_line1":"private_street"}}},
+            {"purchased_paid_media":{"from":{"id":205},"paid_media_payload":"private_paid"}},
+            {"subscription":{"user":{"id":205},"state":"active","invoice_payload":"private_invoice"}},
+            {"widget_query":{"id":"w","from":{"id":205},"chat":chat,"message_id":12,
+                "type":{"type":"sent_transaction","wallet":{"address":"private_wallet"}},"data":"private_widget"}},
+            {"stopped_message_generation":{"chat":chat,"draft_id":0,"message_thread_id":6}},
+            {"future_kind":{"from":{"id":205},"secret":"private_unknown"}}
+        ]
+        self.updates=[{"update_id":i,**row} for i,row in enumerate(raw,1)]
+        result=await self.good("bot_actor_updates_capture")
+        self.assertEqual(result["metadata_only_count"],1)
+        rows=result["updates"]
+        self.assertEqual(rows[0]["related_peer_ids"],[-202,-101,101,205,206])
+        self.assertEqual(rows[0]["message"]["service"]["web_app_data"]["data_sha256"],digest("private_app_data"))
+        self.assertEqual(rows[1]["old_member"]["status"],"member")
+        self.assertTrue(rows[1]["new_member"]["rights"]["can_delete_messages"])
+        self.assertEqual(rows[2]["invite"]["invite_link_sha256"],digest("https://t.me/+privatefixture"))
+        self.assertEqual(rows[3]["related_peer_ids"],[-101,206])
+        self.assertEqual(rows[4]["reactions"][0]["total_count"],3)
+        self.assertEqual(rows[5]["source"]["user_id"],207)
+        self.assertEqual(rows[6]["total_amount"],123)
+        self.assertEqual(rows[9]["state"],"active")
+        self.assertEqual(rows[10]["query_type"]["type"],"sent_transaction")
+        self.assertEqual(rows[11]["draft_id"],0)
+        text=json.dumps(result)
+        for secret in ("private_app_data","privatefixture","private_invoice","private_name","private_street",
+                       "private_paid","private_wallet","private_widget","private_unknown"):
+            self.assertNotIn(secret,text)
+        self.assertEqual(await self.good("bot_actor_updates_capture"),result)
+        # Explicitly scoped identities are checked on current and retained
+        # evidence, including shared-user and forward-source identities.
+        self.account.ai_access=AccountAccess(mode="custom_access",
+            methods=["bot_actor_updates_capture","events"],peer_ids=[self.mid,-101,101,205])
+        filtered=await self.good("bot_actor_updates_capture")
+        self.assertTrue(filtered["peer_selection_partial"])
+        self.assertNotIn(1,[row["update_id"] for row in filtered["updates"]])
+        self.assertNotIn(4,[row["update_id"] for row in filtered["updates"]])
+        retained=await self.good("events",after=0)
+        self.assertNotIn(1,[row["update"]["update_id"] for row in retained])
+
+    async def test_private_webhook_auth_commit_retry_and_transport_dedup(self):
+        import httpx2 as httpx
+        from telyx.webhook_ingress import webhook_app
+        from telyx.local_api import api_app
+        secret_file=self.state/"probe.webhook-secret"
+        secret_file.write_text("fixture-private-webhook-secret")
+        secret_file.chmod(0o600)
+        self.account.targets["probe"].webhook_secret_file=str(secret_file)
+        route="/v1/webhook/main/alice/probe"
+        headers={"X-Telegram-Bot-Api-Secret-Token":"fixture-private-webhook-secret"}
+        update=self.update_message(81)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=webhook_app(self.core)),
+                                     base_url="http://localhost") as client:
+            self.assertEqual((await client.post(route,json=update)).status_code,401)
+            self.assertEqual((await client.post(route,json=update,headers={"X-Telegram-Bot-Api-Secret-Token":"wrong"})).status_code,401)
+            self.assertEqual((await client.post("/v1/webhook/test/alice/probe",json=update,headers=headers)).status_code,401)
+            self.assertEqual((await client.post(route,json=[],headers=headers)).status_code,400)
+            self.assertEqual(self.core.journal.db.execute("SELECT count(*) FROM events").fetchone()[0],0)
+            # Simulate local commit failure: no HTTP success may be sent.
+            from unittest.mock import patch
+            with patch.object(self.core.journal,"capture_bot_updates",side_effect=OSError("fixture")):
+                self.assertEqual((await client.post(route,json=update,headers=headers)).status_code,503)
+            self.assertEqual((await client.post(route,json=update,headers=headers)).json(),{"ok":True})
+            self.assertEqual((await client.post(route,json=update,headers=headers)).json(),{"ok":True})
+            self.assertEqual(self.core.journal.db.execute("SELECT count(*) FROM events").fetchone()[0],1)
+            # The same native object from polling reuses the committed event.
+            self.updates=[update]
+            result=await self.good("bot_actor_updates_capture")
+            self.assertEqual(result["updates"][0]["capture_transport"],"authenticated_webhook")
+            self.assertEqual(self.core.journal.db.execute("SELECT count(*) FROM events").fetchone()[0],1)
+            self.assertEqual(self.offset_calls,[])
+            secret_file.write_text("changed-private-secret")
+            self.assertEqual((await client.post(route,json=update,headers=headers)).status_code,401)
+            self.assertEqual((await client.post("/v1/status",json={},headers=headers)).status_code,404)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api_app(self.core)),
+                                     base_url="http://localhost") as client:
+            self.assertEqual((await client.post(route,json=update,headers=headers)).status_code,404)
+        self.assertNotIn("fixture-private-webhook-secret",str(self.core.journal.db.execute("SELECT payload FROM events").fetchall()))
+
+    async def test_answer_retained_callback_after_ack_and_replay(self):
+        sent=await self.good("bot_actor_send","keyboard-retained",chat_id=101,text="Click",
+                            inline_keyboard=[[{"text":"Confirm","callback_data":"fixture"}]])
+        self.updates=[{"update_id":42,"callback_query":{"id":"callback-retained","from":{"id":101},
+            "message":self.messages[(101,sent["message_id"])],"data":"fixture"}}]
+        page=await self.good("bot_actor_updates_capture")
+        key=page["updates"][0]["update_key"]
+        await self.good("bot_actor_updates_ack","ack-retained",update_keys=[key])
+        args={"chat_id":101,"message_id":sent["message_id"],"callback_query_id":"callback-retained",
+              "update_key":key,"text":"OK"}
+        result=await self.call("bot_actor_answer_callback","answer-retained",**args)
+        self.assertTrue(result["ok"],result)
+        self.assertEqual(await self.call("bot_actor_answer_callback","answer-retained",**args),result)
+        self.assertEqual(self.count("answerCallbackQuery"),1)
+        blocked=await self.call("bot_actor_answer_callback","wrong-retained",**{**args,"message_id":999})
+        self.assertEqual(blocked["error"]["kind"],"bot_actor_callback_not_observed")
+        self.assertEqual(self.count("answerCallbackQuery"),1)
+
+    async def test_payload_and_media_native_route_scoped_acknowledgement(self):
+        payload={"kind":"contact","phone_number":"+15550102000","first_name":"Synthetic"}
+        sent=await self.good("bot_actor_send_payload","contact",chat_id=101,payload=payload,
+                            business_connection_id="biz",topic_id=3,reply_to=5)
+        self.assertTrue(sent["payload_verified"])
+        self.assertEqual(sent["affected_peer_ids"],[101,405])
+        self.assertNotIn(payload["phone_number"],json.dumps(sent))
+        location=await self.good("bot_actor_send_payload","location",chat_id=101,
+            payload={"kind":"location","latitude":12.5,"longitude":-18.25,"accuracy_radius":3})
+        self.assertTrue(location["payload_verified"])
+        raw=b"bot-side fixture"
+        media={"filename":"fixture.txt","content_base64":base64.b64encode(raw).decode(),
+               "caption":"Fixture","entities":[{"kind":"MessageEntityBold","offset":0,"length":7}]}
+        args={"chat_id":101,"media_kind":"document","media":media}
+        sent=await self.call("bot_actor_send_media","doc",**args)
+        self.assertTrue(sent["ok"],sent)
+        self.assertEqual(sent["result"]["source"],{"sha256":hashlib.sha256(raw).hexdigest(),"size":len(raw)})
+        self.assertFalse(sent["result"]["delivery_bytes_verified"])
+        self.assertNotIn("not-in-projection",json.dumps(sent))
+        self.assertEqual(await self.call("bot_actor_send_media","doc",**args),sent)
+        self.assertEqual(len(self.uploads),1)
+        self.assertEqual(self.uploads[0][3],raw)
+        self.assertEqual(self.uploads[0][4]["caption_entities"],[{"type":"bold","offset":0,"length":7}])
+        self.bad_reply=True
+        bad=await self.call("bot_actor_send_media","bad-doc",**args)
+        self.assertEqual(bad["outcome"],"outcome_unknown")
+        self.assertEqual(await self.call("bot_actor_send_media","bad-doc",**args),bad)
+        self.assertEqual(len(self.uploads),2)
+
+    async def test_specialized_payloads_and_live_location_lifecycle(self):
+        venue={"kind":"venue","latitude":10.0,"longitude":20.0,"title":"Synthetic place","address":"Fixture",
+               "provider":"foursquare","venue_id":"example","venue_type":"test"}
+        v=await self.good("bot_actor_send_payload","venue",chat_id=101,payload=venue)
+        self.assertEqual(v["payload"]["kind"],"venue")
+        self.assertTrue(v["payload_verified"])
+        self.assertNotIn("Synthetic place",json.dumps(v))
+        self.assertNotIn("latitude",json.dumps(v))
+        params=next(p for m,p in self.calls if m=="sendVenue")
+        self.assertEqual(params["foursquare_id"],"example")
+        dice={"kind":"dice","emoji":"🎲"}
+        args={"chat_id":101,"payload":dice}
+        d=await self.call("bot_actor_send_payload","dice",**args)
+        self.assertTrue(d["ok"],d)
+        self.assertEqual(d["result"]["native_random_value"],4)
+        self.assertEqual(d,await self.call("bot_actor_send_payload","dice",**args))
+        self.assertEqual(self.count("sendDice"),1)
+        live={"kind":"live_location","latitude":10.0,"longitude":20.0,"period":600,
+              "heading":90,"proximity_radius":100}
+        l=await self.good("bot_actor_send_payload","live-location",chat_id=101,payload=live)
+        self.assertEqual(l["payload"]["period"],600)
+        sel={"chat_id":101,"message_id":l["message_id"]}
+        edit=await self.good("bot_actor_live_location_edit","live-location-edit",**sel,
+                             latitude=11.0,longitude=21.0,heading=180)
+        self.assertTrue(edit["payload_verified"])
+        self.assertEqual(edit["payload"]["kind"],"live_location")
+        stopped=await self.good("bot_actor_live_location_stop","live-location-stop",**sel)
+        self.assertTrue(stopped["live_location_stopped"])
+        self.assertEqual(stopped["payload"]["kind"],"location")
+        self.assertEqual(self.count("stopMessageLiveLocation"),1)
+        with_unknown=await self.call("bot_actor_send_payload","venue-unrepresentable",chat_id=101,
+                                    payload={**venue,"provider":"unsupported-by-bot-api"})
+        self.assertFalse(with_unknown["ok"])
+        self.assertEqual(self.count("sendVenue"),1)
+
+    async def test_native_media_album_edit_and_exact_replay(self):
+        raw=b"first album fixture"
+        ref={"sha256":hashlib.sha256(raw).hexdigest(),"size":len(raw)}
+        await self.good("artifact_put",artifact=ref,offset=0,content_base64=base64.b64encode(raw).decode())
+        files=[{"media_kind":"document","filename":"one.txt","artifact":ref,"caption":"One",
+                "entities":[{"kind":"MessageEntityBold","offset":0,"length":3}]},
+               {"media_kind":"document","filename":"two.txt","content_base64":"dHdv","caption":"Two"}]
+        args={"chat_id":101,"files":files,"business_connection_id":"biz","topic_id":7,"reply_to":9,
+              "silent":True,"protect_content":False}
+        r=await self.call("bot_actor_send_album","album",**args)
+        self.assertTrue(r["ok"],r)
+        result=r["result"]
+        self.assertTrue(result["complete"])
+        self.assertEqual(result["media_group_id"],"fixture-group")
+        self.assertEqual([row["caption"] for row in result["messages"]],["One","Two"])
+        self.assertEqual(result["messages"][0]["source"],ref)
+        self.assertFalse(result["delivery_bytes_verified"])
+        self.assertEqual(result["affected_peer_ids"],[101,405])
+        self.assertEqual(r["progress"]["stage"],"native_bot_media_ack")
+        self.assertEqual([row["message_id"] for row in r["progress"]["messages"]],result["message_ids"])
+        self.assertEqual(await self.call("bot_actor_send_album","album",**args),r)
+        self.assertEqual(self.count("sendMediaGroup"),1)
+        self.assertEqual([u[3] for u in self.uploads],[raw,b"two"])
+        params=self.uploads[0][4]
+        self.assertEqual(params["media"][0]["caption_entities"],[{"type":"bold","offset":0,"length":3}])
+        self.assertEqual(params["message_thread_id"],7)
+        self.assertEqual(params["reply_parameters"]["message_id"],9)
+        self.assertTrue(params["disable_notification"])
+        self.assertFalse(params["protect_content"])
+        self.assertNotIn("not-in-projection",json.dumps(r))
+        mid=result["message_ids"][0]
+        edit={"chat_id":101,"message_id":mid,"business_connection_id":"biz",
+              "media_kind":"document","media":{"filename":"new.txt","content_base64":"bmV3","caption":"New"},
+              "inline_keyboard":[[{"text":"OK","callback_data":"fixture"}]]}
+        r=await self.call("bot_actor_edit_media","edit",**edit)
+        self.assertTrue(r["ok"],r)
+        self.assertEqual(r["result"]["message_id"],mid)
+        self.assertEqual(r["result"]["caption"],"New")
+        self.assertEqual(await self.call("bot_actor_edit_media","edit",**edit),r)
+        self.assertEqual(self.count("editMessageMedia"),1)
+        self.assertEqual(self.uploads[-1][3],b"new")
+        # A confirmed album is a legitimate source for exactly one Business
+        # message, not authority to delete an arbitrary message in the connection.
+        await self.good("bot_actor_business_message_delete","album-delete",
+                        chat_id=101,message_id=result["message_ids"][1],business_connection_id="biz",
+                        source_operation_id="album")
+        r=await self.call("bot_actor_business_message_delete","wrong-album-delete",
+                         chat_id=101,message_id=999,business_connection_id="biz",source_operation_id="album")
+        self.assertEqual(r["error"]["kind"],"bot_actor_business_message_unconfirmed")
+        self.assertEqual(self.count("deleteBusinessMessages"),1)
+
+    async def test_media_album_partial_scope_group_content_failure_retains_only_verified_ids(self):
+        files=[{"media_kind":"photo","filename":"a.png","content_base64":"YQ==","caption":"A"},
+               {"media_kind":"video","filename":"b.mp4","content_base64":"Yg==","caption":"B"}]
+        for fault,kind,count in (("partial","bot_actor_album_count_unconfirmed",1),
+                                  ("wrong_group","bot_actor_album_group_unconfirmed",2),
+                                  ("wrong_route","bot_actor_message_scope_mismatch",1),
+                                  ("duplicate","bot_actor_album_identity_unconfirmed",1),
+                                  ("wrong_caption","bot_actor_caption_unconfirmed",2)):
+            self.album_fault=fault
+            args={"chat_id":101,"files":files}
+            r=await self.call("bot_actor_send_album",fault,**args)
+            self.assertEqual(r["outcome"],"outcome_unknown",r)
+            self.assertEqual(r["error"]["kind"],kind)
+            self.assertEqual(len(r["progress"]["messages"]),count)
+            self.assertTrue(all(row["chat_id"]==101 for row in r["progress"]["messages"]))
+            self.assertEqual(await self.call("bot_actor_send_album",fault,**args),r)
+        self.assertEqual(self.count("sendMediaGroup"),5)
+
+    async def test_media_album_preflight_authority_and_dynamic_file_reference(self):
+        raw=b"staged"
+        ref={"sha256":hashlib.sha256(raw).hexdigest(),"size":len(raw)}
+        await self.good("artifact_put",artifact=ref,offset=0,content_base64=base64.b64encode(raw).decode())
+        a={"filename":"a","media_kind":"document","artifact":ref}
+        b={"filename":"b","media_kind":"document","content_base64":"Yg=="}
+        for i,files in enumerate(([a],[a,b]*6,[a,{**b,"media_kind":"photo"}],
+                                  [a,{**b,"filename":"bad\r\nheader"}],
+                                  [a,{**b,"artifact":ref}])):
+            r=await self.call("bot_actor_send_album","invalid-"+str(i),chat_id=101,files=files)
+            self.assertEqual(r["error"]["kind"],"invalid_request",r)
+        self.assertEqual(self.count("sendMediaGroup"),0)
+        await self.good("bot_actor_identity")
+        self.account.ai_access=AccountAccess(mode="custom_access",methods=["bot_actor_send_album"],peer_ids=[self.mid,101])
+        r=await self.call("bot_actor_send_album","denied",chat_id=405,files=[a,b])
+        self.assertEqual(r["error"]["kind"],"authority_peer_denied")
+        self.assertEqual(self.count("sendMediaGroup"),0)
+        self.account.ai_access=AccountAccess(mode="full_management")
+        invalid={"run_id":"invalid-album-mixed-known","steps":[
+            {"id":"first","action":"bot_actor_send","scope":SCOPE,"args":{"chat_id":101,"text":"fixture"}},
+            {"id":"album","action":"bot_actor_send_album","scope":SCOPE,
+             "args":{"chat_id":101,"files":[a,{**b,"media_kind":"photo",
+                "caption":{"$ref":"first","path":["result","text"]}}]}}
+        ]}
+        result=await self.core.dispatch("scenario_run",invalid)
+        self.assertFalse(result["ok"],result)
+        self.assertEqual(self.count("sendMessage"),0)
+        self.assertEqual(self.count("sendMediaGroup"),0)
+        plan={"run_id":"native-album-edit","steps":[
+            {"id":"fixture","action":"fixture","args":{"value":ref}},
+            {"id":"album","action":"bot_actor_send_album","scope":SCOPE,
+             "args":{"chat_id":101,"files":[{**a,"artifact":{"$ref":"fixture","path":["result"]}},b]}},
+            {"id":"edit","action":"bot_actor_edit_media","scope":SCOPE,
+             "args":{"chat_id":101,"message_id":{"$ref":"album","path":["result","message_ids",0]},
+                     "media_kind":"document","media":{"filename":"new","artifact":{"$ref":"fixture","path":["result"]}}}}
+        ]}
+        r=await self.core.dispatch("scenario_run",plan)
+        self.assertTrue(r["ok"],r)
+        self.assertEqual(r["status"],"passed",r)
+        self.assertEqual(await self.core.dispatch("scenario_run",plan),r)
+        self.assertEqual(self.count("sendMediaGroup"),1)
+        self.assertEqual(self.count("editMessageMedia"),1)
+
+    async def test_actor_artifact_and_scenario_capture_ack(self):
+        raw=b"actor staged media"
+        ref={"sha256":hashlib.sha256(raw).hexdigest(),"size":len(raw)}
+        put=await self.good("artifact_put",artifact=ref,offset=0,content_base64=base64.b64encode(raw).decode())
+        args={"chat_id":101,"media_kind":"document","media":{"filename":"fixture.txt","artifact":ref}}
+        sent=await self.good("bot_actor_send_media","artifact",**args)
+        self.assertEqual(sent["source"],ref)
+        self.assertEqual(self.uploads[0][3],raw)
+        media_plan={"run_id":"actor-artifact-reference","steps":[
+            {"id":"input","action":"fixture","args":{"value":ref}},
+            {"id":"send","action":"bot_actor_send_media","scope":SCOPE,
+             "args":{"chat_id":101,"media_kind":"document","media":{"filename":"fixture.txt",
+              "artifact":{"$ref":"input","path":["result"]}}}},
+        ]}
+        result=await self.core.dispatch("scenario_run",media_plan)
+        self.assertTrue(result["ok"],result)
+        self.assertEqual(await self.core.dispatch("scenario_run",media_plan),result)
+        self.assertEqual(len(self.uploads),2)
+        self.updates=[self.update_message(5)]
+        plan={"run_id":"actor-queue","steps":[
+            {"id":"capture","action":"bot_actor_updates_capture","scope":SCOPE,"args":{}},
+            {"id":"ack","action":"bot_actor_updates_ack","scope":SCOPE,
+             "args":{"update_keys":{"$ref":"capture","path":["result","update_keys"]}}},
+        ]}
+        result=await self.core.dispatch("scenario_run",plan)
+        self.assertTrue(result["ok"],result)
+        self.assertEqual(await self.core.dispatch("scenario_run",plan),result)
+        self.assertEqual(self.offset_calls,[6])
+
+
+
+    async def test_transfer_partial_and_source_authority(self):
+        one=await self.good("bot_actor_send","source1",chat_id=101,text="Source")
+        two=await self.good("bot_actor_send","source2",chat_id=101,text="Source 2")
+        mid=one["message_id"]
+        args={"source_chat_id":101,"chat_id":405,"message_ids":[mid]}
+        result=await self.call("bot_actor_transfer","forward",**args)
+        self.assertTrue(result["ok"],result)
+        self.assertTrue(result["result"]["origin_observed"])
+        self.assertEqual(result["result"]["forward_origin"]["sender_id"],self.mid)
+        self.assertEqual(await self.call("bot_actor_transfer","forward",**args),result)
+        self.assertEqual(self.count("forwardMessage"),1)
+        copied=await self.good("bot_actor_transfer","copy",**args,mode="copy")
+        self.assertTrue(copied["source_mapping_verified"])
+        self.transfer_partial=True
+        bulk=await self.good("bot_actor_transfer","bulk",source_chat_id=101,chat_id=405,
+                             message_ids=[mid,two["message_id"]])
+        self.assertFalse(bulk["complete"])
+        self.assertEqual(bulk["delivered_count"],1)
+        self.assertFalse(bulk["source_mapping_verified"])
+        self.account.ai_access=AccountAccess(mode="custom_access",methods=["bot_actor_transfer"],peer_ids=[self.mid,405])
+        denied=await self.call("bot_actor_transfer","denied-transfer",**args)
+        self.assertEqual(denied["error"]["kind"],"authority_peer_denied")
+        self.assertEqual(self.count("forwardMessage"),1)
+
+    async def test_poll_context_quiz_and_message_actions(self):
+        sent=await self.good("bot_actor_poll_send","poll",chat_id=101,
+                             question={"text":"Quiz?"},answers=[{"text":"A"},{"text":"B"}],
+                             quiz=True,correct_answers=[1],anonymous=False)
+        poll=sent["poll"]
+        mid=sent["message_id"]
+        self.assertEqual(poll["correct_option_ids"],[1])
+        self.assertFalse(poll["is_closed"])
+        self.assertTrue((await self.good("bot_actor_poll_stop","stop",chat_id=101,
+                                         message_id=mid,poll_id=poll["poll_id"]))["poll"]["is_closed"])
+        await self.good("bot_actor_pin_set","pin",chat_id=101,message_id=mid,pinned=True,silent=True)
+        await self.good("bot_actor_pin_set","unpin",chat_id=101,message_id=mid,pinned=False)
+        await self.good("bot_actor_reaction_set","react",chat_id=101,message_id=mid,reactions=[])
+        await self.good("bot_actor_chat_action","typing",chat_id=101,action="typing")
+        self.updates=[
+            {"update_id":1,"poll_answer":{"poll_id":poll["poll_id"],"user":{"id":101},"option_ids":[1]}},
+            {"update_id":2,"poll_answer":{"poll_id":"unrelated","user":{"id":101},"option_ids":[0]}},
+        ]
+        self.account.ai_access=AccountAccess(mode="custom_access",methods=["bot_actor_updates_peek"],peer_ids=[self.mid,101])
+        page=await self.good("bot_actor_updates_peek")
+        self.assertTrue(page["peer_selection_partial"])
+        self.assertEqual([u["update_id"] for u in page["updates"]],[1])
+        self.assertEqual(page["updates"][0]["option_ids"],[1])
+
+    async def test_caption_keyboard_and_business_evidence(self):
+        sent=await self.good("bot_actor_send","text-for-edit",chat_id=101,text="test")
+        mid=sent["message_id"]
+        edited=await self.good("bot_actor_caption_set","caption",chat_id=101,message_id=mid,
+                               caption="Changed",inline_keyboard=[[{"text":"A","callback_data":"a"}]])
+        self.assertEqual(edited["caption"],"Changed")
+        await self.good("bot_actor_keyboard_set","keyboard",chat_id=101,message_id=mid,inline_keyboard=[])
+        business=await self.good("bot_actor_send","business-message",chat_id=101,text="Business",
+                                 business_connection_id="biz")
+        args={"message_id":business["message_id"],"business_connection_id":"biz","source_operation_id":"business-message"}
+        denied=await self.call("bot_actor_business_message_delete","wrong-chat",chat_id=407,**args)
+        self.assertEqual(denied["error"]["kind"],"bot_actor_business_message_unconfirmed")
+        self.assertEqual(self.count("deleteBusinessMessages"),0)
+        await self.good("bot_actor_business_message_read","read-business",chat_id=101,
+                        message_id=business["message_id"],business_connection_id="biz")
+        done=await self.call("bot_actor_business_message_delete","delete-business",chat_id=101,**args)
+        self.assertTrue(done["ok"],done)
+        self.assertEqual(await self.call("bot_actor_business_message_delete","delete-business",chat_id=101,**args),done)
+        self.assertEqual(self.count("deleteBusinessMessages"),1)
+
+    async def test_inline_exact_observation_and_replay(self):
+        self.updates=[
+            {"update_id":1,"inline_query":{"id":"query-1","from":{"id":101},"query":"find","offset":""}},
+            {"update_id":2,"callback_query":{"id":"callback-inline","from":{"id":101},"inline_message_id":"inline-1","data":"click"}},
+        ]
+        page=await self.good("bot_actor_updates_capture")
+        await self.good("bot_actor_updates_ack","ack-inline",update_keys=page["update_keys"])
+        args={"query_id":"query-1","sender_id":101,"update_key":page["update_keys"][0],
+              "articles":[{"id":"result","title":"Fixture","text":"Answer",
+                           "inline_keyboard":[[{"text":"Confirm","callback_data":"click"}]]}]}
+        wrong=await self.call("bot_actor_inline_answer","inline-wrong",**{**args,"sender_id":405})
+        self.assertEqual(wrong["error"]["kind"],"bot_actor_inline_query_not_observed")
+        done=await self.call("bot_actor_inline_answer","inline-answer",**args)
+        self.assertTrue(done["ok"],done)
+        self.assertEqual(await self.call("bot_actor_inline_answer","inline-answer",**args),done)
+        self.assertEqual(self.count("answerInlineQuery"),1)
+        native=next(p for m,p in self.calls if m=="answerInlineQuery")
+        self.assertEqual(native["results"][0]["reply_markup"],
+                         {"inline_keyboard":[[{"text":"Confirm","callback_data":"click"}]]})
+        cb=await self.good("bot_actor_inline_callback","inline-callback",sender_id=101,
+                           callback_query_id="callback-inline",inline_message_id="inline-1",update_key=page["update_keys"][1])
+        self.assertTrue(cb["callback_answered"])
+
+    async def test_rich_inline_guest_edit_draft_and_private_topics(self):
+        self.updates=[
+            {"update_id":1,"inline_query":{"id":"query-1","from":{"id":101},"query":"fixture","offset":""}},
+            {"update_id":2,"guest_message":{"message_id":7,"chat":{"id":101,"type":"private"},
+                "from":{"id":101},"guest_query_id":"guest-q","text":"fixture"}},
+            {"update_id":3,"chosen_inline_result":{"result_id":"rich","from":{"id":101},
+                "inline_message_id":"inline-id","query":"fixture"}},
+        ]
+        page=await self.good("bot_actor_updates_capture")
+        await self.good("bot_actor_updates_ack","p1-ack",update_keys=page["update_keys"])
+        rich={"blocks":[{"type":"heading","text":"Fixture","size":2},
+                        {"type":"table","cells":[[{"text":"Value","align":"center","valign":"middle"}]]},
+                        {"type":"details","summary":"More","blocks":[{"type":"paragraph","text":"Nested"}]},
+                        {"type":"buttons","buttons":[{"text":"OK","callback_data":"ok","style":"success"}]}]}
+        results=[{"kind":"rich_article","id":"rich","title":"Rich","rich_message":rich},
+                 {"kind":"payload","id":"contact","payload":{"kind":"contact","phone_number":"+15550100000","first_name":"Fixture"}},
+                 {"kind":"payload","id":"location","title":"Location","payload":{"kind":"location","latitude":1.0,"longitude":2.0}},
+                 {"kind":"cached","id":"cached","media_kind":"mpeg4_gif","file_id":"fixture-file"}]
+        args={"sender_id":101,"query_id":"query-1","update_key":page["update_keys"][0],"results":results}
+        done=await self.call("bot_actor_inline_answer","p1-inline",**args)
+        self.assertTrue(done["ok"],done)
+        self.assertEqual(await self.call("bot_actor_inline_answer","p1-inline",**args),done)
+        self.assertEqual(self.count("answerInlineQuery"),1)
+        sent=next(p["results"] for m,p in self.calls if m=="answerInlineQuery")
+        self.assertEqual(sent[0]["input_message_content"]["rich_message"],rich)
+        self.assertEqual(sent[3]["mpeg4_file_id"],"fixture-file")
+        self.assertEqual(sent[1]["type"],"contact")
+        self.assertEqual(sent[2]["type"],"location")
+        wrong=await self.call("bot_actor_guest_answer","p1-wrong",chat_id=405,
+            guest_query_id="guest-q",update_key=page["update_keys"][1],result=results[0])
+        self.assertFalse(wrong["ok"])
+        self.assertEqual(self.count("answerGuestQuery"),0)
+        guest=await self.good("bot_actor_guest_answer","p1-guest",chat_id=101,
+            guest_query_id="guest-q",update_key=page["update_keys"][1],result=results[0])
+        self.assertEqual(guest["inline_message_id"],"guest-result")
+        source={"source_operation_id":"p1-guest","inline_message_id":"guest-result"}
+        edit_guest=await self.call("bot_actor_inline_edit","guest-edit",**source,text="Changed")
+        self.assertTrue(edit_guest["ok"],edit_guest)
+        self.assertEqual(await self.call("bot_actor_inline_edit","guest-edit",**source,text="Changed"),edit_guest)
+        before=self.count("editMessageText")
+        for changed in ({"inline_message_id":"another"},{"source_operation_id":"p1-inline"}):
+            bad=await self.call("bot_actor_inline_edit","bad-guest-"+next(iter(changed)),
+                                **{**source,**changed},text="No")
+            self.assertFalse(bad["ok"],bad)
+        self.assertEqual(self.count("editMessageText"),before)
+        await self.good("bot_actor_inline_widget_edit","guest-widget-edit",**source,chat_data="data")
+        edit=await self.good("bot_actor_inline_edit","p1-edit",sender_id=101,
+            inline_message_id="inline-id",update_key=page["update_keys"][2],rich_message=rich)
+        self.assertFalse(edit["content_verified"])
+        self.assertTrue(edit["edited"])
+        topic=await self.good("bot_actor_topic_create","p1-topic",chat_id=101,name="Fixture")
+        self.assertEqual(topic["topic_id"],70)
+        await self.good("bot_actor_topic_edit","p1-topic-edit",chat_id=101,topic_id=70,name="Renamed")
+        draft=await self.good("bot_actor_draft_send","p1-draft",chat_id=101,topic_id=70,draft_id=8,
+                              text="Working",can_stop=True)
+        self.assertFalse(draft["persisted_message"])
+        draft2=await self.good("bot_actor_draft_send","p1-draft-rich",chat_id=101,topic_id=70,draft_id=8,
+                               rich_message=rich,keep_on_stop=True)
+        self.assertTrue(draft2["ephemeral"])
+        message=await self.good("bot_actor_rich_send","p1-rich",chat_id=101,topic_id=70,rich_message=rich)
+        self.assertEqual(message["rich_content"]["block_types"],["heading","table","details","buttons"])
+        self.assertFalse(message["content_verified"])
+        await self.good("bot_actor_rich_edit","p1-rich-edit",chat_id=101,message_id=message["message_id"],
+                        rich_message={"markdown":"**Changed**"})
+        self.assertEqual(self.count("sendRichMessage"),1)
+
+    async def test_widget_shared_state_and_exact_query_workflow(self):
+        widget=await self.good("bot_actor_widget_send","widget-create",chat_id=101,
+            html="<p>Fixture</p>",public_data="public",chat_data="private-data",
+            is_shared=True,allow_queries=True)
+        self.assertEqual(widget["widget"]["id"],"shared-fixture")
+        self.assertEqual(widget["widget_fields_matched"],{"html":True,"public_data":True,"chat_data":True})
+        self.assertNotIn("private-data",json.dumps(widget))
+        self.assertNotIn("<p>Fixture</p>",json.dumps(widget))
+        self.assertFalse(widget["content_verified"])
+        resent=await self.good("bot_actor_shared_widget_send","widget-reuse",chat_id=102,
+            widget_id=widget["widget"]["id"],chat_data="second")
+        self.assertEqual(resent["widget"]["id"],"shared-fixture")
+        self.updates=[{"update_id":1,"widget_query":{"id":"wq","from":{"id":101},
+            "chat":{"id":101,"type":"private"},"message_id":widget["message_id"],
+            "chat_instance":"fixture","type":{"type":"data"},"data":"opaque-input",
+            "widget_id":"shared-fixture"}}]
+        page=await self.good("bot_actor_updates_capture")
+        await self.good("bot_actor_updates_ack","widget-ack",update_keys=page["update_keys"])
+        args={"sender_id":101,"widget_query_id":"wq","update_key":page["update_keys"][0],"data":"opaque-response"}
+        wrong=await self.call("bot_actor_widget_answer","widget-wrong",**{**args,"sender_id":102})
+        self.assertFalse(wrong["ok"])
+        self.assertEqual(self.count("answerWidgetQuery"),0)
+        done=await self.call("bot_actor_widget_answer","widget-answer",**args)
+        self.assertTrue(done["ok"],done)
+        self.assertEqual(await self.call("bot_actor_widget_answer","widget-answer",**args),done)
+        self.assertEqual(self.count("answerWidgetQuery"),1)
+        self.assertNotIn("opaque-response",json.dumps(done))
+        await self.good("bot_actor_widget_edit","widget-local-edit",chat_id=101,
+            message_id=widget["message_id"],chat_data="")
+        await self.good("bot_actor_shared_widget_edit","widget-global-edit",widget_id="shared-fixture",
+            public_data="updated",cache_time=30)
+        self.account.ai_access=AccountAccess(mode="custom_access",
+            methods=["bot_actor_shared_widget_edit"],peer_ids=[101,self.mid])
+        blocked=await self.call("bot_actor_shared_widget_edit","widget-outside-scope",
+                                widget_id="shared-fixture",public_data="restricted")
+        self.assertFalse(blocked["ok"])
+        self.assertEqual(self.count("editSharedWidgetData"),1)
+
+    async def test_topic_draft_rich_scenario_replays(self):
+        await self.good("bot_actor_identity")
+        topic={"$ref":"topic","path":["result","topic_id"]}
+        plan={"run_id":"rich-topic-workflow","steps":[
+            {"id":"topic","action":"bot_actor_topic_create","scope":SCOPE,
+             "args":{"chat_id":101,"name":"Fixture"}},
+            {"id":"draft","action":"bot_actor_draft_send","scope":SCOPE,
+             "args":{"chat_id":101,"topic_id":topic,"draft_id":17,
+                     "rich_message":{"markdown":"Working"}}},
+            {"id":"send","action":"bot_actor_rich_send","scope":SCOPE,
+             "args":{"chat_id":101,"topic_id":topic,
+                     "rich_message":{"blocks":[{"type":"paragraph","text":"Complete"}]}}},
+        ]}
+        result=await self.core.dispatch("scenario_run",plan)
+        self.assertTrue(result["ok"],result)
+        self.assertEqual(await self.core.dispatch("scenario_run",plan),result)
+        self.assertEqual(self.count("createForumTopic"),1)
+        self.assertEqual(self.count("sendRichMessageDraft"),1)
+        self.assertEqual(self.count("sendRichMessage"),1)
+
+    async def test_inline_edit_peer_authority_and_invalid_rich_content(self):
+        self.updates=[{"update_id":1,"chosen_inline_result":{"result_id":"rich","from":{"id":101},
+                             "inline_message_id":"inline-id","query":"fixture"}}]
+        page=await self.good("bot_actor_updates_capture")
+        self.account.ai_access=AccountAccess(mode="custom_access",methods=["bot_actor_inline_edit"],
+                                              peer_ids=[101,self.mid])
+        edit=await self.call("bot_actor_inline_edit","restricted-edit",sender_id=101,
+            inline_message_id="inline-id",update_key=page["update_keys"][0],text="Fixture")
+        self.assertFalse(edit["ok"])
+        self.assertEqual(self.count("editMessageText"),0)
+        self.account.ai_access=AccountAccess(mode="full_management")
+        invalid=await self.call("bot_actor_rich_send","invalid-rich",chat_id=101,
+                                rich_message={"html":"<b>A</b>","markdown":"**A**"})
+        self.assertFalse(invalid["ok"])
+        self.assertEqual(self.count("sendRichMessage"),0)
+
+    async def test_nested_rich_media_upload_cached_inline_and_draft(self):
+        raw=b"fixture-photo"
+        ref={"sha256":hashlib.sha256(raw).hexdigest(),"size":len(raw)}
+        await self.good("artifact_put",artifact=ref,offset=0,content_base64=base64.b64encode(raw).decode())
+        rich={"blocks":[{"type":"paragraph","text":["Nested ",{"type":"bold","text":["strong",{"type":"italic","text":" and emphasis"}]}]},
+            {"type":"list","items":[{"has_checkbox":True,"is_checked":True,"blocks":[
+                {"type":"photo","media":{"upload":{"filename":"fixture.jpg","artifact":ref}},
+                 "caption":{"text":"Photo","credit":{"type":"italic","text":"Fixture"}}}]}]},
+            {"type":"collage","blocks":[{"type":"video","media":{"file_id":"fixture-video"}},
+                                       {"type":"photo","media":{"file_id":"fixture-photo"}}]},
+            {"type":"pullquote","text":{"type":"url","text":"Link","url":"https://example.invalid"}},
+            {"type":"map","location":{"latitude":1.0,"longitude":2.0},"zoom":12},
+            {"type":"buttons","buttons":[{"text":"Copy","copy_text":{"text":"fixture"}}]}]}
+        args={"chat_id":101,"rich_message":rich}
+        result=await self.call("bot_actor_rich_send","rich-multipart",**args)
+        self.assertTrue(result["ok"],result)
+        self.assertEqual(await self.call("bot_actor_rich_send","rich-multipart",**args),result)
+        self.assertEqual(self.count("sendRichMessage"),1)
+        native=self.uploads[-1]
+        self.assertEqual(native[1:4],("content0","fixture.jpg",raw))
+        block=native[4]["rich_message"]["blocks"][1]["items"][0]["blocks"][0]
+        self.assertEqual(block["photo"],{"type":"photo","media":"attach://content0"})
+        self.assertNotIn("upload",json.dumps(native[4]))
+        retained=json.loads(self.core.journal.db.execute("select intent from operations where id='rich-multipart'").fetchone()[0])
+        self.assertEqual(retained["content_files"][0]["artifact"],ref)
+        await self.good("bot_actor_rich_edit","rich-edit-multipart",chat_id=101,
+            message_id=result["result"]["message_id"],rich_message={
+                "markdown":"![fixture](tg://photo?id=fixture)",
+                "media":[{"id":"fixture","type":"photo","media":{"upload":{"filename":"fixture.jpg","artifact":ref}}}]})
+        self.assertEqual(self.uploads[-1][4]["rich_message"]["media"],[
+            {"id":"fixture","media":{"type":"photo","media":"attach://content0"}}])
+        blocked=await self.call("bot_actor_draft_send","rich-draft-upload",chat_id=101,draft_id=7,rich_message=rich)
+        self.assertFalse(blocked["ok"],blocked)
+        self.assertEqual(self.count("sendRichMessageDraft"),0)
+        await self.good("bot_actor_draft_send","rich-cached-draft",chat_id=101,draft_id=7,
+            rich_message={"blocks":[{"type":"photo","media":{"file_id":"fixture-photo"}}]})
+        await self.good("bot_actor_draft_send","thinking-draft",chat_id=101,draft_id=8)
+        self.assertEqual(next(p for m,p in self.calls if m=="sendMessageDraft")["text"],"")
+
+    async def test_ephemeral_namespace_callback_and_replay(self):
+        chat=-1000000000101
+        result=await self.call("bot_actor_ephemeral_send","ephemeral",chat_id=chat,receiver_user_id=101,
+                               text="Private fixture",inline_keyboard=[[{"text":"OK","callback_data":"ok"}]])
+        self.assertTrue(result["ok"],result)
+        r=result["result"];eid=r["ephemeral_message_id"]
+        self.assertEqual(r["message_id"],0)
+        self.assertFalse(r["ordinary_message_available"])
+        self.assertFalse(r["delivery_verified"])
+        replay=await self.call("bot_actor_ephemeral_send","ephemeral",chat_id=chat,receiver_user_id=101,
+                               text="Private fixture",inline_keyboard=[[{"text":"OK","callback_data":"ok"}]])
+        self.assertEqual(result,replay)
+        self.assertEqual(self.count("sendMessage"),1)
+        self.updates=[{"update_id":1,"callback_query":{"id":"ephemeral-cb","from":{"id":101},
+             "message":{"message_id":0,"ephemeral_message_id":eid,"receiver_user":{"id":101},
+                        "chat":{"id":chat,"type":"supergroup"},"from":{"id":self.mid}},"data":"ok"}}]
+        page=await self.good("bot_actor_updates_capture")
+        self.assertIn(101,page["updates"][0]["related_peer_ids"])
+        await self.good("bot_actor_updates_ack","ephemeral-ack",update_keys=page["update_keys"])
+        common={"chat_id":chat,"receiver_user_id":101,"ephemeral_message_id":eid}
+        key=page["update_keys"][0]
+        bad=await self.call("bot_actor_ephemeral_callback","ephemeral-wrong",**{**common,"receiver_user_id":405},
+                            callback_query_id="ephemeral-cb",update_key=key)
+        self.assertFalse(bad["ok"])
+        self.assertEqual(self.count("answerCallbackQuery"),0)
+        await self.good("bot_actor_ephemeral_callback","ephemeral-callback",**common,
+                        callback_query_id="ephemeral-cb",update_key=key)
+        await self.good("bot_actor_ephemeral_edit","ephemeral-edit",**common,rich_message={"markdown":"**Edited**"})
+        await self.good("bot_actor_ephemeral_edit","ephemeral-media",**common,media={"type":"photo","source":{"file_id":"photo"}})
+        await self.good("bot_actor_ephemeral_send","ephemeral-reply",callback_query_id="ephemeral-cb",
+                        update_key=key,text="Reply")
+        await self.good("bot_actor_ephemeral_delete","ephemeral-delete",**common)
+        self.assertEqual(self.count("deleteMessage"),0)
+        self.assertEqual(self.count("deleteEphemeralMessage"),1)
+        self.account.ai_access=AccountAccess(mode="custom_access",methods=["bot_actor_ephemeral_send"],
+                                              peer_ids=[chat,self.mid])
+        denied=await self.call("bot_actor_ephemeral_send","ephemeral-denied",chat_id=chat,receiver_user_id=101,text="No")
+        self.assertFalse(denied["ok"])
+        self.assertEqual(self.count("sendMessage"),2)
+
+    async def test_live_photo_and_inline_widget_media_family(self):
+        raw=b"synthetic-photo"
+        photo={"upload":{"filename":"photo.jpg","content_base64":base64.b64encode(raw).decode()}}
+        video={"upload":{"filename":"video.mp4","content_base64":base64.b64encode(b"synthetic-motion").decode()}}
+        result=await self.good("bot_actor_live_photo_send","live-photo",chat_id=101,photo=photo,video=video,caption="Fixture")
+        self.assertEqual(result["media"]["live_photo"]["file_unique_id"],"motion-fixture")
+        self.assertEqual(result["live_photo_static"]["file_unique_id"],"static-fixture")
+        self.assertFalse(result["delivery_bytes_verified"])
+        params=self.uploads[-1][4]
+        self.assertEqual((params["photo"],params["live_photo"]),("attach://content0","attach://content1"))
+        await self.good("bot_actor_live_photo_edit","live-photo-edit",chat_id=101,message_id=result["message_id"],
+                        photo={"file_id":"static"},video={"file_id":"motion"})
+        self.updates=[
+            {"update_id":1,"inline_query":{"id":"widget-inline","from":{"id":101},"query":"test","offset":""}},
+            {"update_id":2,"chosen_inline_result":{"result_id":"widget","from":{"id":101},"query":"test","inline_message_id":"widget-message"}},
+        ]
+        page=await self.good("bot_actor_updates_capture")
+        await self.good("bot_actor_updates_ack","new-inline-ack",update_keys=page["update_keys"])
+        await self.good("bot_actor_inline_answer","widget-results",sender_id=101,query_id="widget-inline",
+                        update_key=page["update_keys"][0],results=[
+            {"kind":"widget_article","id":"widget","title":"Fixture","html":"<p>Fixture</p>"},
+            {"kind":"shared_widget_article","id":"shared","title":"Reuse","widget_id":"widget-id","chat_data":"fixture"}])
+        native=next(p["results"] for m,p in self.calls if m=="answerInlineQuery")
+        self.assertEqual(native[0]["input_message_content"],{"html":"<p>Fixture</p>"})
+        self.assertEqual(native[1]["input_message_content"],{"widget_id":"widget-id","chat_data":"fixture"})
+        selector={"sender_id":101,"inline_message_id":"widget-message","update_key":page["update_keys"][1]}
+        await self.good("bot_actor_inline_widget_edit","inline-widget-edit",**selector,chat_data="new")
+        await self.good("bot_actor_inline_edit","inline-media",**selector,media={"type":"photo","source":{"file_id":"photo"}})
+        for action in ("close","reopen","unpin_all","delete"):
+            await self.good("bot_actor_topic_action","topic-"+action,chat_id=101,topic_id=7,action=action)
+
+    async def test_rich_scenario_can_use_staged_artifact_reference(self):
+        await self.good("bot_actor_identity")
+        raw=b"scenario-rich"
+        artifact={"sha256":hashlib.sha256(raw).hexdigest(),"size":len(raw)}
+        await self.good("artifact_put",artifact=artifact,offset=0,content_base64=base64.b64encode(raw).decode())
+        plan={"run_id":"rich-upload-workflow","steps":[
+            {"id":"stage","action":"fixture","args":{"value":artifact}},
+            {"id":"send","action":"bot_actor_rich_send","scope":SCOPE,"args":{"chat_id":101,
+                "rich_message":{"blocks":[{"type":"document","media":{"upload":{"filename":"fixture.bin",
+                    "artifact":{"$ref":"stage","path":["result"]}}}}]}}}]}
+        result=await self.core.dispatch("scenario_run",plan)
+        self.assertTrue(result["ok"],result)
+        self.assertEqual(await self.core.dispatch("scenario_run",plan),result)
+        self.assertEqual(self.count("sendRichMessage"),1)
+
+del LifecycleFixture

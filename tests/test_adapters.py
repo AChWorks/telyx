@@ -23,15 +23,43 @@ from telyx.mcp_adapter import make_mcp
 from telyx.config import TelyxError
 from telyx.core import Core
 from telyx.models import REQUESTS
+from telyx.surface import PUBLIC_METHODS, method_schema
 from telyx.lifecycle import lifecycle_intent
 from telyx.store import binding_scope, digest, encode
-from telyx.scenario import ScenarioRun, ScenarioStatus, ScenarioList
+from telyx.scenario import ScenarioRun, ScenarioStatus, ScenarioList, ScenarioMatrix
 from test_core import config, private_write, FakeSession, SCOPE
 from test_backend import configure_hook, assertion, plan as backend_plan
 from qualification.probe_bot import publish_evidence
 
 
+async def communicate_cli(process, payload, *, timeout=10):
+    """Drain and reap the test child even if its deadline or caller fails."""
+    task = asyncio.create_task(process.communicate(payload))
+    try:
+        return await asyncio.wait_for(asyncio.shield(task), timeout)
+    except BaseException:
+        if process.returncode is None:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+        await asyncio.gather(task, return_exceptions=True)
+        await process.wait()
+        raise
+
+
 class AdapterTests(unittest.IsolatedAsyncioTestCase):
+    async def test_timed_out_cli_is_reaped(self):
+        process = await asyncio.create_subprocess_exec(
+            sys.executable, "-c", "import time; time.sleep(60)",
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE)
+        with self.assertRaises(TimeoutError):
+            await communicate_cli(process, b"", timeout=.05)
+        self.assertIsNotNone(process.returncode)
+        self.assertTrue(process.stdout.at_eof())
+        self.assertTrue(process.stderr.at_eof())
+
     async def test_local_api_forwarding(self):
         core = AsyncMock()
         core.dispatch.return_value = {"ok": True, "result": [1]}
@@ -39,13 +67,13 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                                      base_url="http://local") as client:
             response = await client.post("/v1/history", json={"account": "a"})
             self.assertEqual(response.json(), {"ok": True, "result": [1]})
-            core.dispatch.assert_awaited_with("history", {"account": "a"})
+            core.dispatch.assert_awaited_with("history", {"account": "a"}, trusted_caller="delegated")
             media = {"network": "main", "account": "a", "target": "b",
                      "operation_id": "media", "filename": "fixture.bin",
                      "content_base64": "eA==", "force_document": True}
             response = await client.post("/v1/send_media", json=media)
             self.assertEqual(response.json(), {"ok": True, "result": [1]})
-            core.dispatch.assert_awaited_with("send_media", media)
+            core.dispatch.assert_awaited_with("send_media", media, trusted_caller="delegated")
             response = await client.post("/v1/history", json=[1])
             self.assertEqual(response.status_code, 400)
             self.assertEqual(response.json()["error"]["kind"], "invalid_request")
@@ -98,7 +126,7 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                     sys.executable, "-m", "telyx.cli", "--state", directory, "call", "send",
                     stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE)
-                out, err = await asyncio.wait_for(cli.communicate(json.dumps(first).encode()), 10)
+                out, err = await communicate_cli(cli, json.dumps(first).encode())
                 self.assertEqual(cli.returncode, 1, err)
                 result = json.loads(out)
                 self.assertEqual(result["outcome"], "outcome_unknown")
@@ -132,19 +160,79 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual({tool.name for tool in tools.tools},
                                  {"telyx_status", "telyx_capabilities", "telyx_identity", "telyx_history",
                                   "telyx_events", "telyx_operation", "telyx_send", "telyx_send_media", "telyx_download_media", "telyx_click",
-                                  "telyx_edit_message", "telyx_delete_message", "telyx_send_album", "telyx_send_payload", "telyx_artifact_put", "telyx_artifact_info",
+                                  "telyx_membership_read", "telyx_dialog_peer_settings_read", "telyx_dialog_private_configure", "telyx_dialog_contact_bar_dismiss", "telyx_dialog_read", "telyx_dialog_configure", "telyx_dialog_read_history", "telyx_dialog_draft_set", "telyx_chat_inspect", "telyx_chat_profile_appearance_read", "telyx_chat_profile_color_set", "telyx_chat_profile_tab_set", "telyx_chat_usernames_read", "telyx_chat_username_check", "telyx_chat_username_toggle", "telyx_chat_username_order", "telyx_chat_photo_read", "telyx_chat_photo_history", "telyx_chat_photo_upload", "telyx_chat_photo_select", "telyx_chat_photo_clear", "telyx_chat_configure", "telyx_chat_reactions_set", "telyx_chat_convert", "telyx_chat_links", "telyx_chat_discussion_set", "telyx_chat_direct_messages_read", "telyx_chat_direct_messages_set", "telyx_monoforum_list", "telyx_monoforum_read", "telyx_monoforum_history", "telyx_monoforum_read_history", "telyx_monoforum_draft_set", "telyx_monoforum_unread_set", "telyx_community_list", "telyx_community_inspect", "telyx_community_create", "telyx_community_configure", "telyx_community_participant_ban_set", "telyx_community_requests_decide", "telyx_community_collapsed_set", "telyx_community_link_requests", "telyx_community_link_set", "telyx_community_request_decide", "telyx_community_participant_chats", "telyx_topic_list", "telyx_topic_read", "telyx_topic_create", "telyx_topic_edit", "telyx_topic_pin", "telyx_topic_delete", "telyx_topic_notifications_set", "telyx_topic_draft_set", "telyx_topic_read_history", "telyx_invite_admin_owners", "telyx_invite_admin_importers", "telyx_invite_admin_delete", "telyx_invite_admin_clear_revoked", "telyx_invite_admin_list", "telyx_invite_admin_link", "telyx_invite_admin_create", "telyx_invite_admin_edit", "telyx_invite_admin_revoke", "telyx_participant_read", "telyx_participant_list", "telyx_participant_request_list", "telyx_participant_request_decide", "telyx_participant_admin_set", "telyx_participant_invite", "telyx_participant_remove", "telyx_participant_restrictions_set", "telyx_membership_join", "telyx_membership_leave", "telyx_forward_messages", "telyx_edit_message", "telyx_delete_message", "telyx_send_album", "telyx_send_payload", "telyx_artifact_put", "telyx_artifact_info",
                                   "telyx_artifact_read", "telyx_artifact_list", "telyx_artifact_delete",
                                   "telyx_download_artifact", "telyx_operation_list", "telyx_event_search",
-                                  "telyx_scenario_run", "telyx_scenario_status", "telyx_scenario_list",
-                                  "telyx_checkpoint", "telyx_wait_event", "telyx_diagnostics",
-                                  "telyx_account_identity", "telyx_target_list", "telyx_target_prepare", "telyx_target_update", "telyx_target_remove", "telyx_target_reconcile", "telyx_bot_inspect", "telyx_bot_create",
-                                  "telyx_bot_configure", "telyx_bot_rotate", "telyx_bot_delete"})
-                models = {**REQUESTS, "scenario_run": ScenarioRun, "scenario_status": ScenarioStatus, "scenario_list": ScenarioList}
+                                  "telyx_scenario_run", "telyx_scenario_status", "telyx_scenario_list", "telyx_scenario_cancel", "telyx_scenario_matrix_run",
+                                  "telyx_checkpoint", "telyx_wait_event", "telyx_diagnostics", "telyx_observation_recover", "telyx_account_checkpoint", "telyx_account_wait_event", "telyx_account_events", "telyx_account_event_search", "telyx_account_diagnostics", "telyx_account_observation_recover",
+                                  "telyx_account_identity", "telyx_folder_list", "telyx_folder_set", "telyx_folder_delete", "telyx_folder_order", "telyx_folder_tags_set", "telyx_folder_invites_list", "telyx_folder_invite_link", "telyx_folder_invite_inspect", "telyx_folder_invite_export", "telyx_folder_invite_edit", "telyx_folder_invite_delete", "telyx_folder_invite_join", "telyx_folder_invite_join_reference", "telyx_folder_updates_read", "telyx_folder_updates_join", "telyx_folder_updates_hide", "telyx_folder_leave_suggestions", "telyx_folder_leave", "telyx_block_list", "telyx_block_read", "telyx_block_set", "telyx_chat_create", "telyx_account_authorizations_list", "telyx_account_authorization_set", "telyx_account_authorization_revoke", "telyx_account_content_policy_read", "telyx_account_terms_read", "telyx_account_paid_reaction_privacy_read", "telyx_contacts_ids_read", "telyx_contacts_statuses_read", "telyx_contact_requirements_read", "telyx_account_security_read", "telyx_account_privacy_read", "telyx_account_privacy_set", "telyx_account_global_privacy_read", "telyx_account_global_privacy_set", "telyx_account_notification_read", "telyx_account_notification_set", "telyx_account_notification_exceptions", "telyx_profile_color_catalog", "telyx_profile_background_emojis", "telyx_account_profile_appearance_read", "telyx_account_profile_color_set", "telyx_account_profile_tab_set", "telyx_account_profile_music_list", "telyx_account_profile_music_source", "telyx_account_profile_music_set", "telyx_saved_dialogs_list", "telyx_saved_dialog_read", "telyx_saved_history", "telyx_saved_search", "telyx_saved_dialog_pin", "telyx_saved_dialog_order", "telyx_saved_dialog_clear", "telyx_saved_tags_read", "telyx_saved_tag_recommendations", "telyx_saved_tag_title_set", "telyx_saved_message_tags_set", "telyx_account_default_reaction_read", "telyx_account_default_reaction_set", "telyx_account_reaction_notifications_read", "telyx_account_reaction_notifications_set", "telyx_top_peers_read", "telyx_top_peers_set", "telyx_top_peer_reset", "telyx_contact_note_read", "telyx_contact_note_set", "telyx_account_autodownload_read", "telyx_account_autodownload_set", "telyx_account_status_read", "telyx_account_status_set", "telyx_account_preference_read", "telyx_account_preference_set", "telyx_account_usernames_read", "telyx_account_username_check", "telyx_account_username_set", "telyx_account_username_toggle", "telyx_account_username_order", "telyx_close_friends_read", "telyx_close_friends_set", "telyx_account_profile", "telyx_account_profile_update", "telyx_contacts_list", "telyx_contact_add", "telyx_contact_remove", "telyx_invite_inspect", "telyx_invite_join", "telyx_invite_join_reference", "telyx_account_operation", "telyx_account_operation_list", "telyx_peer_history", "telyx_peer_discover", "telyx_peer_resolve", "telyx_peer_associate", "telyx_target_list", "telyx_target_prepare", "telyx_target_update", "telyx_target_remove", "telyx_target_reconcile", "telyx_bot_inspect", "telyx_bot_create",
+                                  "telyx_bot_configure", "telyx_bot_rotate", "telyx_bot_delete",
+                                  "telyx_message_search", "telyx_message_interaction_read", "telyx_message_read_receipts", "telyx_message_moderate_delete",
+                                  "telyx_inline_query_read", "telyx_inline_result_send", "telyx_bot_start", "telyx_bot_share_peers",
+                                  "telyx_message_reactions_set", "telyx_message_pin_set", "telyx_live_location_edit", "telyx_live_location_stop",
+                                  "telyx_poll_create", "telyx_poll_vote", "telyx_poll_close",
+                                  "telyx_scheduled_list", "telyx_scheduled_create", "telyx_scheduled_edit",
+                                  "telyx_scheduled_cancel", "telyx_scheduled_send",
+                                  "telyx_chat_send_as_read", "telyx_chat_send_as_set",
+                                  "telyx_account_owned_bots_list", "telyx_account_extended_profile_read",
+                                  "telyx_account_birthday_set", "telyx_business_profile_read",
+                                  "telyx_business_hours_set", "telyx_business_location_set",
+                                  "telyx_bot_actor_identity", "telyx_bot_actor_chat_read", "telyx_bot_actor_member_read",
+                                  "telyx_bot_actor_business_read", "telyx_bot_actor_join_request_decide", "telyx_bot_actor_join_query_answer",
+                                   "telyx_bot_actor_join_query_webapp", "telyx_bot_actor_member_admin_set",
+                                  "telyx_bot_actor_member_permissions_set", "telyx_bot_actor_member_ban_set",
+                                  "telyx_bot_actor_member_label_set", "telyx_bot_actor_chat_permissions_set", "telyx_bot_actor_updates_peek",
+                                  "telyx_bot_actor_updates_capture", "telyx_bot_actor_updates_ack",
+                                  "telyx_bot_actor_send_payload", "telyx_bot_actor_live_location_edit", "telyx_bot_actor_live_location_stop", "telyx_bot_actor_send_media",
+                                  "telyx_bot_actor_send_album", "telyx_bot_actor_edit_media",
+                                  "telyx_bot_actor_transfer", "telyx_bot_actor_caption_set", "telyx_bot_actor_keyboard_set",
+                                  "telyx_bot_actor_poll_send", "telyx_bot_actor_poll_stop", "telyx_bot_actor_pin_set",
+                                  "telyx_bot_actor_reaction_set", "telyx_bot_actor_chat_action", "telyx_bot_actor_business_message_read",
+                                  "telyx_bot_actor_business_message_delete", "telyx_bot_actor_inline_answer", "telyx_bot_actor_inline_callback",
+                                  "telyx_bot_actor_guest_answer", "telyx_bot_actor_inline_edit",
+                                  "telyx_bot_actor_rich_send", "telyx_bot_actor_rich_edit", "telyx_bot_actor_draft_send",
+                                  "telyx_bot_actor_topic_create", "telyx_bot_actor_topic_edit",
+                                  "telyx_bot_actor_widget_send", "telyx_bot_actor_shared_widget_send",
+                                  "telyx_bot_actor_widget_answer", "telyx_bot_actor_widget_edit", "telyx_bot_actor_shared_widget_edit",
+                                  "telyx_bot_actor_inline_widget_edit", "telyx_bot_actor_ephemeral_send",
+                                  "telyx_bot_actor_ephemeral_edit", "telyx_bot_actor_ephemeral_delete",
+                                  "telyx_bot_actor_ephemeral_callback", "telyx_bot_actor_live_photo_send",
+                                  "telyx_bot_actor_live_photo_edit", "telyx_bot_actor_topic_action",
+                                  "telyx_bot_actor_send", "telyx_bot_actor_send_reply_markup", "telyx_bot_actor_edit", "telyx_bot_actor_delete",
+                                  "telyx_bot_actor_answer_callback", "telyx_managed_bot_access_read", "telyx_managed_bot_access_set",
+                                  "telyx_business_connected_bots_list", "telyx_business_connection_set",
+                                  "telyx_business_peer_read", "telyx_business_peer_set",
+                                  "telyx_suggested_post_read", "telyx_suggested_post_propose_free",
+                                  "telyx_suggested_post_decide_free", "telyx_quick_reply_append_payload",
+                                  "telyx_quick_reply_list",
+                                  "telyx_quick_reply_read", "telyx_quick_reply_append",
+                                  "telyx_quick_reply_edit", "telyx_quick_reply_rename",
+                                  "telyx_quick_reply_order", "telyx_quick_reply_delete_messages",
+                                   "telyx_quick_reply_delete", "telyx_quick_reply_send",
+                                  "telyx_business_intro_set", "telyx_business_greeting_set", "telyx_business_away_set",
+                                  "telyx_account_emoji_status_list", "telyx_account_emoji_status_set",
+                                  "telyx_account_personal_channels_list", "telyx_account_personal_channel_set",
+                                  "telyx_account_entitlements_read", "telyx_account_message_effects_list", "telyx_account_premium_options",
+                                  "telyx_account_stars_balance", "telyx_account_stars_transactions",
+                                  "telyx_account_stars_subscriptions", "telyx_account_stars_topup_options",
+                                  "telyx_account_premium_gift_options", "telyx_account_star_gifts_catalog",
+                                  "telyx_account_autosave_read", "telyx_account_autosave_set", "telyx_account_ringtones_list",
+                                  "telyx_account_profile_photos_list", "telyx_account_profile_photo_upload",
+                                  "telyx_account_profile_photo_select", "telyx_account_profile_photo_delete",
+                                  "telyx_account_ringtone_upload", "telyx_account_ringtone_remove",
+                                  "telyx_business_chat_links_list", "telyx_business_chat_link_read",
+                                  "telyx_business_chat_link_create", "telyx_business_chat_link_edit", "telyx_business_chat_link_delete",
+                                   "telyx_dialog_alerts_read", "telyx_topic_alerts_read", "telyx_monoforum_reactions_read",
+                                  "telyx_scheduled_create_media", "telyx_scheduled_create_payload",
+                                  "telyx_scheduled_edit_media", "telyx_scheduled_edit_payload",
+                                  "telyx_quick_reply_append_media", "telyx_quick_reply_edit_media",
+                                  "telyx_suggested_post_propose_media_free", "telyx_suggested_post_propose_payload_free"})
+                models = {**REQUESTS, "scenario_run": ScenarioRun, "scenario_status": ScenarioStatus, "scenario_list": ScenarioList, "scenario_cancel": ScenarioStatus, "scenario_matrix_run": ScenarioMatrix}
                 for tool in tools.tools:
                     method = tool.name.removeprefix("telyx_")
                     self.assertEqual(tool.output_schema, {"type": "object", "additionalProperties": True})
                     if method in models:
-                        self.assertEqual(tool.input_schema, models[method].model_json_schema())
+                        self.assertEqual(tool.input_schema, method_schema(PUBLIC_METHODS[method]))
                 scope = {"network": "main", "account": "a", "target": "b"}
                 for method in ("checkpoint", "diagnostics"):
                     result = await client.call_tool("telyx_" + method, scope)
@@ -316,7 +404,7 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                         process = await asyncio.create_subprocess_exec(
                             sys.executable, "-m", "telyx.cli", "--state", directory, "call", method,
                             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=logs)
-                        output, _ = await asyncio.wait_for(process.communicate(json.dumps(payload).encode()), 10)
+                        output, _ = await communicate_cli(process, json.dumps(payload).encode())
                         self.assertEqual(process.returncode, 1)
                         self.assertEqual(json.loads(output), direct)
 
@@ -328,9 +416,18 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue(discovered["configured_token_reference"])
                     self.assertRegex(discovered["runtime"]["source_sha256"], r"^[a-f0-9]{64}$")
                     self.assertIn("predicate", discovered["actions"][0]["input_schema"]["properties"])
-                    self.assertIn("delete_message", discovered["scenario_actions"])
-                    self.assertIn("send_album", discovered["scenario_actions"])
-                    self.assertIn("fixture", discovered["scenario_actions"])
+                    self.assertEqual(discovered["scenario_actions"], ["wait_event"])
+                    full = (await core.dispatch("capabilities", {}))["result"]
+                    self.assertIn("delete_message", full["scenario_actions"])
+                    self.assertIn("send_album", full["scenario_actions"])
+                    self.assertIn("fixture", full["scenario_actions"])
+                    search_args = {"scope": SCOPE, "query": "bot create"}
+                    search_result = await core.dispatch("capabilities", search_args)
+                    self.assertTrue(search_result["ok"], search_result)
+                    self.assertEqual(search_result["result"]["actions"][0]["method"], "bot_create")
+                    self.assertNotIn("input_schema", search_result["result"]["actions"][0])
+                    self.assertEqual((await local.post("/v1/capabilities", json=search_args)).json(),
+                                     search_result)
                     self.assertTrue(discovered["provider_schema"]["types"])
                     self.assertEqual((await local.post("/v1/capabilities", json=cap_args)).json(), capabilities)
                     typed_plan = {"run_id": "typed-assertion", "steps": [
@@ -353,6 +450,7 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual((await local.post("/v1/scenario_list", json=list_args)).json(), list_result)
                     for method, payload, expected_result in (
                         ("capabilities", setting_args, setting_result),
+                        ("capabilities", search_args, search_result),
                         ("scenario_list", list_args, list_result),
                         ("capabilities", cap_args, capabilities),
                         ("scenario_run", typed_plan, typed_result),
@@ -360,7 +458,7 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                         process = await asyncio.create_subprocess_exec(
                             sys.executable, "-m", "telyx.cli", "--state", directory, "call", method,
                             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=logs)
-                        output, _ = await asyncio.wait_for(process.communicate(json.dumps(payload).encode()), 10)
+                        output, _ = await communicate_cli(process, json.dumps(payload).encode())
                         self.assertEqual(process.returncode, 0)
                         self.assertEqual(json.loads(output), expected_result)
 
@@ -373,7 +471,7 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                         process = await asyncio.create_subprocess_exec(
                             sys.executable, "-m", "telyx.cli", "--state", directory, "call", "scenario_run",
                             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=logs)
-                        output, _ = await asyncio.wait_for(process.communicate(json.dumps(payload).encode()), 10)
+                        output, _ = await communicate_cli(process, json.dumps(payload).encode())
                         self.assertEqual(process.returncode, 0)
                         result = json.loads(output)
                         self.assertTrue(result["ok"], result)
@@ -386,8 +484,7 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                         process = await asyncio.create_subprocess_exec(
                             sys.executable, "-m", "telyx.cli", "--state", directory, "call", "download_media",
                             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=logs)
-                        output, _ = await asyncio.wait_for(
-                            process.communicate(json.dumps(args).encode()), 10)
+                        output, _ = await communicate_cli(process, json.dumps(args).encode())
                         self.assertEqual(process.returncode, 0)
                         self.assertEqual(json.loads(output), response.json())
 
@@ -413,8 +510,7 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                             process = await asyncio.create_subprocess_exec(
                                 sys.executable, "-m", "telyx.cli", "--state", directory, "call", method,
                                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=logs)
-                            output, _ = await asyncio.wait_for(
-                                process.communicate(json.dumps(payload).encode()), 10)
+                            output, _ = await communicate_cli(process, json.dumps(payload).encode())
                             self.assertEqual(process.returncode, 0 if recorded["ok"] else 1)
                             self.assertEqual(json.loads(output), recorded)
                     create = next(p for m, p, _ in replay_cases if m == "bot_create")
@@ -433,6 +529,7 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                     async def check_mcp(session, transport):
                         for method, payload, expected_result in (
                             ("capabilities", setting_args, setting_result),
+                            ("capabilities", search_args, search_result),
                             ("scenario_list", list_args, await core.dispatch("scenario_list", list_args)),
                             ("capabilities", cap_args, capabilities),
                             ("scenario_run", typed_plan, typed_result),
@@ -453,13 +550,15 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(failed.structured_content["steps"][0]["response"]["error"]["kind"],
                                          "assertion_failed")
                         tools = await session.list_tools()
-                        self.assertEqual(len(tools.tools), len(REQUESTS) + 4)
+                        self.assertEqual(len(tools.tools), len(PUBLIC_METHODS))
                         for (method, payload), direct in zip(cases, expected):
                             with self.subTest(transport="MCP", method=method):
                                 result = await session.call_tool("telyx_" + method, payload)
                                 self.assertFalse(result.is_error)
                                 self.assertEqual(result.structured_content, direct)
                                 self.assertEqual(json.loads(result.content[0].text), direct)
+                                self.assertEqual(result.content[0].text,
+                                                 json.dumps(direct, ensure_ascii=False, separators=(",", ":")))
                                 self.assertNotIn(marker, result.model_dump_json())
                         for method, payload, recorded in replay_cases:
                             for args in (payload, {**payload, "timeout_seconds": 30},
@@ -542,15 +641,22 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                         "SELECT * FROM operations ORDER BY id").fetchall(), historical_rows)
                     self.assertEqual(core.journal.db.execute("SELECT COUNT(*) FROM scenario_runs").fetchone()[0], 8)
             finally:
-                if http_mcp is not None and http_mcp.returncode is None:
-                    http_mcp.terminate()
-                    await asyncio.wait_for(http_mcp.wait(), 10)
-                server.should_exit = True
                 try:
-                    await asyncio.wait_for(api_task, 10)
+                    if http_mcp is not None and http_mcp.returncode is None:
+                        try:
+                            http_mcp.terminate()
+                            await asyncio.wait_for(http_mcp.wait(), 10)
+                        finally:
+                            if http_mcp.returncode is None:
+                                http_mcp.kill()
+                                await http_mcp.wait()
                 finally:
-                    listener.close()
-                    await core.close()
+                    server.should_exit = True
+                    try:
+                        await asyncio.wait_for(api_task, 10)
+                    finally:
+                        listener.close()
+                        await core.close()
             logs.seek(0)
             self.assertNotIn(marker, logs.read())
 
@@ -582,6 +688,9 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                     await asyncio.wait_for(process.wait(), 10)
                     self.assertEqual(process.returncode, 0)
                     self.assertFalse(socket_path.exists())
+                    if command == ["serve"]:
+                        self.assertFalse((state / "operator.sock").exists())
+                        self.assertFalse((state / "webhook.sock").exists())
                 finally:
                     if process.returncode is None:
                         process.kill()

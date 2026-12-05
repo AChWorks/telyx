@@ -10,7 +10,7 @@ import os
 import tempfile
 from uuid import uuid4
 
-from .config import TelyxError, private_stat, read_private_json
+from .private_state import TelyxError, private_stat, read_private_json, sync_directory
 
 FIELDS = {
     "operation": {"network", "account", "target", "operation_id"},
@@ -19,22 +19,18 @@ FIELDS = {
 }
 
 
-def sync_directory(path):
-    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-
-
 def valid(record):
     if not isinstance(record, dict):
         return False
     kind = record.get("kind")
     return (isinstance(kind, str) and kind in FIELDS
-            and set(record) == FIELDS[kind] | {"kind"}
+            and (set(record) == FIELDS[kind] | {"kind"} or
+                 (kind == "operation" and set(record) == (FIELDS[kind] - {"target"}) | {"kind"}) or
+                 (kind == "enrollment" and set(record) == FIELDS[kind] | {"kind", "api_file"}))
             and all(isinstance(v, str) and v for v in record.values())
-            and record.get("network", "main") in ("main", "test"))
+            and record.get("network", "main") in ("main", "test")
+            and ("api_file" not in record or
+                 (Path(record["api_file"]).is_absolute() and ".." not in Path(record["api_file"]).parts)))
 
 
 class Recovery:

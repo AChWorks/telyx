@@ -286,7 +286,8 @@ class CredentialTests(unittest.TestCase):
     def test_actual_cli_pty_api_hash_hidden_and_saved_before_login(self):
         secret = b"synthetic-hidden-hash-pty"
         transcript = self.cli_pty("enroll", [
-            (b"Select Telegram network", b"1\n1\nalice\n1\nPTY app\n12345\n"),
+            (b"Select Telegram network", b"1\n1\n"),
+            (b"Phone code", b"1\nalice\n1\nPTY app\n12345\n"),
             (b"API Hash (hidden) (Enter to cancel): ", secret + b"\n"),
             (b"Continue with operator login", b"2\n0\n"),
         ])
@@ -300,16 +301,33 @@ class CredentialTests(unittest.TestCase):
         self.assertFalse((self.state / "config.json").exists())
         self.assertFalse(list(self.state.glob("enrolled-*")))
 
+    def test_actual_cli_pty_grant_configuration(self):
+        self.configure_account()
+        transcript = self.cli_pty("interactive", [
+            (b"Accounts & sessions", b"1\n6\n1\n3\n3\n1\n0\n0\n"),
+        ])
+        self.assertIn(b"Configure AI access", transcript)
+        self.assertIn(b"Read Only", transcript)
+        self.assertIn(b"including bot creation", transcript)
+        self.assertNotIn(b"Change dedicated bot provisioning grant", transcript)
+        account = json.loads((self.state / "config.json").read_text())["accounts"]["alice"]
+        self.assertEqual(account["ai_access"], {"mode":"read_only"})
+        before = (self.state / "config.json").read_bytes()
+        self.cli_pty("interactive", [
+            (b"Accounts & sessions", b"1\n6\n1\n3\n1\n2\n0\n0\n"),
+        ])
+        self.assertEqual((self.state / "config.json").read_bytes(), before)
+
     def test_actual_cli_pty_token_and_webhook_secrets_hidden(self):
         self.configure_account()
         token = b"12345:synthetic-hidden-token"
         secret = b"synthetic_hidden_webhook"
         transcript = self.cli_pty("interactive", [
-            (b"Targets & bot lifecycle", b"2\n9\n1\n1\n1\n"),
+            (b"Targets & bot lifecycle", b"2\n3\n2\n1\n1\n1\n"),
             (b"Bot Token (hidden) (Enter to cancel): ", token + b"\n"),
-            (b"Change local bot token reference only", b"1\n8\n5\n1\n"),
+            (b"Change local bot token reference only", b"1\n1\n5\n1\n"),
             (b"Webhook Secret (hidden) (Enter to cancel): ", secret + b"\n"),
-            (b"Change local webhook secret reference only", b"1\n0\n0\n"),
+            (b"Change local webhook secret reference only", b"1\n0\n0\n0\n"),
         ])
         self.assertNotIn(token, transcript)
         self.assertNotIn(secret, transcript)

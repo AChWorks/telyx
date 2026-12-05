@@ -12,6 +12,7 @@ import pwd
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -34,6 +35,7 @@ class LauncherTests(unittest.TestCase):
         self.venv = self.root / "venv with 'quotes'"
         self.state = self.root / "private state"
         self.state.mkdir(mode=0o700)
+        (self.root / "runtime").mkdir(mode=0o700)
         (self.venv / "bin").mkdir(parents=True)
         (self.venv / "pyvenv.cfg").touch()
         (self.venv / "bin/python").symlink_to(Path(sys.executable).resolve())
@@ -43,7 +45,7 @@ class LauncherTests(unittest.TestCase):
             "import json, os, sys\n"
             "print(json.dumps({'uid':os.getuid(),'args':sys.argv[1:],"
             "'home':os.environ['HOME'],'config':os.environ['XDG_CONFIG_HOME'],"
-            "'runtime':os.environ['XDG_RUNTIME_DIR']}))\n"
+            "'runtime':os.environ['XDG_RUNTIME_DIR'],'bus':os.environ.get('DBUS_SESSION_BUS_ADDRESS')}))\n"
             "sys.exit(17 if 'fail' in sys.argv else 0)\n"
         )
         executable.chmod(0o700)
@@ -81,6 +83,104 @@ class LauncherTests(unittest.TestCase):
                 self.assertEqual(data["args"], ["--state", str(self.state), *expected])
                 self.assertEqual(data["config"], self.record["config"])
                 self.assertEqual(data["runtime"], self.record["runtime"])
+
+    def test_legacy_foreign_runtime_recovers_without_changing_registration(self):
+        # A registration made with an inherited administrator runtime must
+        # remain usable for updates and dispatch, without rewriting the
+        # operator's state, config or registration identity.
+        stale = self.root / "unavailable runtime"
+        self.record = dict(self.record, runtime=str(stale))
+        self.register()
+        before = self.local.read_bytes()
+        with patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(stale),
+                                     "DBUS_SESSION_BUS_ADDRESS": "unix:path=/foreign/bus"}):
+            result, data = self.invoke("status")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(data["runtime"], f"/run/user/{os.getuid()}")
+            self.assertEqual(data["config"], self.record["config"])
+            self.assertIsNone(data["bus"])
+            self.assertEqual(launcher.selected_paths(self.account, None, None), self.record)
+        self.assertEqual(self.local.read_bytes(), before)
+        stale.mkdir(mode=0o700)
+        result, data = self.invoke("status")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(data["runtime"], str(stale))
+
+    def test_fresh_selection_ignores_unusable_inherited_runtime(self):
+        from telyx.tunnel import user_runtime_directory
+        valid = self.root / "runtime"
+        default = Path("/run/user") / str(os.getuid())
+        for value, expected in ((str(valid), valid),
+                                (str(self.root / "missing"), default),
+                                ("relative", default)):
+            with self.subTest(value=value), patch.dict(os.environ, {"XDG_RUNTIME_DIR": value}):
+                self.assertEqual(launcher.selection(self.account, self.venv, self.state)["runtime"],
+                                 str(expected))
+                # Standalone generated launcher and installed app have the
+                # same behavior even when the installer precedes the package.
+                self.assertEqual(user_runtime_directory(), expected)
+        with patch.object(Path, "stat", side_effect=PermissionError(13, "foreign runtime")):
+            self.assertEqual(launcher.owner_runtime(self.account, "/foreign"), default)
+            with patch.dict(os.environ, {"XDG_RUNTIME_DIR": "/foreign"}):
+                self.assertEqual(user_runtime_directory(), default)
+
+    def test_inherited_foreign_xdg_bases_and_bootstrap_default(self):
+        from telyx.config import xdg_base_directory
+        foreign = self.root / "foreign owner"
+        foreign.mkdir()
+        # Model a directory owned by a different principal and inaccessible
+        # to the current user, irrespective of the test runner UID.
+        original_stat, original_access = Path.stat, os.access
+        def foreign_stat(path, *args, **kwargs):
+            info = original_stat(path, *args, **kwargs)
+            if path == foreign:
+                return SimpleNamespace(st_mode=info.st_mode, st_uid=os.getuid()+1)
+            return info
+        def foreign_access(path, mode, *args, **kwargs):
+            return False if path == foreign else original_access(path, mode, *args, **kwargs)
+        home = Path(self.account.pw_dir)
+        config, data, state = (foreign / name for name in ("config", "data", "state"))
+        env = {"HOME":str(foreign), "XDG_CONFIG_HOME":str(config),
+               "XDG_DATA_HOME":str(data),"XDG_STATE_HOME":str(state)}
+        with patch.dict(os.environ, env), patch.object(Path, "stat", foreign_stat), \
+                patch.object(os, "access", foreign_access), \
+                patch.object(launcher, "existing_default", side_effect=lambda paths, fallback, *a, **k: fallback):
+            selected = launcher.selected_paths(self.account, None, None, use_xdg=True,
+                                               default_venv=data / "telyx/venv", private_install=True)
+            self.assertEqual(selected["config"], str(home/".config"))
+            self.assertEqual(selected["venv"], str(home/".local/share/telyx/venv"))
+            self.assertEqual(selected["state"], str(home/".local/state/telyx"))
+            self.assertEqual(xdg_base_directory("XDG_CONFIG_HOME",".config"), home/".config")
+            self.assertEqual(xdg_base_directory("XDG_STATE_HOME",".local/state"), home/".local/state")
+        # Legitimate custom bases need not exist yet or be owned by the
+        # user at every ancestor. Do not substitute the default for these.
+        custom = self.root / "shared base" / "not yet created"
+        with patch.dict(os.environ, {"XDG_CONFIG_HOME":str(custom)}):
+            self.assertEqual(xdg_base_directory("XDG_CONFIG_HOME",".config"), custom)
+            self.assertEqual(launcher.selection(self.account,self.venv,self.state)["config"],str(custom))
+        with patch.dict(os.environ, {"HOME":str(custom),"XDG_CONFIG_HOME":""}):
+            self.assertEqual(xdg_base_directory("XDG_CONFIG_HOME",".config"), custom/".config")
+
+    def test_xdg_runtime_with_numeric_uid_without_passwd_record(self):
+        from telyx.config import xdg_base_directory
+        home = self.root / "numeric home"
+        home.mkdir()
+        with patch("telyx.private_state.pwd.getpwuid", side_effect=KeyError("no passwd record")), \
+                patch.dict(os.environ, {"HOME":str(home),"XDG_CONFIG_HOME":""}):
+            self.assertEqual(xdg_base_directory("XDG_CONFIG_HOME",".config"), home/".config")
+            with patch.dict(os.environ, {"XDG_CONFIG_HOME":str(home/"custom")}):
+                self.assertEqual(xdg_base_directory("XDG_CONFIG_HOME",".config"), home/"custom")
+
+    def test_valid_custom_config_and_runtime_survive_foreign_caller_bus(self):
+        self.register()
+        with patch.dict(os.environ, {"DBUS_SESSION_BUS_ADDRESS": "unix:path=/foreign/bus",
+                                     "XDG_RUNTIME_DIR": "/foreign",
+                                     "XDG_CONFIG_HOME": "/foreign-config"}):
+            result, data = self.invoke("status")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(data["runtime"], self.record["runtime"])
+        self.assertEqual(data["config"], self.record["config"])
+        self.assertIsNone(data["bus"])
 
     def test_update_and_noop_preserve_registration_and_custom_paths(self):
         self.register()
@@ -245,6 +345,15 @@ class LauncherTests(unittest.TestCase):
 
 
 class DefaultCLITests(unittest.TestCase):
+    def test_machine_cli_does_not_import_server_only_dependencies(self):
+        result = subprocess.run(
+            [sys.executable, "-c",
+             "import sys, telyx.cli; print(','.join(m for m in "
+             "('mcp', 'uvicorn', 'starlette', 'telyx.core') if m in sys.modules))"],
+            capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "")
+
     def test_empty_and_state_only_open_existing_menu(self):
         for args in ([], ["--state", "/selected"], ["interactive"]):
             with self.subTest(args=args), patch.object(sys, "argv", ["telyx", *args]), \

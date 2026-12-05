@@ -7,14 +7,15 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import tempfile
 
 from .bot_api import TOKEN_PATTERN, WEBHOOK_SECRET_PATTERN
-from .config import (APIConfig, TelyxError, atomic_write, load_api_config,
+from .config import (APIConfig, FileLease, TelyxError, atomic_write, load_api_config,
                      private_directory, private_stat)
 from .diagnostic import exception_details
-from .recovery import sync_directory
+from .recovery import Recovery, sync_directory
 from .terminal import Back
 from .values import digest
 
@@ -59,6 +60,98 @@ class CredentialFiles:
                 continue
             valid[str(path)] = f"{name} (API ID {api.api_id})"
         return valid, invalid
+
+    def application_directory(self, name):
+        # A local managed record, never an arbitrary file/directory removal.
+        if not name.startswith("app-") or name == "app-" or Path(name).name != name or "/" in name:
+            raise TelyxError("invalid_application_reference")
+        root = self.group("api-applications")
+        if root is None:
+            raise TelyxError("invalid_application_reference")
+        return root / name
+
+    def application_recovery(self, name):
+        path = self.application_directory(name) / "api.json"
+        records, invalid = Recovery(self.state).records("enrollment")
+        related = []
+        legacy = []
+        for record_path, row in records:
+            if "api_file" not in row:
+                legacy.append((record_path.name, row))
+            elif (self.state / Path(row["api_file"]).expanduser()).resolve() == path.resolve():
+                related.append((record_path.name, row))
+        # An exact acknowledgement of retained references, not a new
+        # restriction on intentionally abandoning an unused application.
+        return {"related": len(related), "legacy": len(legacy), "invalid": invalid,
+                "signature": digest([related, legacy, invalid])}
+
+    def remove_application(self, name, config, *, identity, expected_recovery):
+        """Called by the registry owner (or offline under core.lock).
+
+        Commit by unlinking exactly the confirmed API file. Its exclusive
+        inode lease excludes active private enrollment. An interrupted label
+        cleanup can be reconciled only for the same physical directory.
+        """
+        directory = self.application_directory(name)
+        path = directory / "api.json"
+        # Reject replaced directories and symlink leaves before resolving
+        # registered aliases, even if the link points to an in-use file.
+        if directory.exists() or directory.is_symlink():
+            info = private_stat(directory, directory=True)
+            if (info.st_dev, info.st_ino) != tuple(identity):
+                raise TelyxError("application_changed")
+            if path.exists() or path.is_symlink():
+                private_stat(path)
+        def referenced(value):
+            return (self.state / Path(value).expanduser()).resolve() == path.resolve()
+        def require_unused():
+            if any(referenced(account.api_file) for account in config.accounts.values()):
+                raise TelyxError("application_in_use")
+            if self.application_recovery(name)["signature"] != expected_recovery:
+                raise TelyxError("application_recovery_changed")
+        if any(referenced(account.api_file) for account in config.accounts.values()):
+            raise TelyxError("application_in_use")
+        if not directory.exists() and not directory.is_symlink():
+            sync_directory(directory.parent)
+            return False
+        names = {item.name for item in directory.iterdir()}
+        if not names <= {"api.json", "name"}:
+            raise TelyxError("credential_storage_failed")
+        for item in directory.iterdir():
+            private_stat(item)
+        lease = None
+        changed = False
+        try:
+            if "api.json" in names:
+                if names != {"api.json", "name"}:
+                    raise TelyxError("invalid_application_reference")
+                require_unused()
+                try:
+                    lease = FileLease(path, read_only=True)
+                except TelyxError as exc:
+                    if exc.details["kind"] == "session_owner_active":
+                        raise TelyxError("application_in_use", stage="private_enrollment") from None
+                    raise
+                current, held = private_stat(path), os.fstat(lease.fd)
+                if (current.st_dev, current.st_ino) != (held.st_dev, held.st_ino):
+                    raise TelyxError("application_changed")
+                # Enrollment writes its locator before releasing the shared
+                # lease; recheck it while holding the exclusive lease.
+                require_unused()
+                path.unlink()
+                changed = True
+                sync_directory(directory)
+            (directory / "name").unlink(missing_ok=True)
+            directory.rmdir()
+            sync_directory(directory.parent)
+            return changed
+        except OSError as exc:
+            raise TelyxError("application_removal_unconfirmed",
+                             application=name, credential_unlinked=changed,
+                             **exception_details(exc)) from None
+        finally:
+            if lease is not None:
+                lease.close()
 
     def allocate(self, group, prefix):
         root = self.group(group, create=True)
