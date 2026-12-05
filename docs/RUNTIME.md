@@ -1492,6 +1492,18 @@ control their own loading behavior; a standard server list and a successful
 MCP call do not prove deferred model loading, client flag support or token
 savings. Do not create another MCP adapter solely to emulate these features.
 
+For multi-step Agent or software workflows on the Telyx host, reuse the
+existing delegated Unix-socket API (`api.sock`, not `operator.sock`) in a
+single execution when practical. A separate CLI process loads the full typed
+registry and runtime dependencies for each invocation; direct HTTP avoids
+that repeated startup without changing the Core or its grants. Use the
+[local API example](#install-and-configure) or a normal reusable HTTP client
+over that Unix socket. Check the application `ok`, error and outcome fields,
+and correlate original operation/run IDs for mutations and recovery; HTTP
+success alone is not application success. Never retry an uncertain effect
+with a new ID or print private credentials. The CLI remains convenient for
+individual operations and verifies response identity itself.
+
 Discover only the relevant method and schema when using the machine CLI,
 a local MCP client or an existing Agent/Gateway. The same task-word search
 ranks exact method names and ordered task/actor phrases before incidental

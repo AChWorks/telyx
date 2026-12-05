@@ -157,6 +157,31 @@ class CatalogTests(unittest.TestCase):
         self.assertNotIn("fixture", search_methods("fixture"))
         self.assertEqual(set(search_methods("send", scenario=True)) - SCENARIO_ACTIONS, set())
 
+    def test_practical_read_discovery_finds_actual_native_contract(self):
+        # These are ordinary operator/Agent tasks, not invented synonyms for
+        # unsupported methods. Keep read intent distinct from configuring a bot.
+        for query, expected in (
+            ("read webhook", "bot_inspect"), ("get bot webhook", "bot_inspect"),
+            ("show bot webhook", "bot_inspect"), ("read webhook configuration", "bot_inspect"),
+            ("check bot webhook", "bot_inspect"), ("show webhook status", "bot_inspect"),
+            ("get webhook info", "bot_inspect"), ("get bot info", "bot_inspect"),
+            ("read current account profile", "account_profile"),
+            ("read selected account profile", "account_profile"),
+            ("get selected account profile", "account_profile"),
+            ("read current profile photo", "account_profile_photos_list"),
+            ("inspect group details", "chat_inspect"),
+            ("read channel details", "chat_inspect"),
+        ):
+            with self.subTest(query=query):
+                result = describe_methods(Capabilities(query=query), {})
+                self.assertEqual(result["actions"][0]["method"], expected)
+                self.assertEqual(result["actions"][0]["effect"], "read")
+                self.assertNotIn("bot_configure", [a["method"] for a in result["actions"]])
+        inspect = describe_methods(Capabilities(method="bot_inspect", include_schema=True), {})
+        self.assertIn("webhook", inspect["actions"][0]["input_schema"]["properties"]["setting"]["enum"])
+        self.assertIn("webhook", inspect["bot_settings"])
+        self.assertEqual(search_methods("set webhook")[0], "bot_configure")
+
     def test_read_synonym_fallback_uses_effect_not_incidental_mutation_text(self):
         entries=[("reader","inventory_read","List devices",True),
                  ("writer","device_read_state","Mark device state as read",False)]
