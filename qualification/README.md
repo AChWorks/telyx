@@ -130,7 +130,12 @@ exact plan replay, native history boundaries for deleted fixture messages
 and retained initial queue keys. The Core's durable journal remains the
 authority for interrupted or uncertain outcomes. No queue acknowledgement,
 new bot or credential transfer is part of the plan. Only use the optional
-inline variant on an existing eligible inline-enabled dedicated bot.
+inline variants on an existing eligible inline-enabled dedicated bot, in
+an isolated fixture chat with no competing message producers. If a test
+requires a temporary provider feature setting, preserve the original values
+and verify restoration under the applicable authority. The history assertions
+verify the exact new message identity and never interact with a different
+latest message.
 
 The plan builder has no network access and does not execute or retry
 effects. For example, in the qualification checkout:
@@ -141,6 +146,19 @@ from hosted_plan import native_plan
 plan = native_plan({"network": "test", "account": "test-lab",
                     "target": "polling-lab-child"}, "fresh-run-id", 20)
 ```
+
+Use `inline=True` for the query/answer/readback only, `inline_delivery=True`
+for a selected text article with native message/content/via-bot readback,
+inline callback and edit, or `rich_inline_delivery=True` for the equivalent
+rich article journey. The rich variant uses two distinct native result
+identities: it sends only the first and compares the independently observed
+edited message's native block metadata to the second, unsent result. Both
+variants verify the original and edited message through history, and edit
+through an exact native event. The rich fixture establishes complete
+observed block equality for a simple paragraph with no embedded media, not
+client rendering or all rich formats. Use a different fresh run ID for each
+variant. Preserve an uncertain send's original operation and message
+identity for reconciliation; never send again just to obtain a pass.
 
 Save and submit the exact plan via the authorized hosted connector. A
 successful local or private HTTP call is not proof of hosted delivery;
