@@ -25,8 +25,8 @@ from telyx.operator import Operator
 from telyx.qr_enrollment import login_matrix,qr_login
 from telyx.recovery import Recovery
 from telyx.terminal import Back,EndInput,Terminal
-from test_core import private_write
-from test_operator import scripted
+from fixture_core import private_write
+from fixture_terminal import scripted
 
 TOKEN=b"synthetic-qr-fixture-not-a-real-login"
 NEXT=b"synthetic-next-fixture"

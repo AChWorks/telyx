@@ -11,7 +11,7 @@ from telyx.peers import peer_id
 from telyx.core import operation_fingerprints
 from telyx.models import Send,ForwardMessages
 from telyx.store import digest
-from test_peer_contexts import ContextTests,SUPERGROUP,CHANNEL,native_message
+from fixture_peers import ContextFixture,SUPERGROUP,CHANNEL,native_message
 
 STAMP=datetime(2026,12,3,tzinfo=timezone.utc)
 
@@ -26,10 +26,7 @@ def message(entity,tid,mid,text="Fixture",reply_id=None,outgoing=True):
     return value
 
 
-class TopicInteractions(unittest.IsolatedAsyncioTestCase):
-    asyncSetUp=ContextTests.asyncSetUp
-    asyncTearDown=ContextTests.asyncTearDown
-    call=ContextTests.call
+class TopicInteractions(ContextFixture, unittest.IsolatedAsyncioTestCase):
 
     def fixture(self,mode="normal"):
         self.core.accounts["alice"].ai_access=AccountAccess(mode="full_management")
@@ -234,6 +231,3 @@ class TopicInteractions(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(reply["result"]["topic_id"],2)
         self.assertEqual(reply["result"]["text"],"Reply fixture")
         self.assertEqual(reply["result"]["button_message_id"],10)
-
-
-del ContextTests

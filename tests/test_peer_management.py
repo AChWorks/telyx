@@ -14,14 +14,11 @@ from telethon import errors, functions, types
 from telyx.config import AccountAccess, load_config, publish_registry
 from telyx.peers import describe_peer, dialog_summary, peer_id
 from telyx.core import Core
-from test_peer_contexts import (ContextTests, NativeContextSession, HUMAN,
+from fixture_peers import (ContextFixture, NativeContextSession, HUMAN,
                                 CHANNEL, BOT, GROUP, OTHER_CHANNEL, native_message)
 
 
-class PeerManagementTests(unittest.IsolatedAsyncioTestCase):
-    asyncSetUp = ContextTests.asyncSetUp
-    asyncTearDown = ContextTests.asyncTearDown
-    call = ContextTests.call
+class PeerManagementTests(ContextFixture, unittest.IsolatedAsyncioTestCase):
 
     def grant(self, mode="full_management", **fields):
         self.core.accounts["alice"].ai_access = AccountAccess(mode=mode, **fields)
@@ -275,6 +272,3 @@ class PeerManagementTests(unittest.IsolatedAsyncioTestCase):
                 "steps":[source,{"id":"read","action":"history","scope":dest}]})
             self.assertEqual(result["error"]["kind"],"invalid_request")
         self.client.get_entity.assert_not_awaited()
-
-
-del ContextTests

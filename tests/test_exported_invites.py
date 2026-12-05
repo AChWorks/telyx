@@ -10,13 +10,10 @@ from telethon import functions, types
 from telyx.config import AccountAccess
 from telyx.native_invites import invite_ref
 from telyx.peers import peer_id
-from test_peer_contexts import ContextTests, CHANNEL, HUMAN
+from fixture_peers import ContextFixture, CHANNEL, HUMAN
 
 
-class ExportedInviteTests(unittest.IsolatedAsyncioTestCase):
-    asyncSetUp=ContextTests.asyncSetUp
-    asyncTearDown=ContextTests.asyncTearDown
-    call=ContextTests.call
+class ExportedInviteTests(ContextFixture, unittest.IsolatedAsyncioTestCase):
 
     def fixture(self,mode="normal",count=0,admin=101):
         self.core.accounts["alice"].ai_access=AccountAccess(mode="full_management")
@@ -123,6 +120,3 @@ class ExportedInviteTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["result"]["invite"]["revoked"])
         self.assertEqual(result["result"]["replacement"]["invite_ref"],invite_ref(rows[-1]))
         self.assertNotIn("replacementprivatefixture",json.dumps(result))
-
-
-del ContextTests

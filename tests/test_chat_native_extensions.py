@@ -11,14 +11,11 @@ from telethon import functions,types,errors
 from telyx.config import AccountAccess
 from telyx.core import Core
 from telyx.peers import peer_id,matches_context
-from test_chat_management import channel_full,basic_full,ACCOUNT,PHOTO
-from test_peer_contexts import ContextTests,NativeContextSession,GROUP,CHANNEL,SUPERGROUP,OTHER_CHANNEL
+from fixture_chats import channel_full,basic_full,ACCOUNT,PHOTO
+from fixture_peers import ContextFixture,NativeContextSession,GROUP,CHANNEL,SUPERGROUP,OTHER_CHANNEL
 
 
-class NativeChatExtensionTests(unittest.IsolatedAsyncioTestCase):
-    asyncSetUp=ContextTests.asyncSetUp
-    asyncTearDown=ContextTests.asyncTearDown
-    call=ContextTests.call
+class NativeChatExtensionTests(ContextFixture, unittest.IsolatedAsyncioTestCase):
 
     def grant(self,mode="full_management",**kwargs):
         self.core.accounts["alice"].ai_access=AccountAccess(mode=mode,**kwargs)
@@ -299,6 +296,3 @@ class NativeChatExtensionTests(unittest.IsolatedAsyncioTestCase):
             {"relation":"monoforum","marked_id":peer_id(types.PeerChannel(901))},
             {"relation":"community","marked_id":peer_id(types.PeerChannel(902))}])
         self.assertNotIn("access_hash",str(r))
-
-
-del ContextTests

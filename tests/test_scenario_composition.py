@@ -11,8 +11,8 @@ from pathlib import Path
 from telyx.config import AccountAccess
 from telyx.core import Core
 from telyx.scenario import ScenarioRun, operation_id
-from test_core import config, SCOPE
-from test_scenario import JourneySession, ref, step
+from fixture_core import config, SCOPE
+from fixture_scenarios import JourneySession, ref, step
 
 SECOND={"network":"test","account":"bob","target":"other"}
 

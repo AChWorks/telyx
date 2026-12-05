@@ -13,7 +13,7 @@ from telethon import functions,types,utils,errors
 from telyx.config import AccountAccess
 from telyx.native_saved import ANONYMOUS_SOURCE
 from telyx.peers import peer_id
-import test_peer_contexts as ctx
+import fixture_peers as ctx
 
 ACCOUNT={"network":"main","account":"alice"}
 ACTOR=101
@@ -51,9 +51,7 @@ def saved(mid,identifier,*,legacy=False,tagged=False):
     return message
 
 
-class SavedMessagesTests(unittest.IsolatedAsyncioTestCase):
-    asyncSetUp=ctx.ContextTests.asyncSetUp
-    asyncTearDown=ctx.ContextTests.asyncTearDown
+class SavedMessagesTests(ctx.ContextFixture, unittest.IsolatedAsyncioTestCase):
 
     def grant(self,mode="full_management",**kwargs):
         self.core.accounts["alice"].ai_access=AccountAccess(mode=mode,**kwargs)

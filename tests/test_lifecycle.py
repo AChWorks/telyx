@@ -22,8 +22,8 @@ from telyx.telegram import TelegramAccount
 from telyx.lifecycle import token_stage_path, CONFIRM_DELETE, lifecycle_intent
 from telyx.models import REQUESTS
 from telyx.store import binding_scope, digest, encode
-from test_core import private_write, config, SCOPE
-from test_peer_contexts import native_message
+from fixture_core import private_write, config, SCOPE
+from fixture_peers import native_message
 
 
 def synthetic_token(number, letter):

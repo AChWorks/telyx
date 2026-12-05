@@ -20,10 +20,10 @@ from telyx.core import Core
 from telyx.operator import Operator
 from telyx.operator_settings import BotSettingsMenu, LABELS
 from telyx.terminal import Back
-from test_core import config, private_write
+from fixture_core import config, private_write
 from test_extended_settings import ExtendedProvider
 from test_lifecycle import LifecycleSession
-from test_operator import scripted
+from fixture_terminal import scripted
 
 
 class OperatorSettingTests(unittest.TestCase):

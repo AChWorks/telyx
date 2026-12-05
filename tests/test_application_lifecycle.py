@@ -20,8 +20,8 @@ from telyx.operator_credentials import CredentialFiles
 from telyx.recovery import Recovery
 from telyx.scenario import SCENARIO_ACTIONS
 from telyx.surface import PUBLIC_METHODS
-from test_operator import scripted
-from test_core import send
+from fixture_terminal import scripted
+from fixture_core import send
 import test_live_account_registration as registration
 
 METHOD = "operator_application_remove"

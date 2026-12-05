@@ -12,7 +12,7 @@ from telethon import errors,functions,types
 from telyx.config import AccountAccess
 from telyx.native_updates import normalize
 from telyx.peers import peer_id
-import test_peer_contexts as ctx
+import fixture_peers as ctx
 
 ACCOUNT={"network":"main","account":"alice"}
 MID=ctx.HUMAN.id
@@ -21,9 +21,7 @@ GID=peer_id(ctx.GROUP)
 NOW=datetime(2026,12,4,tzinfo=timezone.utc)
 
 
-class PrivacyContactTests(unittest.IsolatedAsyncioTestCase):
-    asyncSetUp=ctx.ContextTests.asyncSetUp
-    asyncTearDown=ctx.ContextTests.asyncTearDown
+class PrivacyContactTests(ctx.ContextFixture, unittest.IsolatedAsyncioTestCase):
 
     async def call(self,method,**args):
         return await self.core.dispatch(method,{**ACCOUNT,**args})
@@ -269,7 +267,7 @@ class PrivacyContactTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(writes[0],functions.messages.HidePeerSettingsBarRequest)
 
     async def test_protected_private_download_never_reads_attachment_bytes(self):
-        from test_media import document
+        from fixture_media import document
         state,calls,writes=self.fixture()
         message=ctx.native_message(ctx.HUMAN,mid=9)
         message.media=document()
@@ -282,7 +280,7 @@ class PrivacyContactTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(writes)
 
     async def test_protected_message_and_fresh_group_flag(self):
-        from test_media import document
+        from fixture_media import document
         state,calls,writes=self.fixture()
         message=ctx.native_message(ctx.GROUP,mid=9)
         message.media=document()

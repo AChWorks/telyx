@@ -24,9 +24,9 @@ from telyx.core import Core
 from telyx.models import Scope, WaitArgs
 from telyx.store import binding_scope, encode, now
 from telyx.telegram import TelegramAccount
-from test_core import SCOPE, config
-from test_media import message
-from test_scenario import JourneySession, step
+from fixture_core import SCOPE, config
+from fixture_media import message
+from fixture_scenarios import JourneySession, step
 
 
 class InteractiveTests(unittest.IsolatedAsyncioTestCase):
@@ -336,7 +336,7 @@ class ObservationServiceShutdownTests(unittest.IsolatedAsyncioTestCase):
         source = """
 import asyncio,sys
 from pathlib import Path
-from test_scenario import JourneySession
+from fixture_scenarios import JourneySession
 from telyx.core import Core
 from telyx.local_api import api_app,run_private_http
 class BlockingSession(JourneySession):

@@ -537,7 +537,7 @@ an exact requested-state match. A definitive single-RPC edit rejection
 Native file identity and metadata
 are not proof that the original bytes survived provider processing; use an
 independent downloaded digest when byte fidelity matters. Album and further
-rich template/queue construction remain future opportunities; see the [retained capability roadmap](https://github.com/AChWorks/telyx/issues/22). Suggested post approval confirms the proposal decision,
+rich template/queue construction remain future opportunities; see the [current development roadmap](https://github.com/AChWorks/telyx/issues/29). Suggested post approval confirms the proposal decision,
 not the eventual channel publication or settlement. Paid proposal prices and
 service observations are projected; financial effects remain outside the
 explicit free methods and require the existing consequential approval path.
@@ -562,7 +562,7 @@ These contracts have synthetic native-boundary coverage. Actual provider
 acceptance is recorded separately against exact revisions in the release-linked PRs;
 provider entitlement and real-client qualification must not be inferred from
 synthetic acceptance. No actual account mutation is part of automated tests.
-See [release notes](https://github.com/AChWorks/telyx/releases) for release-specific qualification and the [retained roadmap](https://github.com/AChWorks/telyx/issues/22) for possible future packages.
+See [release notes](https://github.com/AChWorks/telyx/releases) for release-specific qualification and the [current development roadmap](https://github.com/AChWorks/telyx/issues/29) for possible future packages.
 
 ## Explicit Bot API actor operations
 
@@ -728,7 +728,7 @@ provider eligibility, expiry, byte and cache limits apply; no paid effect
 is implied. Inline widget articles can create or reuse a shared widget, and inline
 widget data edits require the observed inline message and sender. Actual
 provider eligibility and real-client rendering/interaction qualification
-remain future opportunities; see the [retained capability roadmap](https://github.com/AChWorks/telyx/issues/22).
+remain future opportunities; see the [current development roadmap](https://github.com/AChWorks/telyx/issues/29).
 
 Bot API acknowledgements are not independent message readback. Confirm
 delivery/edit/delete separately through the enrolled user when applicable.
@@ -843,4 +843,4 @@ contract and [Telegram Bot API](https://core.telegram.org/bots/api#getupdates).
 
 The native access setting is an explicit provider operation, not a change
 to application authority. Remaining actual Business, specialized bot content,
-public webhook delivery and client-specific acceptance are future opportunities; see the [retained capability roadmap](https://github.com/AChWorks/telyx/issues/22).
+public webhook delivery and client-specific acceptance are future opportunities; see the [current development roadmap](https://github.com/AChWorks/telyx/issues/29).

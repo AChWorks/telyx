@@ -419,39 +419,73 @@ CLI/API/MCP.
 
 ## Validation
 
-Use the existing compatible virtual environment. For a narrow local change,
-run the affected modules, including shared fixture consumers; for example:
+### Source ownership
+
+Use [PROJECT-SPEC.md](PROJECT-SPEC.md) for durable design and approved
+boundaries, the [roadmap](https://github.com/AChWorks/telyx/issues/29) for
+priorities and the linked active Issue for exact acceptance. Git, PRs,
+checks and releases own implementation, review and delivery evidence.
+
+| Change | Start with |
+| --- | --- |
+| Public method / schema | `models.py` (typed contracts/effects), `surface.py` (discovery), `core.py` (dispatch), `authority.py` (effective grant) |
+| Telegram provider behavior | `telegram.py` and `native_*.py` (user actor); `bot_api.py`, `bot_actor.py` and native bot helpers (bot actor) |
+| Identity / lifecycle | `config.py`, `registry.py`, `lifecycle.py`, `enrollment.py`, `private_state.py` |
+| Durable evidence / scenarios | `store.py`, `observations.py`, `artifacts.py`, `scenario.py`, `backend.py`, `predicates.py`, `retention.py`, `backup.py` |
+| Interfaces and installation | `cli.py`, `local_api.py`, `mcp_adapter.py`, `operator*.py`, `terminal.py`, `tunnel.py`, root installer and `scripts/launcher.py` |
+
+Runtime modules are under `src/telyx/`. Follow the existing owner instead of
+adding a second registry, adapter or executor. Reuse synthetic support
+modules `tests/fixture_*.py`; keep actual test cases in `tests/test_*.py`.
+Shared fixtures are not collected as tests. For new shared test helpers,
+use the same naming convention so the impact planner can follow their
+imports; uncertain new support/configuration inputs select full validation.
+Keep real-provider qualification in `qualification/`, separate from the
+offline suite.
+
+### Local development and CI
+
+Reuse a compatible virtual environment. For a source-only change, import
+the current checkout directly rather than reinstalling for every edit:
 
 ```sh
-PYTHONPATH=tests .venv/bin/python -m unittest -q test_launcher
+PYTHONPATH=src:tests .venv/bin/python -m unittest -q -b test_launcher
 python3 scripts/ci_plan.py plan BASE_COMMIT HEAD_COMMIT
 ```
 
-The Git-based planner compares actual committed trees (pass full commit SHAs).
-The same planner drives the single Offline validation workflow. Docs and
-verified Python comment-only changes skip install/build/test jobs. Audited
-static terminal copy changes run presentation-related tests on one Python
-version. Changed test/probe modules include reverse transitive fixture
-consumers; installer scripts select their dedicated tests. Shared/runtime
-code, dependency/configuration/CI changes, removed or uncertain inputs use
-full validation on Python 3.11 and 3.13. Do not use skip-CI commit messages
-to bypass impact selection. Manual runs and merge-queue checks are full.
+Use actual commit SHAs for the planner; it does not analyze uncommitted
+edits. Reinstall in the development environment when dependencies, package
+metadata or entry points change; use installed-package tests for installer
+and distribution changes. Do not update the live runtime just to test code.
 
-The planner always reports the selection. Only superseded PR runs cancel;
-main pushes remain independent. On a merge push, successful prior PR evidence
-can be reused only when the actual tested commit tree, both parents, expected
-jobs and test steps match and are successful. Missing evidence falls back to
-validation. The current repository has no required status checks; review the
-complete workflow result, not the planning job alone, before integration.
-Reassess check names and skip semantics if branch-protection requirements
-change. Source-bound reuse does not promise future dependency/runner versions
-are identical; use full validation when those conditions materially change.
+The single Offline validation workflow uses the same exact-tree planner.
+Markdown and verified Python comments (including launcher scripts) skip
+dependency/build/test jobs. Only unambiguous leading shell/configuration
+comments are skipped; other shell/configuration changes retain validation.
+Audited static terminal prompts and label tables use the related presentation tests on one
+Python version. Test/probe/fixture changes include reverse transitive fixture
+consumers; installer scripts select their dedicated tests. Shared runtime,
+dependency/configuration/CI behavior changes, removed or uncertain inputs
+use full validation on Python 3.11 and 3.13. Manual runs and merge-queue
+checks are full. Do not use skip-CI commit messages to bypass impact selection.
+
+The planner reports coverage explicitly. Only superseded cumulative PR runs
+cancel; main pushes remain independent. A merge push can reuse a successful
+PR only when the tested tree, both parents, actual recorded coverage
+(mode, Python versions, selected modules), and relevant jobs/steps prove
+the required validation. Missing, incompatible or expired evidence triggers
+validation. Native unittest buffering keeps failed-test output and avoids
+printing successful synthetic diagnostics. The repository currently has no
+required status checks; review the complete workflow result, not the plan job
+alone. Reassess skip/check semantics if protection changes. Source-bound
+reuse does not guarantee future dependency/runner identity; use full
+validation when those conditions materially change.
 
 Full local offline validation (from repository root):
 
 ```sh
-.venv/bin/python -m unittest discover -s tests -q
-.venv/bin/python -m unittest discover -s qualification -q
+PYTHONPATH=src .venv/bin/python -m unittest discover -s tests -q -b
+PYTHONPATH=src .venv/bin/python -m unittest discover -s qualification -q -b
 ```
 
 The [installed-runtime qualification](../qualification/probe_runtime.py)

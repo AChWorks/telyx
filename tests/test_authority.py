@@ -13,8 +13,8 @@ from pathlib import Path
 from telyx.core import Core
 from telyx.local_api import api_app, run_private_http, request
 from telyx.config import validate_registry, TelyxError
-from test_core import config, private_write, FakeSession, SCOPE, send
-from test_peer_contexts import ContextTests as NativeFixture, HUMAN, CHANNEL, peer_id
+from fixture_core import config, private_write, FakeSession, SCOPE, send
+from fixture_peers import ContextFixture as NativeFixture, HUMAN, CHANNEL, peer_id
 
 
 class AuthorityTests(unittest.IsolatedAsyncioTestCase):
@@ -325,11 +325,7 @@ class AuthorityTests(unittest.IsolatedAsyncioTestCase):
 
 
 # Reuse the real native fixture without collecting its entire existing suite again.
-class ForwardAuthorityTests(unittest.IsolatedAsyncioTestCase):
-    asyncSetUp = NativeFixture.asyncSetUp
-    asyncTearDown = NativeFixture.asyncTearDown
-    call = NativeFixture.call
-    configure_forward = NativeFixture.configure_forward
+class ForwardAuthorityTests(NativeFixture, unittest.IsolatedAsyncioTestCase):
 
     async def test_custom_both_peers_and_exact_replay(self):
         from telyx.config import AccountAccess
@@ -369,11 +365,9 @@ class ForwardAuthorityTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("steps",denied)
         self.assertEqual(self.client.await_count,count)
 
-del NativeFixture
-
 
 class DiscoveryAuthorityTests(unittest.IsolatedAsyncioTestCase):
-    from test_peer_contexts import ContextTests as _fixture
+    from fixture_peers import ContextFixture as _fixture
     asyncSetUp = _fixture.asyncSetUp
     asyncTearDown = _fixture.asyncTearDown
     call = _fixture.call
@@ -381,7 +375,7 @@ class DiscoveryAuthorityTests(unittest.IsolatedAsyncioTestCase):
     async def test_discovery_filters_grants_and_returns_explicit_completion(self):
         from telyx.config import AccountAccess
         from telyx.peers import describe_peer
-        from test_peer_contexts import GROUP
+        from fixture_peers import GROUP
         account = self.core.accounts["alice"]
         observed = []
         async def discover(**kwargs):

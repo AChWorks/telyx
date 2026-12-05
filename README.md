@@ -53,6 +53,7 @@ Use the [runtime guide](docs/RUNTIME.md) for the delegated Unix-socket REST API,
 | --- | --- |
 | [Terminal and installer](docs/TERMINAL.md) | Install/update, root/owner launcher, tunnel, operator menus |
 | [Runtime and integrations](docs/RUNTIME.md) | Shared Core, configured authority, CLI/REST/MCP and exact discovery |
+| [Development and validation](docs/RUNTIME.md#validation) | Source ownership, test fixtures, local checks and CI impact selection |
 | [Native management](docs/MANAGEMENT.md) | Account settings, peers, memberships, chats and groups |
 | [Account and bot lifecycle](docs/LIFECYCLE.md) | Private registry, session ownership, dedicated bots and recovery |
 | [Interactions](docs/INTERACTIONS.md) | Native content, messages, media, bot actors, Business and observation |

@@ -4,7 +4,6 @@
 # Additional attribution terms: see NOTICE.
 
 """Actual Core, typed Native creation/configuration and durable recovery."""
-import asyncio
 import copy
 import unittest
 
@@ -12,22 +11,9 @@ from telethon import errors, functions, types
 from telyx.config import AccountAccess
 from telyx.core import Core
 from telyx.peers import peer_id
-from test_peer_contexts import ContextTests, NativeContextSession, GROUP, CHANNEL, HUMAN, OTHER_CHANNEL
+from fixture_peers import ContextFixture, NativeContextSession, GROUP, CHANNEL, HUMAN, OTHER_CHANNEL
 
-ACCOUNT={"network":"main","account":"alice"}
-PHOTO=types.ChatPhotoEmpty()
-
-
-def channel_full(entity, about):
-    full=types.ChannelFull(entity.id,about,0,0,0,types.PhotoEmpty(1),
-                           types.PeerNotifySettings(),[],0)
-    return types.messages.ChatFull(full,[entity],[])
-
-
-def basic_full(entity, about, members):
-    full=types.ChatFull(entity.id,about,
-        types.ChatParticipants(entity.id,members,entity.version),types.PeerNotifySettings())
-    return types.messages.ChatFull(full,[entity],[])
+from fixture_chats import ACCOUNT, PHOTO, channel_full, basic_full
 
 
 def created_update(entity):
@@ -40,10 +26,7 @@ def created_update(entity):
     return types.Updates([update],[],[OTHER_CHANNEL,entity],None,1)
 
 
-class ChatManagementTests(unittest.IsolatedAsyncioTestCase):
-    asyncSetUp=ContextTests.asyncSetUp
-    asyncTearDown=ContextTests.asyncTearDown
-    call=ContextTests.call
+class ChatManagementTests(ContextFixture, unittest.IsolatedAsyncioTestCase):
 
     def grant(self,mode="full_management",**kwargs):
         self.core.accounts["alice"].ai_access=AccountAccess(mode=mode,**kwargs)
@@ -238,5 +221,3 @@ class ChatManagementTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["ok"],result)
         self.assertEqual(await self.core.dispatch("scenario_run",plan),result)
         self.assertEqual(calls.count(functions.channels.CreateChannelRequest),1)
-
-del ContextTests

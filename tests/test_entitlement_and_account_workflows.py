@@ -14,7 +14,7 @@ from telyx.config import AccountAccess
 from telyx.peers import peer_id
 from telyx.native_entitlements import ENTITLEMENT_READS
 from telyx.native_dialogs import ALERT_COUNTERS, ALERT_REQUESTS
-import test_peer_contexts as context
+import fixture_peers as context
 
 ACCOUNT={"network":"main","account":"alice"}
 STAMP=datetime(2026,12,3,tzinfo=timezone.utc)
@@ -23,9 +23,7 @@ OTHER=context.OTHER_CHANNEL
 OTHER_ID=peer_id(OTHER)
 
 
-class NativeAccountWorkflows(unittest.IsolatedAsyncioTestCase):
-    asyncSetUp=context.ContextTests.asyncSetUp
-    asyncTearDown=context.ContextTests.asyncTearDown
+class NativeAccountWorkflows(context.ContextFixture, unittest.IsolatedAsyncioTestCase):
 
     async def call(self,method,**args):
         return await self.core.dispatch(method,{**ACCOUNT,**args})
@@ -299,10 +297,7 @@ class NativeAccountWorkflows(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(writes,[])
 
 
-class NativeAlertTests(unittest.IsolatedAsyncioTestCase):
-    asyncSetUp=context.ContextTests.asyncSetUp
-    asyncTearDown=context.ContextTests.asyncTearDown
-    call=context.ContextTests.call
+class NativeAlertTests(context.ContextFixture, unittest.IsolatedAsyncioTestCase):
 
     def fixture(self,mode="normal"):
         self.core.accounts["alice"].ai_access=AccountAccess(mode="full_management")

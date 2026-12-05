@@ -30,8 +30,8 @@ from telyx.local_api import PrivateSocket, api_app
 from telyx.operator import Operator
 from telyx.recovery import Recovery
 from telyx.terminal import EndInput
-from test_core import FakeSession, SCOPE, config, private_write
-from test_operator import scripted
+from fixture_core import FakeSession, SCOPE, config, private_write
+from fixture_terminal import scripted
 
 
 class NativeMigrationTests(unittest.IsolatedAsyncioTestCase):

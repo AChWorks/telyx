@@ -18,7 +18,7 @@ from telyx.native_membership import read_invite, read_membership
 from telyx.peers import describe_peer, iter_dialog_identities, peer_id
 from telyx.scenario import SCENARIO_ACTIONS
 from telyx.surface import PUBLIC_METHODS
-from test_peer_contexts import GROUP, CHANNEL, SUPERGROUP, BOT
+from fixture_peers import GROUP, CHANNEL, SUPERGROUP, BOT
 
 ACTOR = 101
 PHOTO = types.ChatPhotoEmpty()

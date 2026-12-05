@@ -24,7 +24,7 @@ from telyx.scenario import SCENARIO_ACTIONS
 from telyx.store import binding_scope
 from telyx.surface import PUBLIC_METHODS
 from telyx.telegram import TelegramAccount
-from test_core import config,private_write
+from fixture_core import config,private_write
 
 METHOD="operator_session_logout"
 ALICE={"network":"main","account":"alice"}

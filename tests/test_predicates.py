@@ -14,8 +14,8 @@ from telyx.core import Core
 from telyx.models import WaitArgs
 from telyx.predicates import Assertion
 from test_backend import configure_hook
-from test_core import SCOPE, config, private_write
-from test_scenario import JourneySession, ref, step
+from fixture_core import SCOPE, config, private_write
+from fixture_scenarios import JourneySession, ref, step
 
 
 def compare(actual, predicate):

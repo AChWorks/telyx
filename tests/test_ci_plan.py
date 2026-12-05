@@ -35,8 +35,11 @@ class ValidationPlanTests(unittest.TestCase):
             "src/telyx/core.py": "def execute():\n    return 'native'\n",
             "src/telyx/models.py": "x = 1\n",
             "src/telyx/operator.py": "def render(t):\n    t.line('Title', 'title')\n    return t.choice(['One', 'Two'], prompt='Choose')\n",
-            "tests/test_core.py": "def fixture():\n    return 1\n",
-            "tests/test_shared.py": "from test_core import fixture\n",
+            "src/telyx/operator_tasks.py": "PROFILE = (('Read profile', 'account_profile'), ('Edit profile', 'account_profile_update'))\n",
+            "src/telyx/operator_settings.py": "LABELS = {'name': 'Name', 'commands': 'Commands'}\n",
+            "tests/fixture_core.py": "def fixture():\n    return 1\n",
+            "tests/test_core.py": "from fixture_core import fixture\n",
+            "tests/test_shared.py": "from fixture_core import fixture\n",
             "tests/test_consumer.py": "def test():\n    from test_shared import fixture\n",
             "tests/test_leaf.py": "def test():\n    assert True\n",
             "tests/test_operator.py": "from telyx.operator import render\n",
@@ -83,7 +86,11 @@ class ValidationPlanTests(unittest.TestCase):
         for changes in ({"README.md": "# Updated\n"}, {"docs/New.md": "# New\n"},
                         {"qualification/README.md": "# New\n"}, {"docs/Guide.md": None},
                         {"src/telyx/core.py": "# More context\ndef execute():\n    # Explain\n    return 'native'\n"},
-                        {"tests/test_leaf.py": "# Comment\ndef test():\n    assert True\n"}):
+                        {"tests/test_leaf.py": "# Comment\ndef test():\n    assert True\n"},
+                        {"scripts/launcher.py": "# Comment\nprint('launcher')\n"},
+                        {"scripts/ci_plan.py": "# Comment\npass\n"},
+                        {"install.sh": "# Header comment\necho install\n"},
+                        {ci.WORKFLOW: "# Header comment\nname: Validation\n"}):
             with self.subTest(changes=changes):
                 self.assertEqual(self.mode(changes)["mode"], "none")
         self.assertEqual(self.mode({"README.md": b"\xff"})["mode"], "full")
@@ -100,6 +107,14 @@ class ValidationPlanTests(unittest.TestCase):
                     old.replace("'title'", "'warning'"), old.replace("return t.choice", "t.choice")):
             self.assertEqual(self.mode({"src/telyx/operator.py": new})["mode"], "full")
 
+    def test_audited_menu_labels_preserve_action_ids_and_keys(self):
+        tasks = Path("src/telyx/operator_tasks.py").read_text()
+        settings = Path("src/telyx/operator_settings.py").read_text()
+        self.assertEqual(self.mode({"src/telyx/operator_tasks.py": tasks.replace("Read profile", "View profile")})["mode"], "targeted")
+        self.assertEqual(self.mode({"src/telyx/operator_settings.py": settings.replace("'Name'", "'Bot name'")})["mode"], "targeted")
+        self.assertEqual(self.mode({"src/telyx/operator_tasks.py": tasks.replace("'account_profile'", "'account_identity'")})["mode"], "full")
+        self.assertEqual(self.mode({"src/telyx/operator_settings.py": settings.replace("'name':", "'description':")})["mode"], "full")
+
     def test_functional_mixed_dependency_config_ci_unknown(self):
         for changes in ({"src/telyx/core.py": "def execute():\n    return 'different'\n"},
                         {"src/telyx/core.py": "return\n"}, {"src/telyx/models.py": "x = 2\n"},
@@ -115,13 +130,15 @@ class ValidationPlanTests(unittest.TestCase):
         leaf = self.mode({"tests/test_leaf.py": "def test():\n    assert 2\n"})
         self.assertEqual(leaf["mode"], "targeted")
         self.assertEqual(leaf["main"], ["tests/test_leaf.py"])
-        shared = self.mode({"tests/test_core.py": "def fixture():\n    return 2\n"})
+        shared = self.mode({"tests/fixture_core.py": "def fixture():\n    return 2\n"})
         self.assertEqual(shared["main"], ["tests/test_consumer.py", "tests/test_core.py", "tests/test_shared.py"])
+        isolated = self.mode({"tests/test_core.py": "from fixture_core import fixture\ndef test():\n    assert 2\n"})
+        self.assertEqual(isolated["main"], ["tests/test_core.py"])
         probe = self.mode({"qualification/probe_bot.py": "def publish():\n    return 2\n"})
         self.assertEqual(probe["main"], ["tests/test_adapters.py", "tests/test_backend.py"])
         self.assertEqual(probe["qualification"], ["qualification/test_probe_bot.py", "qualification/test_probe_runtime.py"])
         self.assertEqual(self.mode({"tests/test_leaf.py": "def test():\n    assert 2\n",
-                                    "tests/test_core.py": "def fixture():\n    return 2\n"})["main"],
+                                    "tests/fixture_core.py": "def fixture():\n    return 2\n"})["main"],
                          ["tests/test_consumer.py", "tests/test_core.py", "tests/test_leaf.py", "tests/test_shared.py"])
         self.assertEqual(self.mode({"tests/test_new.py": "from test_leaf import test\n"})["main"], ["tests/test_new.py"])
 
@@ -130,6 +147,9 @@ class ValidationPlanTests(unittest.TestCase):
         self.assertEqual(value["mode"], "targeted")
         self.assertEqual(set(value["main"]), ci.INSTALLER_TESTS)
         self.assertEqual(self.mode({"tests/test_leaf.py": "__import__(name)\n"})["mode"], "full")
+        # A # line inside a shell heredoc may be data, not a comment.
+        self.assertEqual(self.mode({"install.sh": "cat <<'EOF'\n# data\nEOF\n"})["mode"], "targeted")
+        self.assertEqual(self.mode({"scripts/launcher.py": "print('changed')\n"})["mode"], "targeted")
 
     def test_missing_base_and_file_type_changes(self):
         head = self.change({"README.md": "# Updated\n"})
@@ -151,38 +171,62 @@ class ValidationPlanTests(unittest.TestCase):
                "event": "pull_request", "head_sha": candidate, "path": ci.WORKFLOW,
                "head_repository": {"full_name": repo}, "status": "completed", "conclusion": "success"}
         commit = {"sha": tested, "tree": {"sha": tree}, "parents": [{"sha": self.base}, {"sha": candidate}]}
-        jobs = [{"name": name, "conclusion": "success", "steps": [{"name": step, "conclusion": "success"}]}
-                for name, step in (("plan", "Select validation from actual change"),
+        jobs = [{"id": index + 1, "name": name, "conclusion": "success", "steps": [{"name": step, "conclusion": "success"}]}
+                for index, (name, step) in enumerate((("plan", "Select validation from actual change"),
                                    ("python (3.11)", "Run selected offline tests"),
-                                   ("python (3.13)", "Run selected offline tests"))]
+                                   ("python (3.13)", "Run selected offline tests")))]
         def lookup(path):
             if "/runs?" in path:
                 return {"workflow_runs": [run]}
             if "/jobs?" in path:
                 return {"jobs": jobs}
             return commit
-        self.assertEqual(ci.prior_pr_validation(repo, self.base, merged, ci.VERSIONS, lookup), 12)
+        required = ci.full("required")
+        actual = ci.full("executed")
+        def read_log(path):
+            self.assertEqual(path, f"repos/{repo}/actions/jobs/1/logs")
+            return "2026-12-05T00:00:00.000Z " + ci.PLAN_RECORD + json.dumps(actual)
+        self.assertEqual(ci.prior_pr_validation(repo, self.base, merged, required, lookup, read_log), 12)
         for field, value in (("conclusion", "failure"), ("status", "in_progress"), ("head_sha", self.base),
                              ("display_title", "unbound title"), ("head_repository", {"full_name": "Fork/project"})):
             with self.subTest(field=field), patch.dict(run, {field: value}):
-                self.assertIsNone(ci.prior_pr_validation(repo, self.base, merged, ci.VERSIONS, lookup))
+                self.assertIsNone(ci.prior_pr_validation(repo, self.base, merged, required, lookup, read_log))
         with patch.dict(commit, {"tree": {"sha": "1" * 40}}):
-            self.assertIsNone(ci.prior_pr_validation(repo, self.base, merged, ci.VERSIONS, lookup))
+            self.assertIsNone(ci.prior_pr_validation(repo, self.base, merged, required, lookup, read_log))
         with patch.dict(commit, {"parents": [{"sha": candidate}, {"sha": self.base}]}):
-            self.assertIsNone(ci.prior_pr_validation(repo, self.base, merged, ci.VERSIONS, lookup))
-        self.assertIsNone(ci.prior_pr_validation(repo, candidate, merged, ci.VERSIONS, lookup))
-        self.assertIsNone(ci.prior_pr_validation(repo, self.base, candidate, ci.VERSIONS, lookup))
-        self.assertIsNone(ci.prior_pr_validation(repo, self.base, merged, ci.VERSIONS, lambda _: {}))
+            self.assertIsNone(ci.prior_pr_validation(repo, self.base, merged, required, lookup, read_log))
+        self.assertIsNone(ci.prior_pr_validation(repo, candidate, merged, required, lookup, read_log))
+        self.assertIsNone(ci.prior_pr_validation(repo, self.base, candidate, required, lookup, read_log))
+        self.assertIsNone(ci.prior_pr_validation(repo, self.base, merged, required, lambda _: {}, read_log))
         with patch.dict(jobs[1], {"conclusion": "skipped"}):
-            self.assertIsNone(ci.prior_pr_validation(repo, self.base, merged, ci.VERSIONS, lookup))
+            self.assertIsNone(ci.prior_pr_validation(repo, self.base, merged, required, lookup, read_log))
         with patch.dict(jobs[2]["steps"][0], {"conclusion": "skipped"}):
-            self.assertIsNone(ci.prior_pr_validation(repo, self.base, merged, ci.VERSIONS, lookup))
-        self.assertIsNone(ci.prior_pr_validation(repo, self.base, merged, ci.VERSIONS,
-                          lambda path: {"jobs": jobs[:2]} if "/jobs?" in path else lookup(path)))
+            self.assertIsNone(ci.prior_pr_validation(repo, self.base, merged, required, lookup, read_log))
+        self.assertIsNone(ci.prior_pr_validation(repo, self.base, merged, required,
+                          lambda path: {"jobs": jobs[:2]} if "/jobs?" in path else lookup(path), read_log))
+        # A targeted success on both versions cannot prove full coverage.
+        with patch.dict(actual, {"mode": "targeted", "main": ["tests/test_leaf.py"]}):
+            self.assertIsNone(ci.prior_pr_validation(repo, self.base, merged, required, lookup, read_log))
+        for raw in ("", "unstructured success", ci.PLAN_RECORD + "{bad JSON",
+                    ci.PLAN_RECORD + "{}\n" + ci.PLAN_RECORD + "{}"):
+            with self.subTest(raw=raw):
+                self.assertIsNone(ci.prior_pr_validation(repo, self.base, merged, required, lookup, lambda _: raw))
+        with patch.dict(actual, {"versions": ["3.13"]}):
+            self.assertIsNone(ci.prior_pr_validation(repo, self.base, merged, required, lookup, read_log))
         def latest_failed(path):
             return {"workflow_runs": [run, {**run, "run_number": 10, "conclusion": "failure"}]} if "/runs?" in path else commit
-        self.assertIsNone(ci.prior_pr_validation(repo, self.base, merged, ci.VERSIONS, latest_failed))
+        self.assertIsNone(ci.prior_pr_validation(repo, self.base, merged, required, latest_failed, read_log))
 
+
+    def test_targeted_coverage_matches_actual_modules(self):
+        required = {"mode": "targeted", "versions": ["3.13"],
+                    "main": ["tests/test_leaf.py"], "qualification": ["qualification/test_probe_bot.py"]}
+        self.assertTrue(ci.covers(required, ci.full("full")))
+        self.assertTrue(ci.covers(required, dict(required)))
+        self.assertFalse(ci.covers(required, {**required, "main": ["tests/test_core.py"]}))
+        self.assertFalse(ci.covers(required, {**required, "qualification": []}))
+        self.assertFalse(ci.covers(required, {**required, "versions": ["3.11"]}))
+        self.assertFalse(ci.covers(required, ci.none("skipped")))
 
     def test_event_comparison_and_safe_fallback(self):
         candidate = self.change({"README.md": "# Updated\n"})

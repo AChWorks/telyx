@@ -8,15 +8,13 @@ from datetime import datetime,timezone
 from telethon import functions,types,utils
 from telyx.config import AccountAccess
 from telyx.peers import peer_id
-from test_peer_contexts import ContextTests,HUMAN,CHANNEL
-from test_chat_management import ACCOUNT
+from fixture_peers import ContextFixture,HUMAN,CHANNEL
+from fixture_chats import ACCOUNT
 
 NOW=datetime(2026,12,3,tzinfo=timezone.utc)
 
 
-class BlocklistTests(unittest.IsolatedAsyncioTestCase):
-    asyncSetUp=ContextTests.asyncSetUp
-    asyncTearDown=ContextTests.asyncTearDown
+class BlocklistTests(ContextFixture, unittest.IsolatedAsyncioTestCase):
 
     async def call(self,method,**args):
         return await self.core.dispatch(method,{**ACCOUNT,**args})
@@ -142,6 +140,3 @@ class BlocklistTests(unittest.IsolatedAsyncioTestCase):
         r=await self.call("block_set",operation_id="read-only",marked_id=HUMAN.id,blocked=True)
         self.assertEqual(r["error"]["kind"],"authority_method_denied")
         self.assertEqual(len(writes),2)
-
-
-del ContextTests

@@ -15,8 +15,8 @@ from telyx.config import AccountAccess
 from telyx.core import Core
 from telyx.peers import peer_id
 from telyx.store import encode
-from test_peer_contexts import ContextTests,NativeContextSession,HUMAN,GROUP,CHANNEL,SUPERGROUP,native_message
-from test_chat_management import ACCOUNT,PHOTO
+from fixture_peers import ContextFixture,NativeContextSession,HUMAN,GROUP,CHANNEL,SUPERGROUP,native_message
+from fixture_chats import ACCOUNT,PHOTO
 
 NOW=datetime(2026,12,3,tzinfo=timezone.utc)
 CID=peer_id(CHANNEL)
@@ -24,10 +24,7 @@ GID=peer_id(GROUP)
 SID=peer_id(SUPERGROUP)
 
 
-class NativeUpdateTests(unittest.IsolatedAsyncioTestCase):
-    asyncSetUp=ContextTests.asyncSetUp
-    asyncTearDown=ContextTests.asyncTearDown
-    call=ContextTests.call
+class NativeUpdateTests(ContextFixture, unittest.IsolatedAsyncioTestCase):
 
     def grant(self,mode="full_management",**kwargs):
         self.core.accounts["alice"].ai_access=AccountAccess(mode=mode,**kwargs)
@@ -448,6 +445,3 @@ class NativeUpdateTests(unittest.IsolatedAsyncioTestCase):
         r=await self.account("account_diagnostics")
         self.assertEqual(r["result"]["connection"]["last_observation_failure"]["error_kind"],"membership_identity_mismatch")
         self.assertEqual((await self.account("account_events"))["result"],[])
-
-
-del ContextTests

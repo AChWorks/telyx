@@ -13,7 +13,7 @@ from telethon import errors,functions,types
 from telyx.config import AccountAccess
 from telyx.peers import peer_id
 from telyx.values import digest
-import test_peer_contexts as context
+import fixture_peers as context
 
 ACCOUNT={"network":"main","account":"alice"}
 HUMAN=context.HUMAN.id
@@ -21,9 +21,7 @@ GROUP=peer_id(context.SUPERGROUP)
 STAMP=datetime(2026,12,4,tzinfo=timezone.utc)
 
 
-class NotificationPreferenceTests(unittest.IsolatedAsyncioTestCase):
-    asyncSetUp=context.ContextTests.asyncSetUp
-    asyncTearDown=context.ContextTests.asyncTearDown
+class NotificationPreferenceTests(context.ContextFixture, unittest.IsolatedAsyncioTestCase):
 
     def grant(self,mode="full_management",**kwargs):
         self.core.accounts["alice"].ai_access=AccountAccess(mode=mode,**kwargs)

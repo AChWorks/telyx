@@ -15,7 +15,7 @@ from telyx.native_bot_membership import ADMIN_FIELDS,PERMISSION_FIELDS,effective
 
 from telyx.config import AccountAccess, TelyxError
 from telyx.store import encode
-from test_core import SCOPE
+from fixture_core import SCOPE
 from test_lifecycle import LifecycleFixture
 
 

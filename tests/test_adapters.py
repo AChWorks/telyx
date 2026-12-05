@@ -27,7 +27,7 @@ from telyx.surface import PUBLIC_METHODS, method_schema
 from telyx.lifecycle import lifecycle_intent
 from telyx.store import binding_scope, digest, encode
 from telyx.scenario import ScenarioRun, ScenarioStatus, ScenarioList, ScenarioMatrix
-from test_core import config, private_write, FakeSession, SCOPE
+from fixture_core import config, private_write, FakeSession, SCOPE
 from test_backend import configure_hook, assertion, plan as backend_plan
 from qualification.probe_bot import publish_evidence
 

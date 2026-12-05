@@ -21,6 +21,7 @@ INSTALLER = {"install.sh", "bootstrap.sh", "scripts/launcher.py", "scripts/build
 INSTALLER_TESTS = {"tests/test_bootstrap.py", "tests/test_installer.py", "tests/test_launcher.py"}
 SHA = re.compile(r"[0-9a-f]{40}")
 RUN_NAME = "Telyx validation "
+PLAN_RECORD = "TELYX_VALIDATION_PLAN "
 
 
 def git(*args):
@@ -48,6 +49,19 @@ def documentation(path, status):
     if path in {"README.md", "qualification/README.md"}:
         return status == "M"  # README is also package metadata; don't ignore its removal.
     return path.startswith("docs/") and path.endswith(".md")
+
+
+def header_comments(source):
+    source.decode("utf-8")
+    if b"\0" in source:
+        raise ValueError("non-text configuration input")
+    lines = source.splitlines(keepends=True)
+    # Keep an executable shebang exactly; only remove leading ordinary
+    # comments/blank lines before the first statement.
+    shebang = lines.pop(0) if lines and lines[0].startswith(b"#!") else b""
+    while lines and (not lines[0].strip() or lines[0].lstrip().startswith(b"#")):
+        lines.pop(0)
+    return shebang, lines
 
 
 def tree(source, path):
@@ -83,15 +97,49 @@ def literal(node):
 class DisplayCopy(ast.NodeTransformer):
     """Only static text at audited Terminal rendering sites, not arbitrary strings."""
     def __init__(self, path):
+        self.path = path
         self.receivers = {"t", "self.t", "self.terminal"} if path != "src/telyx/terminal.py" else {"self"}
         self.choices = []
+
+    def visit_Module(self, node):
+        # These existing tables map literal operator labels to unchanged
+        # action IDs/keys. Search, pagination and rendered copy still need
+        # presentation tests. Never mask keys, method IDs or table structure.
+        maps = {"src/telyx/operator.py": {"ERRORS"},
+                "src/telyx/operator_settings.py": {"LABELS", "AUDIENCES"},
+                "src/telyx/operator_tasks.py": {"CONSEQUENCES"}}
+        groups = {"PROFILE", "CONTACTS", "FOLDERS", "SECURITY", "BUSINESS",
+                  "CHAT_SETTINGS", "PARTICIPANTS", "INVITATIONS", "COMMUNITY",
+                  "TOPICS", "INTERACTIONS", "DIALOG", "TOPIC_DIALOG",
+                  "THREAD_DIALOG", "BOT_ACTOR"}
+        for item in node.body:
+            if not isinstance(item, ast.Assign) or len(item.targets) != 1:
+                continue
+            name = dotted_name(item.targets[0])
+            value = item.value
+            if name in maps.get(self.path, ()) and isinstance(value, ast.Dict):
+                if all(map(literal, value.keys)) and all(map(literal, value.values)):
+                    labels = [v.value for v in value.values]
+                    if len(set(labels)) == len(labels):
+                        self.choices.append(labels)
+                        value.values = [ast.Constant(value="<display copy>") for _ in labels]
+            elif (self.path == "src/telyx/operator_tasks.py" and name in groups
+                  and isinstance(value, ast.Tuple)):
+                if all(isinstance(pair, ast.Tuple) and len(pair.elts) == 2
+                       and all(map(literal, pair.elts)) for pair in value.elts):
+                    labels = [pair.elts[0].value for pair in value.elts]
+                    if len(set(labels)) == len(labels):
+                        self.choices.append(labels)
+                        for pair in value.elts:
+                            pair.elts[0] = ast.Constant(value="<display copy>")
+        return self.generic_visit(node)
 
     def visit_Call(self, node):
         self.generic_visit(node)
         func = node.func
         if not isinstance(func, ast.Attribute) or dotted_name(func.value) not in self.receivers:
             return node
-        if func.attr == "line" and node.args and literal(node.args[0]):
+        if func.attr in {"line", "ask", "read", "secret", "show"} and node.args and literal(node.args[0]):
             node.args[0] = ast.Constant(value="<display copy>")
         if func.attr == "choice":
             if node.args and isinstance(node.args[0], (ast.List, ast.Tuple)):
@@ -124,13 +172,13 @@ def test_file(path):
     return bool(re.fullmatch(r"(?:tests|qualification)/test_[a-zA-Z0-9_]+\.py", path))
 
 
-def probe_file(path):
-    return bool(re.fullmatch(r"qualification/probe_[a-zA-Z0-9_]+\.py", path))
+def support_file(path):
+    return bool(re.fullmatch(r"(?:qualification/probe_|tests/fixture_)[a-zA-Z0-9_]+\.py", path))
 
 
 def selected_tests(head, seeds, presentation):
     files = [os.fsdecode(p) for p in git("ls-tree", "-r", "-z", "--name-only", head, "tests", "qualification").split(b"\0") if p]
-    modules = [p for p in files if test_file(p) or probe_file(p)]
+    modules = [p for p in files if test_file(p) or support_file(p)]
     # Test modules deliberately share fixtures via bare imports and the
     # qualification namespace. Include reverse transitive dependencies.
     names = {}
@@ -141,6 +189,7 @@ def selected_tests(head, seeds, presentation):
                 raise ValueError("ambiguous test module name")
             names[key] = path
     dependencies = {}
+    display_tests = set()
     for path in modules:
         src = git("show", f"{head}:{path}")
         parsed = ast.parse(src, filename=path)
@@ -159,12 +208,14 @@ def selected_tests(head, seeds, presentation):
                     raise ValueError("dynamic test import needs full validation")
                 imported.add(node.args[0].value)
         dependencies[path] = {names[name] for name in imported if name in names}
-        if presentation and test_file(path) and (any(name.startswith(("telyx.operator", "telyx.terminal")) for name in imported)
-                or b"telyx.cli" in src or b"pty.openpty" in src):
-            seeds.add(path)
+        if presentation and test_file(path) and (
+                any(name.startswith(("telyx.operator", "telyx.terminal")) or name == "fixture_terminal"
+                    for name in imported)
+                or b"pty.openpty" in src or (b"telyx.cli" in src and b"interactive" in src)):
+            display_tests.add(path)
     if not seeds <= set(modules):
         raise ValueError("missing selected test or fixture")
-    affected = set(seeds)
+    affected = seeds | display_tests
     while True:
         added = {p for p, deps in dependencies.items() if deps & affected} - affected
         if not added:
@@ -193,14 +244,18 @@ def plan(base, head):
                     if "\x00" in data:
                         return full("non-text Markdown input")
                 continue
-            if status == "M" and path.endswith(".py") and path.startswith(("src/telyx/", "tests/", "qualification/")) and old_mode == new_mode == "100644":
+            if status == "M" and (path in INSTALLER and path.endswith(".sh")
+                                  or path in {WORKFLOW, "achworks.yaml", "pyproject.toml", "MANIFEST.in"}):
+                if header_comments(git("cat-file", "blob", old)) == header_comments(git("cat-file", "blob", new)):
+                    continue
+            if status == "M" and path.endswith(".py") and path.startswith(("src/telyx/", "tests/", "qualification/", "scripts/")) and old_mode == new_mode == "100644":
                 copy = python_copy(path, old, new)
                 if copy == "comment":
                     continue
                 if copy == "display":
                     presentation = True
                     continue
-            if status in {"M", "A"} and (test_file(path) or probe_file(path)):
+            if status in {"M", "A"} and (test_file(path) or support_file(path)):
                 seeds.add(path)
             elif status == "M" and path in INSTALLER:
                 seeds.update(INSTALLER_TESTS)
@@ -219,8 +274,49 @@ def gh_get(path):
     return json.loads(subprocess.check_output(["gh", "api", path], stderr=subprocess.PIPE, timeout=15))
 
 
-def prior_pr_validation(repo, base, head, versions, get=gh_get):
-    """Reuse only a successful PR run on the same tested tree AND parents."""
+def gh_log(path):
+    # Read only the small planner job. Do not emit raw logs or escape sequences.
+    return subprocess.check_output(["gh", "api", "--allow-escape-sequences", path],
+                                   stderr=subprocess.PIPE, timeout=15).decode("utf-8")
+
+
+def executed_plan(log):
+    records = []
+    for line in log.splitlines():
+        # GitHub prepends a UTC timestamp to each log line.
+        match = re.fullmatch(r"(?:[0-9TZ:.+-]+ )?" + PLAN_RECORD + r"(\{.*\})", line)
+        if match:
+            records.append(json.loads(match.group(1)))
+    return records[0] if len(records) == 1 else None
+
+
+def covers(required, executed):
+    if not isinstance(executed, dict):
+        return False
+    # Compare the executed coverage, not a success status or reason. A full
+    # run covers targeted tests only on the required Python versions.
+    if executed.get("mode") not in {"full", "targeted"}:
+        return False
+    versions = executed.get("versions")
+    if not isinstance(versions, list) or not all(isinstance(v, str) for v in versions):
+        return False
+    if not set(required["versions"]) <= set(versions):
+        return False
+    if executed["mode"] == "full":
+        return executed.get("main") == [] and executed.get("qualification") == []
+    if required["mode"] != "targeted":
+        return False
+    for key in ("main", "qualification"):
+        paths = executed.get(key)
+        if not isinstance(paths, list) or not all(isinstance(p, str) for p in paths):
+            return False
+        if not set(required[key]) <= set(paths):
+            return False
+    return True
+
+
+def prior_pr_validation(repo, base, head, required_plan, get=gh_get, log=gh_log):
+    """Reuse only proven coverage on the exact tested tree and parents."""
     try:
         parents, target_tree = git("show", "-s", "--format=%P%n%T", head).decode().splitlines()
         parents = parents.split()
@@ -250,7 +346,7 @@ def prior_pr_validation(repo, base, head, versions, get=gh_get):
                 return None
             jobs = get(f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100")["jobs"]
             required = {"plan": "Select validation from actual change",
-                        **{f"python ({v})": "Run selected offline tests" for v in versions}}
+                        **{f"python ({v})": "Run selected offline tests" for v in required_plan["versions"]}}
             # A green workflow alone is insufficient if a necessary job or
             # its test step was skipped, absent, or not actually successful.
             for name, step in required.items():
@@ -260,6 +356,13 @@ def prior_pr_validation(repo, base, head, versions, get=gh_get):
                 steps = [s for s in matching[0].get("steps", []) if s.get("name") == step]
                 if len(steps) != 1 or steps[0].get("conclusion") != "success":
                     return None
+            planner = next(j for j in jobs if j["name"] == "plan")
+            job_id = planner["id"]
+            if type(job_id) is not int or job_id < 1:
+                return None
+            actual = executed_plan(log(f"repos/{repo}/actions/jobs/{job_id}/logs"))
+            if not covers(required_plan, actual):
+                return None
             return run_id
     except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, AttributeError):
         return None
@@ -282,9 +385,9 @@ def github_plan():
         base = payload.get("before")
         result = plan(base, head)
         if result["mode"] != "none" and base and SHA.fullmatch(base):
-            run = prior_pr_validation(os.environ["GITHUB_REPOSITORY"], base, head, result["versions"])
+            run = prior_pr_validation(os.environ["GITHUB_REPOSITORY"], base, head, result)
             if run is not None:
-                return none(f"identical successful PR validation run {run}; exact tree and parents verified")
+                return none(f"matching successful PR validation run {run}; exact tree, parents and coverage verified")
         return result
     return full("manual, merge queue or other explicit validation")
 
@@ -292,7 +395,7 @@ def github_plan():
 def run_tests(value):
     if value["mode"] == "full":
         for directory in ("tests", "qualification"):
-            subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", directory, "-q"], check=True)
+            subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", directory, "-q", "-b"], check=True)
     elif value["mode"] == "targeted":
         count = 0
         for field, directory in (("main", "tests"), ("qualification", "qualification")):
@@ -302,7 +405,7 @@ def run_tests(value):
             if paths:
                 env = dict(os.environ)
                 env["PYTHONPATH"] = os.pathsep.join((str(Path(directory).resolve()), env.get("PYTHONPATH", "")))
-                subprocess.run([sys.executable, "-m", "unittest", "-q", *(PurePosixPath(p).stem for p in paths)], env=env, check=True)
+                subprocess.run([sys.executable, "-m", "unittest", "-q", "-b", *(PurePosixPath(p).stem for p in paths)], env=env, check=True)
                 count += len(paths)
         if count == 0:
             raise ValueError("empty targeted plan")
@@ -325,7 +428,7 @@ def main():
         return
     value = github_plan() if args.command == "github" else plan(args.base, args.head)
     serialized = json.dumps(value, separators=(",", ":"))
-    print(serialized)
+    print(PLAN_RECORD + serialized if args.command == "github" else serialized)
     if args.command == "github":
         with open(os.environ["GITHUB_OUTPUT"], "a") as output:
             print(f"mode={value['mode']}", f"versions={json.dumps(value['versions'])}", f"plan={serialized}", sep="\n", file=output)

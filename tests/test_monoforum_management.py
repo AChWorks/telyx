@@ -11,16 +11,13 @@ from datetime import datetime,timezone
 from telethon import functions,types
 from telyx.config import AccountAccess
 from telyx.peers import peer_id
-from test_chat_management import channel_full,ACCOUNT,PHOTO
-from test_peer_contexts import ContextTests,CHANNEL,HUMAN,native_message
+from fixture_chats import channel_full,ACCOUNT,PHOTO
+from fixture_peers import ContextFixture,CHANNEL,HUMAN,native_message
 
 STAMP=datetime(2026,12,3,tzinfo=timezone.utc)
 
 
-class MonoforumManagementTests(unittest.IsolatedAsyncioTestCase):
-    asyncSetUp=ContextTests.asyncSetUp
-    asyncTearDown=ContextTests.asyncTearDown
-    call=ContextTests.call
+class MonoforumManagementTests(ContextFixture, unittest.IsolatedAsyncioTestCase):
 
     async def fixture(self,mode="normal",count=105):
         self.core.accounts["alice"].ai_access=AccountAccess(mode="full_management")
@@ -233,6 +230,3 @@ class MonoforumManagementTests(unittest.IsolatedAsyncioTestCase):
         r=await self.call(alias,"monoforum_read_history",**args)
         self.assertEqual(r["error"]["kind"],"authority_peer_denied")
         self.assertEqual(len(writes),1)
-
-
-del ContextTests

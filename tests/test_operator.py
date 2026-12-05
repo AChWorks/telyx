@@ -4,7 +4,6 @@
 # Additional attribution terms: see NOTICE.
 
 from contextlib import closing
-import io
 import json
 import os
 import pty
@@ -26,21 +25,10 @@ from telyx.enrollment import enroll_existing, TEST_DC
 from telyx.operator import Operator
 from telyx.recovery import Recovery
 from telyx.terminal import Back, Terminal, safe_text, wrap, cell_width
-from test_core import private_write
+from fixture_core import private_write
 
 
-class TTY(io.StringIO):
-    def isatty(self):
-        return True
-
-
-def scripted(text, *, tty=False, columns=80, rows=24, env=None):
-    stream = TTY if tty else io.StringIO
-    output = stream()
-    terminal = Terminal(stream(text), output,
-                        env={"TERM": "xterm-256color"} if env is None else env,
-                        size=lambda: os.terminal_size((columns, rows)))
-    return terminal, output
+from fixture_terminal import TTY, scripted
 
 
 class TerminalTests(unittest.TestCase):

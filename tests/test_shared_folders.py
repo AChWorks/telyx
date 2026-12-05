@@ -15,8 +15,8 @@ from telyx.core import Core
 from telyx.models import FolderInviteInspect,normalize_folder_invite
 from telyx.operator_scenarios import display_plan
 from telyx.peers import peer_id
-from test_peer_contexts import ContextTests,NativeContextSession,GROUP,CHANNEL,SUPERGROUP,OTHER_CHANNEL
-from test_chat_management import ACCOUNT,PHOTO,channel_full
+from fixture_peers import ContextFixture,NativeContextSession,GROUP,CHANNEL,SUPERGROUP,OTHER_CHANNEL
+from fixture_chats import ACCOUNT,PHOTO,channel_full
 
 NOW=datetime(2026,12,3,tzinfo=timezone.utc)
 OLD_GROUP=peer_id(GROUP)
@@ -38,9 +38,7 @@ def native_ref(mid):
     return kind(raw)
 
 
-class SharedFolderTests(unittest.IsolatedAsyncioTestCase):
-    asyncSetUp=ContextTests.asyncSetUp
-    asyncTearDown=ContextTests.asyncTearDown
+class SharedFolderTests(ContextFixture, unittest.IsolatedAsyncioTestCase):
 
     async def call(self,method,**args):
         return await self.core.dispatch(method,{**ACCOUNT,**args})
@@ -374,6 +372,3 @@ class SharedFolderTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(EXPORTED,str(r))
         self.assertNotIn(INCOMING,str(display_plan(plan)))
         self.assertEqual(len(writes),2)
-
-
-del ContextTests

@@ -14,17 +14,14 @@ from telyx.core import operation_fingerprints
 from telyx.models import SendAlbum,SendMedia
 from telyx.peers import peer_id
 from telyx.store import digest,encode
-from test_peer_contexts import ContextTests,SUPERGROUP
+from fixture_peers import ContextFixture,SUPERGROUP
 from test_topic_interactions import message
-from test_media import CONTENT,CONTENT64,document
+from fixture_media import CONTENT,CONTENT64,document
 
 STAMP=datetime(2026,12,3,tzinfo=timezone.utc)
 
 
-class TopicMediaTests(unittest.IsolatedAsyncioTestCase):
-    asyncSetUp=ContextTests.asyncSetUp
-    asyncTearDown=ContextTests.asyncTearDown
-    call=ContextTests.call
+class TopicMediaTests(ContextFixture, unittest.IsolatedAsyncioTestCase):
 
     def fixture(self,mode="normal"):
         self.core.accounts["alice"].ai_access=AccountAccess(mode="full_management")
@@ -260,6 +257,3 @@ class TopicMediaTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(sends),1)
         removed=await self.call("supergroup","artifact_delete",artifact=ref,topic_id=2)
         self.assertTrue(removed["result"]["removed"])
-
-
-del ContextTests

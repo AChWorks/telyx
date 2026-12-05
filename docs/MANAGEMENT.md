@@ -426,7 +426,7 @@ distinct. An ordinary Monoforum participant's omitted thread resolves to
 that participant's own native thread; an administrator selects the exact
 user thread. Free suggested posts use the same Monoforum route; see the
 interaction contracts below. Actual provider and real-client qualification,
-paid effects and remaining rich content are future opportunities; see the [retained capability roadmap](https://github.com/AChWorks/telyx/issues/22).
+paid effects and remaining rich content are future opportunities; see the [current development roadmap](https://github.com/AChWorks/telyx/issues/29).
 
 ### Topics
 
@@ -563,7 +563,7 @@ paid and uncertain outcomes remain distinct; no payment is performed.
 Neither the link nor its hash text is retained in scenario or operation
 evidence (the digest is retained).
 
-For specialized capabilities not covered by these contracts, consult the [retained capability roadmap](https://github.com/AChWorks/telyx/issues/22). It is a reference for future packages, not a guarantee of provider support.
+For specialized capabilities not covered by these contracts, consult the [current development roadmap](https://github.com/AChWorks/telyx/issues/29). It is a reference for future packages, not a guarantee of provider support.
 
 ## Native usernames and chat photos
 

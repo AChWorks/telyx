@@ -16,8 +16,8 @@ from telethon import functions,types,utils,errors
 from telyx.config import AccountAccess
 from telyx.core import Core
 from telyx.peers import peer_id
-from test_core import config,private_write
-from test_peer_contexts import NativeContextSession,CHANNEL,SUPERGROUP,OTHER_CHANNEL
+from fixture_core import config,private_write
+from fixture_peers import NativeContextSession,CHANNEL,SUPERGROUP,OTHER_CHANNEL
 
 STAMP=datetime(2026,12,3,tzinfo=timezone.utc)
 SLUG="fixture-shared-private-cross-account"

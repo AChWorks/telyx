@@ -14,7 +14,7 @@ from telethon import functions,types,errors
 from telyx.config import AccountAccess
 from telyx.native_account_preferences import CATEGORIES
 from telyx.peers import peer_id
-import test_peer_contexts as ctx
+import fixture_peers as ctx
 
 ACCOUNT={"network":"main","account":"alice"}
 STAMP=datetime(2026,12,4,tzinfo=timezone.utc)
@@ -29,9 +29,7 @@ def config_result(reaction):
     return types.Config(**args)
 
 
-class AccountPreferenceTests(unittest.IsolatedAsyncioTestCase):
-    asyncSetUp=ctx.ContextTests.asyncSetUp
-    asyncTearDown=ctx.ContextTests.asyncTearDown
+class AccountPreferenceTests(ctx.ContextFixture, unittest.IsolatedAsyncioTestCase):
 
     async def call(self,method,**args):
         return await self.core.dispatch(method,{**ACCOUNT,**args})

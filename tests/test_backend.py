@@ -17,8 +17,8 @@ from telyx.config import TelyxError, configure
 from telyx.core import Core
 from telyx.scenario import operation_id
 from qualification.probe_bot import publish_evidence
-from test_core import config, private_write, SCOPE
-from test_scenario import JourneySession, journey, step, ref
+from fixture_core import config, private_write, SCOPE
+from fixture_scenarios import JourneySession, journey, step, ref
 
 
 def configure_hook(state, path="evidence.json", scope=SCOPE):

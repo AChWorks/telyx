@@ -16,70 +16,10 @@ from telyx.scenario import ScenarioRun, operation_id
 from telyx.operator_scenarios import quick_bot_plan
 from telyx.bot_api import contains_token
 from telyx.store import encode
-from test_core import config, private_write, FakeSession, SCOPE
+from fixture_core import config, private_write, FakeSession, SCOPE
 
 
-def ref(step, *path):
-    return {"$ref": step, "path": list(path)}
-
-
-def step(step_id, action, args=None, scope=SCOPE):
-    result = {"id": step_id, "action": action, "args": args or {}}
-    if action != "assert":
-        result["scope"] = scope
-    return result
-
-
-def journey(run_id="journey", scope=SCOPE):
-    return {"run_id": run_id, "steps": [
-        step("before", "checkpoint", scope=scope),
-        step("send", "send", {"text": "synthetic challenge"}, scope),
-        step("reply", "wait_event", {
-            "after": ref("before", "result", "cursor"),
-            "match": {"kind": "message", "reply_to": ref("send", "result", "message_id"),
-                      "text": "ready", "outgoing": False},
-            "timeout_seconds": 1,
-        }, scope),
-        step("click", "click", {
-            "message_id": ref("reply", "result", "message_id"),
-            "row": 0, "column": 0,
-            "callback_key": ref("reply", "result", "buttons", 0, 0, "callback_key"),
-        }, scope),
-        step("edit", "wait_event", {
-            "after": ref("reply", "result", "seq"),
-            "match": {"kind": "edit", "message_id": ref("reply", "result", "message_id"),
-                      "text": "confirmed", "buttons": []},
-            "timeout_seconds": 1,
-        }, scope),
-        step("assert", "assert", {"actual": ref("click", "result", "callback_acknowledged"),
-                                   "equals": True}),
-    ]}
-
-
-class JourneySession(FakeSession):
-    def __init__(self, account, bind, observe, deleted, invalidate):
-        super().__init__(account, bind, observe, deleted, invalidate)
-        self.user_id = 101 if account.network == "main" else 102
-        self.bot_id = 202 if account.network == "main" else 203
-
-    async def prepare(self, action, req, *, authorize=lambda: None):
-        await self.identity(req.target)
-
-        async def invoke():
-            self.sent.append(req.operation_id)
-            self.entered.set()
-            await self.release.wait()
-            if self.failure is not None:
-                raise self.failure
-            if action == "send":
-                self.observe(req.target, {"kind": "message", "message_id": 21,
-                    "reply_to": 20, "text": "ready", "outgoing": False,
-                    "buttons": [[{"callback_key": "v2:synthetic", "text": "Confirm"}]]})
-                return {"message_id": 20, "text": req.text}
-            self.observe(req.target, {"kind": "edit", "message_id": req.message_id,
-                "text": "confirmed", "buttons": [], "outgoing": False})
-            return {"message_id": req.message_id, "callback_acknowledged": True}
-        return invoke
+from fixture_scenarios import ref, step, journey, JourneySession
 
 
 class ScenarioTests(unittest.IsolatedAsyncioTestCase):

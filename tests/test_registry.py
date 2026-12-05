@@ -10,7 +10,7 @@ import tempfile
 from pathlib import Path
 from unittest.mock import patch
 from test_lifecycle import LifecycleFixture
-from test_core import private_write, SCOPE
+from fixture_core import private_write, SCOPE
 from telyx.config import TelyxError
 from telyx.bot_api import read_token
 from telyx.lifecycle import token_stage_path

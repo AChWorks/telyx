@@ -17,7 +17,7 @@ from telyx.bot_api import BotAPI
 from telyx.config import TelyxError
 from telyx.core import Core
 from telyx.store import encode, digest
-from test_core import config, private_write, SCOPE
+from fixture_core import config, private_write, SCOPE
 from test_lifecycle import FakeProvider, LifecycleSession
 
 

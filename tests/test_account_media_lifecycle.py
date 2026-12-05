@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from telethon import errors, functions, types
 from telyx.config import AccountAccess
 from telyx.models import AccountProfilePhotoUpload
-import test_peer_contexts as context
+import fixture_peers as context
 
 ACCOUNT = {"network":"main","account":"alice"}
 STAMP = datetime(2026,12,3,tzinfo=timezone.utc)
@@ -31,9 +31,7 @@ def document(identifier,mime="audio/ogg"):
                           [types.DocumentAttributeAudio(3)])
 
 
-class AccountMediaLifecycleTests(unittest.IsolatedAsyncioTestCase):
-    asyncSetUp = context.ContextTests.asyncSetUp
-    asyncTearDown = context.ContextTests.asyncTearDown
+class AccountMediaLifecycleTests(context.ContextFixture, unittest.IsolatedAsyncioTestCase):
 
     def grant(self,mode="full_management",**kwargs):
         self.core.accounts["alice"].ai_access=AccountAccess(mode=mode,**kwargs)

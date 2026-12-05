@@ -11,8 +11,8 @@ from datetime import datetime,timezone
 from telethon import errors,functions,types
 from telyx.config import AccountAccess
 from telyx.peers import peer_id
-from test_peer_contexts import ContextTests,HUMAN,CHANNEL,SUPERGROUP,OTHER_CHANNEL
-from test_chat_management import ACCOUNT,PHOTO,channel_full
+from fixture_peers import ContextFixture,HUMAN,CHANNEL,SUPERGROUP,OTHER_CHANNEL
+from fixture_chats import ACCOUNT,PHOTO,channel_full
 
 NOW=datetime(2026,12,3,tzinfo=timezone.utc)
 C=peer_id(types.PeerChannel(820))
@@ -23,10 +23,7 @@ OTHER=peer_id(OTHER_CHANNEL)
 BOT=909
 
 
-class CommunityAdministrationTests(unittest.IsolatedAsyncioTestCase):
-    asyncSetUp=ContextTests.asyncSetUp
-    asyncTearDown=ContextTests.asyncTearDown
-    call=ContextTests.call
+class CommunityAdministrationTests(ContextFixture, unittest.IsolatedAsyncioTestCase):
 
     async def fixture(self,mode="normal"):
         self.core.accounts["alice"].ai_access=AccountAccess(mode="full_management")
@@ -331,6 +328,3 @@ class CommunityAdministrationTests(unittest.IsolatedAsyncioTestCase):
         r=await self.call(target,"community_link_set",operation_id="bot-mismatch",marked_id=BOT,state="visible")
         self.assertEqual(r["outcome"],"outcome_unknown",r)
         self.assertEqual(len(writes),1)
-
-
-del ContextTests

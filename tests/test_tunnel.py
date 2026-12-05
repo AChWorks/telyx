@@ -25,8 +25,8 @@ from telyx.config import TelyxError
 from telyx.operator import Operator
 from telyx.tunnel import (TunnelManager, atomic_write, install_native, native_env,
                           private_directory, unit_arg)
-from test_core import private_write
-from test_operator import scripted
+from fixture_core import private_write
+from fixture_terminal import scripted
 
 
 class SimulatedManager(TunnelManager):

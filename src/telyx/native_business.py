@@ -10,7 +10,6 @@ reuse the enrolled native actor, authority and durable Core journal.
 """
 from dataclasses import asdict
 from datetime import datetime, timezone
-from hashlib import sha256
 import secrets
 
 from telethon import errors,functions,types,utils
