@@ -354,7 +354,11 @@ request windows do not cap total traversal. Use `next_before_id` with
 the same filters and lower bound until `complete` is true. If exactly
 the requested number of events is returned, another page may be needed.
 Unknown, duplicate, out-of-range or inconsistent native page identities
-are not certified as successful coverage.
+are not certified as successful coverage. The
+`admin_log_page_unconfirmed` error distinguishes duplicate events,
+unhonored before/after bounds, actor-filter mismatch and an exceeded
+native request window; it does not silently discard those rows or claim
+that the requested interval is complete.
 
 Each event contains the native action kind, event ID, provider date,
 actor ID, related peer IDs and projected details. Before/after settings,

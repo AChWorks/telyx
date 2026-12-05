@@ -110,23 +110,25 @@ class AdminLogTests(ContextFixture, unittest.IsolatedAsyncioTestCase):
     async def test_page_and_selected_admin_mismatch(self):
         self.grant()
         cases = [
-            (page(event(10), event(10)), {"limit": 2}),
-            (page(event(10)), {"before_id": 10}),
-            (page(event(10)), {"after_id": 10}),
-            (page(event(10), event(9)), {"limit": 1}),
-            (page(event(10, actor=101)), {"admin_ids": [HUMAN.id]}),
+            (page(event(10), event(10)), {"limit": 2}, "duplicate_event"),
+            (page(event(10)), {"before_id": 10}, "before_bound_not_honored"),
+            (page(event(10)), {"after_id": 10}, "after_bound_not_honored"),
+            (page(event(10), event(9)), {"limit": 1}, "native_window_exceeded"),
+            (page(event(10, actor=101)), {"admin_ids": [HUMAN.id]}, "admin_filter_not_honored"),
         ]
-        for response, params in cases:
+        for response, params, reason in cases:
             with self.subTest(params=params):
                 self.client.return_value = response
                 result = await self.read(**params)
                 self.assertFalse(result["ok"], result)
                 self.assertEqual(result["error"]["kind"], "admin_log_page_unconfirmed")
+                self.assertEqual(result["error"]["reason"], reason)
         self.client.return_value = page(event(2))
         # A duplicate across windows is a boundary violation too.
         self.client.side_effect = [page(*(event(i) for i in range(110, 10, -1))), page(event(11))]
         result = await self.read(limit=101)
         self.assertEqual(result["error"]["kind"], "admin_log_page_unconfirmed")
+        self.assertEqual(result["error"]["reason"], "duplicate_event")
 
     async def test_wrong_snapshot_and_provider_denial(self):
         self.grant()

@@ -325,15 +325,22 @@ async def list_admin_log(client, entity, actor, req, check, authorize):
         if not isinstance(response, types.channels.AdminLogResults):
             raise TelyxError("admin_log_snapshot_unavailable")
         if len(response.events) > size:
-            raise TelyxError("admin_log_page_unconfirmed")
+            raise TelyxError("admin_log_page_unconfirmed", reason="native_window_exceeded",
+                             requested_count=size, observed_count=len(response.events))
         page = []
         for event in response.events:
             if not isinstance(event, types.ChannelAdminLogEvent):
                 raise TelyxError("admin_log_event_unconfirmed")
             event_id = _positive(event.id)
-            if (event_id in seen or (cursor and event_id >= cursor) or event_id <= lower
-                    or (selected and event.user_id not in selected)):
-                raise TelyxError("admin_log_page_unconfirmed")
+            # Distinguish a provider that ignores a requested event bound
+            # from duplicate evidence or an inconsistent actor filter.
+            # Never silently drop out-of-range rows or certify exhaustion.
+            reason = ("duplicate_event" if event_id in seen else
+                      "before_bound_not_honored" if cursor and event_id >= cursor else
+                      "after_bound_not_honored" if event_id <= lower else
+                      "admin_filter_not_honored" if selected and event.user_id not in selected else None)
+            if reason is not None:
+                raise TelyxError("admin_log_page_unconfirmed", reason=reason)
             seen.add(event_id)
             page.append(project_event(event, peer))
             # Existing invitation projection emits only digest references.
