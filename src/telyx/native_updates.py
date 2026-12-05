@@ -330,7 +330,27 @@ def normalize(update,actor):
         else:
             marked=channel(update.channel_id) if hasattr(update,"channel_id") else chat(update.chat_id)
             subject=peer_id(update.from_id)
-        yield row(marked,"typing",participant_id=subject,action=type(update.action).__name__,**thread_fields(update))
+        action=update.action
+        fields=thread_fields(update)
+        # Live response drafts arrive in the ordinary typing update family,
+        # not UpdateDraftMessage (the user's saved composer draft). Keep
+        # the existing kind and action name, but retain scoped correlation
+        # evidence without retaining the transient raw content.
+        if isinstance(action,(types.SendMessageTextDraftAction,types.SendMessageRichMessageDraftAction,
+                              types.SendMessageStopDraftAction)):
+            if type(action.random_id) is not int:
+                raise ValueError("invalid native live draft identity")
+            fields.update(native_draft_id=str(action.random_id),persistent_message=False)
+            if isinstance(action,types.SendMessageTextDraftAction):
+                fields["text_sha256"]=sha256(action.text.text.encode("utf-8")).hexdigest()
+            elif isinstance(action,types.SendMessageRichMessageDraftAction):
+                from .message_content import native_rich_metadata
+                rich=native_rich_metadata(action.rich_message)
+                if rich is not None:
+                    fields["native_rich_content"]=rich
+            if not isinstance(action,types.SendMessageStopDraftAction):
+                fields.update(can_stop=bool(action.can_stop),keep_on_stop=bool(action.keep_on_stop))
+        yield row(marked,"typing",participant_id=subject,action=type(action).__name__,**fields)
     elif isinstance(update,types.UpdatePendingJoinRequests):
         yield row(peer_id(update.peer),"join_requests",pending_count=update.requests_pending,readback_required=True)
     elif isinstance(update,types.UpdateBotChatInviteRequester):

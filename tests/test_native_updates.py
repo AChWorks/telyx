@@ -7,6 +7,7 @@
 import asyncio
 import unittest
 from datetime import datetime,timezone
+from hashlib import sha256
 from unittest.mock import AsyncMock,Mock,patch
 
 from telethon import types
@@ -65,6 +66,48 @@ class NativeUpdateTests(ContextFixture, unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("private fixture",str(rows))
         self.assertNotEqual(rows[0]["text_sha256"],rows[1]["text_sha256"])
         self.assertEqual(rows[2]["ephemeral_message_ids"],[4])
+
+    async def test_live_draft_observations_keep_exact_id_digest_and_scope(self):
+        await self.establish("human","supergroup")
+        mid=2**60+3  # TL long, not an imprecise JSON number.
+        initial="fixture-private-live-text"
+        edited="fixture-private-live-edited"
+        rich=types.RichMessage([types.PageBlockParagraph(types.TextPlain("fixture-private-live-rich"))],[],[])
+        for text,keep in ((initial,False),(edited,True)):
+            action=types.SendMessageTextDraftAction(types.TextWithEntities(text,[]),
+                       can_stop=True,keep_on_stop=keep,random_id=mid)
+            await self.emit(types.UpdateUserTyping(HUMAN.id,action,top_msg_id=7))
+        await self.emit(types.UpdateUserTyping(HUMAN.id,types.SendMessageRichMessageDraftAction(
+            rich,can_stop=True,random_id=mid),top_msg_id=7))
+        await self.emit(types.UpdateUserTyping(HUMAN.id,types.SendMessageStopDraftAction(random_id=mid),top_msg_id=7))
+        await self.emit(types.UpdateUserTyping(HUMAN.id,types.SendMessageTypingAction()))
+        await self.emit(types.UpdateDraftMessage(types.PeerUser(HUMAN.id),types.DraftMessage("fixture-private-cloud",NOW)))
+        rows=await self.peer_events("human")
+        self.assertEqual([r["kind"] for r in rows],["typing"]*5+["draft_changed"])
+        self.assertTrue(all(r["native_draft_id"]==str(mid) and r["persistent_message"] is False
+                            and r["participant_id"]==HUMAN.id and r["topic_id"]==7 for r in rows[:4]))
+        self.assertEqual([r["text_sha256"] for r in rows[:2]],
+                         [sha256(t.encode()).hexdigest() for t in (initial,edited)])
+        self.assertEqual([r["keep_on_stop"] for r in rows[:3]],[False,True,False])
+        self.assertTrue(all(r["can_stop"] for r in rows[:3]))
+        self.assertEqual(rows[2]["native_rich_content"]["blocks_sha256"],
+                         [sha256(bytes(rich.blocks[0])).hexdigest()])
+        self.assertEqual(rows[3]["action"],"SendMessageStopDraftAction")
+        self.assertNotIn("text_sha256",rows[3])
+        self.assertNotIn("native_rich_content",rows[3])
+        self.assertNotIn("can_stop",rows[3])
+        self.assertNotIn("native_draft_id",rows[4])
+        self.assertNotIn("native_draft_id",rows[5])
+        self.assertTrue(rows[5]["has_draft"])
+        journal=str(self.core.journal.db.execute("SELECT payload FROM events").fetchall())
+        for value in (initial,edited,"fixture-private-live-rich","fixture-private-cloud"):
+            self.assertNotIn(value,journal)
+        self.assertEqual(await self.peer_events("supergroup"),[])
+        # The existing participant grant also applies to enriched typing evidence.
+        await self.emit(types.UpdateChannelUserTyping(SUPERGROUP.id,types.PeerUser(HUMAN.id),
+            types.SendMessageTextDraftAction(types.TextWithEntities(initial,[]),random_id=mid),top_msg_id=8))
+        self.grant("custom_access",methods=["events"],peer_ids=[SID])
+        self.assertEqual(await self.peer_events("supergroup"),[])
 
     async def test_participant_namespaces_exact_routing_and_private_invites_not_retained(self):
         await self.establish("group","channel","supergroup")

@@ -279,3 +279,43 @@ does not contain a Telegram server, client emulator, authentication backend
 or public service. An ordinary browser, synthetic test or native metadata
 read cannot substitute for genuine WebView evidence. If authenticated
 launch is unavailable, report that qualification gap.
+
+
+## Native transient interaction qualification
+
+Use the existing dedicated enrolled user and bot/group fixtures only.
+The provider's [ephemeral reply rules](https://core.telegram.org/bots/api#ephemeral-messages-and-commands)
+allow a timely response to a fresh callback without elevating a normal
+group member to administrator. The existing group, actor membership and
+recipient must be verified first. The deterministic `transient_plan.ephemeral_plan`
+uses a private synthetic challenge, exact group and bot checkpoints,
+a confirmed ordinary trigger, concurrent native click/capture/reply/answer,
+then exact independent ephemeral new/edit/delete events with text digests.
+Delete only the confirmed fixture message and ephemeral identity in
+teardown; the native ordinary history snapshot must be restored.
+The plan never acknowledges the bot's queue. Preserve and compare the
+observed initial keys with the final native page, not indefinite provider
+retention. If an effect is uncertain, reconcile its original operation
+and native identities rather than retrying with another ID. The plan
+does not click a button on an ephemeral message itself.
+
+`transient_plan.draft_plan` uses an already authorized isolated private
+bot chat with no competing message producers. It sends two updates to
+one caller-selected draft ID and verifies the distinct authored text
+digests (or SDK-encoded simple rich paragraph block digests), same
+observed native draft identity and exact stop flags in the existing
+typing stream. The final plain or rich ordinary send has separate
+native message and history evidence; the draft did not change ordinary
+history. Cleanup restores the original history. These tests do not
+simulate a graphical client, stop-button click, preview animation or
+expiry timer. Provider draft events and retained receipts do not prove
+what a particular client rendered.
+
+Generate each plan with a fresh caller-owned run ID, save the exact plan
+privately before one hosted submission and inspect the terminal response,
+exact terminal replay, native history and cleanup. The plan builders
+do not connect to Telegram, alter grants, or run effects. For example,
+after verifying the selected Test fixture scopes, call
+`ephemeral_plan(bot_scope, group_scope, run_id, 20)` or
+`draft_plan(private_scope, run_id, 20, rich=True)`. Each observation
+requires the existing runtime's relevant native projection.
