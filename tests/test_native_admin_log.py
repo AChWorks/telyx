@@ -310,6 +310,22 @@ class AdminLogTests(ContextFixture, unittest.IsolatedAsyncioTestCase):
             "(t.me/+[redacted credential]) https://t.me/channel https://example.invalid/?mode=alpha "
             "https://user:[redacted credential]@[::1] catalog")
 
+    async def test_explicit_invites_in_redirect_adjacent_and_encoded_urls(self):
+        self.grant()
+        text = ("https://example.invalid/?redirect=https://t.me/+SyntheticNestedInvite&mode=demo "
+                "https://t.me/+SyntheticFirst,https://t.me/+SyntheticSecond "
+                "https://t.me/+Synthetic%2DEncoded;https://t.me/public_channel "
+                "https://example.invalid/?token=synthetic-first,https://example.invalid/?mode=demo")
+        msg = native_message(CHANNEL, mid=5, text=text)
+        self.client.return_value = page(event(10, action("DeleteMessage", msg)))
+        response = await self.read(filters=["delete"])
+        self.assertTrue(response["ok"], response)
+        self.assertEqual(response["result"]["events"][0]["details"]["message"]["text"],
+            "https://example.invalid/?redirect=https://t.me/+[redacted credential]&mode=demo "
+            "https://t.me/+[redacted credential],https://t.me/+[redacted credential] "
+            "https://t.me/+[redacted credential];https://t.me/public_channel "
+            "https://example.invalid/?token=[redacted credential],https://example.invalid/?mode=demo")
+
     async def test_redacted_historical_evidence_is_retained_and_replayed(self):
         self.grant()
         text = "Visit https://t.me/+SyntheticRetainedInvite"

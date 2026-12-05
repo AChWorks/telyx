@@ -451,18 +451,46 @@ def url_credentials(url):
 # Explicit URI syntax in prose, including the schemeless Telegram forms
 # accepted by normalize_invite. Do not guess that arbitrary words are URLs.
 _TELEGRAM_URL = re.compile(r"^(?:t\.me|telegram\.me|telegram\.dog)/", re.IGNORECASE)
-_TEXT_URL = re.compile(
-    r"""(?<![\w./@-])(?:[a-z][a-z0-9+.-]*://|(?:t\.me|telegram\.me|telegram\.dog)/)[^\s<>"'\x60\u2018\u2019\u201c\u201d]+""",
-    re.IGNORECASE,
-)
+_URL_PREFIX = r"(?<![\w./@-])(?:[a-z][a-z0-9+.-]*://|(?:t\.me|telegram\.me|telegram\.dog)/)"
+_URL_START = re.compile(_URL_PREFIX, re.IGNORECASE)
+_TEXT_URL = re.compile(_URL_PREFIX + r"""[^\s<>"'\x60\u2018\u2019\u201c\u201d]+""", re.IGNORECASE)
+_PROSE_END = ".,;!?)]}"
 
 
-def _historical_url_ranges(url):
-    """Credential value spans in an explicit URL, plus their decoded forms.
+def _trim_prose_url(url):
+    # Retain balanced brackets (IPv6 authorities) and URI parentheses.
+    closing = {")": "(", "]": "[", "}": "{"}
+    while url and url[-1] in _PROSE_END:
+        char = url[-1]
+        if char in closing and url.count(char) <= url.count(closing[char]):
+            break
+        url = url[:-1]
+    return url
 
-    Reuse the native invite grammar and the existing named credential fields.
-    Keep noncredential URL components byte-for-byte, even when the credential
-    is short enough to coincide with characters in the host or a public link.
+
+def _historical_urls(text, field):
+    explicit = field == "url" and text and not any(c.isspace() for c in text)
+    candidates = ((0, text),) if explicit else ((m.start(), m.group()) for m in _TEXT_URL.finditer(text))
+    for origin, raw in candidates:
+        # Adjacent links separated by ordinary prose punctuation are distinct
+        # URLs, not a single opaque path or credential value.
+        boundaries = [0] + [m.start() for m in _URL_START.finditer(raw)
+                            if m.start() and raw[m.start()-1] in _PROSE_END] + [len(raw)]
+        for start, end in zip(boundaries, boundaries[1:]):
+            url = raw[start:end]
+            if not explicit or len(boundaries) > 2:
+                url = _trim_prose_url(url)
+            if url:
+                yield origin + start, origin + start + len(url), url
+
+
+def _url_ranges(url):
+    """Credential value spans in one explicit URI, with decoded forms.
+
+    Reuse native invite grammar and named credential fields. Keep unrelated
+    URL components byte-for-byte, even for very short credential values.
+    Return literal nested URI candidates in noncredential parameter values
+    for the caller to inspect without decoding arbitrary embedded content.
     """
     from .models import normalize_invite
 
@@ -470,14 +498,13 @@ def _historical_url_ranges(url):
     try:
         parsed = urlsplit(prefix + url)
     except ValueError:
-        return []
-    ranges = []
+        return [], []
+    ranges, nested = [], []
 
     def add(start, raw, decoded):
         if raw:
             ranges.append((start, start + len(raw), decoded))
 
-    # Locate the raw authority independently of case normalization by urlsplit.
     scheme_end = url.find("://")
     authority_start = 0 if prefix else scheme_end + 3 if scheme_end >= 0 else None
     if authority_start is None and url.startswith("//"):
@@ -489,19 +516,25 @@ def _historical_url_ranges(url):
                 userinfo = parsed.netloc.rpartition("@")[0]
                 user, _, password = userinfo.partition(":")
                 add(authority_start + len(user) + 1, password, unquote(password))
-            # Validate the explicit HTTP(S) invitation path using the same
-            # grammar as the invite request model. Query/fragment components
-            # are independent; their presence cannot make a private path public.
+            # Validate the explicit invitation path with normalize_invite.
+            # Query/fragment components are independent. Percent-encoded
+            # path bytes are mapped back to the exact raw credential span.
             if parsed.scheme in ("http", "https") and _TELEGRAM_URL.match(parsed.netloc + "/"):
-                path = parsed.path.rstrip(".,;!?)]}")
+                path = parsed.path.rstrip(_PROSE_END)
+                decoded_path = unquote(path)
                 try:
-                    native = normalize_invite(prefix + url[:authority_end] + path)
+                    native = normalize_invite(prefix + url[:authority_end] + decoded_path)
                 except ValueError:
                     pass
                 else:
-                    position = path.rfind(native)
-                    if position >= 0:
-                        add(authority_end + position, native, native)
+                    position = decoded_path.rfind(native)
+                    # Accepted invitation paths are ASCII. Each raw literal
+                    # or percent-encoded byte maps to one decoded character.
+                    spans = list(re.finditer(r"%[0-9a-fA-F]{2}|.", path))
+                    if position >= 0 and len(spans) == len(decoded_path):
+                        left = spans[position].start()
+                        right = spans[position + len(native) - 1].end()
+                        add(authority_end + left, path[left:right], native)
 
     head, fragment_sep, fragment = url.partition("#")
     base, query_sep, query = head.partition("?")
@@ -511,36 +544,34 @@ def _historical_url_ranges(url):
         (len(head) + 1, fragment if fragment_sep else "", False),
     ):
         for key, start, value in _url_parameters(parameters):
-            decoded = unquote_plus(value)
             if key in _CREDENTIAL_FIELDS:
-                add(offset + start, value, decoded)
+                add(offset + start, value, unquote_plus(value))
             elif deep_invite and is_query and key == "invite":
                 try:
                     native = normalize_invite("tg://join?invite=" + value)
                 except ValueError:
                     continue
                 add(offset + start, value, native)
-    return sorted(set(ranges))
+            else:
+                # A literal redirect value may itself be an explicit private
+                # invite or credential-bearing URL. Its ordinary outer
+                # parameter name does not change that URL's meaning.
+                nested.extend((offset + start + left, item)
+                              for left, _, item in _historical_urls(value, None))
+    return ranges, nested
 
 
-def _historical_urls(text, field):
-    if field == "url" and text and not any(c.isspace() for c in text):
-        # Explicit URL entities may have a scheme other than HTTP(S), or
-        # no scheme at all. Retain the existing url-field credential semantics.
-        yield 0, len(text), text
-        return
-    for match in _TEXT_URL.finditer(text):
-        # Preserve prose delimiters but retain balanced URI brackets (for
-        # example IPv6 authorities), and parentheses within ordinary URLs.
-        url = match.group()
-        closing = {")": "(", "]": "[", "}": "{"}
-        while url and url[-1] in ".,;!?)]}":
-            char = url[-1]
-            if char in closing and url.count(char) <= url.count(closing[char]):
-                break
-            url = url[:-1]
-        if url:
-            yield match.start(), match.start() + len(url), url
+def _historical_url_ranges(url):
+    # Every embedded candidate is a strict substring of the parent URI.
+    # Iterate rather than imposing a recursion-depth policy on valid text.
+    pending = [(0, url)]
+    ranges = set()
+    while pending:
+        offset, value = pending.pop()
+        found, nested = _url_ranges(value)
+        ranges.update((offset + left, offset + right, decoded) for left, right, decoded in found)
+        pending.extend((offset + start, item) for start, item in nested)
+    return sorted(ranges)
 
 
 def redact_projected_links(document, *, known_secrets=(), additional_text_fields=(),
@@ -625,9 +656,13 @@ def redact_projected_links(document, *, known_secrets=(), additional_text_fields
         for start, end, url in _historical_urls(text, field):
             parts.append(mask(text[last:start]))
             previous = 0
+            merged = []
             for left, right, _ in _historical_url_ranges(url):
-                if left < previous:
-                    continue
+                if merged and left <= merged[-1][1]:
+                    merged[-1] = (merged[-1][0], max(merged[-1][1], right))
+                else:
+                    merged.append((left, right))
+            for left, right in merged:
                 parts.extend((url[previous:left], "[redacted credential]"))
                 previous = right
             parts.append(url[previous:])
