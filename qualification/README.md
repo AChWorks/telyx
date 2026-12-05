@@ -59,6 +59,56 @@ qualification just to produce a backend evidence file. Synthetic tests
 exercise publication, failed provider feedback and actual assertion reads
 without contacting Telegram.
 
+## Coordinated user and bot scenarios
+
+For a dedicated polling bot whose existing private Bot API actor and user
+association are already available to the same Core, run one local execution:
+
+```sh
+.venv/bin/python qualification/probe_runtime.py coordinated \
+  --state /private/qualification-state --network test \
+  --account TEST_ACCOUNT_ALIAS --target TEST_BOT_ALIAS \
+  --run-id YOUR_NEW_QUALIFICATION_ID --seconds 30
+```
+
+Use the selected Main or Test Network, the currently required replay
+prefix (if any), a new caller-owned run ID, and an exclusively controlled
+qualification bot with no active webhook or competing queue consumer.
+No token file, external polling process, new account or grant is needed.
+The probe verifies the existing user/bot identity, sends one synthetic
+request, captures its exact bot-side receipt, sends a correlated inline
+keyboard reply, and independently observes the reply-to and button in
+the user session. It runs the user click/edit-observation scenario and
+the bot answer/edit scenario concurrently through the existing delegated
+local API. Between them it selects the exact native callback by sender,
+bot-side message ID, unique challenge and retained update key. It does
+not assume equal user-side and Bot API message IDs.
+
+The two scenarios have separate durable run IDs. Their terminal replay
+must return the same outcomes without a repeated effect. After both
+pass, delete only the two freshly created messages and verify absence
+at their native history boundaries. No update acknowledgement, offset
+advance or webhook change is performed. Older pending updates can make
+native long polling return immediately; if the relevant callback is
+not visible in the provider page, the configured observation window
+expires and the fixture stops with retained evidence, rather than
+consuming other updates.
+
+The private evidence file `coordinated-<sha256-of-run-id>.json` in the
+selected state records the exact plans and intended operation IDs before
+submission, safe outcome/timing fields, correlation and cleanup. If an
+effect or result is uncertain, the probe drains the submitted user
+scenario and stops; it does not retry, issue a speculative cleanup or
+reuse the ID as a fresh test. Inspect the saved exact plan and
+`scenario_status` / `operation` before deciding on reconciliation.
+The evidence file is an exclusive one-shot qualification record, not a
+new product execution or retention policy. The Core's journals own
+actual outcomes. Native timing is a measurement of that particular
+journey; a local pass does not establish the same performance for
+separate hosted tool calls, client programmatic support, or an
+independent application/backend assertion. For the latter, use the
+actual scoped publisher and backend hook described above.
+
 ## Installed media and deletion qualification
 
 With the installed core and its separate private Streamable HTTP MCP adapter

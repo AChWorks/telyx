@@ -13,6 +13,7 @@ import os
 import secrets
 from pathlib import Path
 import sys
+import time
 from contextlib import asynccontextmanager
 
 import httpx2
@@ -70,7 +71,8 @@ def evidence_file(args, name="qualification-last.json"):
     return args.state / name
 
 
-def save_evidence(args, evidence, name="qualification-last.json", *, exclusive=False):
+def save_evidence(args, evidence, name="qualification-last.json", *, exclusive=False,
+                  conflict_stage="media_evidence_exists_reconcile_first"):
     path = evidence_file(args, name)
     if path.exists() or path.is_symlink():
         private_stat(path)
@@ -85,7 +87,7 @@ def save_evidence(args, evidence, name="qualification-last.json", *, exclusive=F
             try:
                 os.link(temporary, path)
             except FileExistsError:
-                raise QualificationError("media_evidence_exists_reconcile_first") from None
+                raise QualificationError(conflict_stage) from None
         else:
             os.replace(temporary, path)
         sync_directory(path.parent)
@@ -334,6 +336,183 @@ async def scenario_recover(args, stdio_client, http_client):
     print("DURABLE SCENARIO RESTART AND EXACT REPLAY PASS", flush=True)
 
 
+async def coordinated_journey(args):
+    """Coordinate two durable plans through the existing delegated local API.
+
+    This is a qualification fixture, not a second scenario runner. Only
+    the exact selected dedicated polling bot and its user are involved.
+    """
+    from telyx.scenario import ScenarioRun
+
+    require(bool(args.run_id), "coordinated_run_id_required")
+    sc = scope(args)
+    account = {key: sc[key] for key in ("network", "account")}
+    suffix = hashlib.sha256(args.run_id.encode()).hexdigest()
+    name = "coordinated-" + suffix + ".json"
+    challenge = "telyx-coord:" + suffix[:32]
+    evidence = {"scope": sc, "run_id": args.run_id, "challenge": challenge,
+                "operations": {}, "scenarios": {}}
+    def record(stage, **details):
+        evidence.update(stage=stage, **details)
+        save_evidence(args, evidence, name)
+
+    # A one-shot qualification ID has an exclusive evidence file; the
+    # Core remains authoritative for effects and scenario recovery.
+    save_evidence(args, {**evidence, "stage": "preflight"}, name, exclusive=True,
+                  conflict_stage="coordinated_evidence_exists_reconcile_first")
+
+    async def read(method, fields=None, selected=sc):
+        response = await request(args.state, method, {**selected, **(fields or {})})
+        require(response.get("ok"), "coordinated_" + method)
+        return response["result"]
+
+    async def effect(method, label, fields):
+        payload = {**sc, **fields, "operation_id": args.run_id + ":" + label}
+        entry = evidence["operations"][label] = {"method": method, "intent": payload}
+        record(label + "_intent")
+        response = await request(args.state, method, payload)
+        entry.update(ok=response.get("ok"), outcome=response.get("outcome"),
+                     error_kind=response.get("error", {}).get("kind"))
+        result = response.get("result") or {}
+        if "message_id" in result:
+            entry["message_id"] = result["message_id"]
+        record(label + "_result")
+        require(response.get("ok") and response.get("outcome") == "confirmed",
+                "coordinated_" + label)
+        return result
+
+    async def capture(match, label, baseline):
+        start = time.monotonic()
+        while time.monotonic() - start < args.seconds:
+            page = await read("bot_actor_updates_capture", {"wait_seconds": 1})
+            matches = [row for row in page["updates"]
+                       if row["update_key"] not in baseline and match(row)]
+            require(len(matches) <= 1, "coordinated_" + label + "_ambiguous")
+            if matches:
+                row = matches[0]
+                record(label, **{label: {"event_seq": row["event_seq"],
+                    "update_key": row["update_key"], "message_id": row["message"]["message_id"],
+                    "elapsed_ms": round(1000 * (time.monotonic() - start)),
+                    "page_count": len(page["updates"])}})
+                return row
+            # Unacknowledged older entries may make native long polling
+            # return immediately. Observe, do not consume, the queue.
+            await asyncio.sleep(min(.35, max(0, args.seconds - (time.monotonic() - start))))
+        raise QualificationError("coordinated_" + label + "_not_observed")
+
+    def step(label, action, fields):
+        return {"id": label, "action": action, "args": fields,
+                **({} if action == "assert" else {"scope": sc})}
+
+    async def scenario(label, steps):
+        plan = {"run_id": args.run_id + ":" + label, "steps": steps}
+        ScenarioRun.model_validate(plan)
+        entry = evidence["scenarios"][label] = {"plan": plan}
+        record(label + "_scenario_intent")
+        response = await request(args.state, "scenario_run", plan)
+        entry.update(status=response.get("status"), ok=response.get("ok"),
+                     error_kind=response.get("error", {}).get("kind"),
+                     steps=[{"id": item["id"], "ok": item["response"].get("ok"),
+                             "outcome": item["response"].get("outcome"),
+                             "error_kind": item["response"].get("error", {}).get("kind"),
+                             "attempt_ms": item.get("attempt_duration_ms")}
+                            for item in response.get("steps", [])])
+        record(label + "_scenario_result")
+        return response
+
+    try:
+        checkpoint = await read("checkpoint")
+        user = await read("account_identity", selected=account)
+        actor = await read("bot_actor_identity")
+        uid, bid = user["user_id"], actor["bot_id"]
+        require(checkpoint["user_id"] == uid and checkpoint["bot_id"] == bid,
+                "coordinated_actor_identity")
+        webhook = (await read("bot_inspect", {"setting": "webhook"}))["settings"]["webhook"]
+        require(webhook["configured"] is False, "coordinated_existing_webhook")
+        initial = await read("bot_actor_updates_peek")
+        baseline = {row["update_key"] for row in initial["updates"]}
+        record("ready", identity={"user_id": uid, "bot_id": bid},
+               prior_queue_count=len(baseline))
+        sent = await effect("send", "send", {"text": challenge + ":request"})
+        incoming = await capture(lambda row: row["kind"] == "message"
+            and row["message"].get("chat_id") == uid and row["message"].get("sender_id") == uid
+            and row["message"].get("text") == challenge + ":request", "incoming", baseline)
+        reply = await effect("bot_actor_send", "reply", {"chat_id": uid,
+            "reply_to": incoming["message"]["message_id"], "text": challenge + ":ready",
+            "inline_keyboard": [[{"text": "Confirm", "callback_data": challenge}]]})
+        seen = await read("wait_event", {"after": checkpoint["cursor"],
+            "timeout_seconds": args.seconds, "match": {"kind": "message",
+            "text": challenge + ":ready", "outgoing": False, "reply_to": sent["message_id"]}})
+        umid, bmid = seen["message_id"], reply["message_id"]
+        button = seen["buttons"][0][0]
+        require(button["text"] == "Confirm" and button.get("callback_key", "").startswith("v2:"),
+                "coordinated_button")
+        record("reply_observed", user_reply_id=umid, bot_reply_id=bmid, reply_seq=seen["seq"])
+
+        start = time.monotonic()
+        user_task = asyncio.create_task(scenario("user", [
+            step("click", "click", {"message_id": umid, "row": 0, "column": 0,
+                                    "callback_key": button["callback_key"]}),
+            step("edit", "wait_event", {"after": seen["seq"], "timeout_seconds": args.seconds,
+                "match": {"kind": "edit", "message_id": umid, "text": challenge + ":done", "buttons": []}}),
+            step("ack", "assert", {"actual": scenario_reference("click", "result", "callback_acknowledged"),
+                                   "equals": True})]))
+        try:
+            callback = await capture(lambda row: row["kind"] == "callback_query"
+                and row.get("sender_id") == uid and row.get("callback_data") == challenge
+                and row.get("message", {}).get("chat_id") == uid
+                and row["message"].get("message_id") == bmid, "callback", baseline)
+            bot = await scenario("bot", [
+                step("answer", "bot_actor_answer_callback", {"chat_id": uid, "message_id": bmid,
+                    "callback_query_id": callback["callback_query_id"], "update_key": callback["update_key"],
+                    "text": "Confirmed"}),
+                step("ack", "assert", {"actual": scenario_reference("answer", "result", "callback_answered"),
+                                       "equals": True}),
+                step("edit", "bot_actor_edit", {"chat_id": uid, "message_id": bmid,
+                                               "text": challenge + ":done", "inline_keyboard": []})])
+        finally:
+            # Never abandon the submitted click when capture/answer fails.
+            receiver = await user_task
+            record("coordination_drained", elapsed_ms=round(1000 * (time.monotonic() - start)))
+
+        for label, result in (("user", receiver), ("bot", bot)):
+            entry = evidence["scenarios"][label]
+            require(result.get("ok") and result.get("status") == "passed",
+                    "coordinated_" + label + "_not_passed")
+            require(await request(args.state, "scenario_run", entry["plan"]) == result,
+                    "coordinated_" + label + "_replay")
+            entry["replay_confirmed"] = True
+        edited = next(item["response"]["result"] for item in receiver["steps"] if item["id"] == "edit")
+        require(edited["message_id"] == umid and edited["text"] == challenge + ":done"
+                and edited["buttons"] == [], "coordinated_edit")
+        record("verified", edit_seq=edited["seq"])
+        await effect("bot_actor_delete", "cleanup-reply", {"chat_id": uid, "message_id": bmid})
+        await effect("delete_message", "cleanup-send", {"message_id": sent["message_id"], "revoke": True})
+        # Query the exact native history boundary for each deleted ID,
+        # rather than assuming a fixed recent page contains both messages.
+        for message_id in (sent["message_id"], umid):
+            history = await read("history", {"before_id": message_id + 1, "limit": 1})
+            require(not any(row["message_id"] == message_id for row in history),
+                    "coordinated_cleanup_absence")
+        final = await read("bot_actor_updates_peek")
+        record("complete", queue_count=len(final["updates"]), cleanup_confirmed=True,
+               prior_queue_keys_observed=baseline <= {row["update_key"] for row in final["updates"]})
+        print("COORDINATED NATIVE SCENARIOS, EXACT REPLAY AND CLEANUP PASS",
+              json.dumps({"run_id": args.run_id, "elapsed_ms": evidence["elapsed_ms"],
+                          "evidence": name}), flush=True)
+        return evidence
+    except Exception as exc:
+        # Intents and submitted plans remain available; do not retry or
+        # perform speculative cleanup following an unsettled effect.
+        evidence["failure"] = {"stage": evidence.get("stage", "preflight"),
+                               "kind": str(exc) if isinstance(exc, QualificationError)
+                               else type(exc).__name__}
+        save_evidence(args, evidence, name)
+        if isinstance(exc, QualificationError):
+            raise
+        raise QualificationError("coordinated_unexpected_failure") from None
+
+
 async def media_journey(args, stdio_client, http_client):
     """One new dedicated document/echo/download/deletion journey."""
     evidence_name = "media-last.json"
@@ -476,6 +655,9 @@ async def lifecycle_inspect(args, stdio_client, http_client):
 
 async def main(args):
     args.state = state_directory(args.state)
+    if args.mode == "coordinated":
+        await coordinated_journey(args)
+        return
     status = await cli_call(args, "status")
     require(status.get("ok") and status["accounts"][args.account]["network"] == args.network
             and args.target in status["accounts"][args.account]["targets"], "installed_cli_status")
@@ -502,7 +684,7 @@ async def main(args):
 if __name__ == "__main__":
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("journey", "recover", "scenario", "scenario-recover", "lifecycle-inspect", "media"))
+    parser.add_argument("mode", choices=("journey", "recover", "scenario", "scenario-recover", "lifecycle-inspect", "media", "coordinated"))
     parser.add_argument("--state", required=True, type=Path)
     parser.add_argument("--network", required=True, choices=("main", "test"))
     parser.add_argument("--account", required=True)
@@ -511,6 +693,7 @@ if __name__ == "__main__":
     parser.add_argument("--bot-meta", type=Path)
     parser.add_argument("--token-file", type=Path)
     parser.add_argument("--seconds", type=float, default=60)
+    parser.add_argument("--run-id", help="Unique caller-owned ID for coordinated qualification")
     args = parser.parse_args()
     if not 0 < args.seconds < float("inf"):
         parser.error("--seconds must be finite and positive")
