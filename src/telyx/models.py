@@ -3925,7 +3925,7 @@ CORE_METHODS = {
     "account_username_order": MethodContract(UsernameOrder, "Reorder the native active username inventory.", "account_mutation", scenario=True, account_wide=True),
     "close_friends_read": MethodContract(AccountScope, "Read native close friends from the selected account's contact snapshot.", scenario=True, account_wide=True),
     "close_friends_set": MethodContract(CloseFriendsSet, "Replace the explicit close-friends user list; verify the native contact flags.", "account_mutation", scenario=True, account_wide=True),
-    "account_profile": MethodContract(AccountScope, "Read current account profile: verified native identity, name, bio and entitlement flags; no phone or credentials.", scenario=True, account_wide=True),
+    "account_profile": MethodContract(AccountScope, "Read current account profile for the selected account: verified native identity, name, bio and entitlement flags; no phone or credentials.", scenario=True, account_wide=True),
     "account_profile_update": MethodContract(ProfileUpdate, "Change explicitly supplied own name or bio fields; verify native readback and retain durable operation identity.", "account_mutation", scenario=True, account_wide=True),
     "contacts_list": MethodContract(AccountScope, "Read native contacts of the selected account, filtered by its effective grant; no phone or access hash.", scenario=True, account_wide=True),
     "contact_add": MethodContract(ContactAdd, "Add or rename one exact native user contact with explicit names, without importing a phone number or sharing phone visibility; verify readback.", "account_mutation", scenario=True, account_wide=True),

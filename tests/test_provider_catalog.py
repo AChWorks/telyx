@@ -166,6 +166,8 @@ class CatalogTests(unittest.TestCase):
             ("check bot webhook", "bot_inspect"), ("show webhook status", "bot_inspect"),
             ("get webhook info", "bot_inspect"), ("get bot info", "bot_inspect"),
             ("read current account profile", "account_profile"),
+            ("read selected account profile", "account_profile"),
+            ("get selected account profile", "account_profile"),
             ("read current profile photo", "account_profile_photos_list"),
             ("inspect group details", "chat_inspect"),
             ("read channel details", "chat_inspect"),
