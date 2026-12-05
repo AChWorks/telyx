@@ -11,11 +11,11 @@ import sys
 import unittest
 from datetime import datetime, timezone
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 from pydantic import ValidationError
 from telethon import errors, functions, types
-from telethon.sessions import MemorySession
+from telethon.sessions import MemorySession, SQLiteSession
 
 from fixture_peers import ContextFixture, NativeContextSession, HUMAN
 from telyx.config import AccountAccess, TelyxError
@@ -212,6 +212,69 @@ class PhonebookTests(ContextFixture, unittest.IsolatedAsyncioTestCase):
         visible = await self.call("account_operation_list")
         self.assertEqual([v["operation_id"] for v in visible["result"]["operations"]], ["private-op"])
 
+    async def seed_history(self, rows):
+        from telyx.values import encode, digest
+        await self.session.connect()
+        scope = encode(["main", "alice", None])
+        for op, action, outcome, stamp, extra in rows:
+            self.core.journal.begin(op, scope, digest([op]), {"action": action, **extra},
+                                    account_only=True)
+            self.core.journal.finish(op, {"ok": outcome == "confirmed",
+                                          "outcome": outcome, "operation_id": op})
+            with self.core.journal.db:
+                self.core.journal.db.execute("UPDATE operations SET updated_at=? WHERE id=?",
+                                             (stamp, op))
+
+    async def test_private_rows_do_not_affect_delegated_filters_or_pagination(self):
+        rows = [
+            ("ordinary-a", "account_profile_update", "confirmed", "2026-01-01T00:00:00Z", {}),
+            ("ordinary-b", "contact_note_set", "outcome_unknown", "2026-01-03T00:00:00Z",
+             {"affected_peer_ids": [HUMAN.id]}),
+            ("ordinary-c", "account_profile_update", "provider_rejected", "2026-01-05T00:00:00Z", {}),
+            ("legacy", None, "outcome_unknown", "2026-01-07T00:00:00Z", {}),
+        ]
+        await self.seed_history(rows)
+        # Null historical intents must not disappear due to SQL's NOT IN.
+        with self.core.journal.db:
+            self.core.journal.db.execute("UPDATE operations SET intent=NULL WHERE id='legacy'")
+        queries = [{}, {"limit": 1}, {"limit": 1, "offset": 1}, {"limit": 1, "offset": 2},
+                   {"limit": 2, "offset": 2}, {"limit": 1, "offset": 4},
+                   {"outcome": "confirmed"}, {"outcome": "outcome_unknown"},
+                   {"updated_before": "2026-01-04T00:00:00Z"},
+                   {"action": "account_profile_update"}, {"action": "contact_note_set"},
+                   {"action": IMPORT, "outcome": "confirmed", "limit": 1},
+                   {"action": EXPORT, "updated_before": "2026-01-04T00:00:00Z", "limit": 1},
+                   {"action": ABORT, "outcome": "outcome_unknown", "limit": 1},
+                   {"action": "operator_session_logout", "limit": 1}]
+        grants = [AccountAccess(mode="full_management"), AccountAccess(mode="read_only"),
+                  AccountAccess(mode="custom_access", methods=["account_operation_list"],
+                                peer_ids=[101])]
+        baseline = []
+        for grant in grants:
+            self.core.accounts["alice"].ai_access = grant
+            baseline.append([await self.call("account_operation_list", operator=False, **q) for q in queries])
+        self.assertTrue(all(result["ok"] for group in baseline for result in group))
+        self.assertEqual(baseline[-1][0]["result"]["skipped_unavailable"], 1)
+        private_rows = [
+            ("private-a", IMPORT, "confirmed", "2026-01-02T00:00:00Z", {}),
+            ("private-b", EXPORT, "outcome_unknown", "2026-01-02T12:00:00Z", {}),
+            ("private-c", REMOVE, "provider_rejected", "2026-01-04T00:00:00Z", {}),
+            ("private-d", ABORT, "outcome_unknown", "2026-01-06T00:00:00Z", {}),
+            ("private-e", "operator_session_logout", "confirmed", "2026-01-06T12:00:00Z", {}),
+        ]
+        await self.seed_history(private_rows)
+        for grant, expected in zip(grants, baseline):
+            self.core.accounts["alice"].ai_access = grant
+            actual = [await self.call("account_operation_list", operator=False, **q) for q in queries]
+            self.assertEqual(actual, expected, grant.mode)
+        owner = await self.call("account_operation_list")
+        self.assertEqual({r["operation_id"] for r in owner["result"]["operations"]},
+                         {r[0] for r in rows + private_rows})
+        for op, action, outcome, stamp, _ in private_rows:
+            owner = await self.call("account_operation_list", action=action, outcome=outcome, limit=1)
+            self.assertEqual([r["operation_id"] for r in owner["result"]["operations"]], [op])
+            self.assertEqual(owner["result"]["next_offset"], 1)
+
     async def test_validation_before_provider_and_without_raw_input(self):
         cases = [
             (IMPORT, {"contacts": []}),
@@ -339,6 +402,124 @@ class PhonebookTests(ContextFixture, unittest.IsolatedAsyncioTestCase):
         again = await self.call(ABORT, operation_id="recover-again", export_operation_id="lost")
         self.assertEqual(again["result"]["basis"], "already_cleared_after_native_evidence")
         self.assertEqual(len(self.calls), 4)
+
+    def fail_progress(self, operation_id, stage):
+        original = self.core.journal.progress
+
+        def progress(op, value, **kwargs):
+            if op == operation_id and value.get("stage") == stage:
+                raise OSError("synthetic journal progress failure")
+            return original(op, value, **kwargs)
+
+        return patch.object(self.core.journal, "progress", side_effect=progress)
+
+    async def test_native_finish_ack_journal_failure_retains_owned_id(self):
+        with self.fail_progress("export-lost", "takeout_finished"):
+            result = await self.call(EXPORT, operation_id="export-lost")
+        self.assertEqual(result["outcome"], "outcome_unknown", result)
+        self.assertEqual(result["progress"]["stage"], "takeout_finish_submitted")
+        self.assertEqual(self.sdk.takeout_id, NATIVE_ID)
+        self.assertEqual(len(self.calls), 3)
+        self.assertTrue(self.calls[-1].query.success)
+        ref = result["progress"]["artifact"]
+        self.assertTrue((await self.call(READ, artifact=ref))["ok"])
+        self.no_private_data(result)
+        self.assertEqual(await self.call(EXPORT, operation_id="export-lost"), result)
+        self.assertEqual(len(self.calls), 3)
+        await self.core.close()
+        self.core = Core(self.state, adapter=NativeContextSession)
+        self.session = self.core.sessions["alice"]
+        self.client = self.session.fake
+        self.configure("finish_invalid", active=NATIVE_ID)
+        recovered = await self.call(ABORT, operation_id="recover",
+                                    export_operation_id="export-lost")
+        self.assertTrue(recovered["ok"], recovered)
+        self.assertEqual(recovered["result"]["basis"], "provider_takeout_invalid")
+        self.assertEqual(len(self.calls), 1)
+        self.assertIsNone(self.calls[0].query.success)
+        self.assertIsNone(self.sdk.takeout_id)
+        parent = await self.call("account_operation", operation_id="export-lost")
+        self.assertEqual(parent["outcome"], "outcome_unknown")
+        self.assertEqual(parent["progress"]["stage"], "takeout_invalid")
+        self.assertTrue((await self.call(READ, artifact=ref))["ok"])
+        self.no_private_data(parent)
+
+    async def test_recovery_native_abort_ack_parent_write_failure_retains_id(self):
+        await self.check_recovery_parent_failure(None, "takeout_aborted")
+
+    async def test_recovery_native_invalid_parent_write_failure_retains_id(self):
+        await self.check_recovery_parent_failure("finish_invalid", "takeout_invalid")
+
+    async def check_recovery_parent_failure(self, mode, stage):
+        self.configure("finish_lost")
+        result = await self.call(EXPORT, operation_id="export-lost")
+        self.assertEqual(result["outcome"], "outcome_unknown")
+        ref = result["progress"]["artifact"]
+        self.mode = mode
+        with self.fail_progress("export-lost", stage):
+            recovered = await self.call(ABORT, operation_id="recover-lost",
+                                        export_operation_id="export-lost")
+        self.assertEqual(recovered["outcome"], "outcome_unknown", recovered)
+        self.assertEqual(recovered["progress"]["stage"], "takeout_abort_submitted")
+        parent = await self.call("account_operation", operation_id="export-lost")
+        self.assertEqual(parent["outcome"], "outcome_unknown")
+        self.assertEqual(parent["progress"]["stage"], "takeout_abort_submitted")
+        self.assertEqual(self.sdk.takeout_id, NATIVE_ID)
+        self.assertEqual(len(self.calls), 4)
+        self.assertEqual(await self.call(ABORT, operation_id="recover-lost",
+                                        export_operation_id="export-lost"), recovered)
+        self.assertEqual(len(self.calls), 4)
+        self.mode = "finish_invalid"
+        recovered = await self.call(ABORT, operation_id="recover-again",
+                                    export_operation_id="export-lost")
+        self.assertTrue(recovered["ok"], recovered)
+        self.assertEqual(recovered["result"]["basis"], "provider_takeout_invalid")
+        self.assertEqual(len(self.calls), 5)
+        self.assertIsNone(self.sdk.takeout_id)
+        parent = await self.call("account_operation", operation_id="export-lost")
+        self.assertEqual(parent["outcome"], "outcome_unknown")
+        self.assertEqual(parent["progress"]["stage"], "takeout_invalid")
+        self.assertEqual(parent["progress"]["artifact"], ref)
+        self.assertTrue((await self.call(READ, artifact=ref))["ok"])
+        self.no_private_data(parent)
+
+    async def test_recovery_attempt_write_failure_after_parent_terminal_needs_no_new_rpc(self):
+        self.configure("finish_lost")
+        result = await self.call(EXPORT, operation_id="export-lost")
+        self.assertEqual(result["outcome"], "outcome_unknown")
+        self.mode = None
+        with self.fail_progress("recover-lost", "takeout_aborted"):
+            recovered = await self.call(ABORT, operation_id="recover-lost",
+                                        export_operation_id="export-lost")
+        self.assertEqual(recovered["outcome"], "outcome_unknown", recovered)
+        self.assertEqual(self.sdk.takeout_id, NATIVE_ID)
+        parent = await self.call("account_operation", operation_id="export-lost")
+        self.assertEqual(parent["progress"]["stage"], "takeout_aborted")
+        self.assertEqual(parent["outcome"], "outcome_unknown")
+        recovered = await self.call(ABORT, operation_id="recover-again",
+                                    export_operation_id="export-lost")
+        self.assertTrue(recovered["ok"], recovered)
+        self.assertEqual(recovered["result"]["basis"], "cleared_after_native_evidence")
+        self.assertIsNone(self.sdk.takeout_id)
+        self.assertEqual(len(self.calls), 4)
+
+    async def test_initial_ownership_write_failure_then_uncertain_abort_preserves_recovery(self):
+        self.configure("finish_lost")
+        with self.fail_progress("init-lost", "takeout_active"):
+            result = await self.call(EXPORT, operation_id="init-lost")
+        self.assertEqual(result["outcome"], "outcome_unknown", result)
+        self.assertEqual(result["progress"]["stage"], "takeout_abort_submitted")
+        self.assertEqual(self.sdk.takeout_id, NATIVE_ID)
+        self.assertEqual(len(self.calls), 2)
+        self.assertIsNone(self.calls[-1].query.success)
+        self.no_private_data(result)
+        self.mode = None
+        recovered = await self.call(ABORT, operation_id="recover",
+                                    export_operation_id="init-lost")
+        self.assertTrue(recovered["ok"], recovered)
+        self.assertIsNone(self.sdk.takeout_id)
+        self.assertEqual(len(self.calls), 3)
+        self.assertIsNone(self.calls[-1].query.success)
 
     async def test_native_finish_ack_survives_local_save_failure(self):
         self.sdk.save.side_effect = [None, OSError("synthetic session save failure")]
@@ -503,6 +684,31 @@ class PhonebookTests(ContextFixture, unittest.IsolatedAsyncioTestCase):
                 out,err=await asyncio.wait_for(process.communicate(json.dumps(data).encode()),10)
                 self.assertEqual(process.returncode,0,err)
                 self.assertEqual(json.loads(out),result)
+            # Real delegated Unix HTTP and MCP must project the same list.
+            from mcp.client import Client
+            from telyx.mcp_adapter import make_mcp
+            empty = {"ok": True, "result": {"operations": [], "next_offset": None,
+                     "skipped_unavailable": 0, "basis": "local_journal"}}
+            async with Client(make_mcp(self.state)) as mcp_client:
+                for query in ({**ACCOUNT, "limit": 1},
+                              {**ACCOUNT, "action": EXPORT, "outcome": "confirmed", "limit": 1}):
+                    self.assertEqual(await request(self.state, "account_operation_list", query), empty)
+                    response = await mcp_client.call_tool("telyx_account_operation_list", query)
+                    self.assertFalse(response.is_error)
+                    self.assertEqual(response.structured_content, empty)
+                await self.seed_history([("ordinary", "account_profile_update", "confirmed",
+                                          "2027-01-01T00:00:00Z", {})])
+                first = {**ACCOUNT, "limit": 1}
+                expected_page = await request(self.state, "account_operation_list", first)
+                self.assertEqual([r["operation_id"] for r in expected_page["result"]["operations"]],
+                                 ["ordinary"])
+                self.assertEqual(expected_page["result"]["skipped_unavailable"], 0)
+                response = await mcp_client.call_tool("telyx_account_operation_list", first)
+                self.assertEqual(response.structured_content, expected_page)
+                self.assertEqual(await request(self.state, "account_operation_list", {**first, "offset": 1}), empty)
+                owner_page = await request(self.state, "account_operation_list", first, operator=True)
+                self.assertEqual([r["operation_id"] for r in owner_page["result"]["operations"]],
+                                 ["cli-private"])
             self.assertEqual(len(self.calls),3)
         finally:
             if process is not None and process.returncode is None:
@@ -528,6 +734,83 @@ class PhonebookContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(req.contacts),1500)
         with self.assertRaises(ValidationError):
             model.model_validate({**ACCOUNT,"operation_id":"wrong","contacts":[{"phone":True,"first_name":"X"}]})
+
+    async def test_sqlite_takeout_retirement_waits_for_durable_terminal_evidence(self):
+        # Exercise actual SDK SQLite persistence with no authentication or
+        # network. The native sender and identity guard are synthetic.
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory)/"synthetic.session")
+            progress = []
+            def record(value):
+                if value["stage"] == "takeout_finished":
+                    raise OSError("synthetic terminal journal failure")
+                progress.append(value)
+            sdk = SQLiteSession(path)
+            try:
+                sdk.set_dc(2, "127.0.0.1", 443)
+                sdk.save()
+                sender = SimpleNamespace(_connection=SimpleNamespace(_dc_id=2),
+                                         send=AsyncMock(side_effect=[types.account.Takeout(NATIVE_ID), True]))
+                client = SimpleNamespace(session=sdk, _sender=sender)
+                takeout = Takeout(client,"offline",lambda:None,lambda:"synthetic-key",record)
+                await takeout.start()
+                with self.assertRaises(OSError):
+                    await takeout.finish(True)
+                self.assertEqual(sdk.takeout_id, NATIVE_ID)
+                self.assertEqual(progress[-1]["stage"], "takeout_finish_submitted")
+                self.assertEqual(sender.send.await_count, 2)
+            finally:
+                sdk.close()
+            sdk = SQLiteSession(path)
+            try:
+                self.assertEqual(sdk.takeout_id, NATIVE_ID)
+                sender = SimpleNamespace(_connection=SimpleNamespace(_dc_id=2),
+                                         send=AsyncMock(side_effect=errors.TakeoutInvalidError(None)))
+                client = SimpleNamespace(session=sdk, _sender=sender)
+                recovery = Takeout(client,"offline",lambda:None,lambda:"synthetic-key",progress.append)
+                previous = {"intent":{"action":EXPORT}, "outcome":"outcome_unknown", "progress":progress[-1]}
+                self.assertIsNone(recovery.adopt(previous))
+                self.assertEqual(await recovery.finish(False,recovery=True), "provider_takeout_invalid")
+                self.assertEqual(progress[-1]["stage"], "takeout_invalid")
+                self.assertIsNone(sdk.takeout_id)
+                self.assertEqual(sender.send.await_count, 1)
+            finally:
+                sdk.close()
+            sdk = SQLiteSession(path)
+            try:
+                self.assertIsNone(sdk.takeout_id)
+            finally:
+                sdk.close()
+
+    async def test_sqlite_initial_ownership_record_precedes_session_setter(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as directory:
+            sdk = SQLiteSession(str(Path(directory)/"synthetic.session"))
+            try:
+                sdk.set_dc(2, "127.0.0.1", 443)
+                sdk.save()
+                progress = []
+                sender = SimpleNamespace(_connection=SimpleNamespace(_dc_id=2),
+                                         send=AsyncMock(side_effect=[types.account.Takeout(NATIVE_ID), True]))
+                client = SimpleNamespace(session=sdk, _sender=sender)
+                takeout = Takeout(client,"offline",lambda:None,lambda:"synthetic-key",progress.append)
+                # The SDK setter itself writes SQLite, before save().
+                with patch.object(sdk, "_update_session_table", side_effect=OSError("synthetic setter failure")):
+                    with self.assertRaises(OSError):
+                        await takeout.start()
+                self.assertEqual(progress[-1]["stage"], "takeout_active")
+                self.assertEqual(progress[-1]["takeout_ref"], takeout.reference(NATIVE_ID))
+                self.assertEqual(sdk.takeout_id, NATIVE_ID)
+                self.assertEqual(sender.send.await_count, 1)
+                self.assertEqual(await takeout.finish(False), "provider_acknowledged")
+                self.assertEqual(progress[-1]["stage"], "takeout_aborted")
+                self.assertIsNone(sdk.takeout_id)
+                self.assertEqual(sender.send.await_count, 2)
+            finally:
+                sdk.close()
 
     async def test_actual_sdk_generic_migration_not_used_for_takeout(self):
         from telethon import TelegramClient

@@ -25,7 +25,7 @@ from .models import INTERACTION_READS, INTERACTION_MUTATIONS, INTERACTION_ACTION
 from .bot_api import redact, redact_json
 from .bot_actor import BotActor
 from .models import BOT_ACTOR_METHODS, BOT_ACTOR_MUTATIONS, PEER_FILE_MUTATIONS, ACCOUNT_FILE_MUTATIONS, ScopedArtifact
-from .models import AccountOperation, PRIVATE_PHONEBOOK_METHODS, PRIVATE_PHONEBOOK_MUTATIONS
+from .models import AccountOperation, PRIVATE_PHONEBOOK_METHODS, PRIVATE_PHONEBOOK_MUTATIONS, PRIVATE_DURABLE_OPERATIONS
 from .native_phonebook import read_export
 from .native_folders import visible_folders, PEER_LISTS
 from .native_account_settings import SETTINGS_READS
@@ -690,7 +690,8 @@ class Core:
                         except TelyxError:
                             return False
                     return {"ok":True,"result":self.journal.list_operations(
-                        scope, req, None, visible_record=visible)}
+                        scope, req, None, visible_record=visible,
+                        excluded_actions=() if is_operator() else PRIVATE_DURABLE_OPERATIONS)}
                 if method=="folder_list":
                     result=await session.folder_list()
                     visible_folders(result,lambda mid:self.authority.check(req,method,marked_id=mid))

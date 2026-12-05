@@ -155,11 +155,13 @@ class Takeout:
             raise TelyxError("phonebook_takeout_context_changed")
         self.id, self.ref = response.id, self.reference(response.id)
         # Keep the native ID in the SDK session, never in the journal.
-        # Record its opaque ownership reference before committing the session.
-        self.session.takeout_id = self.id
+        # Persist its opaque ownership reference before attempting the SDK
+        # setter/commit (the setter itself performs SQLite writes). Even if
+        # the journal write fails, retain the received ID for safe cleanup.
         try:
             self.record("takeout_active")
         finally:
+            self.session.takeout_id = self.id
             self.session.save()
         self.active()
 
@@ -189,18 +191,18 @@ class Takeout:
             # This is evidence of an invalid exact ID, not of a successful
             # earlier export or acknowledgement of a previous finish.
             self.active()
-            try:
-                self.record("takeout_invalid")
-            finally:
-                self.clear()
+            # The owning export must retain durable terminal evidence before
+            # the exact SDK ID is retired. A failed write leaves it recoverable.
+            self.record("takeout_invalid")
+            self.clear()
             return "provider_takeout_invalid"
         self.active()
         if result is not True:
             raise TelyxError("phonebook_takeout_finish_unconfirmed")
-        try:
-            self.record("takeout_finished" if success else "takeout_aborted")
-        finally:
-            self.clear()
+        # Never retire the only recoverable native ID in a finally block:
+        # progress is a durable write, which can fail after native success.
+        self.record("takeout_finished" if success else "takeout_aborted")
+        self.clear()
         return "provider_acknowledged"
 
     def adopt(self, previous):
@@ -308,10 +310,12 @@ async def prepare_phonebook(client, method, req, check, authorize, *, current_ke
         return invoke, {"action": method}
     if method == ABORT:
         def record(value):
-            progress(value)
-            # Keep the owning export's progress current, including its
-            # artifact reference, without changing its historical outcome.
+            # The owning export is the recovery authority. Persist its
+            # progress first, then the current attempt; if either write
+            # fails, finish() retains the ID. A subsequent recovery can
+            # use the parent's terminal evidence without another RPC.
             parent_progress(value)
+            progress(value)
 
         async def invoke():
             takeout = Takeout(client, req.export_operation_id, guard, current_key, record)

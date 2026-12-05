@@ -94,7 +94,7 @@ See [native management](MANAGEMENT.md), [interaction contracts](INTERACTIONS.md)
 | account_operation, account_operation_list | network/account; original operation_id or optional outcome/action/time/offset/limit filters |
 
 The separate [private native phonebook workflow](MANAGEMENT.md#private-native-phonebook-management)
-uses the owner socket and \`operator-call\` for explicit import, selected phone
+uses the owner socket and `operator-call` for explicit import, selected phone
 removal, contacts-only export, private artifact retrieval/removal and Takeout
 recovery. Its raw data and operations are not delegated methods.
 
