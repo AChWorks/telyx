@@ -32,6 +32,7 @@ from .native_business import deliver_shortcut,quick_reply_selection
 from .native_saved import SAVED_READS,read_saved
 from .native_privacy import DIALOG_PRIVACY_MUTATIONS,read_peer_settings,change_dialog_privacy,verify_transfer_allowed
 from .native_profile import CHAT_PROFILE_MUTATIONS,chat_appearance,change_chat_profile
+from .native_appearance import read_dialog_appearance, change_dialog_appearance, DIALOG_APPEARANCE_MUTATIONS
 from .native_authorizations import prepare_current_logout
 from .native_account_settings import (read_account_setting, change_account_setting,
                                       SETTINGS_MUTATIONS, setting_peer_ids)
@@ -312,7 +313,9 @@ def provider_error(exc, *, membership_effect=False, profile_effect=False, contac
                        errors.UsernamePurchaseAvailableError)
     if appearance_effect:
         definitive += (errors.PremiumAccountRequiredError,errors.DocumentInvalidError,errors.FileReferenceExpiredError,
-                       errors.ChannelInvalidError,errors.ChatAdminRequiredError)
+                       errors.ChannelInvalidError,errors.ChatAdminRequiredError,errors.SensitiveChangeForbiddenError,
+                       errors.ThemeInvalidError,errors.ThemeFormatInvalidError,errors.WallpaperInvalidError,
+                       errors.EmojiInvalidError,errors.EmojiNotModifiedError)
     if authorization_effect:
         definitive += (errors.HashInvalidError,errors.FreshResetAuthorisationForbiddenError)
     if contact_effect:
@@ -326,7 +329,10 @@ def provider_error(exc, *, membership_effect=False, profile_effect=False, contac
                  and getattr(exc,"code",None)==400 and
                  getattr(exc,"message",None) in ("TOPIC_CLOSED","TOPIC_ID_INVALID") else None)
     appearance_error=(getattr(exc,"message",None) if appearance_effect and isinstance(exc,errors.RPCError)
-                      and getattr(exc,"code",None)==400 and getattr(exc,"message",None) in ("COLOR_INVALID","BOOSTS_REQUIRED") else None)
+                      and getattr(exc,"code",None) in (400,403) and getattr(exc,"message",None) in
+                      ("COLOR_INVALID","BOOSTS_REQUIRED","SENSITIVE_CHANGE_FORBIDDEN","THEME_INVALID",
+                       "THEME_FORMAT_INVALID","THEME_SLUG_INVALID","WALLPAPER_INVALID","WALLPAPER_NOT_FOUND",
+                       "EMOJI_INVALID","EMOJI_NOT_MODIFIED") else None)
     error = {"kind": "provider_rejected" if isinstance(exc, definitive) or topic_error or appearance_error else "outcome_unknown",
              "provider_error": type(exc).__name__, **exception_details(exc)}
     if topic_error or appearance_error:
@@ -922,6 +928,10 @@ class TelegramAccount:
         client,entity,actor,check=await self.participant_context(req.target)
         return await read_peer_settings(client,entity,actor,check)
 
+    async def dialog_appearance_read(self,req):
+        client,entity,actor,check=await self.participant_context(req.target)
+        return await read_dialog_appearance(client,entity,actor,check)
+
     async def dialog_read(self,req):
         client,entity,actor,check=await self.participant_context(req.target)
         return await read_dialog(client,entity,actor,check)
@@ -929,6 +939,8 @@ class TelegramAccount:
     async def prepare_dialog(self,method,req,authorize,*,progress):
         client,entity,actor,check=await self.participant_context(req.target)
         async def invoke():
+            if method in DIALOG_APPEARANCE_MUTATIONS:
+                return await change_dialog_appearance(client,entity,actor,req,method,check,authorize,progress)
             if method in DIALOG_PRIVACY_MUTATIONS:
                 return await change_dialog_privacy(client,entity,actor,req,method,check,authorize,progress)
             return await change_dialog(client,entity,actor,req,method,check,authorize,progress)

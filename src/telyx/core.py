@@ -29,6 +29,7 @@ from .models import AccountOperation, PRIVATE_PHONEBOOK_METHODS, PRIVATE_PHONEBO
 from .native_phonebook import read_export
 from .native_folders import visible_folders, PEER_LISTS
 from .native_account_settings import SETTINGS_READS
+from .native_appearance import APPEARANCE_MUTATIONS, DIALOG_APPEARANCE_MUTATIONS
 from .native_authorizations import is_logout_acknowledgement, logout_acknowledgement_result
 from .diagnostic import exception_details, failure_log
 from .artifacts import ArtifactStore, ArtifactRef, disk_io
@@ -999,7 +1000,7 @@ class Core:
                 self.authority.check_related_evidence(req,method,method,result)
                 return {"ok":True,"result":result}
             if method in ("chat_inspect","chat_links","chat_direct_messages_read","topic_read","topic_list","dialog_read",
-                          "dialog_peer_settings_read","chat_profile_appearance_read","chat_usernames_read","chat_username_check","chat_photo_read","chat_photo_history"):
+                          "dialog_peer_settings_read","dialog_appearance_read","chat_profile_appearance_read","chat_usernames_read","chat_username_check","chat_photo_read","chat_photo_history"):
                 result=await getattr(session,method)(req)
                 self.guard_evidence(req)
                 self.authority.check(req,method)
@@ -1778,7 +1779,7 @@ class Core:
                 exc, membership_effect=method in MEMBERSHIP_MUTATIONS or method.startswith("folder_") or
                 method in ("invite_join","invite_join_reference","chat_create"),
                 profile_effect=method == "account_profile_update" or method.startswith("account_username_"),
-                appearance_effect=method in ("account_profile_color_set","chat_profile_color_set","account_profile_tab_set","chat_profile_tab_set","account_profile_music_set"),
+                appearance_effect=method in APPEARANCE_MUTATIONS | DIALOG_APPEARANCE_MUTATIONS or method in ("account_profile_color_set","chat_profile_color_set","account_profile_tab_set","chat_profile_tab_set","account_profile_music_set"),
                 contact_effect=method in ("contact_add","contact_remove","block_set","contact_note_set"),
                 phonebook_effect=method in PRIVATE_PHONEBOOK_MUTATIONS,
                 authorization_effect=method in ("account_authorization_set","account_authorization_revoke"),

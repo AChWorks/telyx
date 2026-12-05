@@ -31,7 +31,10 @@ See [native management](MANAGEMENT.md), [interaction contracts](INTERACTIONS.md)
 | account_authorization_set | network/account, operation_id, session authorization_ref and explicit confirmed=true / encrypted_requests_disabled / call_requests_disabled patch; native readback |
 | account_authorization_revoke | network/account, operation_id, kind, exact authorization_ref; revoke one other session, web login or passkey and verify absence |
 | account_security_read | network/account; two-step verification and recovery status, no password, email address, hint or SRP material |
-| account_content_policy_read | network/account; native sensitive-content state and provider change eligibility (inspection only) |
+| account_content_policy_read, account_content_policy_set | network/account; read native sensitive-content state and reported eligibility; set adds operation_id and explicit sensitive_enabled boolean; provider decides whether the change is permitted |
+| account_themes_list, account_theme_set | network/account, native client format; set adds operation_id, theme (exact inventory id or slug) and saved boolean; verifies membership in the native cloud inventory, not local appearance |
+| account_wallpapers_list, account_wallpaper_set | network/account; set adds operation_id, wallpaper (exact inventory id or slug), saved boolean and optional native settings patch; verifies selected membership and settings |
+| chat_themes_list | network/account; free chat theme catalog including native emoji choices, appearance variants and wallpaper IDs/settings |
 | account_terms_read | network/account; pending native terms, expiry, text, projected entities, age/popup metadata and digest reference; never accepts terms or deletes an account |
 | account_paid_reaction_privacy_read | network/account; actual native default/anonymous/explicit peer privacy, scoped by effective grant; no Stars transfer |
 | contacts_ids_read | network/account; native contact ID vector aggregated by marked ID, explicit zero/unresolved count; no phone resolution |
@@ -111,6 +114,9 @@ recovery. Its raw data and operations are not delegated methods.
 | target_reconcile | original creation/rotation operation ID; verify retained credentials without repeating a provider mutation |
 | identity | none; connects/reuses the session and resolves the selected peer |
 | history | optional positive limit, before_id and topic_id (native forum thread) |
+| dialog_appearance_read | exact native selected peer theme and wallpaper state, including observable/override metadata |
+| dialog_theme_set | operation_id, emoticon (native emoji or null to clear); exact native readback, may emit a service message |
+| dialog_wallpaper_set | operation_id, action (set/clear/revert); set requires wallpaper (exact known id, slug or id=0 for a custom fill) and optional settings patch; revert clears an existing native override, not a generic history undo |
 | dialog_peer_settings_read | native action-bar/trust metadata, private call/voice/privacy and protection origin, TTL and translation-popup preference |
 | dialog_private_configure | operation_id, field (translations_disabled or ttl_period), typed value; exact native private-dialog readback |
 | dialog_contact_bar_dismiss | operation_id; dismiss report/contact action bar explicitly; no report/block/add/share; verifies disappearance of contact-bar flags |

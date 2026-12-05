@@ -750,6 +750,68 @@ class PrivateDialogConfigure(Operation):
         return self
 
 
+class ContentPolicySet(AccountOperation):
+    sensitive_enabled: bool
+
+
+class ThemeFormat(AccountScope):
+    format: str = Field(min_length=1, description="Native Telegram theme format of the intended client.")
+
+
+class AppearanceSelector(StrictModel):
+    id: Annotated[int, Field(ge=-(2**63), le=2**63-1)] | None = None
+    slug: str | None = Field(default=None, min_length=1)
+
+    @model_validator(mode="after")
+    def explicit_selector(self):
+        if (self.id is None) == (self.slug is None):
+            raise ValueError("provide an exact native ID or slug")
+        return self
+
+
+class CloudThemeSet(ThemeFormat, AccountOperation):
+    theme: AppearanceSelector
+    saved: bool
+
+
+class WallpaperSettings(StrictModel):
+    # Bounds reflect the actual signed TL int encoding, not a policy quota.
+    blur: bool | None = None
+    motion: bool | None = None
+    background_color: Annotated[int, Field(ge=-(2**31), le=2**31-1)] | None = None
+    second_background_color: Annotated[int, Field(ge=-(2**31), le=2**31-1)] | None = None
+    third_background_color: Annotated[int, Field(ge=-(2**31), le=2**31-1)] | None = None
+    fourth_background_color: Annotated[int, Field(ge=-(2**31), le=2**31-1)] | None = None
+    intensity: Annotated[int, Field(ge=-(2**31), le=2**31-1)] | None = None
+    rotation: Annotated[int, Field(ge=-(2**31), le=2**31-1)] | None = None
+    emoticon: str | None = None
+
+
+class CloudWallpaperSet(AccountOperation):
+    wallpaper: AppearanceSelector
+    saved: bool
+    settings: WallpaperSettings | None = None
+
+
+class DialogThemeSet(Operation):
+    emoticon: str | None = Field(description="Native emoji-based theme; null clears.")
+
+
+class DialogWallpaperSet(Operation):
+    action: Literal["set", "clear", "revert"]
+    wallpaper: AppearanceSelector | None = None
+    settings: WallpaperSettings | None = None
+
+    @model_validator(mode="after")
+    def explicit_effect(self):
+        if self.action == "set":
+            if self.wallpaper is None:
+                raise ValueError("provide a wallpaper selector; id=0 for a custom fill")
+        elif self.wallpaper is not None or self.settings is not None:
+            raise ValueError("clear/revert has no wallpaper selection")
+        return self
+
+
 class AccountPreferenceRead(AccountScope):
     field: Literal["contact_signup_silent","default_history_ttl_seconds",
                    "account_ttl_days","authorization_ttl_days"]
@@ -3993,7 +4055,13 @@ CORE_METHODS = {
     "account_authorizations_list": MethodContract(AuthorizationList, "List native sessions or devices, Web Logins and passkeys with scoped references, never raw identifiers or credentials.", scenario=True, account_wide=True),
     "account_authorization_set": MethodContract(AuthorizationSet, "Patch one exact session's native confirmation, encrypted-chat or call settings; verify readback.", "account_mutation", scenario=True, account_wide=True),
     "account_authorization_revoke": MethodContract(AuthorizationRevoke, "Revoke one exact other session, Web Login or passkey; verify absence and retain original operation evidence. Current-session logout is a separate lifecycle.", "account_mutation", scenario=True, account_wide=True),
-    "account_content_policy_read": MethodContract(AccountScope, "Read provider sensitive-content settings and whether the provider permits changing them; no filtering change.", scenario=True, account_wide=True),
+    "account_content_policy_read": MethodContract(AccountScope, "Read provider sensitive-content settings and reported change eligibility.", scenario=True, account_wide=True),
+    "account_content_policy_set": MethodContract(ContentPolicySet, "Set the explicitly selected own account's native sensitive-content preference and verify readback; provider decides eligibility.", "account_mutation", scenario=True, account_wide=True),
+    "account_themes_list": MethodContract(ThemeFormat, "Read native cloud theme inventory for an explicit client format; not active client theme.", scenario=True, account_wide=True),
+    "account_theme_set": MethodContract(CloudThemeSet, "Save/remove an exact native cloud theme selected by inventory ID or slug; verify membership.", "account_mutation", scenario=True, account_wide=True),
+    "account_wallpapers_list": MethodContract(AccountScope, "Read native cloud wallpaper inventory and safe settings; not active client wallpaper.", scenario=True, account_wide=True),
+    "account_wallpaper_set": MethodContract(CloudWallpaperSet, "Save/remove a selected native cloud wallpaper by inventory ID or slug, optionally patch settings; verify membership and settings.", "account_mutation", scenario=True, account_wide=True),
+    "chat_themes_list": MethodContract(AccountScope, "Read native free chat theme choices and available wallpaper metadata.", scenario=True, account_wide=True),
     "account_terms_read": MethodContract(AccountScope, "Read pending native terms update, consent text and minimum age metadata; never automatically accept or delete an account.", scenario=True, account_wide=True),
     "account_paid_reaction_privacy_read": MethodContract(AccountScope, "Read actual native default paid-reaction privacy without sending a paid reaction or changing its visibility.", scenario=True, account_wide=True),
     "contacts_ids_read": MethodContract(AccountScope, "Read native contact ID inventory; separate unresolved/hidden contacts from exact Telegram IDs without resolving phone numbers.", scenario=True, account_wide=True),
@@ -4134,6 +4202,9 @@ CORE_METHODS = {
     "bot_delete": MethodContract(BotOperation, "Irreversibly delete only the explicitly authorized dedicated bot after exact target confirmation.", "bot_mutation", token_reference=True),
     "identity": MethodContract(Scope, "Connect/reuse the selected session and verify the actual user and configured bot/group/channel identity.", scenario=True),
     "membership_read": MethodContract(Scope, "Read actual selected-account membership and role in a configured group or channel; unknown is not absence.", scenario=True),
+    "dialog_appearance_read": MethodContract(Scope, "Read exact native chat theme and wallpaper state, distinct from local rendering.", scenario=True, account_wide=True),
+    "dialog_theme_set": MethodContract(DialogThemeSet, "Set/clear a native emoji chat theme for an exact peer; verify readback; may emit a service message.", "membership_mutation", scenario=True, account_wide=True),
+    "dialog_wallpaper_set": MethodContract(DialogWallpaperSet, "Set selected native chat wallpaper, clear it, or revert a provider override; verify actual native state; may emit a service message.", "membership_mutation", scenario=True, account_wide=True),
     "dialog_peer_settings_read": MethodContract(Scope, "Read native action-bar/trust metadata and, for a private dialog, call/voice/privacy, protection origin, translation-popup and TTL settings. No phone number or private management link.", scenario=True, account_wide=True),
     "dialog_private_configure": MethodContract(PrivateDialogConfigure, "Set explicit private-dialog translation-popup preference or history TTL with native readback; no translation request, no retroactive deletion request.", "membership_mutation", scenario=True, account_wide=True),
     "dialog_contact_bar_dismiss": MethodContract(Operation, "Explicitly dismiss the selected dialog's native report/contact action bar; verify actual flags. Does not report, block, add or share contacts.", "membership_mutation", scenario=True, account_wide=True),
@@ -4256,7 +4327,7 @@ PARTICIPANT_MUTATIONS = frozenset(name for name in MEMBERSHIP_MUTATIONS
 PARTICIPANT_ACTIONS = PARTICIPANT_MUTATIONS | {"participant_read","participant_list","participant_request_list"}
 CHAT_MUTATIONS = frozenset(
     name for name in MEMBERSHIP_MUTATIONS if name.startswith(("chat_","community_","monoforum_","invite_admin_","topic_","dialog_")))
-CHAT_ACTIONS = CHAT_MUTATIONS | {"chat_admin_log_list","chat_statistics_read","message_statistics_read","dialog_peer_settings_read","chat_profile_appearance_read","chat_usernames_read","chat_username_check","chat_photo_read","chat_photo_history","chat_inspect","chat_links","chat_direct_messages_read","monoforum_list","monoforum_read","monoforum_history","community_inspect","community_link_requests","community_participant_chats","invite_admin_list","invite_admin_link","invite_admin_owners","invite_admin_importers","topic_list","topic_read","dialog_read"}
+CHAT_ACTIONS = CHAT_MUTATIONS | {"chat_admin_log_list","chat_statistics_read","message_statistics_read","dialog_peer_settings_read","dialog_appearance_read","chat_profile_appearance_read","chat_usernames_read","chat_username_check","chat_photo_read","chat_photo_history","chat_inspect","chat_links","chat_direct_messages_read","monoforum_list","monoforum_read","monoforum_history","community_inspect","community_link_requests","community_participant_chats","invite_admin_list","invite_admin_link","invite_admin_owners","invite_admin_importers","topic_list","topic_read","dialog_read"}
 INTERACTION_READS = frozenset({"message_read_receipts","inline_query_read","message_search","message_interaction_read","scheduled_list","chat_send_as_read","suggested_post_read"})
 INTERACTION_MUTATIONS = frozenset({"message_moderate_delete","live_location_edit","live_location_stop","bot_start","bot_share_peers","inline_result_send","suggested_post_propose_free","suggested_post_propose_media_free","suggested_post_propose_payload_free","suggested_post_decide_free","quick_reply_send","chat_send_as_set","message_reactions_set","message_pin_set","poll_create","poll_vote","poll_close",
                                   "scheduled_create","scheduled_create_media","scheduled_create_payload","scheduled_edit","scheduled_edit_media","scheduled_edit_payload","scheduled_cancel","scheduled_send"})
