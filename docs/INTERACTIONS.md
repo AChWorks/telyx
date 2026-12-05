@@ -709,9 +709,23 @@ and embedded media do not establish complete content equality. Inline
 edits require an observed inline message ID; the existing unknown-peer
 authority behavior applies when the provider does not expose its destination.
 Guest answers bind the exact guest update, rather than treating the guest
-chat as a normal bot conversation. Drafts have a separate native ID from
-ordinary messages; send the final message explicitly to persist it.
-The current provider defines private-chat drafts and forum eligibility.
+chat as a normal bot conversation. Live bot response drafts have a
+separate native ID from ordinary messages; send the final message
+explicitly to persist it. The current provider defines private-chat drafts
+and forum eligibility. Their native typing observations keep the existing
+`kind: "typing"` and action name with a decimal-string `native_draft_id`
+(the native TL long), `persistent_message: false`, and, for content
+updates, observed `can_stop`/`keep_on_stop` flags. Text drafts expose a
+UTF-8 `text_sha256`; rich drafts expose the existing
+`native_rich_content` block metadata when native content is available.
+Stop-draft actions expose the ID, not content. No raw draft text, entities,
+media or TL payload is retained by this observer. Same-peer/topic and
+sender authority, cursor, retention and replay rules remain unchanged.
+A Bot API draft acknowledgement and a received native draft event are
+separate evidence. Do not assume the caller's Bot API draft ID equals the
+observed native ID, or infer client rendering, formatting fidelity from
+a text digest, complete embedded rich media, or persistent delivery.
+The user's own cloud composer `draft_changed` observations are unchanged.
 Ephemeral messages use the exact chat, receiver and native ephemeral ID,
 not the ordinary message ID, and require a fresh operation ID for each
 intent. A retained acknowledgement is not proof that a recipient still
