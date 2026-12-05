@@ -2,7 +2,7 @@
 
 Telegram management, testing and automation toolkit for humans, software and AI agents.
 
-Telyx provides genuine Telegram bot interaction and repeatable testing through a Linux terminal, API and standalone MCP server, including use through an existing AI Server Agent connection without a second MCP connection. Its accepted product direction expands management of authorized accounts, peers, chats, bots and Telegram integrations on the same Core; see the [project specification](docs/PROJECT-SPEC.md) and [capability expansion](https://github.com/AChWorks/telyx/issues/22) for scope and remaining implementation/qualification. An accepted or SDK-discovered capability is not necessarily implemented or live-qualified.
+Manage authorized Telegram accounts, peers, chats and bots, interact with native messages and settings, and run reusable tests through a Linux terminal, machine CLI, private REST API or standalone MCP server. All paths share one Core; an existing AI Server Agent connection can use the toolkit without a second MCP connection. The [project specification](docs/PROJECT-SPEC.md) describes the product direction; [release notes](https://github.com/AChWorks/telyx/releases) and [capability roadmap](https://github.com/AChWorks/telyx/issues/22) distinguish implemented workflows, qualification and future opportunities. Native provider permissions, network support and account entitlements still apply.
 
 Published versions are distributed through [GitHub Releases](https://github.com/AChWorks/telyx/releases).
 The `main` branch may include unreleased changes.
@@ -40,10 +40,9 @@ supports Main/Test phone-code and QR sign-in and adoption, manages API applicati
 private credentials, and provides guided target, interaction, scenario and
 evidence workflows. AI-assisted dedicated bot provisioning uses the unified account authority
 (Full Management includes provisioning) and the same Core as the terminal. See
-[account and bot lifecycle](docs/LIFECYCLE.md). The candidate also supports broader account, peer, chat, Business and native
-interaction workflows. See the [runtime guide](docs/RUNTIME.md) for actual
-contracts and [current development scope](https://github.com/AChWorks/telyx/issues/22)
-for implementation and qualification boundaries.
+[account and bot lifecycle](docs/LIFECYCLE.md). Use the [runtime guide](docs/RUNTIME.md) for the supported account, peer, chat,
+Business and native interaction contracts, including provider-dependent
+capabilities.
 The local installation owner can create, verify and recover private offline
 state snapshots using the [backup and restore commands](docs/RUNTIME.md#private-state-backup-and-restore).
 Python 3.11+ with venv/ensurepip

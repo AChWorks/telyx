@@ -594,7 +594,7 @@ inventory but do not prove a mutation. Query exact current state.
 The ordinary configured self target and all existing native
 Forward/Copy contracts remain available.
 
-## Configured authority (development candidate)
+## Configured authority
 
 Each account may optionally have an `ai_access` object with
 `mode` equal to `full_management`, `custom_access`, or `read_only`.
@@ -608,7 +608,7 @@ no peers. For example, in an authorized account's private configuration:
 "ai_access": {"mode":"custom_access","methods":["history","identity","forward_messages"],"peer_ids":[123456,-1001234567891]}
 ```
 
-These are synthetic IDs. This candidate checks the same effective grant in
+These are synthetic IDs. Telyx checks the same effective grant in
 Core for delegated CLI/API/MCP requests and each scoped scenario step.
 For Forward/Copy both peers must be authorized. Read-only authority permits
 read contracts and read-only scenarios, not provider mutations. The local
@@ -1950,10 +1950,10 @@ safe metadata, not template or scheduled bodies. They are observations,
 not proof of complete provider delivery; use exact readback/recovery.
 
 These contracts have synthetic native-boundary coverage. Actual provider
-acceptance is recorded separately against the exact candidate in Issue #22;
+acceptance is recorded separately against exact revisions in the [capability roadmap](https://github.com/AChWorks/telyx/issues/22);
 provider entitlement and real-client qualification must not be inferred from
 synthetic acceptance. No actual account mutation is part of automated tests.
-See Issue #22 for remaining obligations and current candidate evidence.
+See the roadmap and release notes for qualification boundaries and remaining work.
 
 ### Explicit Bot API actor operations
 

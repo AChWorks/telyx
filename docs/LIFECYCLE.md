@@ -141,7 +141,7 @@ operator retains its separate trusted surface. These grants never confer
 Telegram ownership, bypass native eligibility or authorize unrelated accounts.
 Revocation is evaluated by the same authority as other delegated actions;
 already submitted effects are not undone. See the
-[unified authority contract](RUNTIME.md#configured-authority-development-candidate).
+[unified authority contract](RUNTIME.md#configured-authority).
 
 Use `target_list` with network/account to discover registrations, even
 when the account has zero targets. Through the same CLI/API/MCP contracts:
