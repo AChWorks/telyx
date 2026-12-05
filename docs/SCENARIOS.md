@@ -215,8 +215,8 @@ asserted like other result values.
 
 ## Composed plans
 
-The same runner supports optional step fields `phase`, `parallel_group`
-and `when` in imported JSON. Default phase is `main`. Order phases as
+The same runner supports optional step fields `phase`, `parallel_group`,
+`parallel_lane` and `when` in imported JSON. Default phase is `main`. Order phases as
 `setup`, `main`, `compensation`, `teardown`; any can be omitted.
 A false `when` assertion skips that step without resolving its effect
 arguments; use the same `actual` and `equals` or `predicate` syntax as
@@ -224,14 +224,33 @@ an assert, including references to earlier results. A skipped step is
 reported distinctly and is not an effect or a failed assertion.
 
 Consecutive steps with the same explicit `parallel_group` run concurrently
-within a single phase. A group has no dependency between its members:
+within a single phase. Without a lane, every member is independent:
 references must select completed earlier groups/steps, not siblings.
-Use sequential groups for dependent effects; the Core's account and actor
-locks still serialize operations sharing a native session/actor. The
-runner drains each group, retaining per-step outcomes in plan order.
+An optional nonempty `parallel_lane` names a sequential chain within the
+group. Steps in the same named lane execute in plan order and may reference
+its earlier steps, including conditions and dynamic peer associations.
+Different lanes and unnamed members run concurrently; cross-lane references
+inside the group are invalid. Lane names are local to their group; they
+do not create a new executor or alter scopes. A group is still a barrier:
+subsequent groups can refer to completed steps from all its lanes. The
+Core's existing account, actor and queue locks continue to apply.
+The runner drains in-flight work and retains per-step outcomes in plan order.
 
-A definite failure stops new setup/main work and invokes the explicitly
-declared compensation phase, then teardown. Teardown also runs after
+Use this for time-sensitive bot exchanges: prepare the exact reply and
+button in earlier steps, then place the user click and independent user
+observation in one lane and matching native callback capture, exact answer
+and edit in another. The bot lane can reference its captured update key
+without another client round trip. See [matched capture](INTERACTIONS.md#continuous-capture-and-authenticated-webhook-ingress)
+for its observation contract and the [hosted qualification plan](../qualification/README.md#one-call-hosted-coordination)
+for a complete example.
+
+A definite failure stops new setup/main work after the current group and
+invokes the explicitly declared compensation phase, then teardown. Within
+a named setup/main lane, a definite failed step skips the later steps of
+that lane; independent lanes drain their own chains (so a response already
+needed by a sibling is not abandoned solely because another lane failed).
+An uncertain effect or interrupted journal prevents further unsubmitted
+steps across lanes; reconcile already submitted IDs before proceeding. Teardown also runs after
 success or cooperative cancellation; compensation is skipped on success.
 Cleanup must name its exact intended resources and use conditions to avoid
 acting on skipped or failed setup. Unknown/pending external effects are
@@ -241,8 +260,11 @@ step remains a failed run even if compensation succeeds.
 
 Call `scenario_cancel` with the exact run ID to persist a cooperative
 stop request. This does not interrupt a dispatched Telegram effect.
-Read-only event waits can stop promptly; already-started groups drain,
-then declared compensation/teardown runs if effects are settled. A
+Read-only event waits and matched captures are cooperatively cancelled;
+an already dispatched native polling request drains before releasing its
+queue lock. A cancellation prevents new setup/main lane steps. Already
+dispatched effects drain, then declared compensation/teardown runs if
+effects are settled. A
 cancelled run is terminal and is not replayed as a new execution.
 After an interruption, provide the original plan and run ID to recover
 any outstanding effect/cleanup, including a recorded cancellation.

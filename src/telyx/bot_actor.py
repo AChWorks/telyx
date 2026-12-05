@@ -5,13 +5,15 @@
 
 """Explicit Bot API actor operations, never a user-session impersonation."""
 import asyncio
+import time
+from datetime import datetime
 from contextlib import nullcontext, AsyncExitStack
 
 from .bot_api import redact_json
 from .config import TelyxError
 from .message_content import redact_projected_links,observed_fields
-from .store import digest, encode
-from .models import Scope
+from .store import digest, encode, now
+from .models import Scope, Events
 from .native_bot_content import ContentFiles
 from .native_bot_membership import MEMBERSHIP_MUTATIONS,execute_membership
 from .native_payload import (comparable_contact,comparable_payload,bot_payload_arguments,bot_observed_payload,
@@ -904,8 +906,80 @@ class BotActor:
         self.authorize(req,method,*related)
         return self.project({**bot,**result,"affected_peer_ids":related},token)
 
-    async def read(self,method,req,session):
+    async def matched_capture(self,method,req,session,stamp):
+        result=await self.core.observations.track(self._matched_capture(method,req,session,stamp))
+        self.authorize(req,method)
+        event=result["matched_event"]
+        self.core.authority.check_event(req,method,event)
+        if event["identity"]!=self.core.journal.recorded_identity(
+                encode([req.network,req.account,req.target]),verified=True):
+            raise TelyxError("bot_actor_identity_changed")
+        return result
+
+    async def _matched_capture(self,method,req,session,stamp):
+        # Match scoped durable evidence, not a guessed position in a native
+        # unacknowledged page. A recovered step keeps its original deadline.
+        wait=req.wait_match
+        start=datetime.fromisoformat(stamp).timestamp()
+        loop=asyncio.get_running_loop()
+        deadline=loop.time()+max(0.0,wait.timeout_seconds-max(0.0,time.time()-start))
+        scope=encode([req.network,req.account,req.target])
+        query=Events(network=req.network,account=req.account,target=req.target,after=wait.after,limit=1)
+        pages=0
+        partial=False
+        scanned=0
+        while not self.core.observations.stopping.is_set():
+            self.authorize(req,method)
+            identity=self.core.journal.recorded_identity(scope)
+            rows,scanned,_,_=await self.core.observations.scan(query,method,matches=lambda event:
+                identity is not None and event["identity"]==identity and event.get("kind")=="bot_update"
+                and datetime.fromisoformat(event["observed_at"]).timestamp()-start<=wait.timeout_seconds
+                and wait.matches(event))
+            if rows:
+                event=rows[0]
+                self.authorize(req,method)
+                self.core.authority.check_event(req,method,event)
+                if event["identity"]!=self.core.journal.recorded_identity(scope,verified=True):
+                    raise TelyxError("bot_actor_identity_changed")
+                row=event["update"]
+                related=update_related_peers(row)
+                return {"matched_event":event,"updates":[{**row,"event_seq":event["seq"]}],
+                        "update_keys":[event["update_key"]],"affected_peer_ids":related,
+                        "acknowledged":False,"complete":False,"peer_selection_partial":partial,
+                        "basis":"matched_durable_native_update"}
+            remaining=deadline-loop.time()
+            if remaining<=0:
+                raise TelyxError("bot_actor_update_timeout",stage="wait_match",after=wait.after,
+                    timeout_seconds=wait.timeout_seconds,native_pages=pages,scanned=scanned,
+                    peer_selection_partial=partial,complete=False)
+            # A retained nonmatching queue head can return immediately.
+            # Pause between polls, not between capture and match.
+            if pages:
+                try:
+                    await asyncio.wait_for(self.core.observations.stopping.wait(),min(0.2,remaining))
+                except TimeoutError:
+                    pass
+                remaining=deadline-loop.time()
+                if remaining<=0 or self.core.observations.stopping.is_set():
+                    continue
+            # Preserve the existing queue lock and native transport drain.
+            poll=req.model_copy(update={"wait_seconds":min(req.wait_seconds,int(remaining))})
+            timeout=asyncio.timeout_at(deadline)
+            try:
+                async with timeout:
+                    await session.connect()
+                    page=await self.read_updates(method,poll,session)
+                pages+=1
+                partial=partial or page["peer_selection_partial"]
+            except TimeoutError:
+                if not timeout.expired():
+                    raise
+        raise TelyxError("core_stopping",stage="wait_match")
+
+    async def read(self,method,req,session,*,stamp=None):
         self.authorize(req,method,*self.input_ids(req))
+        if method=="bot_actor_updates_capture" and req.wait_match is not None:
+            return await self.matched_capture(method,req,session,stamp if stamp is not None else now())
         await session.connect()
         if method in ("bot_actor_updates_peek","bot_actor_updates_capture"):
             return await self.read_updates(method,req,session)

@@ -770,6 +770,141 @@ class BotActorTests(LifecycleFixture):
         with __import__("contextlib").closing(Journal(self.state/"journal.sqlite3")) as reopened:
             self.assertEqual(reopened.bot_update(encode(["main","alice","probe"]),keys[0])["seq"],events[0]["seq"])
 
+    async def test_matched_capture_selects_exact_native_update_without_ack(self):
+        self.updates=[self.update_message(11,text="old"),self.update_message(12,text="other")]
+        initial=await self.good("bot_actor_updates_capture")
+        after=initial["updates"][-1]["event_seq"]
+        wait={"after":after,"match":{"kind":"bot_update","update_kind":"message"},
+              "predicate":{"op":"equals","path":["update","message","text"],"value":"new"},
+              "timeout_seconds":2}
+        running=asyncio.create_task(self.call("bot_actor_updates_capture",wait_match=wait))
+        await asyncio.sleep(.1)
+        self.updates.append(self.update_message(13,text="new"))
+        result=await asyncio.wait_for(running,2)
+        self.assertTrue(result["ok"],result)
+        value=result["result"]
+        self.assertEqual(value["matched_event"]["update"]["message"]["text"],"new")
+        self.assertEqual(value["updates"][0]["event_seq"],value["matched_event"]["seq"])
+        self.assertEqual(value["update_keys"],[value["matched_event"]["update_key"]])
+        self.assertFalse(value["acknowledged"])
+        self.assertFalse(value["complete"])
+        calls=self.count("getUpdates")
+        self.updates=[]
+        # A retained observation is sufficient even without a new poll.
+        retained=await self.good("bot_actor_updates_capture",wait_match=wait|{"timeout_seconds":0})
+        self.assertEqual(retained["matched_event"],value["matched_event"])
+        self.assertEqual(self.count("getUpdates"),calls)
+        self.assertEqual(self.offset_calls,[])
+        self.account.ai_access=AccountAccess(mode="custom_access",methods=["bot_actor_updates_capture"],
+                                             peer_ids=[self.mid,405])
+        denied=await self.call("bot_actor_updates_capture",wait_match=wait|{"timeout_seconds":0})
+        self.assertFalse(denied["ok"],denied)
+        self.assertEqual(denied["error"]["kind"],"bot_actor_update_timeout")
+
+    async def test_matched_capture_timeout_provider_error_and_queue_visibility(self):
+        self.updates=[self.update_message(21,text="old"),self.update_message(22,text="new")]
+        wait={"after":0,"match":{"update_kind":"message"},"predicate":
+            {"op":"equals","path":["update","message","text"],"value":"new"},"timeout_seconds":.25}
+        missed=await self.call("bot_actor_updates_capture",wait_match=wait,limit=1)
+        self.assertFalse(missed["ok"],missed)
+        self.assertEqual(missed["error"]["kind"],"bot_actor_update_timeout")
+        self.assertFalse(missed["error"]["complete"])
+        self.assertEqual(self.offset_calls,[])
+        self.reject="getUpdates"
+        failed=await self.call("bot_actor_updates_capture",wait_match=wait)
+        self.assertEqual(failed["error"]["kind"],"provider_rejected")
+        self.reject=None
+        rejected=await self.call("bot_actor_updates_peek",wait_match=wait)
+        self.assertEqual(rejected["error"]["kind"],"invalid_request")
+
+    async def test_matched_capture_scenario_recovery_keeps_original_budget(self):
+        import datetime
+        self.updates=[self.update_message(31,text="fixture")]
+        # Simulate a read step interrupted after its durable start, then
+        # a later native observation that must not extend the old deadline.
+        sc={"network":"main","account":"alice","target":"probe"}
+        plan={"run_id":"matched-recover","steps":[{"id":"wait","action":"bot_actor_updates_capture","scope":sc,
+            "args":{"wait_match":{"after":0,"match":{"update_kind":"message"},"timeout_seconds":1}}}]}
+        from telyx.scenario import ScenarioRun
+        parsed=ScenarioRun.model_validate(plan)
+        self.core.scenarios.preflight(parsed)
+        self.core.scenarios.store.reserve(parsed)
+        self.core.scenarios.store.start_step(plan["run_id"],0,parsed.steps[0])
+        old=(datetime.datetime.now(datetime.timezone.utc)-datetime.timedelta(seconds=3)).isoformat()
+        with self.core.journal.db:
+            self.core.journal.db.execute("UPDATE scenario_steps SET started_at=? WHERE run_id=?",(old,plan["run_id"]))
+        await self.good("bot_actor_updates_capture")
+        polls=self.count("getUpdates")
+        result=await self.core.dispatch("scenario_run",plan)
+        self.assertFalse(result["ok"],result)
+        self.assertEqual(result["steps"][0]["started_at"],old)
+        self.assertEqual(result["steps"][0]["response"]["error"]["kind"],"bot_actor_update_timeout")
+        self.assertEqual(self.count("getUpdates"),polls)
+        self.assertEqual(await self.core.dispatch("scenario_run",plan),result)
+
+    async def test_matched_capture_cancel_does_not_ack_or_dispatch_following_step(self):
+        self.updates=[]
+        self.poll_release=asyncio.Event()
+        sc={"network":"main","account":"alice","target":"probe"}
+        plan={"run_id":"matched-cancel","steps":[
+            {"id":"capture","action":"bot_actor_updates_capture","scope":sc,
+             "parallel_group":"work","parallel_lane":"bot","args":{"wait_seconds":1,
+             "wait_match":{"after":0,"match":{"update_kind":"message"},"timeout_seconds":30}}},
+            {"id":"later","action":"bot_actor_send","scope":sc,
+             "parallel_group":"work","parallel_lane":"bot","args":{"chat_id":101,"text":"never"}},
+        ]}
+        task=asyncio.create_task(self.core.dispatch("scenario_run",plan))
+        await asyncio.wait_for(self.poll_entered.wait(),2)
+        cancel=await self.core.dispatch("scenario_cancel",{"run_id":plan["run_id"]})
+        self.assertTrue(cancel["ok"],cancel)
+        self.poll_release.set()
+        result=await asyncio.wait_for(task,2)
+        self.assertEqual(result["status"],"cancelled",result)
+        self.assertEqual(result["steps"][0]["response"]["error"]["kind"],"scenario_wait_cancelled")
+        self.assertEqual(result["steps"][1]["disposition"],"skipped")
+        self.assertEqual(self.count("sendMessage"),0)
+        self.assertEqual(self.offset_calls,[])
+        self.assertEqual(await self.core.dispatch("scenario_run",plan),result)
+
+    async def test_matched_capture_parallel_lane_correlation_and_replay(self):
+        self.updates=[self.update_message(41,text="other")]
+        sc={"network":"main","account":"alice","target":"probe"}
+        def step(id,action,args,lane=None):
+            result={"id":id,"action":action,"args":args}
+            if action not in ("fixture","assert"):
+                result["scope"]=sc
+            if lane:
+                result.update(parallel_group="exchange",parallel_lane=lane)
+            return result
+        def ref(id,*path):
+            return {"$ref":id,"path":list(path)}
+        plan={"run_id":"matched-lanes","steps":[
+            step("cursor","checkpoint",{}),
+            step("query","fixture",{"value":"target"}),
+            step("capture","bot_actor_updates_capture",{"wait_match":{
+                "after":ref("cursor","result","cursor"),"timeout_seconds":2,
+                "match":{"update_kind":"message"},"predicate":{"op":"equals",
+                    "path":["update","message","text"],"value":ref("query","result")}}},"bot"),
+            step("sender","bot_actor_send",{"chat_id":101,"text":"reply"},"user"),
+            step("answer","bot_actor_send",{"chat_id":101,
+                "reply_to":ref("capture","result","updates",0,"message","message_id"),
+                "text":"matched"},"bot"),
+            step("assert","assert",{"actual":ref("capture","result","updates",0,"message","text"),"equals":"target"}),
+        ]}
+        task=asyncio.create_task(self.core.dispatch("scenario_run",plan))
+        for _ in range(100):
+            if self.count("sendMessage"):
+                break
+            await asyncio.sleep(.01)
+        self.assertEqual(self.count("sendMessage"),1)
+        self.updates.append(self.update_message(42,text="target"))
+        result=await asyncio.wait_for(task,3)
+        self.assertTrue(result["ok"],result)
+        self.assertEqual(self.count("sendMessage"),2)
+        self.assertEqual(self.offset_calls,[])
+        self.assertEqual(await self.core.dispatch("scenario_run",plan),result)
+        self.assertEqual(self.count("sendMessage"),2)
+
     async def test_ack_authority_prefix_change_and_lost_response(self):
         self.updates=[self.update_message(1),self.update_message(2,405),self.update_message(3)]
         full=await self.good("bot_actor_updates_capture")

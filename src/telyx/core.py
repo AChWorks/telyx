@@ -466,7 +466,7 @@ class Core:
             return req.model_copy(update={"thread_peer_id":context[0].thread_peer_id})
         return req
 
-    async def dispatch(self, method, payload, *, scenario_run_id=None, trusted_caller=None):
+    async def dispatch(self, method, payload, *, scenario_run_id=None, trusted_caller=None, scenario_step_stamp=None):
         # Only local transport code supplies trusted_caller, never an input
         # model. Nested scenario calls inherit the originating context.
         context = caller.set(trusted_caller) if trusted_caller is not None else None
@@ -498,14 +498,14 @@ class Core:
         for key in keys:
             self.hold_scope(key)
         try:
-            return await self._dispatch(method, payload, scenario_run_id=scenario_run_id)
+            return await self._dispatch(method, payload, scenario_run_id=scenario_run_id, scenario_step_stamp=scenario_step_stamp)
         finally:
             for key in keys:
                 self.release_scope(key)
             if context is not None:
                 caller.reset(context)
 
-    async def _dispatch(self, method, payload, *, scenario_run_id=None):
+    async def _dispatch(self, method, payload, *, scenario_run_id=None, scenario_step_stamp=None):
         model = None
         stage = "validation"
         fields = payload if isinstance(payload, dict) else {}
@@ -1157,7 +1157,7 @@ class Core:
                     raise TelyxError("unknown_operation")
                 return result
             if method in BOT_ACTOR_METHODS-BOT_ACTOR_MUTATIONS:
-                return {"ok":True,"result":await self.bot_actor.read(method,req,session)}
+                return {"ok":True,"result":await self.bot_actor.read(method,req,session,stamp=scenario_step_stamp)}
             if method == "bot_inspect":
                 result=await self.lifecycle.inspect(req, session)
                 self.route_authorizer(req,method)()

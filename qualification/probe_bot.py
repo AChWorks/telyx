@@ -137,21 +137,32 @@ def mutation(api, method, correlation, validate, **params):
     return result
 
 
-def poll_updates(api, seconds):
-    """One exclusive fixture poller; advance offsets within its own run."""
+def poll_updates(api, seconds, *, observe_only=False):
+    """One exclusive fixture poller; optionally preserve the native queue."""
     deadline = time.monotonic() + seconds
     offset = None
+    seen=set()
     while time.monotonic() < deadline:
-        params = {
-            "timeout": min(15, max(0, int(deadline - time.monotonic()))),
-            "allowed_updates": ["message", "callback_query"],
-        }
-        if offset is not None:
-            params["offset"] = offset
+        params = {"timeout": min(15, max(0, int(deadline - time.monotonic())))}
+        if not observe_only:
+            params["allowed_updates"]=["message","callback_query"]
+            if offset is not None:
+                params["offset"] = offset
+        fresh=False
         for update in api.call("getUpdates", **params):
             update_id = update["update_id"]
-            offset = max(offset if offset is not None else 0, update_id + 1)
+            if observe_only:
+                if update_id in seen:
+                    continue
+                seen.add(update_id)
+            else:
+                offset = max(offset if offset is not None else 0, update_id + 1)
+            fresh=True
             yield update
+        if observe_only and not fresh:
+            # Pending entries may return immediately. Never advance their
+            # offset just to make another fixture visible.
+            time.sleep(min(.35,max(0,deadline-time.monotonic())))
 
 
 def wait_document(api, user_id, caption, filename, size, seconds):
@@ -235,8 +246,11 @@ def publish_evidence(path, challenge, record):
             os.unlink(name)
 
 
-def run_probe(api, expected_bot, challenge, seconds, report=emit, *, evidence_file=None):
+def run_probe(api, expected_bot, challenge, seconds, report=emit, *, evidence_file=None,
+              observe_only=False,expected_user=None):
     """Perform exactly one correlated command/button/edit journey."""
+    if observe_only and (type(expected_user) is not int or expected_user<=0):
+        raise ProbeError("fixture_user_required")
     if evidence_file is not None:
         evidence_file = evidence_destination(evidence_file)
     bot = api.call("getMe")
@@ -248,7 +262,7 @@ def run_probe(api, expected_bot, challenge, seconds, report=emit, *, evidence_fi
            command="/telyx " + challenge)
     journey = None
     callback_data = "telyx:" + challenge + ":ok"
-    for update in poll_updates(api, seconds):
+    for update in poll_updates(api,seconds,observe_only=observe_only):
         update_id = update["update_id"]
         message = update.get("message") or {}
         sender = message.get("from") or {}
@@ -257,6 +271,7 @@ def run_probe(api, expected_bot, challenge, seconds, report=emit, *, evidence_fi
                 and sender.get("is_bot") is False
                 and isinstance(sender.get("id"), int)
                 and isinstance(chat.get("id"), int)
+                and (expected_user is None or (sender["id"]==expected_user and chat["id"]==expected_user))
                 and message.get("text") == "/telyx " + challenge):
             report("command_observed", update_id=update_id, chat_id=chat["id"],
                    user_id=sender["id"], message_id=message["message_id"])
@@ -331,13 +346,16 @@ def main():
     parser.add_argument("--seconds", type=float, default=300, help="Qualification polling window")
     parser.add_argument("--token-file", help="Operator-provisioned owner-only file (omit for local prompt)")
     parser.add_argument("--evidence-file", help="Optional new private backend evidence file")
+    parser.add_argument("--observe-only",action="store_true",
+        help="Observe without offset advancement or subscription changes; exclusive dedicated fixture only")
+    parser.add_argument("--user-id",type=int,help="Exact authorized native user for the fixture")
     args = parser.parse_args()
     if not 0 < args.seconds < float("inf"):
         parser.error("--seconds must be finite and positive")
     try:
         api = BotAPI(read_token(args.token_file), args.network)
         run_probe(api, args.bot, secrets.token_hex(8), args.seconds,
-                  evidence_file=args.evidence_file)
+                  evidence_file=args.evidence_file,observe_only=args.observe_only,expected_user=args.user_id)
         return 0
     except ProbeError as error:
         emit("failed", **error.details)
