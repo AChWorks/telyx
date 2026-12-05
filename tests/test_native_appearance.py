@@ -7,10 +7,14 @@
 import asyncio
 import copy
 import json
+import logging
 import unittest
 from datetime import datetime, timezone
 
-from telethon import errors, functions, types
+from telethon import TelegramClient, errors, functions, types, utils
+from telethon.sessions import MemorySession
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 from telyx.config import AccountAccess, RetentionConfig
 from telyx.models import CORE_METHODS, WallpaperSettings
 from telyx.peers import peer_id
@@ -43,6 +47,7 @@ class NativeAppearanceTests(ctx.ContextFixture, unittest.IsolatedAsyncioTestCase
 
     def fixture(self):
         self.grant()
+        self.client._no_updates = False
         first = theme(1, "first")
         second = theme(2, "second")
         first_wp = wallpaper(11, "first-wallpaper", types.WallPaperSettings(blur=True))
@@ -515,6 +520,160 @@ class NativeAppearanceTests(ctx.ContextFixture, unittest.IsolatedAsyncioTestCase
         r = await self.call("dialog_theme_set", **{**args, "operation_id": "dialog-flood-corrected"})
         self.assertTrue(r["ok"], r)
         self.assertEqual(len(writes), 1)
+
+    async def test_native_wire_capacity_matches_sdk_packer_and_replay(self):
+        from telethon.extensions.messagepacker import MessagePacker
+        from telethon.network.requeststate import RequestState
+        from telethon.tl.core.messagecontainer import MessageContainer
+        from telethon.tl.core.tlmessage import TLMessage
+
+        maximum = MessageContainer.MAXIMUM_SIZE - TLMessage.SIZE_OVERHEAD
+        prefix = "synthetic-private-boundary-"
+        write_types = (functions.messages.SetChatThemeRequest,
+                       functions.messages.SetChatWallPaperRequest,
+                       functions.account.SaveWallPaperRequest)
+
+        async def pack(request):
+            state = RequestState(request)
+            writer = Mock()
+            writer.write_data_as_message.return_value = 1
+            packer = MessagePacker(writer, {
+                "telethon.extensions.messagepacker": logging.getLogger("telethon.extensions.messagepacker")})
+            packer.append(state)
+            batch, _ = await packer.get()
+            return state, writer, batch
+
+        cases = (("dialog_theme_set", "human", ctx.HUMAN),
+                 ("dialog_theme_set", "group", ctx.GROUP),
+                 ("dialog_wallpaper_set", "channel", ctx.CHANNEL),
+                 ("account_wallpaper_set", None, None))
+        for method, target, entity in cases:
+            for wrapped in (False, True):
+                with self.subTest(method=method, target=target, wrapped=wrapped):
+                    self.session.fake = self.client
+                    _, calls, writes = self.fixture()
+                    native = self.client.side_effect
+                    client = TelegramClient(MemorySession(), 1, "synthetic",
+                                            receive_updates=not wrapped, request_retries=0,
+                                            raise_last_call_error=True)
+                    # Only the fixture entity lookup and sender are mocked.
+                    # Native _call/resolve/get_input_entity remain real.
+                    client.get_entity = self.client.get_entity
+                    client.catch_up = AsyncMock()
+                    self.session.fake = client
+                    op = f"capacity-{method}-{target}-{wrapped}"
+                    input_peer = utils.get_input_peer(entity) if entity is not None else None
+
+                    def payload(text):
+                        if method == "dialog_theme_set":
+                            return {"target": target, "emoticon": text}
+                        if method == "dialog_wallpaper_set":
+                            return {"target": target, "action": "set", "wallpaper": {"id": 0},
+                                    "settings": {"background_color": 0, "emoticon": text}}
+                        return {"wallpaper": {"id": 11}, "saved": True,
+                                "settings": {"emoticon": text}}
+
+                    def native_request(text):
+                        if method == "dialog_theme_set":
+                            request = functions.messages.SetChatThemeRequest(
+                                input_peer, types.InputChatTheme(text))
+                        elif method == "dialog_wallpaper_set":
+                            request = functions.messages.SetChatWallPaperRequest(
+                                input_peer, wallpaper=types.InputWallPaperNoFile(0),
+                                settings=types.WallPaperSettings(background_color=0, emoticon=text))
+                        else:
+                            request = functions.account.SaveWallPaperRequest(
+                                types.InputWallPaper(11, 55501234), False,
+                                types.WallPaperSettings(blur=True, emoticon=text))
+                        return functions.InvokeWithoutUpdatesRequest(request) if wrapped else request
+
+                    # Use the actual encoded request, including peer and wrapper.
+                    # Beyond the short TL string threshold, each four bytes of
+                    # ASCII padding contributes exactly one native word.
+                    base = prefix + "x"*256
+                    fits = base + "x"*(maximum-len(bytes(native_request(base))))
+                    exceeds = fits + "xxxx"
+                    expected = native_request(fits)
+                    self.assertEqual(len(bytes(expected)), maximum)
+                    self.assertEqual(len(bytes(native_request(exceeds))), maximum+4)
+
+                    sender_writes = []
+                    async def receive(request, **kwargs):
+                        self.assertEqual(isinstance(request, functions.InvokeWithoutUpdatesRequest), wrapped)
+                        inner = request.query if wrapped else request
+                        if not isinstance(inner, write_types):
+                            return await native(inner)
+                        sender_writes.append(inner)
+                        if len(sender_writes) == 1:
+                            # Real native resolution must preserve the exact
+                            # prepared encoding before the actual packer.
+                            self.assertTrue(bytes(request) == bytes(expected))
+                            state, writer, batch = await pack(request)
+                            self.assertEqual(len(state.data), maximum)
+                            self.assertEqual(len(batch), 1)
+                            self.assertIs(batch[0], state)
+                            writer.write_data_as_message.assert_called_once()
+                            # Synthetic provider rejection: eligibility is
+                            # not inferred from the wire-boundary test.
+                            error = (errors.EmojiInvalidError(inner) if method == "dialog_theme_set"
+                                     else errors.WallpaperInvalidError(inner))
+                            state.future.set_exception(error)
+                            return await state.future
+                        return await native(inner)
+
+                    client._sender = SimpleNamespace(send=AsyncMock(side_effect=receive))
+                    args = {"operation_id": op, **payload(exceeds)}
+                    with self.assertLogs("telyx.diagnostics", level="WARNING") as logs:
+                        result = await self.call(method, **args)
+                    self.assertEqual(result["outcome"], "not_submitted", result)
+                    self.assertEqual(result["error"]["kind"], "appearance_request_too_large")
+                    self.assertEqual(result["error"]["stage"], "operation_prepare")
+                    self.assertIs(result["error"]["effect_dispatched"], False)
+                    self.assertEqual(result["error"]["serialized_bytes"], maximum+4)
+                    self.assertEqual(result["error"]["max_serialized_bytes"], maximum)
+                    self.assertNotIn("progress", result)
+                    self.assertFalse(sender_writes)
+                    row = self.core.journal.db.execute(
+                        "SELECT outcome,intent,response FROM operations WHERE id=?", (op,)).fetchone()
+                    self.assertEqual(row[0], "not_submitted")
+                    for data in (str(result), str(row), " ".join(logs.output)):
+                        self.assertNotIn(prefix, data)
+                        self.assertNotIn("55501234", data)
+                        self.assertNotIn("private-file-reference", data)
+                    self.assertIn(str(maximum+4), logs.output[0])
+                    self.assertIn(str(maximum), logs.output[0])
+                    count = client._sender.send.await_count
+                    self.assertEqual(await self.call(method, **args), result)
+                    conflict = await self.call(method, operation_id=op, **payload(fits))
+                    self.assertEqual(conflict["error"]["kind"], "operation_identity_conflict")
+                    self.assertEqual(client._sender.send.await_count, count)
+                    self.assertFalse(sender_writes)
+
+                    # The actual SDK independently rejects this same state
+                    # before invoking the message writer, even with gzip
+                    # available. No connection or provider is involved.
+                    with self.assertLogs("telethon.extensions.messagepacker", level="WARNING") as sdk_logs:
+                        state, writer, batch = await pack(native_request(exceeds))
+                    self.assertIsNone(batch)
+                    writer.write_data_as_message.assert_not_called()
+                    with self.assertRaisesRegex(ValueError, "Request payload is too big"):
+                        await state.future
+                    self.assertNotIn(prefix, " ".join(sdk_logs.output))
+
+                    boundary = await self.call(method, operation_id=op+"-fits", **payload(fits))
+                    self.assertEqual(boundary["outcome"], "provider_rejected", boundary.get("error"))
+                    self.assertEqual(boundary["progress"]["stage"], APPEARANCE_SUBMISSION_STAGE)
+                    self.assertEqual(len(sender_writes), 1)
+                    count = client._sender.send.await_count
+                    replay = await self.call(method, operation_id=op+"-fits", **payload(fits))
+                    self.assertTrue(replay == boundary)
+                    self.assertEqual(client._sender.send.await_count, count)
+                    corrected = await self.call(method, operation_id=op+"-corrected", **payload("synthetic"))
+                    self.assertTrue(corrected["ok"], corrected.get("error"))
+                    self.assertEqual(corrected["outcome"], "confirmed")
+                    self.assertEqual(len(sender_writes), 2)
+                    self.assertEqual(len(writes), 1)
+        self.session.fake = self.client
 
     async def test_non_submission_scenario_and_retention(self):
         state, calls, writes = self.fixture()

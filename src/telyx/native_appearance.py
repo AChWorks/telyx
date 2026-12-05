@@ -5,13 +5,13 @@
 
 """Native content preferences and cloud/dialog appearance, not client rendering."""
 from inspect import signature
-from struct import error as StructError
 
 from telethon import functions, types
 
 from .bot_api import redact_json
 from .config import TelyxError
-from .diagnostic import exception_details, native_readback_error
+from .diagnostic import native_readback_error
+from .native_request import validate_native_request
 from .native_chats import full_chat
 from .native_dialogs import dialog_context
 from .native_privacy import private_full_user, read_privacy_state
@@ -181,12 +181,11 @@ async def read_appearance(client, req, method, check):
 
 async def verify_effect(client, request, read, matches, before, requested, check, authorize, progress, *, updates=False):
     """One selected native effect; do not retry a write on ambiguous delivery."""
-    # Exercise the actual pinned SDK encoding before calling its sender.
-    # A deterministic packing failure is a local preparation failure.
-    try:
-        bytes(request)
-    except (AssertionError, TypeError, ValueError, OverflowError, StructError) as exc:
-        raise TelyxError("appearance_request_unrepresentable", **exception_details(exc)) from None
+    # Validate the effective native wire payload under the resource lock,
+    # before recording the submission milestone or entering the sender.
+    validate_native_request(client, request,
+        serialization_error="appearance_request_unrepresentable",
+        capacity_error="appearance_request_too_large")
     evidence = redact_json({"prior": before, "requested": requested})
     authorize()
     check()

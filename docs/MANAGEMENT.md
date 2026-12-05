@@ -123,6 +123,9 @@ rejection of the actual write. Correct the request using a new operation ID;
 the original ID retains its exact historical result and rejects changed
 input. Once submission starts, uncertain delivery or unconfirmed readback
 remains outcome_unknown. A submission milestone is not proof of delivery.
+An unrepresentable or oversized native write is rejected before the sender
+using the installed SDK's actual encoding and individual-request capacity,
+including its automatic wrapper; there is no separate field-length quota.
 
 The [cloud theme API](https://core.telegram.org/api/themes) keeps a list of
 themes for a particular native client format. Supply that format, rather than
