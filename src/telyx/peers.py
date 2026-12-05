@@ -101,6 +101,28 @@ def peer_id(entity):
     return marked
 
 
+def forward_metadata(header):
+    """Project actual native origin evidence, not a guessed sender."""
+    if not isinstance(header, types.MessageFwdHeader):
+        return None
+    result = {"origin": ("peer" if header.from_id is not None else
+                         "hidden" if header.from_name is not None else "unspecified")}
+    for name in ("from_id", "saved_from_peer", "saved_from_id"):
+        value = getattr(header, name, None)
+        if value is not None:
+            result[name] = peer_id(value)
+    for name in ("from_name", "channel_post", "post_author", "saved_from_msg_id",
+                 "saved_from_name", "imported", "saved_out", "psa_type"):
+        value = getattr(header, name, None)
+        if value is not None:
+            result[name] = value
+    for name in ("date", "saved_date"):
+        value = getattr(header, name, None)
+        if value is not None:
+            result[name] = value.isoformat()
+    return result
+
+
 def describe_peer(entity, *, actor_id=None):
     marked = peer_id(entity)
     namespace = peer_namespace(marked)

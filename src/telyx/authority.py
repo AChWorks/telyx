@@ -235,6 +235,15 @@ class EffectiveAuthority:
             key=encode([source.network,source.account,None])
             if self.core.journal.recorded_identity(key,verified=True,account_only=True)!=intent["source_identity"]:
                 raise TelyxError("identity_configuration_changed")
+        if action == "chat_admin_log_list":
+            # Retained scenario data is not a new authority grant. Recheck
+            # the actual method as well as every projected related identity.
+            self.check(req, action)
+            for mid in result.get("selected_admin_ids", []):
+                self.check(req, method, marked_id=mid)
+            for row in result.get("events", []):
+                for mid in row["related_peer_ids"]:
+                    self.check(req, method, marked_id=mid)
         if action and action.startswith("invite_admin_"):
             selected=result.get("selected_admin_id",intent.get("admin_id"))
             if selected is not None:

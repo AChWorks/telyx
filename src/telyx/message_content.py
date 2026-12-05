@@ -439,13 +439,13 @@ def url_credentials(url):
     return values
 
 
-def redact_projected_links(document):
-    """Redact explicit URL credentials in content while preserving schema keys.
+def redact_projected_links(document, *, known_secrets=(), additional_text_fields=()):
+    """Redact explicit URL credentials and identified secrets while preserving schema keys.
 
     All field names and structural kind/identity values are toolkit-owned.
     A credential may be short (even "text"); it must not rename schema keys.
     """
-    secrets = set()
+    secrets = {value for value in known_secrets if isinstance(value, str) and value}
 
     def collect(value):
         if isinstance(value, list):
@@ -466,6 +466,7 @@ def redact_projected_links(document):
                    "old_text", "language", "name", "title", "performer", "emoji",
                    "caption", "file_name", "callback_data", "chat_title", "chat_username",
                    "chat_first_name", "chat_last_name", "sender_name", "author_signature", "question", "explanation"}
+    text_fields.update(additional_text_fields)
 
     def mask(text):
         # Never cache credential-containing regexes or re-process markers.

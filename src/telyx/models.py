@@ -15,6 +15,8 @@ from dataclasses import dataclass
 from typing import Annotated, Literal
 from urllib.parse import urlsplit, parse_qs
 import re
+from inspect import signature
+from telethon import types as native_types
 
 from pydantic import ConfigDict, Field, JsonValue, PrivateAttr, field_validator, model_validator, model_serializer
 from typing_extensions import TypedDict
@@ -1286,6 +1288,30 @@ class ParticipantList(Scope):
     def query_filter(self):
         if self.query is not None and self.mode not in ("search","restricted","kicked"):
             raise ValueError("select a native search filter when providing a query")
+        return self
+
+
+AdminLogFilter = Literal[tuple(signature(native_types.ChannelAdminLogEventsFilter).parameters)]
+
+
+class ChatAdminLogList(Scope):
+    query: str | None = None
+    before_id: int | None = Field(default=None, gt=0, le=2**63-1)
+    after_id: int | None = Field(default=None, gt=0, le=2**63-1)
+    limit: int = Field(default=50, gt=0)
+    filters: list[AdminLogFilter] | None = Field(default=None, min_length=1,
+        description="Select native admin-log event filter flags.")
+    admin_ids: list[int] | None = Field(default=None, min_length=1)
+
+    @model_validator(mode="after")
+    def native_selection(self):
+        if self.before_id is not None and self.after_id is not None and self.before_id <= self.after_id:
+            raise ValueError("before_id must be greater than after_id")
+        if self.filters is not None and len(set(self.filters)) != len(self.filters):
+            raise ValueError("select distinct native admin-log filters")
+        if self.admin_ids is not None and (any(mid <= 0 for mid in self.admin_ids)
+                or len(set(self.admin_ids)) != len(self.admin_ids)):
+            raise ValueError("select distinct positive administrator user IDs")
         return self
 
 
@@ -4031,6 +4057,7 @@ CORE_METHODS = {
     "chat_photo_upload": MethodContract(ChatPhotoUpload, "Upload photo/video from scoped bytes and verify the current native chat photo identity.", "membership_mutation", scenario=True, account_wide=True),
     "chat_photo_select": MethodContract(ChatPhotoSelect, "Select a historical same-chat photo by exact service message and verify the native current identity.", "membership_mutation", scenario=True, account_wide=True),
     "chat_photo_clear": MethodContract(ChatPhotoClear, "Clear the current chat photo, optionally comparing the exact selected native photo ID.", "membership_mutation", scenario=True, account_wide=True),
+    "chat_admin_log_list": MethodContract(ChatAdminLogList, "Read native recent administrative actions, filters and historical message snapshots with event-ID continuation; no remote effect.", scenario=True, account_wide=True),
     "chat_inspect": MethodContract(Scope, "Read group or channel details: verified native title, description, forum and creator state; no invite links or access hashes.", scenario=True, account_wide=True),
     "chat_configure": MethodContract(ChatConfigure, "Set explicit native group/channel settings (title, about, username, protection, join/history settings, slow mode, TTL, forum, signatures, default rights, anti-spam, translation and boost settings); verify readback.", "membership_mutation", scenario=True, account_wide=True),
     "chat_reactions_set": MethodContract(ChatReactionsSet, "Patch native available reaction policy, unique reaction limit and paid-reaction availability; preserve omitted fields, no purchase.", "membership_mutation", scenario=True, account_wide=True),
@@ -4130,7 +4157,7 @@ PARTICIPANT_MUTATIONS = frozenset(name for name in MEMBERSHIP_MUTATIONS
 PARTICIPANT_ACTIONS = PARTICIPANT_MUTATIONS | {"participant_read","participant_list","participant_request_list"}
 CHAT_MUTATIONS = frozenset(
     name for name in MEMBERSHIP_MUTATIONS if name.startswith(("chat_","community_","monoforum_","invite_admin_","topic_","dialog_")))
-CHAT_ACTIONS = CHAT_MUTATIONS | {"dialog_peer_settings_read","chat_profile_appearance_read","chat_usernames_read","chat_username_check","chat_photo_read","chat_photo_history","chat_inspect","chat_links","chat_direct_messages_read","monoforum_list","monoforum_read","monoforum_history","community_inspect","community_link_requests","community_participant_chats","invite_admin_list","invite_admin_link","invite_admin_owners","invite_admin_importers","topic_list","topic_read","dialog_read"}
+CHAT_ACTIONS = CHAT_MUTATIONS | {"chat_admin_log_list","dialog_peer_settings_read","chat_profile_appearance_read","chat_usernames_read","chat_username_check","chat_photo_read","chat_photo_history","chat_inspect","chat_links","chat_direct_messages_read","monoforum_list","monoforum_read","monoforum_history","community_inspect","community_link_requests","community_participant_chats","invite_admin_list","invite_admin_link","invite_admin_owners","invite_admin_importers","topic_list","topic_read","dialog_read"}
 INTERACTION_READS = frozenset({"message_read_receipts","inline_query_read","message_search","message_interaction_read","scheduled_list","chat_send_as_read","suggested_post_read"})
 INTERACTION_MUTATIONS = frozenset({"message_moderate_delete","live_location_edit","live_location_stop","bot_start","bot_share_peers","inline_result_send","suggested_post_propose_free","suggested_post_propose_media_free","suggested_post_propose_payload_free","suggested_post_decide_free","quick_reply_send","chat_send_as_set","message_reactions_set","message_pin_set","poll_create","poll_vote","poll_close",
                                   "scheduled_create","scheduled_create_media","scheduled_create_payload","scheduled_edit","scheduled_edit_media","scheduled_edit_payload","scheduled_cancel","scheduled_send"})
