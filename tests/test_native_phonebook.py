@@ -296,6 +296,90 @@ class PhonebookTests(ContextFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(r["error"]["kind"], "account_network_mismatch")
         self.assertFalse(self.calls)
 
+    async def test_unrepresentable_emoji_note_rejected_at_shared_input_boundary(self):
+        contacts = copy.deepcopy(CONTACTS)
+        contacts[1]["note"] = {"text": NOTE, "entities": [
+            {"kind": "MessageEntityCustomEmoji", "offset": 0, "length": 1,
+             "document_id": 2**63}]}
+        with self.assertNoLogs(level="WARNING"):
+            result = await self.call(IMPORT, operation_id="invalid-emoji", contacts=contacts)
+        self.assertEqual(result["error"]["kind"], "invalid_request")
+        self.assertNotIn("outcome", result)
+        self.no_private_data(result)
+        self.assertFalse(self.calls)
+        self.assertIsNone(self.core.journal.db.execute(
+            "SELECT id FROM operations WHERE id='invalid-emoji'").fetchone())
+
+    async def test_complete_native_import_serialization_failure_is_private_and_local(self):
+        contacts = copy.deepcopy(CONTACTS)
+        # Simulate a native converter yielding an unrepresentable entity
+        # after successful model validation. Use the actual SDK serializer
+        # on the full synthetic batch, never the sender's error-log branch.
+        invalid_native = types.MessageEntityCustomEmoji(
+            offset=0, length=1, document_id=2**63)
+        with patch("telyx.native_phonebook.native_entities", return_value=[invalid_native]):
+            with self.assertLogs(level="WARNING") as logs:
+                result = await self.call(IMPORT, operation_id="invalid-native-wire", contacts=contacts)
+        self.assertEqual(result["error"]["kind"], "phonebook_request_not_serializable")
+        self.assertEqual(result["error"]["error_type"], "error")
+        self.assertNotIn("outcome", result)
+        self.assertNotIn("progress", result)
+        self.assertNotIn("operation_id", result)
+        self.no_private_data(result)
+        self.no_private_data(logs.output)
+        self.assertFalse(any("ImportContactsRequest" in line or "InputPhoneContact" in line
+                             for line in logs.output))
+        self.assertFalse(self.calls)
+        self.client.assert_not_awaited()
+        self.assertIsNone(self.core.journal.db.execute(
+            "SELECT id FROM operations WHERE id='invalid-native-wire'").fetchone())
+        # No durable reservation or uncertain effect: corrected input can
+        # reuse the intended ID.
+        self.mode = None
+        recovered = await self.call(IMPORT, operation_id="invalid-native-wire", contacts=CONTACTS)
+        self.assertTrue(recovered["ok"], recovered)
+        self.assertEqual(len(self.calls), 1)
+
+    async def test_large_valid_formatted_batch_preflight_uses_same_native_request(self):
+        contacts = [{"phone": "+" + str(12025550000+i), "first_name": NAME} for i in range(1500)]
+        contacts[0]["note"] = {"text": "Synthetic", "entities": [
+            {"kind": "MessageEntityCustomEmoji", "offset": 0, "length": 1,
+             "document_id": 2**63-1},
+            {"kind": "MessageEntityFormattedDate", "offset": 1, "length": 1,
+             "date": "2026-12-05T00:00:00+00:00"}]}
+        serialized = []
+        original = functions.contacts.ImportContactsRequest._bytes
+
+        def observe(request):
+            # The initial serialization must precede journal reservation.
+            row = self.core.journal.db.execute(
+                "SELECT response FROM operations WHERE id='large-format'").fetchone()
+            serialized.append((request, row is not None))
+            return original(request)
+
+        async def receive(request):
+            self.assertEqual(len(serialized), 1)
+            self.assertIs(serialized[0][0], request)
+            self.assertFalse(serialized[0][1])
+            self.assertEqual(len(request.contacts), len(contacts))
+            self.assertEqual(request.contacts[0].note.entities[0].document_id, 2**63-1)
+            self.assertIsInstance(request.contacts[0].note.entities[1], types.MessageEntityFormattedDate)
+            bytes(request)
+            self.assertTrue(serialized[-1][1])
+            return types.contacts.ImportedContacts(
+                [types.ImportedContact(HUMAN.id, i) for i in range(len(contacts))], [], [], [])
+
+        self.client.side_effect = receive
+        with patch.object(functions.contacts.ImportContactsRequest, "_bytes", observe):
+            result = await self.call(IMPORT, operation_id="large-format", contacts=contacts)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["result"]["entry_count"], len(contacts))
+        self.assertTrue(result["result"]["complete"])
+        self.assertEqual(len(serialized), 2)
+        self.no_private_data(result)
+        self.no_private_data(self.core.journal.db.execute(
+            "SELECT intent,response FROM operations WHERE id='large-format'").fetchone())
+
     async def test_export_native_scope_private_artifact_and_exact_replay(self):
         ref, r = await self.exported()
         self.no_private_data(r)

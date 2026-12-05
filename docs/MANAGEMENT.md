@@ -365,9 +365,14 @@ it uploads the supplied phonebook records to Telegram and may add mapped
 users to the account's contacts. Supply international digits with an
 optional leading plus; the request normalizes the leading plus and
 rejects duplicate numbers for unambiguous input-index correlation. There
-is no locally invented total-contact quota. Import reports each original
-zero-based index as `mapped` with the native marked ID, `retry_required`
-when the provider explicitly requests a retry, or `unresolved`. A mapped
+is no locally invented total-contact quota. The complete prepared native
+request is serialization-checked before operation reservation or submission.
+Unrepresentable native fields return a local rejection without logging
+private records or creating uncertain remote-effect evidence. Correct
+the input and submit the intended operation again; no automatic retry.
+Import reports each original zero-based index as `mapped` with the native
+marked ID, `retry_required` when the provider explicitly requests a retry,
+or `unresolved`. A mapped
 row is native acknowledgement, not independent saved-contact readback.
 An unresolved row does not establish whether a number has an account
 or whether it was saved. A partial result is a confirmed acknowledgement

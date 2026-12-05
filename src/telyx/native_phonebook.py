@@ -7,13 +7,14 @@
 import asyncio
 import hashlib
 import json
+import struct
 from datetime import datetime
 
 from telethon import errors, functions, types, utils
 
 from .artifacts import ArtifactRef
 from .config import TelyxError
-from .diagnostic import native_readback_error
+from .diagnostic import exception_details, native_readback_error
 from .message_content import native_entities
 from .values import digest, encode
 
@@ -267,6 +268,19 @@ async def export_phonebook(takeout, publish):
             "basis": "native_saved_phonebook"}
 
 
+def validated_private_request(request):
+    # Serialize the complete exact request before reserving/submitting a
+    # durable effect. Telethon's sender logs the entire request on struct.error;
+    # never hand an unrepresentable private contact batch to that boundary.
+    # Retain no serialized payload and reuse the same validated TL object.
+    try:
+        bytes(request)
+    except (struct.error, TypeError, ValueError, OverflowError) as exc:
+        raise TelyxError("phonebook_request_not_serializable",
+                         **exception_details(exc)) from None
+    return request
+
+
 async def prepare_phonebook(client, method, req, check, authorize, *, current_key,
                             progress, publish, previous, parent_progress):
     """Prepare an exact effect; Core reserves and serializes its operation."""
@@ -280,21 +294,24 @@ async def prepare_phonebook(client, method, req, check, authorize, *, current_ke
                     note=(types.TextWithEntities(row.note.text, native_entities(row.note.entities) or [])
                           if row.note is not None else None))
                     for index, row in enumerate(req.contacts)]
+        request = validated_private_request(functions.contacts.ImportContactsRequest(contacts))
 
         async def invoke():
             guard()
             progress({"stage": "phonebook_import_submitted"})
             guard()
-            response = await client(functions.contacts.ImportContactsRequest(contacts))
+            response = await client(request)
             guard()
             return import_projection(response, len(contacts))
         return invoke, {"action": method, "entry_count": len(contacts)}
     if method == REMOVE:
+        request = validated_private_request(functions.contacts.DeleteByPhonesRequest(req.phones))
+
         async def invoke():
             guard()
             progress({"stage": "phonebook_removal_submitted"})
             guard()
-            response = await client(functions.contacts.DeleteByPhonesRequest(req.phones))
+            response = await client(request)
             guard()
             if response is not True:
                 raise TelyxError("phonebook_removal_acknowledgement_unconfirmed")

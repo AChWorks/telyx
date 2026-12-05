@@ -201,6 +201,17 @@ class CatalogTests(unittest.TestCase):
         first["bot_settings"].clear()
         self.assertEqual(describe_methods(request,{}),expected)
 
+    def test_native_custom_emoji_document_id_wire_bounds(self):
+        from pydantic import ValidationError
+        entity = {"kind":"MessageEntityCustomEmoji","offset":0,"length":1}
+        req = TextContent(text="x", entities=[{**entity,"document_id":2**63-1}])
+        native = native_entities(req.entities)[0]
+        self.assertTrue(bytes(native))
+        self.assertEqual(native.document_id, 2**63-1)
+        for invalid in (0,-1,2**63):
+            with self.assertRaises(ValidationError):
+                TextContent(text="x",entities=[{**entity,"document_id":invalid}])
+
     def test_native_date_normalization(self):
         req = TextContent(text="x",entities=[{"kind":"MessageEntityFormattedDate","offset":0,
             "length":1,"date":"2026-12-02T18:00:00+01:00","relative":True}])
