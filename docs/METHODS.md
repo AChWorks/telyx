@@ -123,6 +123,7 @@ See [native management](MANAGEMENT.md), [interaction contracts](INTERACTIONS.md)
 | chat_create | network/account, operation_id, kind (basic_group/supergroup/broadcast/forum), title; about for non-basic creation, explicit initial_member_ids for basic groups |
 | chat_inspect | exact native group/channel metadata and creator/forum evidence |
 | chat_admin_log_list | native recent channel/supergroup actions; query, filters, admin_ids, exclusive before_id/after_id, limit; historical settings, participant and message evidence |
+| chat_statistics_read / message_statistics_read | native selected chat or exact message statistics; graph_names, load_async, dark, zoom_points; eligibility, aggregates, scoped graphs and explicit partial/unavailable evidence |
 | chat_configure | operation_id, field, typed value; see [native chat management](MANAGEMENT.md#membership-and-chat-management) |
 | chat_usernames_read / chat_username_check | Editable/collectible native channel/supergroup username inventory; check exact requested name without assigning it |
 | chat_username_toggle / chat_username_order | operation_id, username and active boolean or exact active username order; verify native inventory while preserving omitted aliases |

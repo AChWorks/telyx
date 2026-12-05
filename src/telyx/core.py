@@ -874,6 +874,19 @@ class Core:
                 return {"ok": True, "result": self.observations.diagnostics(req)}
             if method == "identity":
                 return await self.verify_identity(req,method)
+            if method in ("chat_statistics_read", "message_statistics_read"):
+                authorize = self.route_authorizer(req, method)
+                result = await session.native_statistics_read(req, authorize)
+                authorize()
+                for key, rows in result.get("leaders", {}).items():
+                    visible = self.authority.filter_rows(req, method, rows, "participant_id")
+                    if len(visible) != len(rows):
+                        result["peer_selection_partial"] = True
+                        result["complete"] = False
+                        result["status"] = "partial"
+                    result["leaders"][key] = visible
+                self.authority.check_related_evidence(req, method, method, result)
+                return {"ok": True, "result": result}
             if method == "chat_admin_log_list":
                 authorize = self.route_authorizer(req, method)
                 for mid in req.admin_ids or []:

@@ -36,6 +36,7 @@ from .native_account_settings import (read_account_setting, change_account_setti
                                       SETTINGS_MUTATIONS, setting_peer_ids)
 from .native_participants import read_participant, list_participants, subject_reference, change_admin, change_participant
 from .native_admin_log import list_admin_log
+from .native_statistics import read_statistics
 from .native_chats import (read_chat, change_chat, prepare_creation, change_reactions,
                            convert_chat, read_chat_links, change_discussion)
 from .native_topics import (list_topics, read_topic, change_topic, send_topic_message,
@@ -948,6 +949,10 @@ class TelegramAccount:
     async def chat_photo_history(self,req):
         client,entity,actor,check=await self.participant_context(req.target)
         return await read_chat_photo(client,entity,actor,req,"chat_photo_history",check)
+
+    async def native_statistics_read(self, req, authorize):
+        client, entity, actor, check = await self.participant_context(req.target)
+        return await read_statistics(client, entity, actor, req, check, authorize)
 
     async def chat_admin_log_list(self, req, authorize):
         client, entity, actor, check = await self.participant_context(req.target)

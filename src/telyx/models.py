@@ -25,6 +25,7 @@ from .diagnostic import validation_issues
 from .artifacts import ArtifactRef, NamedStream, disk_io, hash_stream
 from .native_payload import NativePayload, InlinePayload, PayloadButton, LiveLocationFields
 from .native_participants import admin_fields, banned_fields
+from .native_statistics import CHAT_GRAPHS, MESSAGE_GRAPHS
 from .native_bot_membership import ADMIN_FIELDS, PERMISSION_FIELDS, complete_rights
 from .predicates import Predicate, evaluate, matches_fields
 from .message_content import (TextContent, FormattingEntity, validate_text_spans, LinkPreviewOptions,
@@ -1313,6 +1314,49 @@ class ChatAdminLogList(Scope):
                 or len(set(self.admin_ids)) != len(self.admin_ids)):
             raise ValueError("select distinct positive administrator user IDs")
         return self
+
+
+ChatStatisticsGraph = Literal[CHAT_GRAPHS]
+MessageStatisticsGraph = Literal[MESSAGE_GRAPHS]
+
+
+class StatisticsZoom(StrictModel):
+    graph: Literal[tuple(dict.fromkeys(CHAT_GRAPHS + MESSAGE_GRAPHS))]
+    x: int = Field(ge=-(2**63), le=2**63-1, description="Exact native graph x coordinate.")
+
+
+class StatisticsSelection(Scope):
+    dark: bool = False
+    load_async: bool = True
+    zoom_points: list[StatisticsZoom] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def native_graph_selection(self):
+        names = self.graph_names
+        if names is not None and len(set(names)) != len(names):
+            raise ValueError("select distinct graph names")
+        points = [(point.graph, point.x) for point in self.zoom_points]
+        if len(set(points)) != len(points):
+            raise ValueError("select distinct zoom points")
+        available = names if names is not None else self.allowed_graphs()
+        if any(name not in available for name, _ in points):
+            raise ValueError("zoom points must select requested native graphs")
+        return self
+
+
+class ChatStatisticsRead(StatisticsSelection):
+    graph_names: list[ChatStatisticsGraph] | None = None
+
+    def allowed_graphs(self):
+        return CHAT_GRAPHS
+
+
+class MessageStatisticsRead(StatisticsSelection):
+    message_id: int = Field(gt=0, le=2**31-1)
+    graph_names: list[MessageStatisticsGraph] | None = None
+
+    def allowed_graphs(self):
+        return MESSAGE_GRAPHS
 
 
 class ParticipantRequestList(Scope):
@@ -4057,6 +4101,8 @@ CORE_METHODS = {
     "chat_photo_upload": MethodContract(ChatPhotoUpload, "Upload photo/video from scoped bytes and verify the current native chat photo identity.", "membership_mutation", scenario=True, account_wide=True),
     "chat_photo_select": MethodContract(ChatPhotoSelect, "Select a historical same-chat photo by exact service message and verify the native current identity.", "membership_mutation", scenario=True, account_wide=True),
     "chat_photo_clear": MethodContract(ChatPhotoClear, "Clear the current chat photo, optionally comparing the exact selected native photo ID.", "membership_mutation", scenario=True, account_wide=True),
+    "chat_statistics_read": MethodContract(ChatStatisticsRead, "Read native eligible channel/supergroup statistics, aggregates, selected graphs and related-peer-scoped leader evidence; no remote mutation.", scenario=True, account_wide=True),
+    "message_statistics_read": MethodContract(MessageStatisticsRead, "Read native statistics and selected graphs of one exact channel message, including scoped async and zoom resolution.", scenario=True, account_wide=True),
     "chat_admin_log_list": MethodContract(ChatAdminLogList, "Read native recent administrative actions, filters and historical message snapshots with event-ID continuation; no remote effect.", scenario=True, account_wide=True),
     "chat_inspect": MethodContract(Scope, "Read group or channel details: verified native title, description, forum and creator state; no invite links or access hashes.", scenario=True, account_wide=True),
     "chat_configure": MethodContract(ChatConfigure, "Set explicit native group/channel settings (title, about, username, protection, join/history settings, slow mode, TTL, forum, signatures, default rights, anti-spam, translation and boost settings); verify readback.", "membership_mutation", scenario=True, account_wide=True),
@@ -4157,7 +4203,7 @@ PARTICIPANT_MUTATIONS = frozenset(name for name in MEMBERSHIP_MUTATIONS
 PARTICIPANT_ACTIONS = PARTICIPANT_MUTATIONS | {"participant_read","participant_list","participant_request_list"}
 CHAT_MUTATIONS = frozenset(
     name for name in MEMBERSHIP_MUTATIONS if name.startswith(("chat_","community_","monoforum_","invite_admin_","topic_","dialog_")))
-CHAT_ACTIONS = CHAT_MUTATIONS | {"chat_admin_log_list","dialog_peer_settings_read","chat_profile_appearance_read","chat_usernames_read","chat_username_check","chat_photo_read","chat_photo_history","chat_inspect","chat_links","chat_direct_messages_read","monoforum_list","monoforum_read","monoforum_history","community_inspect","community_link_requests","community_participant_chats","invite_admin_list","invite_admin_link","invite_admin_owners","invite_admin_importers","topic_list","topic_read","dialog_read"}
+CHAT_ACTIONS = CHAT_MUTATIONS | {"chat_admin_log_list","chat_statistics_read","message_statistics_read","dialog_peer_settings_read","chat_profile_appearance_read","chat_usernames_read","chat_username_check","chat_photo_read","chat_photo_history","chat_inspect","chat_links","chat_direct_messages_read","monoforum_list","monoforum_read","monoforum_history","community_inspect","community_link_requests","community_participant_chats","invite_admin_list","invite_admin_link","invite_admin_owners","invite_admin_importers","topic_list","topic_read","dialog_read"}
 INTERACTION_READS = frozenset({"message_read_receipts","inline_query_read","message_search","message_interaction_read","scheduled_list","chat_send_as_read","suggested_post_read"})
 INTERACTION_MUTATIONS = frozenset({"message_moderate_delete","live_location_edit","live_location_stop","bot_start","bot_share_peers","inline_result_send","suggested_post_propose_free","suggested_post_propose_media_free","suggested_post_propose_payload_free","suggested_post_decide_free","quick_reply_send","chat_send_as_set","message_reactions_set","message_pin_set","poll_create","poll_vote","poll_close",
                                   "scheduled_create","scheduled_create_media","scheduled_create_payload","scheduled_edit","scheduled_edit_media","scheduled_edit_payload","scheduled_cancel","scheduled_send"})

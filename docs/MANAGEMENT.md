@@ -386,6 +386,77 @@ history. Retained scenario results are reauthorized against the current
 method and related-peer grants. The method does not persist new local
 observation events; scenario evidence uses the existing retention model.
 
+### Native chat and message statistics
+
+Use `chat_statistics_read` for a selected broadcast channel or
+supergroup and `message_statistics_read` with an exact ordinary message ID
+in that peer. Both are read-only. The verified account and
+[Telegram's native statistics eligibility](https://core.telegram.org/api/stats)
+determine availability, not a fixed local member count or assumed
+administrator role. Statistics requests and their graph loads go to the
+provider-reported Stats DC through the same account's SDK connection
+lifecycle. A native STATS_MIGRATE response can identify a new statistics
+route for the initial read; repeated or invalid routes fail explicitly.
+Both primary and exported routes pin the existing SDK sender and verify
+the selected DC and resolved channel identity before submission and
+after native awaits. Generic SDK migration errors are not allowed to
+switch the primary session or retry scoped graph requests. Graph tokens
+are used only on the DC that supplied them. The result's
+`request_dc` identifies the DC that actually returned statistics; the
+`stats_dc` field preserves the verified ChannelFull value. The method
+does not move the account's primary session, change a role, mark a
+message read, or create another session owner.
+
+A result distinguishes `status=available`, `partial`, and `unavailable`.
+Native `can_view_stats` and `stats_dc` are reported. An unavailable
+statistics resource has no fabricated zero aggregates. When available,
+chat results provide the native period and current/previous metrics,
+broadcast notification part/total and recent message interaction counters,
+or supergroup leader rows with exact participant IDs and counts. The
+provider chooses the period. No client-side inferred percentages, growth
+periods or extrapolated counts replace these values. Story-specific
+metrics, public-forward discovery, revenue and poll/story statistics are
+outside this contract.
+
+By default, all supported graphs for the actual resource are selected.
+Use `graph_names` to select a subset (an empty list requests only the
+nongraph data), `dark` for the provider's dark-theme palette, and
+`load_async=false` to defer async graph loads. Graph names and request
+shapes are discoverable in the method schemas. Every selected graph and requested zoom must apply to the actual
+resource, including when graph_names is omitted. Incompatible
+selections are rejected before the statistics request. Each selected chart returns ordered numerical
+series with native column ID and type, labels/colors where supplied,
+and documented modifiers/subchart metadata. The native x axis uses
+provider values (commonly UNIX milliseconds); do not convert it to a
+guessed date unit. Zero and an empty series are distinguishable from
+missing or malformed data.
+
+For detailed graph points supply `zoom_points`, e.g.
+`[{"graph":"growth_graph","x":1767225600000}]`. Select exact native x
+coordinates of a selected graph. The operation loads its own fresh
+native statistics/async graph, resolves requested zooms in the same
+invocation and DC, and never requires or exposes provider async/zoom
+tokens. A requested zoom may trigger its async graph load even when
+`load_async=false`. Per-graph/zoom rejection, malformed data or deferred
+status is explicit; successful aggregates and other graph results are
+preserved. Transport/context/authority failures are not treated as
+verified partial data. Graph-error descriptions are not raw provider
+payloads or credentials. Known graph credentials echoed in chart labels
+are redacted within the invocation. If this would change a native series
+identity or type, that chart is explicitly unavailable rather than
+silently relabeled as verified data.
+
+`complete` describes the requested projection and current authorized
+view, not all Telegram analytics or the history of the chat. Custom
+Access filters supergroup leader identities with the existing related
+peer grant; an omitted row makes the result partial. Retained scenario
+results recheck both the method and each related peer under current
+authority. No graph token, raw user vector, or new persistent graph
+cache is retained by the method. As with other reads, Scenario evidence
+uses the existing retention contract. Positive provider eligibility and
+actual graph availability depend on the selected Telegram account and
+resource; a successful schema or offline test is not live availability.
+
 ### Group and channel lifecycle
 
 Group/channel/forum creation is account-scoped. It requires a verified
