@@ -258,6 +258,28 @@ class RetentionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(store.paths(refs[0])[0].exists())
         self.assertFalse(store.paths(refs[1])[0].exists())
 
+    async def test_unresolved_phonebook_export_protects_only_referenced_artifact(self):
+        contents = (b"required private export", b"unrelated private export")
+        refs = [ArtifactRef(sha256=hashlib.sha256(raw).hexdigest(), size=len(raw)) for raw in contents]
+        store = ArtifactStore(self.state, "a"*64)
+        for ref, raw in zip(refs, contents):
+            store.put(ref, 0, raw)
+            stamp = (STAMP-timedelta(days=100)).timestamp()
+            os.utime(store.paths(ref)[0], (stamp, stamp))
+        await self.core.sessions["alice"].identity("probe")
+        scope = encode(["main", "alice", None])
+        self.core.journal.begin("phonebook-export", scope, "fingerprint",
+            {"action": "operator_contacts_export"}, account_only=True)
+        self.core.journal.progress("phonebook-export", {
+            "stage": "takeout_finish_submitted", "artifact": refs[0].model_dump()})
+        self.core.journal.finish("phonebook-export", {"ok": False, "outcome": "outcome_unknown"})
+        await self.stop()
+        result = cleanup(self.state, stamp=STAMP, apply=True)
+        self.assertTrue(result["ok"], result)
+        self.assertFalse(result["result"]["artifact_cleanup_held"])
+        self.assertTrue(store.paths(refs[0])[0].exists())
+        self.assertFalse(store.paths(refs[1])[0].exists())
+
     async def test_unresolved_chat_photo_preserves_staged_content(self):
         refs=[ArtifactRef(sha256=hashlib.sha256(raw).hexdigest(),size=len(raw)) for raw in (b"photo",b"other")]
         store=ArtifactStore(self.state,"a"*64)

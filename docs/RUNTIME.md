@@ -244,6 +244,10 @@ the exact operations (including target_prepare, target_update, bot_create,
 target_reconcile and target_remove); Read Only does not permit these writes.
 A custom fixed peer selection cannot authorize an as-yet unknown new peer.
 The private operator remains separate from delegated access.
+The [private phonebook methods](MANAGEMENT.md#private-native-phonebook-management)
+use explicit \`telyx operator-call METHOD\` with JSON on stdin and the owner
+socket, including private account-operation inspection. Public \`call\` and
+MCP/Scenario discovery do not implicitly elevate to that transport.
 
 ## Capability discovery
 

@@ -339,6 +339,105 @@ explicit rights changes. A pending request decision first verifies the exact
 request, then checks its absence and resulting membership; unknown snapshots
 cannot prove absence.
 
+### Private native phonebook management
+
+The account owner's explicit phonebook workflow is separate from ordinary
+Telegram-ID contacts and delegated AI grants. It uses the existing private
+owner Unix socket and the machine CLI command \`operator-call\`, with JSON
+on stdin. These new owner methods and their retained operations are not
+exposed by public \`call\`, MCP discovery, or scenario actions. Existing
+\`contacts_list\`, \`contact_add\`, \`contact_remove\`, notes and their grants are
+unchanged. A raw phonebook entry may not have a verified Telegram identity;
+do not treat it as an authorized peer or use this workflow to enumerate
+numbers. Only explicitly supplied contacts are imported or removed.
+
+| Private method | Arguments in addition to network/account |
+| --- | --- |
+| \`operator_contacts_import\` | \`operation_id\`, \`contacts\`: explicit array of \`phone\`, \`first_name\`, optional \`last_name\` and optional \`note\` (text and typed UTF-16 entities) |
+| \`operator_contacts_remove_by_phone\` | \`operation_id\`, \`phones\`: explicit array of selected international numbers |
+| \`operator_contacts_export\` | \`operation_id\`; contacts-only native saved-phonebook export |
+| \`operator_contacts_export_abort\` | new \`operation_id\`, original \`export_operation_id\`; recover an exact owned Takeout |
+| \`operator_contacts_export_read\` | \`artifact\` from the export or its retained progress, with exact \`sha256\` and \`size\` |
+| \`operator_contacts_export_delete\` | exact \`artifact\`; remove private local export bytes only |
+
+Import uses [contacts.importContacts](https://core.telegram.org/method/contacts.importContacts):
+it uploads the supplied phonebook records to Telegram and may add mapped
+users to the account's contacts. Supply international digits with an
+optional leading plus; the request normalizes the leading plus and
+rejects duplicate numbers for unambiguous input-index correlation. There
+is no locally invented total-contact quota. Import reports each original
+zero-based index as \`mapped\` with the native marked ID, \`retry_required\`
+when the provider explicitly requests a retry, or \`unresolved\`. A mapped
+row is native acknowledgement, not independent saved-contact readback.
+An unresolved row does not establish whether a number has an account
+or whether it was saved. A partial result is a confirmed acknowledgement
+of that exact submitted request, not confirmation of every desired contact.
+No automatic repeat, device sync, invite, phone-resolution request or
+account-wide reset is performed.
+
+Removal uses [contacts.deleteByPhones](https://core.telegram.org/method/contacts.deleteByPhones)
+with only the explicit numbers. Its successful boolean acknowledgement is
+not proof of independent absence; both mutation methods distinguish
+\`provider_acknowledged\` from \`readback_verified\`. When appropriate, use a
+separately authorized export to inspect the actual saved phonebook.
+
+Export invokes the [Telegram Takeout API](https://core.telegram.org/api/takeout)
+with only the contacts flag, then \`contacts.getSaved\` and the wrapped
+finish request. It uses the existing selected session/primary connection;
+an already active unrelated Takeout is not adopted or reset. A provider
+initialization delay is returned with retry information, without automatic
+waiting/retry. The export is a private UTF-8 JSON artifact, with
+\`format: "telyx.phonebook.v1"\` and a \`contacts\` array containing the
+native phone, first/last names and saved date (or null). These are the
+provider's saved entries, not an assertion that every entry has an account.
+No messages, media, access hashes or unsupported saved-note fields are
+exported. To reimport selected records, pass their phone and name fields
+and any explicitly supplied note; the saved date is historical evidence,
+not a new import argument.
+
+The operation response and journal retain only correlation, evidence and
+the private artifact reference, never the raw phonebook or native Takeout
+ID. Do not put private contact data in operation IDs or ordinary logs.
+Use the separate verified artifact read to obtain the actual records.
+The artifact namespace is tied to the exact account/session association
+and native identity; an exact backup restore preserves it, not an
+unrelated session replacement. The existing private backup and configurable
+retention handle these files. An unresolved export's referenced artifact
+is retained for recovery; explicitly delete a no-longer-needed private
+artifact when desired.
+
+Example using a private JSON input file supplied by the operator:
+
+\`\`\`sh
+umask 077
+telyx --state /private/telyx operator-call operator_contacts_import < selected-contacts.json
+printf '%s\n' '{"network":"test","account":"lab","operation_id":"phonebook-export-1"}' |
+  telyx --state /private/telyx operator-call operator_contacts_export > export-result.json
+\`\`\`
+
+Use the actual selected account alias/network and a valid unique operation
+ID (including the current replay prefix, when configured). Obtain the
+artifact reference from the successful result or retained progress and
+supply it explicitly to \`operator_contacts_export_read\`. Its private
+response contains the raw records; direct output to a private file rather
+than a shared terminal/chat. The same private socket supports
+\`account_operation\` and \`account_operation_list\` through \`operator-call\`.
+
+If a Takeout is interrupted, inspect the original operation and progress.
+A failed read before finish attempts an abort of only the known owned
+Takeout; an uncertain finish is never automatically repeated. A sealed
+artifact may be available even if native finalization is unknown. For
+a retained exact owned Takeout, submit \`operator_contacts_export_abort\`
+with a distinct operation ID and the original export ID. The recovery
+checks the existing authorization, durable ownership reference and
+actual current session/connection. It aborts the exact known session or
+clears a stale local ID after verified native finalization/invalid-ID
+evidence. It does not convert the original unknown export into a confirmed
+one. If the initial native ID or ownership cannot be recovered, the
+operation reports that uncertainty; inspect the selected session/provider
+with the private operator before deciding how to continue. Do not clear
+SDK state blindly or retry an uncertain import/removal with a new ID.
+
 ### Native recent administrative actions
 
 Use `chat_admin_log_list` for the [native Admin Log](https://core.telegram.org/api/recent-actions)

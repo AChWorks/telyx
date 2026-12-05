@@ -13,6 +13,7 @@ from contextvars import ContextVar
 
 from .config import TelyxError
 from .models import INTERACTION_ACTIONS, INTERACTION_MUTATIONS, CORE_METHODS, PARTICIPANT_MUTATIONS, CHAT_MUTATIONS, Scope, ArtifactList, ACCOUNT_FILE_MUTATIONS
+from .models import PRIVATE_DURABLE_OPERATIONS
 from .store import binding_scope
 from .native_folders import PEER_LISTS
 
@@ -174,7 +175,7 @@ class EffectiveAuthority:
         return result
 
     def check_related_evidence(self, req, method, action, result, intent=None, progress=None):
-        if action=="operator_session_logout" and not is_operator():
+        if action in PRIVATE_DURABLE_OPERATIONS and not is_operator():
             raise TelyxError("operator_required")
         spec = CORE_METHODS.get(action)
         if spec is not None and spec.account_wide and self.account(req).ai_access is None:
