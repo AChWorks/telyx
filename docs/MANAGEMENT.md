@@ -371,7 +371,11 @@ identity evidence where available. They are not live messages, callback
 handles, downloadable media or a content-protection bypass. No raw
 access hashes, file references or native private invite links are
 returned. A missing historical snapshot is not an empty message.
-The normal credential and formatting-offset projection applies.
+Explicit private invitation URLs and named URL credentials are redacted
+in projected historical text and URL entities even when the invitation
+event is not in the selected page. Ordinary public links and unrelated
+URL parameters are preserved; redacted text retains its original-offset
+diagnostic. No credential index is retained across requests.
 
 Custom Access applies to the selected chat, requested admins and every
 projected related identity. Events involving out-of-grant peers are

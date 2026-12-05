@@ -362,13 +362,15 @@ async def list_admin_log(client, entity, actor, req, check, authorize):
               "selected_admin_ids": sorted(selected), "complete": complete,
               "next_before_id": None if complete else cursor, "basis": "native_admin_log"}
     projected = redact_json(redact_projected_links(result, known_secrets=private_invites,
-        additional_text_fields=("before", "after", "rank", "address", "short_name", "from_name",
-                                "post_author", "saved_from_name")))
+        scan_text_urls=True, additional_text_fields=("before", "after", "rank", "address",
+            "short_name", "from_name", "post_author", "saved_from_name", "psa_type")))
     # Formatting offsets remain provider offsets if text was redacted.
     def mark_offsets(original, safe):
         if isinstance(original, dict) and isinstance(safe, dict):
-            if original.get("entity_offsets") and original.get("text") != safe.get("text"):
+            if original.get("entities") and original.get("text") != safe.get("text"):
                 safe["entity_offsets"] = "original_telegram_utf16_text_redacted"
+            if original.get("question_entities") and original.get("question") != safe.get("question"):
+                safe["question_entity_offsets"] = "original_telegram_utf16_text_redacted"
             if original.get("quote_entities") and original.get("quote_text") != safe.get("quote_text"):
                 safe["quote_entity_offsets"] = "original_telegram_utf16_text_redacted"
             for key in original.keys() & safe.keys():

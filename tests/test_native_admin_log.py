@@ -213,6 +213,124 @@ class AdminLogTests(ContextFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rows[0]["details"]["invite"]["invite_ref"], invite_ref(invite))
         self.assertEqual(rows[1]["details"]["before"], "[redacted credential]")
 
+    async def test_filtered_history_redacts_private_links_without_invitation_event(self):
+        self.grant()
+        # These are distinct provider windows: no structured invitation
+        # action is available to either historical-message projection.
+        public = "https://t.me/public_channel/5"
+        old = native_message(CHANNEL, mid=7, sender=T.PeerUser(HUMAN.id),
+                             text="See (https://t.me/+SyntheticBefore), " + public)
+        new = native_message(CHANNEL, mid=7, sender=T.PeerUser(HUMAN.id),
+                             text="New telegram.me/joinchat/SyntheticAfter and tg://join?invite=SyntheticDeep")
+        old.entities = [T.MessageEntityBold(0, 3)]
+        new.entities = [T.MessageEntityBold(0, 3)]
+        hidden = "https://telegram.dog/+SyntheticHidden"
+        deleted = native_message(CHANNEL, mid=8, sender=T.PeerUser(HUMAN.id),
+                                 text="Link " + public)
+        deleted.entities = [T.MessageEntityTextUrl(0, 4, hidden)]
+        # Retain the exact entity span even if the provider includes a
+        # neighboring prose delimiter in it.
+        quote = "t.me/+SyntheticQuote)"
+        deleted.reply_to = T.MessageReplyHeader(reply_to_msg_id=6,
+            quote_text=quote, quote_entities=[T.MessageEntityUrl(0, len(quote))])
+        async def native(req):
+            self.assertTrue(req.events_filter.edit and req.events_filter.delete)
+            self.assertFalse(req.events_filter.invites)
+            self.assertEqual(req.min_id, 10)
+            if req.max_id == 20:
+                return page(event(19, action("EditMessage", old, new)))
+            self.assertEqual(req.max_id, 19)
+            return page(event(18, action("DeleteMessage", deleted)))
+        self.client.side_effect = native
+        first = await self.read(filters=["edit","delete"], before_id=20, after_id=10, limit=1)
+        self.assertTrue(first["ok"], first)
+        result = first["result"]
+        row = result["events"][0]
+        self.assertEqual(row["action"], "ChannelAdminLogEventActionEditMessage")
+        self.assertEqual(row["event_id"], 19)
+        self.assertEqual(result["next_before_id"], 19)
+        self.assertFalse(result["complete"])
+        self.assertIn(HUMAN.id, row["related_peer_ids"])
+        before, after = row["details"]["before"], row["details"]["after"]
+        self.assertEqual(before["text"], "See (https://t.me/+[redacted credential]), " + public)
+        self.assertEqual(after["text"], "New telegram.me/joinchat/[redacted credential] and tg://join?invite=[redacted credential]")
+        self.assertEqual(before["entity_offsets"], "original_telegram_utf16_text_redacted")
+        self.assertEqual(after["entity_offsets"], "original_telegram_utf16_text_redacted")
+        second = await self.read(filters=["edit","delete"], before_id=result["next_before_id"], after_id=10, limit=2)
+        self.assertTrue(second["ok"], second)
+        self.assertTrue(second["result"]["complete"])
+        self.assertIsNone(second["result"]["next_before_id"])
+        row = second["result"]["events"][0]
+        self.assertEqual(row["event_id"], 18)
+        message = row["details"]["message"]
+        self.assertEqual(message["text"], "Link " + public)
+        self.assertEqual(message["entity_offsets"], "telegram_utf16")
+        self.assertEqual(message["entities"][0]["url"], "https://telegram.dog/+[redacted credential]")
+        self.assertEqual(message["reply_context"]["quote_text"], "t.me/+[redacted credential])")
+        self.assertEqual(message["reply_context"]["quote_entities"][0]["url"], "t.me/+[redacted credential])")
+        self.assertEqual(message["reply_context"]["quote_entity_offsets"], "original_telegram_utf16_text_redacted")
+        for secret in ("SyntheticBefore", "SyntheticAfter", "SyntheticDeep", "SyntheticHidden", "SyntheticQuote"):
+            self.assertNotIn(secret, json.dumps([first, second]))
+
+    async def test_historical_settings_redact_explicit_urls_without_entity_or_invite_event(self):
+        self.grant()
+        public = "https://t.me/public_channel/5"
+        ordinary = "https://example.invalid/app?mode=demo&topic=alpha"
+        old = ("Prior: HTTP://TELEGRAM.ME/joinchat/SyntheticLegacy; "
+               "https://user:synthetic%2Dpassword@example.invalid/app?mode=demo&token=a"
+               "#auth_token=synthetic%2Dauth")
+        new = "After: " + public + " " + ordinary + " catalog and a"
+        self.client.return_value = page(event(9, action("ChangeAbout", old, new)),
+            event(8, action("ChangeTitle","tg://join?invite=Synthetic%5FDeep","https://t.me/public_channel")))
+        response = await self.read(filters=["info"], before_id=10, limit=3)
+        self.assertTrue(response["ok"], response)
+        rows = response["result"]["events"]
+        self.assertEqual(rows[0]["details"]["before"],
+            "Prior: HTTP://TELEGRAM.ME/joinchat/[redacted credential]; "
+            "https://user:[redacted credential]@example.invalid/app?mode=demo&token=[redacted credential]"
+            "#auth_token=[redacted credential]")
+        self.assertEqual(rows[0]["details"]["after"],
+            "After: " + public + " " + ordinary + " catalog and [redacted credential]")
+        self.assertEqual(rows[1]["details"]["before"], "tg://join?invite=[redacted credential]")
+        self.assertEqual(rows[1]["details"]["after"], "https://t.me/public_channel")
+        encoded = json.dumps(response)
+        for secret in ("SyntheticLegacy", "synthetic%2Dpassword", "synthetic-password",
+                       "synthetic%2Dauth", "synthetic-auth", "Synthetic%5FDeep", "Synthetic_Deep"):
+            self.assertNotIn(secret, encoded)
+
+    async def test_short_standalone_invite_preserves_unrelated_urls_and_text(self):
+        self.grant()
+        text = ("(t.me/+a) https://t.me/channel https://example.invalid/?mode=alpha "
+                "https://user:synthetic-ipv6-password@[::1] catalog")
+        msg = native_message(CHANNEL, mid=5, text=text)
+        self.client.return_value = page(event(10, action("DeleteMessage", msg)))
+        response = await self.read(filters=["delete"])
+        self.assertTrue(response["ok"], response)
+        self.assertEqual(response["result"]["events"][0]["details"]["message"]["text"],
+            "(t.me/+[redacted credential]) https://t.me/channel https://example.invalid/?mode=alpha "
+            "https://user:[redacted credential]@[::1] catalog")
+
+    async def test_redacted_historical_evidence_is_retained_and_replayed(self):
+        self.grant()
+        text = "Visit https://t.me/+SyntheticRetainedInvite"
+        msg = native_message(CHANNEL, mid=5, sender=T.PeerUser(HUMAN.id), text=text)
+        msg.entities = [T.MessageEntityUrl(6, len(text) - 6)]
+        self.client.return_value = page(event(10, action("DeleteMessage", msg)))
+        plan = {"run_id": "redacted-admin-log", "steps": [{"id": "log", "action": METHOD,
+            "scope": SCOPE, "args": {"filters": ["delete"], "before_id": 11}}]}
+        result = await self.core.dispatch("scenario_run", plan)
+        self.assertTrue(result["ok"], result)
+        historical = result["steps"][0]["response"]["result"]["events"][0]["details"]["message"]
+        self.assertEqual(historical["text"], "Visit https://t.me/+[redacted credential]")
+        self.assertEqual(historical["entity_offsets"], "original_telegram_utf16_text_redacted")
+        self.assertNotIn("SyntheticRetainedInvite", json.dumps(result))
+        record = self.core.journal.db.execute("SELECT record FROM scenario_steps WHERE run_id=?",
+                                              (plan["run_id"],)).fetchone()[0]
+        self.assertNotIn("SyntheticRetainedInvite", record)
+        self.assertIn("[redacted credential]", record)
+        self.assertEqual(await self.core.dispatch("scenario_status", {"run_id": plan["run_id"]}), result)
+        self.assertEqual(await self.core.dispatch("scenario_run", plan), result)
+
     async def test_success_through_actual_private_rest_cli_and_mcp(self):
         import asyncio
         import sys
@@ -222,9 +340,12 @@ class AdminLogTests(ContextFixture, unittest.IsolatedAsyncioTestCase):
         from telyx.mcp_adapter import make_mcp
 
         self.grant()
-        self.client.return_value = page(event(10))
+        self.client.return_value = page(event(10, action("ChangeAbout",
+            "https://t.me/+SyntheticSurfaceInvite", "https://t.me/public_channel")))
         expected = await self.read(filters=["info"], limit=5)
         self.assertTrue(expected["ok"], expected)
+        self.assertEqual(expected["result"]["events"][0]["details"]["before"],
+                         "https://t.me/+[redacted credential]")
         payload = {**SCOPE, "filters": ["info"], "limit": 5}
         listener = PrivateSocket(self.state / "api.sock")
         server = uvicorn.Server(uvicorn.Config(api_app(self.core), log_level="critical", lifespan="off"))
