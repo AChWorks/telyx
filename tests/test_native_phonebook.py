@@ -7,6 +7,7 @@
 import asyncio
 import copy
 import json
+import logging
 import sys
 import unittest
 from datetime import datetime, timezone
@@ -56,6 +57,7 @@ class PhonebookTests(ContextFixture, unittest.IsolatedAsyncioTestCase):
         self.sdk = SimpleNamespace(dc_id=2, takeout_id=active,
                                    auth_key=SimpleNamespace(key_id=key), save=Mock())
         self.client.session = self.sdk
+        self.client._no_updates = False
         self.sender = SimpleNamespace(_connection=SimpleNamespace(_dc_id=2), send=AsyncMock())
         self.client._sender = self.sender
         self.client.side_effect = self.native
@@ -379,6 +381,113 @@ class PhonebookTests(ContextFixture, unittest.IsolatedAsyncioTestCase):
         self.no_private_data(result)
         self.no_private_data(self.core.journal.db.execute(
             "SELECT intent,response FROM operations WHERE id='large-format'").fetchone())
+
+    async def test_private_request_capacity_matches_actual_sdk_packer_and_wrapper(self):
+        from telethon import TelegramClient
+        from telethon.extensions.messagepacker import MessagePacker
+        from telethon.network.requeststate import RequestState
+        from telethon.tl.core.messagecontainer import MessageContainer
+        from telethon.tl.core.tlmessage import TLMessage
+
+        maximum = MessageContainer.MAXIMUM_SIZE - TLMessage.SIZE_OVERHEAD
+
+        async def pack(request):
+            # Real SDK serialization and packing, with no connection,
+            # authentication, encryption or provider effects.
+            state = RequestState(request)
+            writer = Mock()
+            writer.write_data_as_message.return_value = 1
+            packer = MessagePacker(writer, {
+                "telethon.extensions.messagepacker": logging.getLogger("telethon.extensions.messagepacker")})
+            packer.append(state)
+            batch, _ = await packer.get()
+            return state, writer, batch
+
+        for method in (IMPORT, REMOVE):
+            for wrapped in (False, True):
+                with self.subTest(method=method, wrapped=wrapped):
+                    client = TelegramClient(MemorySession(), 1, "synthetic",
+                                            receive_updates=not wrapped, request_retries=0,
+                                            raise_last_call_error=True)
+                    self.session.fake = client
+                    op = f"capacity-{method}-{wrapped}"
+
+                    def payload(padding):
+                        # Deliberately large synthetic strings test the native
+                        # wire boundary, not provider phone/name eligibility.
+                        if method == IMPORT:
+                            return {"contacts": [{**CONTACTS[0], "first_name": NAME + "x"*padding}]}
+                        return {"phones": [PHONE + "0"*padding]}
+
+                    def native_request(args):
+                        if method == IMPORT:
+                            row = args["contacts"][0]
+                            note = types.TextWithEntities(NOTE, [types.MessageEntityBold(0, 9)])
+                            request = functions.contacts.ImportContactsRequest([
+                                types.InputPhoneContact(0, row["phone"], row["first_name"],
+                                                        row["last_name"], note=note)])
+                        else:
+                            request = functions.contacts.DeleteByPhonesRequest(args["phones"])
+                        return functions.InvokeWithoutUpdatesRequest(request) if wrapped else request
+
+                    # Begin beyond the short TL-string encoding threshold so
+                    # adding multiples of four increases wire size exactly.
+                    initial = 256
+                    base_size = len(bytes(native_request(payload(initial))))
+                    padding = initial + maximum - base_size
+                    fits, exceeds = payload(padding), payload(padding+4)
+                    self.assertEqual(len(bytes(native_request(fits))), maximum)
+                    self.assertEqual(len(bytes(native_request(exceeds))), maximum+4)
+
+                    async def receive(request, **kwargs):
+                        self.assertEqual(isinstance(request, functions.InvokeWithoutUpdatesRequest), wrapped)
+                        state, writer, batch = await pack(request)
+                        self.assertEqual(len(state.data), maximum)
+                        self.assertEqual(len(batch), 1)
+                        self.assertIs(batch[0], state)
+                        writer.write_data_as_message.assert_called_once()
+                        # Resolve the real RequestState future synthetically.
+                        response = (types.contacts.ImportedContacts([types.ImportedContact(HUMAN.id, 0)],
+                                                                    [], [], [])
+                                    if method == IMPORT else True)
+                        state.future.set_result(response)
+                        return await state.future
+
+                    sender = SimpleNamespace(send=AsyncMock(side_effect=receive))
+                    client._sender = sender
+                    with self.assertNoLogs(level="WARNING"):
+                        result = await self.call(method, operation_id=op, **exceeds)
+                    self.assertFalse(result["ok"])
+                    self.assertEqual(result["error"]["kind"], "phonebook_request_too_large")
+                    self.assertEqual(result["error"]["serialized_bytes"], maximum+4)
+                    self.assertEqual(result["error"]["max_serialized_bytes"], maximum)
+                    self.assertNotIn("outcome", result)
+                    self.assertNotIn("progress", result)
+                    self.no_private_data(result)
+                    sender.send.assert_not_awaited()
+                    self.assertIsNone(self.core.journal.db.execute(
+                        "SELECT id FROM operations WHERE id=?", (op,)).fetchone())
+
+                    # The actual SDK independently rejects the same oversize
+                    # state without even asking its message writer to run.
+                    with self.assertLogs("telethon.extensions.messagepacker", level="WARNING") as logs:
+                        state, writer, batch = await pack(native_request(exceeds))
+                    self.assertIsNone(batch)
+                    writer.write_data_as_message.assert_not_called()
+                    with self.assertRaises(ValueError):
+                        await state.future
+                    self.no_private_data(logs.output)
+
+                    # The exact boundary must remain usable, including the
+                    # corrected-input reuse of the unreserved operation ID.
+                    result = await self.call(method, operation_id=op, **fits)
+                    self.assertTrue(result["ok"], result)
+                    self.assertEqual(result["outcome"], "confirmed")
+                    self.assertEqual(result["result"]["entry_count"], 1)
+                    self.no_private_data(result)
+                    sender.send.assert_awaited_once()
+                    self.assertEqual(await self.call(method, operation_id=op, **fits), result)
+                    sender.send.assert_awaited_once()
 
     async def test_export_native_scope_private_artifact_and_exact_replay(self):
         ref, r = await self.exported()

@@ -367,9 +367,14 @@ optional leading plus; the request normalizes the leading plus and
 rejects duplicate numbers for unambiguous input-index correlation. There
 is no locally invented total-contact quota. The complete prepared native
 request is serialization-checked before operation reservation or submission.
-Unrepresentable native fields return a local rejection without logging
-private records or creating uncertain remote-effect evidence. Correct
-the input and submit the intended operation again; no automatic retry.
+Import and removal also check the effective serialized request against
+the installed SDK's single-request packing capacity, including its actual
+wrapper and message overhead. Unrepresentable or oversized requests return
+a local rejection without logging private records or creating uncertain
+remote-effect evidence. For an oversized request the error gives the
+serialized size and the available native capacity in bytes; select a
+smaller batch and resubmit the intended operation ID. No fixed contact
+quota, automatic splitting or automatic retry is introduced.
 Import reports each original zero-based index as `mapped` with the native
 marked ID, `retry_required` when the provider explicitly requests a retry,
 or `unresolved`. A mapped

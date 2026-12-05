@@ -11,6 +11,8 @@ import struct
 from datetime import datetime
 
 from telethon import errors, functions, types, utils
+from telethon.tl.core.messagecontainer import MessageContainer
+from telethon.tl.core.tlmessage import TLMessage
 
 from .artifacts import ArtifactRef
 from .config import TelyxError
@@ -268,16 +270,27 @@ async def export_phonebook(takeout, publish):
             "basis": "native_saved_phonebook"}
 
 
-def validated_private_request(request):
-    # Serialize the complete exact request before reserving/submitting a
-    # durable effect. Telethon's sender logs the entire request on struct.error;
-    # never hand an unrepresentable private contact batch to that boundary.
-    # Retain no serialized payload and reuse the same validated TL object.
+def validated_private_request(client, request):
+    # Serialize the exact request as it will reach RequestState, before
+    # reservation. The SDK sender logs the entire request on struct.error.
+    # The owned client's receive-updates setting is stable for its lifetime;
+    # account_context guards the same client at submission. Account for the
+    # wrapper that TelegramClient._call adds when updates are disabled.
+    effective = functions.InvokeWithoutUpdatesRequest(request) if client._no_updates else request
     try:
-        bytes(request)
+        size = len(bytes(effective))
     except (struct.error, TypeError, ValueError, OverflowError) as exc:
         raise TelyxError("phonebook_request_not_serializable",
                          **exception_details(exc)) from None
+    # Match the installed SDK MessagePacker's individual-request test.
+    # It checks uncompressed RequestState.data before message construction
+    # and gzip. Do not impose a contact quota or guess a per-entry limit.
+    maximum = MessageContainer.MAXIMUM_SIZE - TLMessage.SIZE_OVERHEAD
+    if size > maximum:
+        raise TelyxError("phonebook_request_too_large",
+                         serialized_bytes=size, max_serialized_bytes=maximum)
+    # Retain no serialized payload; submit the same native request object
+    # through the normal client path, which applies any wrapper itself.
     return request
 
 
@@ -294,7 +307,7 @@ async def prepare_phonebook(client, method, req, check, authorize, *, current_ke
                     note=(types.TextWithEntities(row.note.text, native_entities(row.note.entities) or [])
                           if row.note is not None else None))
                     for index, row in enumerate(req.contacts)]
-        request = validated_private_request(functions.contacts.ImportContactsRequest(contacts))
+        request = validated_private_request(client, functions.contacts.ImportContactsRequest(contacts))
 
         async def invoke():
             guard()
@@ -305,7 +318,7 @@ async def prepare_phonebook(client, method, req, check, authorize, *, current_ke
             return import_projection(response, len(contacts))
         return invoke, {"action": method, "entry_count": len(contacts)}
     if method == REMOVE:
-        request = validated_private_request(functions.contacts.DeleteByPhonesRequest(req.phones))
+        request = validated_private_request(client, functions.contacts.DeleteByPhonesRequest(req.phones))
 
         async def invoke():
             guard()
