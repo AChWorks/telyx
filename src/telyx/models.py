@@ -210,6 +210,59 @@ class ContactAdd(ContactOperation):
     last_name: str = ""
 
 
+def international_phone(value):
+    # Native import accepts international numbers; do not infer a country
+    # or impose a guessed phone-length/provider quota.
+    if not re.fullmatch(r"\+?[0-9]+", value):
+        raise ValueError("provide an international phone number with digits and optional leading +")
+    return "+" + value.lstrip("+")
+
+
+class PhonebookContact(StrictModel):
+    phone: str = Field(repr=False, json_schema_extra={"writeOnly": True})
+    first_name: str
+    last_name: str = ""
+    note: TextContent | None = None
+
+    _phone = field_validator("phone")(international_phone)
+
+
+class OperatorContactsImport(AccountOperation):
+    contacts: list[PhonebookContact] = Field(min_length=1, repr=False)
+
+    @model_validator(mode="after")
+    def distinct_phones(self):
+        if len({row.phone for row in self.contacts}) != len(self.contacts):
+            raise ValueError("select distinct phonebook entries")
+        return self
+
+
+class OperatorContactsRemove(AccountOperation):
+    phones: list[str] = Field(min_length=1, repr=False)
+
+    @field_validator("phones")
+    @classmethod
+    def distinct_phones(cls, values):
+        phones = [international_phone(value) for value in values]
+        if len(set(phones)) != len(phones):
+            raise ValueError("select distinct phonebook entries")
+        return phones
+
+
+class OperatorContactsExportAbort(AccountOperation):
+    export_operation_id: str = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def distinct_operation(self):
+        if self.operation_id == self.export_operation_id:
+            raise ValueError("use a distinct recovery operation ID")
+        return self
+
+
+class OperatorContactsArtifact(AccountScope):
+    artifact: ArtifactRef
+
+
 class ChatCreate(AccountOperation):
     kind: Literal["basic_group","supergroup","broadcast","forum"]
     title: str = Field(min_length=1)
@@ -4219,4 +4272,16 @@ MUTATIONS = LIFECYCLE_MUTATIONS | MESSAGE_MUTATIONS | MEMBERSHIP_MUTATIONS | ACC
 
 REGISTRY_OPERATIONS = frozenset({"target_prepare", "target_update", "target_remove"})
 DURABLE_OPERATIONS = MUTATIONS | REGISTRY_OPERATIONS
-PRIVATE_DURABLE_OPERATIONS = frozenset({"operator_session_logout"})
+# Private owner methods have typed contracts but are not part of the
+# delegated CLI/MCP/scenario registry.
+PRIVATE_PHONEBOOK_METHODS = {
+    "operator_contacts_import": MethodContract(OperatorContactsImport, "Import explicit phonebook records.", "account_mutation"),
+    "operator_contacts_remove_by_phone": MethodContract(OperatorContactsRemove, "Remove explicit phonebook entries.", "account_mutation"),
+    "operator_contacts_export": MethodContract(AccountOperation, "Export saved contacts using a contacts-only Takeout.", "account_mutation"),
+    "operator_contacts_export_abort": MethodContract(OperatorContactsExportAbort, "Recover an exact owned Takeout.", "account_mutation"),
+    "operator_contacts_export_read": MethodContract(OperatorContactsArtifact, "Read a verified private phonebook artifact."),
+    "operator_contacts_export_delete": MethodContract(OperatorContactsArtifact, "Remove a selected private phonebook artifact.", "local_write"),
+}
+PRIVATE_PHONEBOOK_MUTATIONS = frozenset(name for name, spec in PRIVATE_PHONEBOOK_METHODS.items()
+                                      if spec.effect == "account_mutation")
+PRIVATE_DURABLE_OPERATIONS = frozenset({"operator_session_logout"}) | PRIVATE_PHONEBOOK_MUTATIONS

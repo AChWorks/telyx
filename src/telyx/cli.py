@@ -47,6 +47,15 @@ def main():
     # Do not emit the catalog in help or for unknown methods.
     call.add_argument("method", type=public_method, metavar="METHOD",
                       help=discovery + " Use 'telyx status' for account discovery.")
+    private_call = sub.add_parser("operator-call", help="Invoke a private owner phonebook method with JSON on stdin")
+
+    def private_method(name):
+        from .models import PRIVATE_PHONEBOOK_METHODS
+        if name not in PRIVATE_PHONEBOOK_METHODS and name not in ("account_operation", "account_operation_list"):
+            raise argparse.ArgumentTypeError("unknown private phonebook call method")
+        return name
+
+    private_call.add_argument("method", type=private_method, metavar="METHOD")
     poll = sub.add_parser("poll-updates", help="Capture native bot updates into the Journal, optionally consume captured pages")
     poll.add_argument("--network", choices=("main","test"), required=True)
     poll.add_argument("--account", required=True)
@@ -131,7 +140,10 @@ def main():
                     raise ValueError()
             except (ValueError, UnicodeError):
                 raise TelyxError("invalid_request") from None
-            result = asyncio.run(request(state, args.method, payload))
+            if args.command == "operator-call":
+                result = asyncio.run(request(state, args.method, payload, operator=True))
+            else:
+                result = asyncio.run(request(state, args.method, payload))
         print(json.dumps(result, ensure_ascii=False), flush=True)
         return 0 if result.get("ok") is True else 1
     except TelyxError as exc:

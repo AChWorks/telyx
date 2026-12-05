@@ -387,10 +387,18 @@ class Journal:
         """,(scope,encode(identity),message_id,message_id)).fetchone()
         return row is not None
 
-    def list_operations(self, scope, req, username, *, visible_intent=None, visible_record=None):
+    def list_operations(self, scope, req, username, *, visible_intent=None, visible_record=None,
+                        excluded_actions=()):
         # Scope association is guarded by Core. Keep summaries lightweight;
         # the exact operation method retrieves complete historical evidence.
         filters, parameters = ["scope=?"], [scope]
+        # Private owner records are outside delegated selection, not merely
+        # unavailable rows: they must not affect counts or pagination.
+        if excluded_actions:
+            excluded = sorted(excluded_actions)
+            placeholders = ",".join("?" for _ in excluded)
+            filters.append("COALESCE(json_extract(intent,'$.action'),'') NOT IN (" + placeholders + ")")
+            parameters.extend(excluded)
         if req.outcome is not None:
             filters.append("outcome=?")
             parameters.append(req.outcome)

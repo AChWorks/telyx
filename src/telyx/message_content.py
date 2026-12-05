@@ -45,7 +45,8 @@ class QuoteEntity(Span):
 
 class EmojiEntity(Span):
     kind: Literal["MessageEntityCustomEmoji"]
-    document_id: int = Field(gt=0)
+    # Telegram's native document_id is a signed TL long.
+    document_id: int = Field(gt=0, le=2**63-1)
 
 
 class DateEntity(Span):
