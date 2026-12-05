@@ -290,3 +290,53 @@ class HostedPlanTests(unittest.TestCase):
                       step.args.get("wait_match")]
             self.assertEqual(len(captures),1 if inline else 2)
             self.assertTrue(all(step.args["wait_match"]["predicate"]["op"]=="all" for step in captures))
+
+    def test_inline_delivery_plan_is_exact_scoped_and_keeps_legacy_query(self):
+        from hosted_plan import native_plan, reference
+        from telyx.scenario import ScenarioRun,plan_fingerprint,validate_literals
+        sc={"network":"test","account":"fixture","target":"bot"}
+        raw=native_plan(sc,"inline-delivery",20,inline_delivery=True)
+        plan=ScenarioRun.model_validate(raw)
+        self.assertEqual(plan_fingerprint(plan),plan_fingerprint(ScenarioRun.model_validate(
+            native_plan(sc,"inline-delivery",20,inline_delivery=True))))
+        by_id={step.id:step for step in plan.steps}
+        for step in plan.steps:
+            validate_literals(step,plan.run_id)
+        self.assertEqual({step.parallel_group for step in plan.steps if step.parallel_lane},
+                         {"exchange","interaction"})
+        self.assertNotIn("bot_actor_updates_ack",{step.action for step in plan.steps})
+        self.assertEqual(by_id["choose"].args["result_ref"],reference("query","result","results",0,"result_ref"))
+        self.assertEqual(by_id["via_bot"].args["equals"],reference("before","result","bot_id"))
+        self.assertEqual(by_id["content"].args["equals"],True)
+        self.assertEqual(by_id["callback_answer"].args["inline_message_id"],
+                         reference("inline_callback","result","updates",0,"inline_message_id"))
+        self.assertEqual(by_id["edit"].args["update_key"],by_id["callback_answer"].args["update_key"])
+        self.assertEqual(by_id["cleanup_inline"].args["message_id"],reference("choose","result","message_id"))
+        self.assertEqual(by_id["cleanup_inline"].when,{"actual":reference("choose","ok"),"equals":True})
+        self.assertEqual(by_id["cleanup_inline"].phase,"teardown")
+        legacy=native_plan(sc,"inline-delivery",20,inline=True)
+        self.assertNotIn("inline_result_send",{step["action"] for step in legacy["steps"]})
+        self.assertNotIn("inline_keyboard",next(step for step in legacy["steps"] if step["id"]=="answer")["args"]["articles"][0])
+
+    def test_rich_inline_delivery_compares_distinct_native_metadata(self):
+        from hosted_plan import native_plan, reference
+        from telyx.scenario import ScenarioRun,plan_fingerprint,validate_literals
+        sc={"network":"test","account":"fixture","target":"bot"}
+        raw=native_plan(sc,"rich-delivery",20,rich_inline_delivery=True)
+        plan=ScenarioRun.model_validate(raw)
+        self.assertEqual(plan_fingerprint(plan),plan_fingerprint(ScenarioRun.model_validate(
+            native_plan(sc,"rich-delivery",20,rich_inline_delivery=True))))
+        for step in plan.steps:
+            validate_literals(step,plan.run_id)
+        by_id={step.id:step for step in plan.steps}
+        results=by_id["answer"].args["results"]
+        self.assertEqual([r["kind"] for r in results],["rich_article","rich_article"])
+        self.assertNotEqual(results[0]["rich_message"],results[1]["rich_message"])
+        self.assertEqual(by_id["edit"].args["rich_message"],results[1]["rich_message"])
+        self.assertEqual(by_id["observed_edit"].args["match"]["native_rich_content"],
+                         reference("query","result","results",1,"native_rich_content"))
+        self.assertEqual(by_id["delivered_rich"].args["equals"],
+                         reference("query","result","results",0,"native_rich_content"))
+        self.assertEqual(by_id["edited_rich"].args["equals"],
+                         by_id["observed_edit"].args["match"]["native_rich_content"])
+        self.assertNotIn("bot_actor_updates_ack",{step.action for step in plan.steps})

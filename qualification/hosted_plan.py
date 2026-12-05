@@ -11,17 +11,18 @@ def reference(step,*path):
     return {"$ref":step,"path":list(path)}
 
 
-def native_plan(scope,run_id,seconds,*,inline=False):
+def native_plan(scope,run_id,seconds,*,inline=False,inline_delivery=False,rich_inline_delivery=False):
+    """Build a private-chat callback, inline query or inline delivery fixture."""
     # A fresh operator-selected run ID makes both native message content
     # and provider result identities specific to this fixture.
     challenge="telyx-lanes:"+hashlib.sha256(run_id.encode()).hexdigest()[:32]
     ref=reference
-    def step(name,action,args=None,*,lane=None,phase="main",when=None):
+    def step(name,action,args=None,*,lane=None,group="exchange",phase="main",when=None):
         item={"id":name,"action":action,"args":args or {}}
         if action not in ("assert","fixture"):
             item["scope"]=scope
         if lane:
-            item.update(parallel_group="exchange",parallel_lane=lane)
+            item.update(parallel_group=group,parallel_lane=lane)
         if phase!="main":
             item["phase"]=phase
         if when is not None:
@@ -41,7 +42,30 @@ def native_plan(scope,run_id,seconds,*,inline=False):
            step("before","checkpoint",phase="setup"),
            step("actor","bot_actor_identity",phase="setup"),
            asserted("actor_match",ref("actor","result","bot_id"),ref("before","result","bot_id"),phase="setup")]
-    if inline:
+    inline_delivery=inline_delivery or rich_inline_delivery
+    if inline or inline_delivery:
+        article={"id":challenge,"title":"Fixture","text":challenge+":answer"}
+        if inline_delivery:
+            article["inline_keyboard"]=[[{"text":"Confirm","callback_data":challenge}]]
+        answer_content={"articles":[article]}
+        field="text"
+        expected_initial=challenge+":answer"
+        expected_edited=challenge+":done"
+        edit_content={"text":expected_edited}
+        if rich_inline_delivery:
+            # A second distinct unsent result gives native expected edit
+            # metadata, without assuming Telegram's TL normalization.
+            def rich(text):
+                return {"blocks":[{"type":"paragraph","text":text}]}
+            first={"kind":"rich_article","id":challenge,"title":"Fixture",
+                   "rich_message":rich(expected_initial),"inline_keyboard":article["inline_keyboard"]}
+            second={"kind":"rich_article","id":challenge+":done","title":"Edited fixture",
+                    "rich_message":rich(expected_edited)}
+            answer_content={"results":[first,second]}
+            field="native_rich_content"
+            expected_initial=ref("query","result","results",0,field)
+            expected_edited=ref("query","result","results",1,field)
+            edit_content={"rich_message":second["rich_message"]}
         steps=start+[
             step("query","inline_query_read",{"source_target":scope["target"],"query":challenge},lane="user"),
             capture("native_query","inline_query",before,[
@@ -50,10 +74,65 @@ def native_plan(scope,run_id,seconds,*,inline=False):
             step("answer","bot_actor_inline_answer",{"sender_id":uid,
                 "query_id":ref("native_query","result","updates",0,"id"),
                 "update_key":ref("native_query","result","update_keys",0),
-                "articles":[{"id":challenge,"title":"Fixture","text":challenge+":answer"}],
-                "cache_time":0,"is_personal":True},lane="bot"),
-            asserted("result_id",ref("query","result","results",0,"native_result_id"),challenge),
-            step("final_queue","bot_actor_updates_peek",phase="teardown")]
+                **answer_content,"cache_time":0,"is_personal":True},lane="bot"),
+            asserted("result_id",ref("query","result","results",0,"native_result_id"),challenge)]
+        if rich_inline_delivery:
+            steps.extend([
+                asserted("edited_result_id",ref("query","result","results",1,"native_result_id"),challenge+":done"),
+                asserted("initial_rich_kind",ref("query","result","results",0,"send_kind"),"BotInlineMessageRichMessage"),
+                asserted("edited_rich_kind",ref("query","result","results",1,"send_kind"),"BotInlineMessageRichMessage"),
+                asserted("initial_rich_complete",ref("query","result","results",0,field,"partial"),False),
+                asserted("edited_rich_complete",ref("query","result","results",1,field,"partial"),False),
+                asserted("initial_rich_no_media",ref("query","result","results",0,field,"has_embedded_media"),False),
+                asserted("edited_rich_no_media",ref("query","result","results",1,field,"has_embedded_media"),False),
+                step("rich_distinct","assert",{"actual":expected_edited,"predicate":{"op":"not",
+                    "condition":{"op":"equals","path":[],"value":expected_initial}}})])
+        if inline_delivery:
+            bot_id=ref("before","result","bot_id")
+            sent=ref("choose","result","message_id")
+            callback=ref("inline_callback","result","updates",0,"inline_message_id")
+            update=ref("inline_callback","result","update_keys",0)
+            steps += [
+                step("choose","inline_result_send",{"source_target":scope["target"],
+                    "query_ref":ref("query","result","query_ref"),
+                    "result_ref":ref("query","result","results",0,"result_ref")}),
+                asserted("via_bot",ref("choose","result","via_bot_id"),bot_id),
+                asserted("content",ref("choose","result","content_verified"),True),
+                step("delivered","history",{"limit":1}),
+                asserted("delivered_id",ref("delivered","result",0,"message_id"),sent),
+                asserted("delivered_via_bot",ref("delivered","result",0,"via_bot_id"),bot_id),
+                asserted("delivered_rich" if rich_inline_delivery else "delivered_text",
+                         ref("delivered","result",0,field),expected_initial),
+                step("click","click",{"message_id":sent,"row":0,"column":0,
+                    "callback_key":ref("delivered","result",0,"buttons",0,0,"callback_key")},
+                    lane="user",group="interaction"),
+                capture("inline_callback","callback_query",ref("native_query","result","matched_event","seq"),[
+                    exact(["update","sender_id"],uid),exact(["update","callback_data"],challenge),
+                    {"op":"type","path":["update","inline_message_id"],"value":"string"}],
+                    lane="bot",group="interaction"),
+                step("callback_answer","bot_actor_inline_callback",{"sender_id":uid,
+                    "callback_query_id":ref("inline_callback","result","updates",0,"callback_query_id"),
+                    "inline_message_id":callback,"update_key":update,"text":"Confirmed"},
+                    lane="bot",group="interaction"),
+                asserted("bot_ack",ref("callback_answer","result","callback_answered"),True,
+                    lane="bot",group="interaction"),
+                step("edit","bot_actor_inline_edit",{"sender_id":uid,"inline_message_id":callback,
+                    "update_key":update,**edit_content,"inline_keyboard":[]},
+                    lane="bot",group="interaction"),
+                step("observed_edit","wait_event",{"after":before,"timeout_seconds":seconds,
+                    "match":{"kind":"edit","message_id":sent,"outgoing":True,
+                             "via_bot_id":bot_id,field:expected_edited,"buttons":[]}},
+                    lane="user",group="interaction"),
+                asserted("user_ack",ref("click","result","callback_acknowledged"),True,
+                    lane="user",group="interaction"),
+                step("edited","history",{"limit":1}),
+                asserted("edited_id",ref("edited","result",0,"message_id"),sent),
+                asserted("edited_via_bot",ref("edited","result",0,"via_bot_id"),bot_id),
+                asserted("edited_rich" if rich_inline_delivery else "edited_text",
+                         ref("edited","result",0,field),expected_edited),
+                step("cleanup_inline","delete_message",{"message_id":sent,"revoke":True},phase="teardown",
+                    when={"actual":ref("choose","ok"),"equals":True})]
+        steps.append(step("final_queue","bot_actor_updates_peek",phase="teardown"))
         return {"run_id":run_id,"steps":steps}
     bmid=ref("reply","result","message_id")
     umid=ref("seen","result","message_id")
