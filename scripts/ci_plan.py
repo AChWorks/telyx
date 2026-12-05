@@ -315,6 +315,22 @@ def covers(required, executed):
     return True
 
 
+def successful_job(jobs, name, required_steps):
+    """Return the unique completed job only with successful required steps."""
+    matching = [j for j in jobs if j.get("name") == name]
+    if len(matching) != 1:
+        return None
+    job = matching[0]
+    if job.get("status") != "completed" or job.get("conclusion") != "success":
+        return None
+    for name in required_steps:
+        steps = [s for s in job.get("steps", []) if s.get("name") == name]
+        if (len(steps) != 1 or steps[0].get("status") != "completed"
+                or steps[0].get("conclusion") != "success"):
+            return None
+    return job
+
+
 def prior_pr_validation(repo, base, head, required_plan, get=gh_get, log=gh_log):
     """Reuse only proven coverage on the exact tested tree and parents."""
     try:
@@ -345,24 +361,25 @@ def prior_pr_validation(repo, base, head, required_plan, get=gh_get, log=gh_log)
             if type(run_id) is not int or run_id < 1 or type(attempt) is not int or attempt < 1:
                 return None
             jobs = get(f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100")["jobs"]
-            required = {"plan": "Select validation from actual change",
-                        **{f"python ({v})": "Run selected offline tests" for v in required_plan["versions"]}}
-            # A green workflow alone is insufficient if a necessary job or
-            # its test step was skipped, absent, or not actually successful.
-            for name, step in required.items():
-                matching = [j for j in jobs if j.get("name") == name]
-                if len(matching) != 1 or matching[0].get("conclusion") != "success":
-                    return None
-                steps = [s for s in matching[0].get("steps", []) if s.get("name") == step]
-                if len(steps) != 1 or steps[0].get("conclusion") != "success":
-                    return None
-            planner = next(j for j in jobs if j["name"] == "plan")
+            planner = successful_job(jobs, "plan", ("Select validation from actual change",))
+            if planner is None:
+                return None
             job_id = planner["id"]
             if type(job_id) is not int or job_id < 1:
                 return None
             actual = executed_plan(log(f"repos/{repo}/actions/jobs/{job_id}/logs"))
             if not covers(required_plan, actual):
                 return None
+            # Verify the validation steps of the executed plan, not just the
+            # required subset. A full run must also prove its CLI smoke check
+            # even when it is reused for targeted requirements.
+            steps = ("Run python -m pip install .", "Run python -m pip check",
+                     "Run selected offline tests")
+            if actual["mode"] == "full":
+                steps += ("Run telyx --help",)
+            for version in actual["versions"]:
+                if successful_job(jobs, f"python ({version})", steps) is None:
+                    return None
             return run_id
     except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, AttributeError):
         return None

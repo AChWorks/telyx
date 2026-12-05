@@ -171,10 +171,13 @@ class ValidationPlanTests(unittest.TestCase):
                "event": "pull_request", "head_sha": candidate, "path": ci.WORKFLOW,
                "head_repository": {"full_name": repo}, "status": "completed", "conclusion": "success"}
         commit = {"sha": tested, "tree": {"sha": tree}, "parents": [{"sha": self.base}, {"sha": candidate}]}
-        jobs = [{"id": index + 1, "name": name, "conclusion": "success", "steps": [{"name": step, "conclusion": "success"}]}
-                for index, (name, step) in enumerate((("plan", "Select validation from actual change"),
-                                   ("python (3.11)", "Run selected offline tests"),
-                                   ("python (3.13)", "Run selected offline tests")))]
+        matrix_steps = ("Run python -m pip install .", "Run python -m pip check",
+                        "Run selected offline tests", "Run telyx --help")
+        jobs = [{"id": index + 1, "name": name, "status": "completed", "conclusion": "success",
+                 "steps": [{"name": step, "status": "completed", "conclusion": "success"} for step in steps]}
+                for index, (name, steps) in enumerate((("plan", ("Select validation from actual change",)),
+                                   ("python (3.11)", matrix_steps),
+                                   ("python (3.13)", matrix_steps)))]
         def lookup(path):
             if "/runs?" in path:
                 return {"workflow_runs": [run]}
@@ -200,8 +203,36 @@ class ValidationPlanTests(unittest.TestCase):
         self.assertIsNone(ci.prior_pr_validation(repo, self.base, merged, required, lambda _: {}, read_log))
         with patch.dict(jobs[1], {"conclusion": "skipped"}):
             self.assertIsNone(ci.prior_pr_validation(repo, self.base, merged, required, lookup, read_log))
-        with patch.dict(jobs[2]["steps"][0], {"conclusion": "skipped"}):
-            self.assertIsNone(ci.prior_pr_validation(repo, self.base, merged, required, lookup, read_log))
+        # Even an overall successful job is not proof of its required steps.
+        for job in jobs:
+            for step in job["steps"]:
+                for changes in ({"conclusion": "skipped"}, {"conclusion": "failure"},
+                                {"status": "in_progress"}, {"conclusion": None}):
+                    with self.subTest(job=job["name"], step=step["name"], changes=changes), patch.dict(step, changes):
+                        self.assertIsNone(ci.prior_pr_validation(repo, self.base, merged, required, lookup, read_log))
+                for altered in ([s for s in job["steps"] if s is not step], job["steps"] + [step]):
+                    with self.subTest(job=job["name"], step=step["name"], count=len(altered)), patch.dict(job, {"steps": altered}):
+                        self.assertIsNone(ci.prior_pr_validation(repo, self.base, merged, required, lookup, read_log))
+            with self.subTest(job=job["name"], status="in_progress"), patch.dict(job, {"status": "in_progress"}):
+                self.assertIsNone(ci.prior_pr_validation(repo, self.base, merged, required, lookup, read_log))
+        # Full evidence can satisfy targeted requirements, but its claimed
+        # full smoke checks must still be proven, including other versions.
+        targeted = {"mode": "targeted", "versions": ["3.13"],
+                    "main": ["tests/test_leaf.py"], "qualification": []}
+        self.assertEqual(ci.prior_pr_validation(repo, self.base, merged, targeted, lookup, read_log), 12)
+        with patch.dict(jobs[1]["steps"][-1], {"conclusion": "skipped"}):
+            self.assertIsNone(ci.prior_pr_validation(repo, self.base, merged, targeted, lookup, read_log))
+        # A real targeted run has no required full-only smoke check.
+        with patch.dict(actual, targeted), patch.dict(jobs[2], {"steps": jobs[2]["steps"][:-1]}):
+            targeted_jobs = [jobs[0], jobs[2]]
+            def targeted_lookup(path):
+                return {"jobs": targeted_jobs} if "/jobs?" in path else lookup(path)
+            self.assertEqual(ci.prior_pr_validation(repo, self.base, merged, targeted, targeted_lookup, read_log), 12)
+            with patch.dict(jobs[2]["steps"][0], {"conclusion": "failure"}):
+                self.assertIsNone(ci.prior_pr_validation(repo, self.base, merged, targeted, targeted_lookup, read_log))
+            # GitHub may also return the inapplicable conditional step as skipped.
+            with patch.dict(jobs[2], {"steps": jobs[2]["steps"] + [{"name": matrix_steps[-1], "status": "completed", "conclusion": "skipped"}]}):
+                self.assertEqual(ci.prior_pr_validation(repo, self.base, merged, targeted, targeted_lookup, read_log), 12)
         self.assertIsNone(ci.prior_pr_validation(repo, self.base, merged, required,
                           lambda path: {"jobs": jobs[:2]} if "/jobs?" in path else lookup(path), read_log))
         # A targeted success on both versions cannot prove full coverage.
