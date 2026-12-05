@@ -40,7 +40,9 @@ an explicit scope matching the configured hook. Different steps may select
 different configured accounts or targets, including different explicit
 networks; one network's result is not evidence for another.
 
-Supported actions:
+Selected supported actions (usage examples, not an exhaustive inventory).
+Use [capabilities](RUNTIME.md#capability-discovery) for the exact installed
+scenario action list and argument schemas:
 
 | Action | Arguments and result |
 | --- | --- |
@@ -486,21 +488,33 @@ duration of the completing attempt, not the total elapsed time across
 interruption and recovery). Earlier records are not rewritten. The recorded
 identity is historical evidence, not current live identity verification.
 The same scope guards as the underlying core apply to stored results.
-CLI exit 0 means the run passed, not merely that a status lookup succeeded.
+For `scenario_run` and `scenario_status`, CLI exit 0 means the run passed,
+not merely that a status lookup succeeded. `scenario_cancel` acknowledges
+the stop request; inspect the actual run status to confirm settlement.
 
-- `passed`: all steps succeeded. An identical submission returns the
-  stored result without any additional step execution.
+- `passed`: all required step expectations succeeded; conditional or
+  unneeded compensation steps may be skipped. An identical submission
+  returns the stored result without any additional step execution.
 - `failed`: a step reported an assertion failure, observation timeout,
   invalid dynamic argument, provider failure/unknown effect or another
-  structured error. No later steps are executed. A repeated identical
-  submission returns the same terminal result.
+  structured error. New setup/main work stops according to the
+  [composed-plan rules](#composed-plans). Already dispatched work drains;
+  declared compensation/teardown may run after a definite failure. Unsettled
+  effects block additional unsubmitted steps, including cleanup. A repeated
+  identical submission returns the same terminal result.
 - `running`: a run with this ID is active. A duplicate submission returns
   its progress rather than starting a second run.
 - `interrupted`: the run did not reach a terminal step result. Inspect the
   recorded steps and underlying operation IDs. Explicit submission of the
   exact original plan and run ID resumes at the first unfinished step;
   completed steps are not re-executed. No run is automatically resumed on
-  startup.
+  startup. A restored snapshot has a distinct reconciliation boundary; see
+  [state recovery](STATE.md#private-state-backup-and-restore) before
+  attempting to continue restored unfinished work.
+- `cancelled`: a cooperative stop settled without a failed step expectation
+  or unresolved effect. Already dispatched effects and applicable declared cleanup may
+  have run; inspect retained steps and outcomes. An identical submission
+  returns the terminal result, not a new execution.
 - `outcome_unknown`: the caller or runner could not obtain a reliable
   run state. Reconcile by run ID before doing anything further.
 
@@ -509,8 +523,8 @@ existing run ID. Preserve the definition separately; the journal stores
 the fingerprint, started steps, outcome evidence and timestamps, not a
 second copy of the complete plan. Step snapshots preserve what was
 observed for scenario assertions/recovery. The core operation journal is
-the authoritative record of Telegram mutations. Each registered message mutation uses a
-stable operation ID derived from run ID and step ID. If a remote result
+the authoritative record of Telegram mutations. Each durable scenario
+operation uses a stable operation ID derived from run ID and step ID. If a remote result
 was recorded but scenario-step persistence failed, resume reconciles the
 same operation instead of sending again. File bytes are not duplicated into
 the operation or scenario journal; retain the original private definition
@@ -545,14 +559,14 @@ separate provider reconciliation path. The runner does not infer missing
 events or claim universal exactly-once delivery. On graceful core
 shutdown, a waiting scenario is interrupted, not marked as a failed test.
 
-Scenario tables (including source bindings for backend assertions) are
-additive to the existing v1 SQLite journal. Existing operation/event/identity
-rows are not rewritten. A registry without hooks remains compatible with the
-earlier config schema; a prior runtime does not understand the new registry
-field or action. If deliberately downgrading, prepare an old-compatible
-private registry without hooks, preserve the journal, and do not submit
-backend assertion plans to the old runtime. Keep the private journal
-across upgrades and do not restore an older snapshot over newer evidence.
+Scenario tables, including source bindings for backend assertions, are part
+of the same private SQLite journal. Follow the [journal migration and
+recovery rules](STATE.md#journal-migration-and-recovery) and
+[backup/restore rules](STATE.md#private-state-backup-and-restore). Older
+runtimes may reject newer journal versions, registry fields or actions;
+removing a hook field does not establish downgrade compatibility. Preserve
+the private journal across upgrades and do not restore an older snapshot
+over newer evidence without reconciling intervening operations.
 Scenario step evidence can contain message content; protect it like the
 core journal, never put secrets or private results into GitHub or general
 logs. No automatic data deletion.
@@ -570,11 +584,17 @@ does not enroll accounts or provision/rotate/delete bots.
 
 Offline tests exercise the independently published backend fixture,
 strict assertion results, configuration and recovery, and the same
-CLI/REST/native MCP paths. They do not establish live Telegram qualification
-of a backend assertion journey. Live multi-account concurrency, richer media/delete behavior, interactive UX
-and actual remote ChatGPT acceptance are recorded separately in the [release evidence](https://github.com/AChWorks/telyx/releases).
-Synthetic scope coverage is not proof of live multi-account/Test Network
-behavior or every provider variant.
+CLI/REST/native MCP paths. Offline evidence alone does not establish live
+Telegram qualification. Actual installed/hosted callback coordination and
+independently correlated application-fixture evidence are recorded in
+[Issue #28](https://github.com/AChWorks/telyx/issues/28); representative
+installed and remote ChatGPT acceptance is recorded in
+[Issue #27](https://github.com/AChWorks/telyx/issues/27). See the
+[release evidence](https://github.com/AChWorks/telyx/releases) for published
+versions and the [roadmap](https://github.com/AChWorks/telyx/issues/29) for
+subsequent integrated evidence and remaining paths. These specific native
+journeys do not establish every provider variant, real multi-human
+workflow, consumer application or graphical client behavior.
 
 
 ## Retention and scenario recovery
