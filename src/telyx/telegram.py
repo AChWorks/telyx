@@ -23,7 +23,8 @@ from .store import encode, now, digest
 from .native_payload import native_media, verify_payload
 from .native_file_content import media_metadata as _media_metadata, media_summary, verify_file_content, prepare_file, native_audio_attributes
 from .peers import (peer_id, peer_fields, peer_namespace, matches_context,
-                    sent_by_actor, owned_outgoing, iter_dialog_identities, describe_peer, ResolvedNativePeer)
+                    sent_by_actor, owned_outgoing, iter_dialog_identities, describe_peer, ResolvedNativePeer,
+                    forward_metadata)
 from .native_membership import read_membership, read_invite, membership_request, change_membership, join_invite
 from .native_account import read_profile, update_profile, read_contacts, contact_reference, change_contact
 from .native_business import deliver_shortcut,quick_reply_selection
@@ -34,6 +35,7 @@ from .native_authorizations import prepare_current_logout
 from .native_account_settings import (read_account_setting, change_account_setting,
                                       SETTINGS_MUTATIONS, setting_peer_ids)
 from .native_participants import read_participant, list_participants, subject_reference, change_admin, change_participant
+from .native_admin_log import list_admin_log
 from .native_chats import (read_chat, change_chat, prepare_creation, change_reactions,
                            convert_chat, read_chat_links, change_discussion)
 from .native_topics import (list_topics, read_topic, change_topic, send_topic_message,
@@ -164,28 +166,6 @@ def media_groups(messages):
     if len(groups) == 1 and len(groups[0]["message_ids"]) < 2:
         raise TelyxError("unconfirmed_album_result")
     return groups
-
-
-def forward_metadata(header):
-    """Project actual native origin evidence, not a guessed sender."""
-    if not isinstance(header, types.MessageFwdHeader):
-        return None
-    result = {"origin": ("peer" if header.from_id is not None else
-                         "hidden" if header.from_name is not None else "unspecified")}
-    for name in ("from_id", "saved_from_peer", "saved_from_id"):
-        value = getattr(header, name, None)
-        if value is not None:
-            result[name] = peer_id(value)
-    for name in ("from_name", "channel_post", "post_author", "saved_from_msg_id",
-                 "saved_from_name", "imported", "saved_out", "psa_type"):
-        value = getattr(header, name, None)
-        if value is not None:
-            result[name] = value
-    for name in ("date", "saved_date"):
-        value = getattr(header, name, None)
-        if value is not None:
-            result[name] = value.isoformat()
-    return result
 
 
 def serialize_message(message, network, user_id, chat_id, *, peer_kind=None):
@@ -968,6 +948,10 @@ class TelegramAccount:
     async def chat_photo_history(self,req):
         client,entity,actor,check=await self.participant_context(req.target)
         return await read_chat_photo(client,entity,actor,req,"chat_photo_history",check)
+
+    async def chat_admin_log_list(self, req, authorize):
+        client, entity, actor, check = await self.participant_context(req.target)
+        return await list_admin_log(client, entity, actor, req, check, authorize)
 
     async def chat_inspect(self, req):
         client, entity, actor, check = await self.participant_context(req.target)

@@ -874,6 +874,27 @@ class Core:
                 return {"ok": True, "result": self.observations.diagnostics(req)}
             if method == "identity":
                 return await self.verify_identity(req,method)
+            if method == "chat_admin_log_list":
+                authorize = self.route_authorizer(req, method)
+                for mid in req.admin_ids or []:
+                    authorize(mid)
+                result = await session.chat_admin_log_list(req, authorize)
+                authorize()
+                visible = []
+                for row in result["events"]:
+                    try:
+                        for mid in row["related_peer_ids"]:
+                            authorize(mid)
+                    except TelyxError as exc:
+                        if exc.details["kind"] != "authority_peer_denied":
+                            raise
+                    else:
+                        visible.append(row)
+                if len(visible) != len(result["events"]):
+                    result["peer_selection_partial"] = True
+                result["events"] = visible
+                self.authority.check_related_evidence(req, method, method, result)
+                return {"ok": True, "result": result}
             if method in ("invite_admin_list","invite_admin_link","invite_admin_owners","invite_admin_importers"):
                 result=await session.invite_admin_read(method,req)
                 self.guard_evidence(req)

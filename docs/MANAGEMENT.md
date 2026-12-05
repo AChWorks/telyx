@@ -339,6 +339,53 @@ explicit rights changes. A pending request decision first verifies the exact
 request, then checks its absence and resulting membership; unknown snapshots
 cannot prove absence.
 
+### Native recent administrative actions
+
+Use `chat_admin_log_list` for the [native Admin Log](https://core.telegram.org/api/recent-actions)
+of a selected supergroup or broadcast channel. The actual provider account
+and permissions determine availability; an application grant does not
+make the account an administrator. Basic groups are not this native
+resource. No mutation or implicit association is performed.
+
+Supply optional `query`, `filters` (native flag names from capabilities),
+`admin_ids` (exact user IDs), exclusive `before_id` / `after_id` event
+bounds, and `limit`. Event IDs are distinct from message IDs. Native
+request windows do not cap total traversal. Use `next_before_id` with
+the same filters and lower bound until `complete` is true. If exactly
+the requested number of events is returned, another page may be needed.
+Unknown, duplicate, out-of-range or inconsistent native page identities
+are not certified as successful coverage. The
+`admin_log_page_unconfirmed` error distinguishes duplicate events,
+unhonored before/after bounds, actor-filter mismatch and an exceeded
+native request window; it does not silently discard those rows or claim
+that the requested interval is complete.
+
+Each event contains the native action kind, event ID, provider date,
+actor ID, related peer IDs and projected details. Before/after settings,
+roles, invite digest references, topic and historical message snapshots
+are returned where native evidence is available. `detail_status`
+describes the supported projection, not a promise of all raw TL fields;
+unavailable/partial details are explicit. Historical edited or deleted
+messages contain provider-supplied text, formatting, metadata and
+identity evidence where available. They are not live messages, callback
+handles, downloadable media or a content-protection bypass. No raw
+access hashes, file references or native private invite links are
+returned. A missing historical snapshot is not an empty message.
+Explicit private invitation URLs and named URL credentials are redacted
+in projected historical text and URL entities even when the invitation
+event is not in the selected page. Ordinary public links and unrelated
+URL parameters are preserved; redacted text retains its original-offset
+diagnostic. No credential index is retained across requests.
+
+Custom Access applies to the selected chat, requested admins and every
+projected related identity. Events involving out-of-grant peers are
+omitted with `peer_selection_partial=true`; the provider cursor is
+preserved even if an entire page is hidden. `complete` describes native
+range exhaustion, not completeness of a filtered view or all Telegram
+history. Retained scenario results are reauthorized against the current
+method and related-peer grants. The method does not persist new local
+observation events; scenario evidence uses the existing retention model.
+
 ### Group and channel lifecycle
 
 Group/channel/forum creation is account-scoped. It requires a verified

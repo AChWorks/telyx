@@ -420,6 +420,16 @@ _CREDENTIAL_FIELDS = frozenset({
 })
 
 
+def _url_parameters(parameters):
+    """Yield raw values and their offsets without changing the URL spelling."""
+    offset = 0
+    for pair in parameters.split("&"):
+        key, separator, value = pair.partition("=")
+        if separator and value:
+            yield unquote_plus(key).casefold(), offset + len(key) + 1, value
+        offset += len(pair) + 1
+
+
 def url_credentials(url):
     """Collect explicitly named credentials without opening/normalizing the URL."""
     try:
@@ -431,57 +441,234 @@ def url_credentials(url):
         values.add(parsed.password)
         values.add(unquote(parsed.password))
     for parameters in (parsed.query, parsed.fragment):
-        for pair in parameters.split("&"):
-            key, separator, value = pair.partition("=")
-            if separator and value and unquote_plus(key).casefold() in _CREDENTIAL_FIELDS:
+        for key, _, value in _url_parameters(parameters):
+            if key in _CREDENTIAL_FIELDS:
                 values.update((value, unquote_plus(value)))
     values.discard("")
     return values
 
 
-def redact_projected_links(document):
-    """Redact explicit URL credentials in content while preserving schema keys.
+# Explicit URI syntax in prose, including the schemeless Telegram forms
+# accepted by normalize_invite. Do not guess that arbitrary words are URLs.
+_TELEGRAM_URL = re.compile(r"^(?:t\.me|telegram\.me|telegram\.dog)/", re.IGNORECASE)
+_URL_PREFIX = r"(?<![\w./@-])(?:[a-z][a-z0-9+.-]*://|(?:t\.me|telegram\.me|telegram\.dog)/)"
+_URL_START = re.compile(_URL_PREFIX, re.IGNORECASE)
+_TEXT_URL = re.compile(_URL_PREFIX + r"""[^\s<>"'\x60\u2018\u2019\u201c\u201d]+""", re.IGNORECASE)
+_PROSE_END = ".,;!?)]}"
+
+
+def _trim_prose_url(url):
+    # Retain balanced brackets (IPv6 authorities) and URI parentheses.
+    closing = {")": "(", "]": "[", "}": "{"}
+    while url and url[-1] in _PROSE_END:
+        char = url[-1]
+        if char in closing and url.count(char) <= url.count(closing[char]):
+            break
+        url = url[:-1]
+    return url
+
+
+def _historical_urls(text, field):
+    explicit = field == "url" and text and not any(c.isspace() for c in text)
+    candidates = ((0, text),) if explicit else ((m.start(), m.group()) for m in _TEXT_URL.finditer(text))
+    for origin, raw in candidates:
+        # Adjacent links separated by ordinary prose punctuation are distinct
+        # URLs, not a single opaque path or credential value.
+        boundaries = [0] + [m.start() for m in _URL_START.finditer(raw)
+                            if m.start() and raw[m.start()-1] in _PROSE_END] + [len(raw)]
+        for start, end in zip(boundaries, boundaries[1:]):
+            url = raw[start:end]
+            if not explicit or len(boundaries) > 2:
+                url = _trim_prose_url(url)
+            if url:
+                yield origin + start, origin + start + len(url), url
+
+
+def _url_ranges(url):
+    """Credential value spans in one explicit URI, with decoded forms.
+
+    Reuse native invite grammar and named credential fields. Keep unrelated
+    URL components byte-for-byte, even for very short credential values.
+    Return literal nested URI candidates in noncredential parameter values
+    for the caller to inspect without decoding arbitrary embedded content.
+    """
+    from .models import normalize_invite
+
+    prefix = "https://" if _TELEGRAM_URL.match(url) else ""
+    try:
+        parsed = urlsplit(prefix + url)
+    except ValueError:
+        return [], []
+    ranges, nested = [], []
+
+    def add(start, raw, decoded):
+        if raw:
+            ranges.append((start, start + len(raw), decoded))
+
+    scheme_end = url.find("://")
+    authority_start = 0 if prefix else scheme_end + 3 if scheme_end >= 0 else None
+    if authority_start is None and url.startswith("//"):
+        authority_start = 2
+    if authority_start is not None:
+        authority_end = authority_start + len(parsed.netloc)
+        if url[authority_start:authority_end] == parsed.netloc:
+            if parsed.password:
+                userinfo = parsed.netloc.rpartition("@")[0]
+                user, _, password = userinfo.partition(":")
+                add(authority_start + len(user) + 1, password, unquote(password))
+            # Validate the explicit invitation path with normalize_invite.
+            # Query/fragment components are independent. Percent-encoded
+            # path bytes are mapped back to the exact raw credential span.
+            if parsed.scheme in ("http", "https") and _TELEGRAM_URL.match(parsed.netloc + "/"):
+                path = parsed.path.rstrip(_PROSE_END)
+                decoded_path = unquote(path)
+                try:
+                    native = normalize_invite(prefix + url[:authority_end] + decoded_path)
+                except ValueError:
+                    pass
+                else:
+                    position = decoded_path.rfind(native)
+                    # Accepted invitation paths are ASCII. Each raw literal
+                    # or percent-encoded byte maps to one decoded character.
+                    spans = list(re.finditer(r"%[0-9a-fA-F]{2}|.", path))
+                    if position >= 0 and len(spans) == len(decoded_path):
+                        left = spans[position].start()
+                        right = spans[position + len(native) - 1].end()
+                        add(authority_end + left, path[left:right], native)
+
+    head, fragment_sep, fragment = url.partition("#")
+    base, query_sep, query = head.partition("?")
+    deep_invite = parsed.scheme == "tg" and parsed.netloc.casefold() == "join" and not parsed.path
+    for offset, parameters, is_query in (
+        (len(base) + 1, query if query_sep else "", True),
+        (len(head) + 1, fragment if fragment_sep else "", False),
+    ):
+        for key, start, value in _url_parameters(parameters):
+            if key in _CREDENTIAL_FIELDS:
+                add(offset + start, value, unquote_plus(value))
+            elif deep_invite and is_query and key == "invite":
+                try:
+                    native = normalize_invite("tg://join?invite=" + value)
+                except ValueError:
+                    continue
+                add(offset + start, value, native)
+            else:
+                # A literal redirect value may itself be an explicit private
+                # invite or credential-bearing URL. Its ordinary outer
+                # parameter name does not change that URL's meaning.
+                nested.extend((offset + start + left, item)
+                              for left, _, item in _historical_urls(value, None))
+    return ranges, nested
+
+
+def _historical_url_ranges(url):
+    # Every embedded candidate is a strict substring of the parent URI.
+    # Iterate rather than imposing a recursion-depth policy on valid text.
+    pending = [(0, url)]
+    ranges = set()
+    while pending:
+        offset, value = pending.pop()
+        found, nested = _url_ranges(value)
+        ranges.update((offset + left, offset + right, decoded) for left, right, decoded in found)
+        pending.extend((offset + start, item) for start, item in nested)
+    return sorted(ranges)
+
+
+def redact_projected_links(document, *, known_secrets=(), additional_text_fields=(),
+                           scan_text_urls=False):
+    """Redact explicit URL credentials and identified secrets while preserving schema keys.
 
     All field names and structural kind/identity values are toolkit-owned.
     A credential may be short (even "text"); it must not rename schema keys.
+    Historical projection opts into explicit URL scanning even in plain text,
+    without extending other message/interaction contracts.
     """
-    secrets = set()
-
-    def collect(value):
-        if isinstance(value, list):
-            for child in value:
-                collect(child)
-        elif isinstance(value, dict):
-            for key, child in value.items():
-                if key == "url" and isinstance(child, str):
-                    secrets.update(url_credentials(child))
-                else:
-                    collect(child)
-
-    collect(document)
-    if not secrets:
-        return document
-    ordered = sorted(secrets, key=lambda secret: (-len(secret), secret))
+    secrets = {value for value in known_secrets if isinstance(value, str) and value}
     text_fields = {"text", "url", "copy_text", "query", "placeholder", "quote_text",
                    "old_text", "language", "name", "title", "performer", "emoji",
                    "caption", "file_name", "callback_data", "chat_title", "chat_username",
                    "chat_first_name", "chat_last_name", "sender_name", "author_signature", "question", "explanation"}
+    text_fields.update(additional_text_fields)
+
+    def collect(value, field=None):
+        if isinstance(value, list):
+            for child in value:
+                collect(child, field if scan_text_urls else None)
+        elif isinstance(value, dict):
+            for key, child in value.items():
+                collect(child, key)
+        elif isinstance(value, str):
+            if scan_text_urls and field in text_fields:
+                for _, _, url in _historical_urls(value, field):
+                    for start, end, decoded in _historical_url_ranges(url):
+                        secrets.update((url[start:end], decoded))
+            elif field == "url":
+                secrets.update(url_credentials(value))
+
+    collect(document)
+    secrets.discard("")
+    if not secrets:
+        return document
+    ordered = sorted(secrets, key=lambda secret: (-len(secret), secret))
 
     def mask(text):
         # Never cache credential-containing regexes or re-process markers.
         pieces = [(False, text)]
+
+        def split(piece, secret):
+            if not scan_text_urls:
+                return piece.split(secret)
+            # Historical text can contain unrelated words sharing a very
+            # short opaque value. Mask confirmed standalone copies, not
+            # arbitrary substrings of ordinary words. URL credentials
+            # themselves are masked by exact component spans below.
+            def token_char(char):
+                return char.isalnum() or char in "_-"
+            parts = []
+            last = search = 0
+            while (index := piece.find(secret, search)) >= 0:
+                end = index + len(secret)
+                search = end
+                if ((index and token_char(piece[index - 1]) and token_char(secret[0]))
+                        or (end < len(piece) and token_char(piece[end]) and token_char(secret[-1]))):
+                    continue
+                parts.append(piece[last:index])
+                last = end
+            parts.append(piece[last:])
+            return parts
+
         for secret in ordered:
             updated = []
             for masked, piece in pieces:
                 if masked:
                     updated.append((True, piece))
                 else:
-                    for index, part in enumerate(piece.split(secret)):
+                    for index, part in enumerate(split(piece, secret)):
                         if index:
                             updated.append((True, "[redacted credential]"))
                         updated.append((False, part))
             pieces = updated
         return "".join(piece for _, piece in pieces)
+
+    def mask_historical(text, field):
+        parts = []
+        last = 0
+        for start, end, url in _historical_urls(text, field):
+            parts.append(mask(text[last:start]))
+            previous = 0
+            merged = []
+            for left, right, _ in _historical_url_ranges(url):
+                if merged and left <= merged[-1][1]:
+                    merged[-1] = (merged[-1][0], max(merged[-1][1], right))
+                else:
+                    merged.append((left, right))
+            for left, right in merged:
+                parts.extend((url[previous:left], "[redacted credential]"))
+                previous = right
+            parts.append(url[previous:])
+            last = end
+        parts.append(mask(text[last:]))
+        return "".join(parts)
 
     def project(value, field=None):
         if isinstance(value, dict):
@@ -489,7 +676,7 @@ def redact_projected_links(document):
         if isinstance(value, list):
             return [project(child, field) for child in value]
         if isinstance(value, str) and field in text_fields:
-            return mask(value)
+            return mask_historical(value, field) if scan_text_urls else mask(value)
         return value
 
     return project(document)
