@@ -118,11 +118,17 @@ def plan_journal(db, policy, stamp):
     # historical intent cannot establish that no artifact is needed.
     protected_artifacts = set()
     hold_artifacts = bool(unresolved_runs)
-    for (raw_intent,) in db.execute(
-            "SELECT intent FROM operations WHERE outcome NOT IN ('confirmed','provider_rejected')"):
+    for raw_intent, raw_response in db.execute(
+            "SELECT intent,response FROM operations WHERE outcome NOT IN ('confirmed','provider_rejected')"):
         intent = json.loads(raw_intent) if raw_intent else None
         if not intent:
             hold_artifacts = True
+        elif intent.get("action") in ("operator_contacts_export", "operator_contacts_export_abort"):
+            # A private export may already have sealed its data even when
+            # native finalization or the terminal journal write was lost.
+            progress = (json.loads(raw_response).get("progress") or {})
+            if progress.get("artifact") is not None:
+                protected_artifacts.add(ArtifactRef.model_validate(progress["artifact"]).name)
         elif "content_files" in intent:
             files=intent["content_files"]
             if not isinstance(files,list):

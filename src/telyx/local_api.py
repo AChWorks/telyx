@@ -237,6 +237,16 @@ def verify_response(method, payload, status, value):
                 or type(result.get("identity_invalidated")) is not bool
                 or result.get("basis")!="native_logout_acknowledgement"):
             raise ResponseMismatch("session_logout_mismatch")
+    if method in ("operator_contacts_export_read", "operator_contacts_export_delete") and value["ok"]:
+        result = value.get("result")
+        if not isinstance(result, dict) or result.get("artifact") != payload.get("artifact"):
+            raise ResponseMismatch("phonebook_artifact_identity_mismatch")
+        if method == "operator_contacts_export_read":
+            from .native_phonebook import FORMAT
+            if result.get("format") != FORMAT or not isinstance(result.get("contacts"), list):
+                raise ResponseMismatch("phonebook_artifact_format_mismatch")
+        elif type(result.get("removed")) is not bool:
+            raise ResponseMismatch("phonebook_artifact_removal_mismatch")
     if method == "target_reconcile" and (value["ok"] or "operation_id" in value):
         if value.get("operation_id") != payload.get("operation_id") or not isinstance(value.get("operation_id"), str):
             raise ResponseMismatch("operation_id_mismatch")
@@ -282,9 +292,10 @@ async def request(state, method, payload=None, *, operator=False):
     # No retries across transport uncertainty. Mutations must retain their operation ID.
     unknown = local_write = False
     if method != "status":
-        from .models import DURABLE_OPERATIONS, PRIVATE_DURABLE_OPERATIONS, CORE_METHODS
+        from .models import DURABLE_OPERATIONS, PRIVATE_DURABLE_OPERATIONS, CORE_METHODS, PRIVATE_PHONEBOOK_METHODS
         unknown = method in DURABLE_OPERATIONS | PRIVATE_DURABLE_OPERATIONS
-        local_write = method in CORE_METHODS and CORE_METHODS[method].effect == "local_write"
+        spec = CORE_METHODS.get(method) or PRIVATE_PHONEBOOK_METHODS.get(method)
+        local_write = spec is not None and spec.effect == "local_write"
     phase = "request"
     status = None
     socket_name = OPERATOR_SOCKET if operator else API_SOCKET

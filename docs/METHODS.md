@@ -93,6 +93,11 @@ See [native management](MANAGEMENT.md), [interaction contracts](INTERACTIONS.md)
 | invite_join_reference | network/account, operation_id, source_account, source_target, invite_ref and optional admin_id; use exact native invitation from an authorized chat on the same network without handling the private link manually |
 | account_operation, account_operation_list | network/account; original operation_id or optional outcome/action/time/offset/limit filters |
 
+The separate [private native phonebook workflow](MANAGEMENT.md#private-native-phonebook-management)
+uses the owner socket and `operator-call` for explicit import, selected phone
+removal, contacts-only export, private artifact retrieval/removal and Takeout
+recovery. Its raw data and operations are not delegated methods.
+
 ## Peers, targets and dialogs
 
 | Method | Scope and selected argument / behavior notes |

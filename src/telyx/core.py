@@ -25,6 +25,8 @@ from .models import INTERACTION_READS, INTERACTION_MUTATIONS, INTERACTION_ACTION
 from .bot_api import redact, redact_json
 from .bot_actor import BotActor
 from .models import BOT_ACTOR_METHODS, BOT_ACTOR_MUTATIONS, PEER_FILE_MUTATIONS, ACCOUNT_FILE_MUTATIONS, ScopedArtifact
+from .models import AccountOperation, PRIVATE_PHONEBOOK_METHODS, PRIVATE_PHONEBOOK_MUTATIONS, PRIVATE_DURABLE_OPERATIONS
+from .native_phonebook import read_export
 from .native_folders import visible_folders, PEER_LISTS
 from .native_account_settings import SETTINGS_READS
 from .native_authorizations import is_logout_acknowledgement, logout_acknowledgement_result
@@ -429,6 +431,20 @@ class Core:
     def artifacts(self,req,scope):
         return ArtifactStore(self.state,self.artifact_namespace(req,scope))
 
+    def phonebook_session_key(self, req):
+        # The owner/account/session association survives an exact backup
+        # restore, but does not follow an unrelated adopted session.
+        self.guard_account(req)
+        account = self.accounts[req.account]
+        scope = encode([req.network, req.account, None])
+        identity = self.journal.recorded_identity(scope, verified=True, account_only=True)
+        physical_key = binding_config(account, "user", self.session_files[req.account])
+        anchor = self.journal.session_artifact_key(binding_scope(req.network, req.account, "user"), physical_key)
+        return digest(["private_phonebook", scope, identity["user_id"], anchor])
+
+    def phonebook_artifacts(self, req):
+        return ArtifactStore(self.state, self.phonebook_session_key(req))
+
     def route_authorizer(self,req,method):
         def authorize(mid=None):
             self.guard_evidence(req)
@@ -542,6 +558,24 @@ class Core:
                 req=model.model_validate(payload)
                 stage="session_logout"
                 return await self.logout_session(req)
+            if method in PRIVATE_PHONEBOOK_METHODS:
+                if not is_operator():
+                    raise TelyxError("operator_required")
+                model = PRIVATE_PHONEBOOK_METHODS[method].model
+                req = model.model_validate(payload)
+                session = self.select_account(req)
+                scope = encode([req.network, req.account, None])
+                stage = method
+                if method in PRIVATE_PHONEBOOK_MUTATIONS:
+                    return await self.mutate(method, req, session, scope)
+                async with self._artifact_lock:
+                    store = self.phonebook_artifacts(req)
+                    if method == "operator_contacts_export_read":
+                        result = await disk_io(read_export, store, req.artifact)
+                    else:
+                        result = await disk_io(store.delete, req.artifact)
+                    self.guard_account(req)
+                return {"ok": True, "result": result}
             if method == "operator_access_set":
                 if not is_operator():
                     raise TelyxError("operator_required")
@@ -656,7 +690,8 @@ class Core:
                         except TelyxError:
                             return False
                     return {"ok":True,"result":self.journal.list_operations(
-                        scope, req, None, visible_record=visible)}
+                        scope, req, None, visible_record=visible,
+                        excluded_actions=() if is_operator() else PRIVATE_DURABLE_OPERATIONS)}
                 if method=="folder_list":
                     result=await session.folder_list()
                     visible_folders(result,lambda mid:self.authority.check(req,method,marked_id=mid))
@@ -1341,7 +1376,7 @@ class Core:
                 raise TelyxError("scenario_not_active")
         source_scope = None
         source_key = None
-        account_only = method in ACCOUNT_MUTATIONS
+        account_only = method in ACCOUNT_MUTATIONS | PRIVATE_PHONEBOOK_MUTATIONS
         guard = self.guard_account if account_only else self.guard_evidence
         source_method=method
         source_session=None
@@ -1463,6 +1498,27 @@ class Core:
                     intent.update(action=method,source_account=req.source_account,
                                   source_folder_id=req.source_folder_id,source_identity=source_identity,
                                   source_peer_ids=source_peer_ids)
+                elif method in PRIVATE_PHONEBOOK_MUTATIONS:
+                    async def publish(ref, content):
+                        async with self._artifact_lock:
+                            check_account_authority(None)
+                            store = self.phonebook_artifacts(req)
+                            await disk_io(store.put, ref, 0, content)
+                            check_account_authority(None)
+
+                    def previous():
+                        parent = AccountOperation(network=req.network, account=req.account,
+                                                  operation_id=req.export_operation_id)
+                        result = self.operation_result(parent, scope, access_method=method)
+                        if result is None:
+                            raise TelyxError("unknown_operation")
+                        return result
+
+                    invoke, intent = await session.prepare_phonebook(method, req, check_account_authority,
+                        progress=lambda value:self.journal.progress(req.operation_id,value),
+                        publish=publish, previous=previous,
+                        session_key=lambda:self.phonebook_session_key(req),
+                        parent_progress=lambda value:self.journal.progress(req.export_operation_id,value,reconciliation=True))
                 else:
                     invoke, intent = await session.prepare_account(method, req, check_account_authority,
                         progress=lambda value:self.journal.progress(req.operation_id,value))
@@ -1670,7 +1726,7 @@ class Core:
             identity = self.journal.recorded_identity(scope, verified=True, account_only=account_only)
             resource = (intent.get("marked_id") or ("invite", intent["invite_sha256"])
                         if method in ("invite_join","invite_join_reference") else
-                        "contacts" if method in ("contact_add","contact_remove","close_friends_set","contact_note_set") else
+                        "contacts" if method in PRIVATE_PHONEBOOK_MUTATIONS or method in ("contact_add","contact_remove","close_friends_set","contact_note_set") else
                         ("blocklist",req.kind) if method=="block_set" else
                         "chat_create" if method=="chat_create" else
                         "folders" if method.startswith("folder_") else
@@ -1724,6 +1780,7 @@ class Core:
                 profile_effect=method == "account_profile_update" or method.startswith("account_username_"),
                 appearance_effect=method in ("account_profile_color_set","chat_profile_color_set","account_profile_tab_set","chat_profile_tab_set","account_profile_music_set"),
                 contact_effect=method in ("contact_add","contact_remove","block_set","contact_note_set"),
+                phonebook_effect=method in PRIVATE_PHONEBOOK_MUTATIONS,
                 authorization_effect=method in ("account_authorization_set","account_authorization_revoke"),
                 interaction_effect=method in INTERACTION_MUTATIONS or method.startswith("quick_reply_") or method in ("account_default_reaction_set","saved_message_tags_set","saved_tag_title_set"))}
             # A rejected later BotFather/album group says nothing conclusive

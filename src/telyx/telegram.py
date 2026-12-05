@@ -27,6 +27,7 @@ from .peers import (peer_id, peer_fields, peer_namespace, matches_context,
                     forward_metadata)
 from .native_membership import read_membership, read_invite, membership_request, change_membership, join_invite
 from .native_account import read_profile, update_profile, read_contacts, contact_reference, change_contact
+from .native_phonebook import prepare_phonebook
 from .native_business import deliver_shortcut,quick_reply_selection
 from .native_saved import SAVED_READS,read_saved
 from .native_privacy import DIALOG_PRIVACY_MUTATIONS,read_peer_settings,change_dialog_privacy,verify_transfer_allowed
@@ -257,7 +258,7 @@ def serialize_message(message, network, user_id, chat_id, *, peer_kind=None):
     return projected
 
 
-def provider_error(exc, *, membership_effect=False, profile_effect=False, contact_effect=False, authorization_effect=False, interaction_effect=False, appearance_effect=False):
+def provider_error(exc, *, membership_effect=False, profile_effect=False, contact_effect=False, authorization_effect=False, interaction_effect=False, appearance_effect=False, phonebook_effect=False):
     # Explicit provider rejection is distinct from timeout/unknown delivery.
     # A callback timeout is NOT proof that the bot did nothing.
     definitive = (
@@ -316,6 +317,9 @@ def provider_error(exc, *, membership_effect=False, profile_effect=False, contac
         definitive += (errors.HashInvalidError,errors.FreshResetAuthorisationForbiddenError)
     if contact_effect:
         definitive += (errors.UserIdInvalidError,errors.FirstNameInvalidError,errors.UserPrivacyRestrictedError)
+    if phonebook_effect:
+        definitive += (errors.PhoneNumberInvalidError, errors.ContactIdInvalidError,
+                       errors.FirstNameInvalidError, errors.TakeoutInitDelayError)
     # New native error identifiers can precede generated SDK classes.
     # Keep exact documented rejection identifiers, not arbitrary provider text.
     topic_error=(getattr(exc,"message",None) if isinstance(exc,errors.RPCError)
@@ -1235,6 +1239,20 @@ class TelegramAccount:
         result = await read_invite(client, invite_hash, actor)
         check()
         return result
+
+    async def prepare_phonebook(self, method, req, authorize, *, session_key, **options):
+        client, actor, check = await self.account_context()
+
+        def current_key():
+            # Bind recovery to the verified native authorization and the
+            # restored session anchor, not to a transient path or inode.
+            key_id = getattr(getattr(client.session, "auth_key", None), "key_id", None)
+            if type(key_id) is not int:
+                raise TelyxError("authorization_current_session_unconfirmed")
+            return digest(["private_phonebook_authorization", session_key(), actor, key_id])
+
+        return await prepare_phonebook(client, method, req, check, authorize,
+            current_key=current_key, **options)
 
     async def prepare_account(self, method, req, check_authority, *, progress=None):
         client, actor, check = await self.account_context()
