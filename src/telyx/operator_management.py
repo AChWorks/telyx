@@ -6,8 +6,6 @@
 """Trusted local operator management; never exposed as a credential API."""
 from contextlib import closing
 from pathlib import Path
-import json
-import os
 import asyncio
 import sqlite3
 

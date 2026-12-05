@@ -12,16 +12,13 @@ from telethon.tl.types import communities
 
 from telyx.config import AccountAccess
 from telyx.peers import peer_id
-from test_peer_contexts import ContextTests,CHANNEL,SUPERGROUP,OTHER_CHANNEL,HUMAN
-from test_chat_management import channel_full,ACCOUNT,PHOTO
+from fixture_peers import ContextFixture,CHANNEL,SUPERGROUP,OTHER_CHANNEL,HUMAN
+from fixture_chats import channel_full,ACCOUNT,PHOTO
 
 STAMP=datetime(2026,12,3,tzinfo=timezone.utc)
 
 
-class CommunityManagementTests(unittest.IsolatedAsyncioTestCase):
-    asyncSetUp=ContextTests.asyncSetUp
-    asyncTearDown=ContextTests.asyncTearDown
-    call=ContextTests.call
+class CommunityManagementTests(ContextFixture, unittest.IsolatedAsyncioTestCase):
 
     async def fixture(self,mode="normal",count=0):
         self.core.accounts["alice"].ai_access=AccountAccess(mode="full_management")
@@ -324,6 +321,3 @@ class CommunityManagementTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(r["ok"],r)
         self.assertEqual(r["result"]["state"],"unknown")
         self.assertIsNone(r["result"]["is_member"])
-
-
-del ContextTests

@@ -9,8 +9,8 @@ from pathlib import Path
 
 from telyx.core import Core
 from telyx.store import binding_scope
-from test_core import config, SCOPE
-from test_scenario import JourneySession, journey, ref, step
+from fixture_core import config, SCOPE
+from fixture_scenarios import JourneySession, journey, ref, step
 
 
 class ScenarioReuseTests(unittest.IsolatedAsyncioTestCase):

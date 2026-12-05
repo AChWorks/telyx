@@ -10,7 +10,7 @@ import unittest
 from datetime import datetime,timedelta,timezone
 from unittest.mock import Mock
 from hashlib import sha256
-from test_media import CONTENT, CONTENT64, document, photo
+from fixture_media import CONTENT, CONTENT64, document, photo
 
 from telethon import errors,functions,types
 
@@ -18,10 +18,10 @@ from telyx.config import AccountAccess
 from telyx.peers import peer_id
 from telyx.core import Core
 from telyx.native_interactions import option_ref
-import test_peer_contexts
-from test_peer_contexts import NativeContextSession,HUMAN,OTHER_CHANNEL,native_message
-from test_chat_management import ACCOUNT,PHOTO
-from test_scenario import ref,step
+import fixture_peers
+from fixture_peers import NativeContextSession,HUMAN,OTHER_CHANNEL,native_message
+from fixture_chats import ACCOUNT,PHOTO
+from fixture_scenarios import ref,step
 
 STAMP=datetime(2026,12,3,tzinfo=timezone.utc)
 PEER=types.PeerUser(HUMAN.id)
@@ -37,10 +37,7 @@ def updates(*rows):
     return types.Updates(list(rows),[],[],STAMP,1)
 
 
-class NativeInteractionTests(unittest.IsolatedAsyncioTestCase):
-    asyncSetUp=test_peer_contexts.ContextTests.asyncSetUp
-    asyncTearDown=test_peer_contexts.ContextTests.asyncTearDown
-    call=test_peer_contexts.ContextTests.call
+class NativeInteractionTests(fixture_peers.ContextFixture, unittest.IsolatedAsyncioTestCase):
 
     def fixture(self):
         self.core.accounts["alice"].ai_access=AccountAccess(mode="full_management")
@@ -513,8 +510,8 @@ class NativeInteractionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(calls),before)
 
     async def test_send_as_inventory_update_and_related_authority(self):
-        from test_peer_contexts import CHANNEL
-        from test_chat_management import channel_full
+        from fixture_peers import CHANNEL
+        from fixture_chats import channel_full
         self.fixture()
         chosen=types.PeerUser(101)
         calls=[]

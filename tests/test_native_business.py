@@ -8,20 +8,17 @@ import copy
 import unittest
 from unittest.mock import Mock
 from hashlib import sha256
-from test_media import CONTENT, CONTENT64, document, photo
+from fixture_media import CONTENT, CONTENT64, document, photo
 from telethon import functions,types
 from telyx.config import AccountAccess
 from telyx.peers import peer_id
-import test_peer_contexts
-from test_peer_contexts import HUMAN,OTHER_CHANNEL,native_message
-from test_chat_management import ACCOUNT
+import fixture_peers
+from fixture_peers import HUMAN,OTHER_CHANNEL,native_message
+from fixture_chats import ACCOUNT
 from test_native_interactions import STAMP,page,updates
-from test_scenario import ref,step
+from fixture_scenarios import ref,step
 
-class NativeBusinessTests(unittest.IsolatedAsyncioTestCase):
-    asyncSetUp=test_peer_contexts.ContextTests.asyncSetUp
-    asyncTearDown=test_peer_contexts.ContextTests.asyncTearDown
-    call=test_peer_contexts.ContextTests.call
+class NativeBusinessTests(fixture_peers.ContextFixture, unittest.IsolatedAsyncioTestCase):
 
     def fixture(self):
         self.core.accounts["alice"].ai_access=AccountAccess(mode="full_management")

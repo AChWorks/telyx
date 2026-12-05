@@ -13,17 +13,14 @@ from telyx.config import AccountAccess
 from telyx.native_bot_interactions import shared_peer_fields
 from telyx.native_updates import normalize
 from telyx.peers import peer_id
-from test_peer_contexts import ContextTests,BOT,HUMAN,SUPERGROUP,CHANNEL,native_message
-from test_core import SCOPE
-from test_scenario import ref,step
+from fixture_peers import ContextFixture,BOT,HUMAN,SUPERGROUP,CHANNEL,native_message
+from fixture_core import SCOPE
+from fixture_scenarios import ref,step
 
 NOW=datetime(2026,12,4,tzinfo=timezone.utc)
 
 
-class NativeBotInteractionTests(unittest.IsolatedAsyncioTestCase):
-    asyncSetUp=ContextTests.asyncSetUp
-    asyncTearDown=ContextTests.asyncTearDown
-    call=ContextTests.call
+class NativeBotInteractionTests(ContextFixture, unittest.IsolatedAsyncioTestCase):
 
     def fixture(self):
         self.core.accounts["alice"].ai_access=AccountAccess(mode="full_management")
@@ -198,5 +195,3 @@ class NativeBotInteractionTests(unittest.IsolatedAsyncioTestCase):
         projected=shared_peer_fields(incoming)
         self.assertEqual(projected["shared_peer_ids"],[HUMAN.id,peer_id(CHANNEL)])
         self.assertNotIn("private",str(projected))
-
-del ContextTests

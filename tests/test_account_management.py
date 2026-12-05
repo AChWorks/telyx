@@ -13,7 +13,7 @@ from telyx.config import AccountAccess
 from telyx.core import Core
 from telyx.models import InviteInspect
 from telyx.peers import peer_id
-from test_peer_contexts import ContextTests, NativeContextSession, HUMAN, CHANNEL, OTHER_CHANNEL, native_message
+from fixture_peers import ContextFixture, NativeContextSession, HUMAN, CHANNEL, OTHER_CHANNEL, native_message
 
 
 ACCOUNT = {"network":"main","account":"alice"}
@@ -21,9 +21,7 @@ INVITE = "synthetic-private-invite"
 OTHER = "another-fixture-invite"
 
 
-class AccountManagementTests(unittest.IsolatedAsyncioTestCase):
-    asyncSetUp = ContextTests.asyncSetUp
-    asyncTearDown = ContextTests.asyncTearDown
+class AccountManagementTests(ContextFixture, unittest.IsolatedAsyncioTestCase):
 
     def grant(self, mode="full_management", **fields):
         self.core.accounts["alice"].ai_access = AccountAccess(mode=mode, **fields)
@@ -385,5 +383,3 @@ class AccountManagementTests(unittest.IsolatedAsyncioTestCase):
         self.grant("custom_access",methods=["scenario_status"],peer_ids=[peer_id(OTHER_CHANNEL)])
         denied=await self.core.dispatch("scenario_status",{"run_id":plan["run_id"]})
         self.assertEqual(denied["error"]["kind"],"authority_peer_denied")
-
-del ContextTests

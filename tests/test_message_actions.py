@@ -19,8 +19,8 @@ from telyx.message_content import TextContent
 from telyx.models import Click, DeleteMessage, EditMessage, Send
 from telyx.store import digest, encode
 from telyx.telegram import TelegramAccount, serialize_message
-from test_core import SCOPE, FakeSession, config
-from test_scenario import ref, step
+from fixture_core import SCOPE, FakeSession, config
+from fixture_scenarios import ref, step
 
 
 def native_message(mid=71, *, text="Hello", outgoing=True, peer=202, sender=None, **kwargs):

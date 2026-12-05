@@ -11,7 +11,6 @@ outbound step is journaled first; unknown outcomes are never auto-replayed.
 from __future__ import annotations
 
 import asyncio
-import json
 import os
 import re
 from pathlib import Path

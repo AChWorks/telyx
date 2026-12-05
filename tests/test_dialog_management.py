@@ -9,15 +9,12 @@ from datetime import datetime,timezone
 from telethon import errors,functions,types
 from telyx.config import AccountAccess
 from telyx.peers import peer_id
-from test_peer_contexts import ContextTests,CHANNEL,HUMAN,OTHER_CHANNEL,native_message
+from fixture_peers import ContextFixture,CHANNEL,HUMAN,OTHER_CHANNEL,native_message
 
 STAMP=datetime(2026,12,3,tzinfo=timezone.utc)
 
 
-class DialogTests(unittest.IsolatedAsyncioTestCase):
-    asyncSetUp=ContextTests.asyncSetUp
-    asyncTearDown=ContextTests.asyncTearDown
-    call=ContextTests.call
+class DialogTests(ContextFixture, unittest.IsolatedAsyncioTestCase):
 
     def fixture(self,entity=CHANNEL,mode="normal"):
         self.core.accounts["alice"].ai_access=AccountAccess(mode="full_management")
@@ -141,6 +138,3 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(r["error"]["kind"],"authority_method_denied")
         self.assertEqual(calls,[])
         self.assertTrue((await self.call("channel","dialog_read"))["ok"])
-
-
-del ContextTests

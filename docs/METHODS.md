@@ -122,7 +122,7 @@ See [native management](MANAGEMENT.md), [interaction contracts](INTERACTIONS.md)
 | membership_join, membership_leave | operation_id; ordinary verified channel/supergroup join or channel/group leave; durable result and actual readback |
 | chat_create | network/account, operation_id, kind (basic_group/supergroup/broadcast/forum), title; about for non-basic creation, explicit initial_member_ids for basic groups |
 | chat_inspect | exact native group/channel metadata and creator/forum evidence |
-| chat_configure | operation_id, field, typed value; see native chat settings below |
+| chat_configure | operation_id, field, typed value; see [native chat management](MANAGEMENT.md#membership-and-chat-management) |
 | chat_usernames_read / chat_username_check | Editable/collectible native channel/supergroup username inventory; check exact requested name without assigning it |
 | chat_username_toggle / chat_username_order | operation_id, username and active boolean or exact active username order; verify native inventory while preserving omitted aliases |
 | chat_photo_read / chat_photo_history | Current native photo/video ID, or ordinary group/channel photo service messages with limit and before_id |

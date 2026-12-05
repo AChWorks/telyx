@@ -16,9 +16,9 @@ from telyx.core import Core, operation_intent
 from telyx.models import SendPayload
 from telyx.telegram import TelegramAccount, serialize_message
 from telyx.store import encode
-from test_core import FakeSession, SCOPE, config
-from test_media import message
-from test_scenario import step, ref
+from fixture_core import FakeSession, SCOPE, config
+from fixture_media import message
+from fixture_scenarios import step, ref
 
 
 CONTACT = {"kind":"contact","phone_number":"+12025550123",

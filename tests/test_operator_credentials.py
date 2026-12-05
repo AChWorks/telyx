@@ -25,8 +25,8 @@ from telyx.operator import Operator
 from telyx.operator_credentials import CredentialFiles
 from telyx.operator_settings import BotSettingsMenu
 from telyx.terminal import Back
-from test_core import private_write
-from test_operator import scripted
+from fixture_core import private_write
+from fixture_terminal import scripted
 
 
 class CredentialTests(unittest.TestCase):

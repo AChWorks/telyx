@@ -4,30 +4,68 @@
 # Additional attribution terms: see NOTICE.
 
 name: Offline validation
+# PR runs name the actual checked-out merge commit, not just the PR head.
+run-name: Telyx validation ${{ github.sha }}
 
 on:
   push:
     branches: [main]
   pull_request:
+  merge_group:
+    types: [checks_requested]
   workflow_dispatch:
 
 permissions:
   contents: read
 
+# A new PR run covers the cumulative effective diff. Never cancel a main
+# push whose validation might not be covered by the next (e.g. docs-only) push.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      mode: ${{ steps.impact.outputs.mode }}
+      versions: ${{ steps.impact.outputs.versions }}
+      plan: ${{ steps.impact.outputs.plan }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: impact
+        name: Select validation from actual change
+        env:
+          GH_TOKEN: ${{ github.event_name == 'push' && github.token || '' }}
+        run: python3 scripts/ci_plan.py github
   python:
+    needs: plan
+    if: needs.plan.outputs.mode != 'none'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.11", "3.13"]
+        python: ${{ fromJSON(needs.plan.outputs.versions) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
       - run: python -m pip install .
       - run: python -m pip check
-      - run: python -m unittest discover -s tests -v
-      - run: python -m unittest discover -s qualification -p 'test_*.py' -v
-      - run: telyx --help
+      - name: Run selected offline tests
+        env:
+          VALIDATION_PLAN: ${{ needs.plan.outputs.plan }}
+        run: python scripts/ci_plan.py run "$VALIDATION_PLAN"
+      - if: needs.plan.outputs.mode == 'full'
+        run: telyx --help

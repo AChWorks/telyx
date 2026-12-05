@@ -15,8 +15,8 @@ from telyx.config import AccountAccess
 from telyx.core import Core
 from telyx.native_invites import invite_ref
 from telyx.peers import peer_id
-from test_core import config,private_write
-from test_peer_contexts import NativeContextSession,CHANNEL,OTHER_CHANNEL
+from fixture_core import config,private_write
+from fixture_peers import NativeContextSession,CHANNEL,OTHER_CHANNEL
 
 HASH="private-cross-account-fixture"
 LINK="https://t.me/+"+HASH

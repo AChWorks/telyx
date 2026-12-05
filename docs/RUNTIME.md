@@ -371,9 +371,9 @@ savings. Do not create another MCP adapter solely to emulate these features.
 
 For multi-step Agent or software workflows on the Telyx host, reuse the
 existing delegated Unix-socket API (`api.sock`, not `operator.sock`) in a
-single execution when practical. A separate CLI process loads the full typed
-registry and runtime dependencies for each invocation; direct HTTP avoids
-that repeated startup without changing the Core or its grants. Use the
+single execution when practical. Each concrete CLI method call loads the existing typed
+registry; help and status do not need that registry. Direct HTTP avoids
+repeated CLI startup without changing the Core or its grants. Use the
 [local API example](#install-and-configure) or a normal reusable HTTP client
 over that Unix socket. Check the application `ok`, error and outcome fields,
 and correlate original operation/run IDs for mutations and recovery; HTTP
@@ -419,9 +419,73 @@ CLI/API/MCP.
 
 ## Validation
 
+### Source ownership
+
+Use [PROJECT-SPEC.md](PROJECT-SPEC.md) for durable design and approved
+boundaries, the [roadmap](https://github.com/AChWorks/telyx/issues/29) for
+priorities and the linked active Issue for exact acceptance. Git, PRs,
+checks and releases own implementation, review and delivery evidence.
+
+| Change | Start with |
+| --- | --- |
+| Public method / schema | `models.py` (typed contracts/effects), `surface.py` (discovery), `core.py` (dispatch), `authority.py` (effective grant) |
+| Telegram provider behavior | `telegram.py` and `native_*.py` (user actor); `bot_api.py`, `bot_actor.py` and native bot helpers (bot actor) |
+| Identity / lifecycle | `config.py`, `registry.py`, `lifecycle.py`, `enrollment.py`, `private_state.py` |
+| Durable evidence / scenarios | `store.py`, `observations.py`, `artifacts.py`, `scenario.py`, `backend.py`, `predicates.py`, `retention.py`, `backup.py` |
+| Interfaces and installation | `cli.py`, `local_api.py`, `mcp_adapter.py`, `operator*.py`, `terminal.py`, `tunnel.py`, root installer and `scripts/launcher.py` |
+
+Runtime modules are under `src/telyx/`. Follow the existing owner instead of
+adding a second registry, adapter or executor. Reuse synthetic support
+modules `tests/fixture_*.py`; keep actual test cases in `tests/test_*.py`.
+Shared fixtures are not collected as tests. For new shared test helpers,
+use the same naming convention so the impact planner can follow their
+imports; uncertain new support/configuration inputs select full validation.
+Keep real-provider qualification in `qualification/`, separate from the
+offline suite.
+
+### Local development and CI
+
+Reuse a compatible virtual environment. For a source-only change, import
+the current checkout directly rather than reinstalling for every edit:
+
 ```sh
-.venv/bin/python -m unittest discover -s tests -v
-(cd qualification && ../.venv/bin/python -m unittest discover -v)
+PYTHONPATH=src:tests .venv/bin/python -m unittest -q -b test_launcher
+python3 scripts/ci_plan.py plan BASE_COMMIT HEAD_COMMIT
+```
+
+Use actual commit SHAs for the planner; it does not analyze uncommitted
+edits. Reinstall in the development environment when dependencies, package
+metadata or entry points change; use installed-package tests for installer
+and distribution changes. Do not update the live runtime just to test code.
+
+The single Offline validation workflow uses the same exact-tree planner.
+Markdown and verified Python comments (including launcher scripts) skip
+dependency/build/test jobs. Only unambiguous leading shell/configuration
+comments are skipped; other shell/configuration changes retain validation.
+Audited static terminal prompts and label tables use the related presentation tests on one
+Python version. Test/probe/fixture changes include reverse transitive fixture
+consumers; installer scripts select their dedicated tests. Shared runtime,
+dependency/configuration/CI behavior changes, removed or uncertain inputs
+use full validation on Python 3.11 and 3.13. Manual runs and merge-queue
+checks are full. Do not use skip-CI commit messages to bypass impact selection.
+
+The planner reports coverage explicitly. Only superseded cumulative PR runs
+cancel; main pushes remain independent. A merge push can reuse a successful
+PR only when the tested tree, both parents, actual recorded coverage
+(mode, Python versions, selected modules), and relevant jobs/steps prove
+the required validation. Missing, incompatible or expired evidence triggers
+validation. Native unittest buffering keeps failed-test output and avoids
+printing successful synthetic diagnostics. The repository currently has no
+required status checks; review the complete workflow result, not the plan job
+alone. Reassess skip/check semantics if protection changes. Source-bound
+reuse does not guarantee future dependency/runner identity; use full
+validation when those conditions materially change.
+
+Full local offline validation (from repository root):
+
+```sh
+PYTHONPATH=src .venv/bin/python -m unittest discover -s tests -q -b
+PYTHONPATH=src .venv/bin/python -m unittest discover -s qualification -q -b
 ```
 
 The [installed-runtime qualification](../qualification/probe_runtime.py)

@@ -12,14 +12,11 @@ from telethon import errors, functions, types
 from telyx.config import AccountAccess
 from telyx.peers import peer_id
 from telyx.native_participants import banned_fields
-from test_peer_contexts import ContextTests, HUMAN, GROUP, CHANNEL
+from fixture_peers import ContextFixture, HUMAN, GROUP, CHANNEL
 from test_native_membership import full_chat
 
 
-class ParticipantActionTests(unittest.IsolatedAsyncioTestCase):
-    asyncSetUp=ContextTests.asyncSetUp
-    asyncTearDown=ContextTests.asyncTearDown
-    call=ContextTests.call
+class ParticipantActionTests(ContextFixture, unittest.IsolatedAsyncioTestCase):
 
     def grant(self,mode="full_management",**args):
         self.core.accounts["alice"].ai_access=AccountAccess(mode=mode,**args)
@@ -236,5 +233,3 @@ class ParticipantActionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["ok"],result)
         self.grant("custom_access",methods=["scenario_status"],peer_ids=[peer_id(CHANNEL)])
         self.assertEqual((await self.core.dispatch("scenario_status",{"run_id":plan["run_id"]}))["error"]["kind"],"authority_peer_denied")
-
-del ContextTests

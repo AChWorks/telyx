@@ -20,7 +20,7 @@ from telyx.recovery import Recovery
 from telyx.retention import cleanup
 from telyx.scenario import operation_id
 from telyx.store import encode
-from test_core import config, private_write, FakeSession, SCOPE, send
+from fixture_core import config, private_write, FakeSession, SCOPE, send
 
 STAMP = datetime(2026, 12, 2, 12, tzinfo=timezone.utc)
 OLD = (STAMP - timedelta(days=100)).isoformat()

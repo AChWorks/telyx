@@ -5,7 +5,6 @@
 
 """Offline tests with actual native message/update types and synthetic effects."""
 import asyncio
-import base64
 import hashlib
 import sqlite3
 import tempfile
@@ -23,36 +22,11 @@ from telyx.models import Send, SendMedia
 from telyx.scenario import operation_id
 from telyx.store import digest, encode
 from telyx.telegram import TelegramAccount, media_summary, serialize_message
-from test_core import FakeSession, SCOPE, config
-from test_scenario import ref, step
+from fixture_core import FakeSession, SCOPE, config
+from fixture_scenarios import ref, step
 
 
-CONTENT = b"synthetic media fixture"
-CONTENT64 = base64.b64encode(CONTENT).decode()
-
-
-def media_args(operation="media", **values):
-    return {**SCOPE, "operation_id": operation, "filename": "fixture.bin",
-            "content_base64": CONTENT64, "caption": "fixture caption",
-            "force_document": True, **values}
-
-
-def document(*attributes, size=len(CONTENT), mime_type="application/octet-stream"):
-    return types.MessageMediaDocument(document=types.Document(
-        id=987, access_hash=456, file_reference=b"synthetic-reference", date=None,
-        mime_type=mime_type, size=size, dc_id=1, attributes=list(attributes)))
-
-
-def photo():
-    return types.MessageMediaPhoto(photo=types.Photo(
-        id=988, access_hash=457, file_reference=b"synthetic-reference", date=None,
-        sizes=[types.PhotoSize(type="x", w=100, h=150, size=400)], dc_id=1))
-
-
-def message(media=None, *, mid=71, peer=202, outgoing=True, text="fixture caption"):
-    return types.Message(id=mid, peer_id=types.PeerUser(peer),
-                         from_id=types.PeerUser(101 if outgoing else peer),
-                         message=text, out=outgoing, media=media)
+from fixture_media import CONTENT, CONTENT64, media_args, document, photo, message
 
 
 class NativeMediaTests(unittest.IsolatedAsyncioTestCase):

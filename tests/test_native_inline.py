@@ -7,15 +7,12 @@ import unittest
 from telethon import errors, functions, types
 
 from telyx.config import AccountAccess
-from test_peer_contexts import ContextTests, BOT, HUMAN, native_message
-from test_scenario import ref, step
-from test_core import SCOPE
+from fixture_peers import ContextFixture, BOT, HUMAN, native_message
+from fixture_scenarios import ref, step
+from fixture_core import SCOPE
 
 
-class InlineTests(unittest.IsolatedAsyncioTestCase):
-    asyncSetUp=ContextTests.asyncSetUp
-    asyncTearDown=ContextTests.asyncTearDown
-    call=ContextTests.call
+class InlineTests(ContextFixture, unittest.IsolatedAsyncioTestCase):
 
     async def query(self,target="human"):
         self.core.accounts["alice"].ai_access=AccountAccess(mode="full_management")
@@ -177,8 +174,6 @@ class InlineTests(unittest.IsolatedAsyncioTestCase):
         result=await self.call("human","inline_result_send",operation_id="expired",**args)
         self.assertEqual(result["outcome"],"provider_rejected",result)
 
-
-del ContextTests
 
 
 class RichInlineEvidenceTests(unittest.TestCase):

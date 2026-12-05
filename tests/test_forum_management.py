@@ -9,15 +9,12 @@ from datetime import datetime,timezone
 from telethon import errors,functions,types
 from telyx.config import AccountAccess
 from telyx.peers import peer_id
-from test_peer_contexts import ContextTests,SUPERGROUP,OTHER_CHANNEL,BOT
+from fixture_peers import ContextFixture,SUPERGROUP,OTHER_CHANNEL,BOT
 
 STAMP=datetime(2026,12,3,tzinfo=timezone.utc)
 
 
-class ForumManagementTests(unittest.IsolatedAsyncioTestCase):
-    asyncSetUp=ContextTests.asyncSetUp
-    asyncTearDown=ContextTests.asyncTearDown
-    call=ContextTests.call
+class ForumManagementTests(ContextFixture, unittest.IsolatedAsyncioTestCase):
 
     def fixture(self,mode="normal",count=0,entity=SUPERGROUP):
         self.core.accounts["alice"].ai_access=AccountAccess(mode="full_management")
@@ -193,6 +190,3 @@ class ForumManagementTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(denied["error"]["kind"],"authority_method_denied")
         self.assertTrue((await self.call("supergroup","topic_read",topic_id=1001))["ok"])
         self.assertEqual(sum(isinstance(c,functions.messages.CreateForumTopicRequest) for c in calls),1)
-
-
-del ContextTests

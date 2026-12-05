@@ -12,15 +12,12 @@ from telethon import functions,types,errors
 from telyx.config import AccountAccess
 from telyx.native_invites import invite_ref
 from telyx.peers import peer_id
-from test_peer_contexts import ContextTests,CHANNEL,HUMAN
+from fixture_peers import ContextFixture,CHANNEL,HUMAN
 
 STAMP=datetime(2026,12,3,tzinfo=timezone.utc)
 
 
-class InviteHistoryTests(unittest.IsolatedAsyncioTestCase):
-    asyncSetUp=ContextTests.asyncSetUp
-    asyncTearDown=ContextTests.asyncTearDown
-    call=ContextTests.call
+class InviteHistoryTests(ContextFixture, unittest.IsolatedAsyncioTestCase):
 
     def fixture(self,mode="normal",count=105):
         self.core.accounts["alice"].ai_access=AccountAccess(mode="full_management")
@@ -188,6 +185,3 @@ class InviteHistoryTests(unittest.IsolatedAsyncioTestCase):
         result=await self.call("channel","invite_admin_delete",operation_id="denied",invite_ref=invite_ref(rows[1]))
         self.assertEqual(result["error"]["kind"],"authority_method_denied")
         self.assertEqual(writes,[])
-
-
-del ContextTests

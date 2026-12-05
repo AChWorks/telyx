@@ -13,7 +13,7 @@ from telethon import errors,functions,types
 
 from telyx.config import AccountAccess
 from telyx.core import Core
-from test_peer_contexts import ContextTests,NativeContextSession,HUMAN
+from fixture_peers import ContextFixture,NativeContextSession,HUMAN
 
 ACCOUNT={"network":"main","account":"alice"}
 NOW=datetime(2026,12,3,tzinfo=timezone.utc)
@@ -24,9 +24,7 @@ BOT=202
 OTHER_BOT=505
 
 
-class NativeAuthorizationTests(unittest.IsolatedAsyncioTestCase):
-    asyncSetUp=ContextTests.asyncSetUp
-    asyncTearDown=ContextTests.asyncTearDown
+class NativeAuthorizationTests(ContextFixture, unittest.IsolatedAsyncioTestCase):
 
     async def call(self,method,**args):
         return await self.core.dispatch(method,{**ACCOUNT,**args})
@@ -237,6 +235,3 @@ class NativeAuthorizationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(r["ok"],r)
         self.assertEqual(await self.core.dispatch("scenario_run",plan),r)
         self.assertEqual(len(writes),1)
-
-
-del ContextTests

@@ -10,16 +10,13 @@ from datetime import datetime,timezone
 from telethon import errors,functions,types
 from telyx.config import AccountAccess
 from telyx.peers import peer_id
-from test_peer_contexts import ContextTests,SUPERGROUP,OTHER_CHANNEL
+from fixture_peers import ContextFixture,SUPERGROUP,OTHER_CHANNEL
 from test_topic_interactions import message
 
 STAMP=datetime(2026,12,3,tzinfo=timezone.utc)
 
 
-class TopicAccountStateTests(unittest.IsolatedAsyncioTestCase):
-    asyncSetUp=ContextTests.asyncSetUp
-    asyncTearDown=ContextTests.asyncTearDown
-    call=ContextTests.call
+class TopicAccountStateTests(ContextFixture, unittest.IsolatedAsyncioTestCase):
 
     def fixture(self,mode="normal"):
         self.core.accounts["alice"].ai_access=AccountAccess(mode="full_management")
@@ -154,6 +151,3 @@ class TopicAccountStateTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(r["outcome"],"provider_rejected" if mode=="rejected" else "outcome_unknown")
             self.assertEqual(await self.call("supergroup","topic_notifications_set",**args),r)
             self.assertEqual(len(writes),1)
-
-
-del ContextTests

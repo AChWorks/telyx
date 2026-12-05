@@ -20,7 +20,6 @@ import httpx2 as httpx
 
 from .config import TelyxError, state_directory, load_config
 from .diagnostic import exception_details
-from .models import DURABLE_OPERATIONS, PRIVATE_DURABLE_OPERATIONS, CORE_METHODS
 
 API_SOCKET = "api.sock"
 OPERATOR_SOCKET = "operator.sock"
@@ -182,6 +181,11 @@ def verify_response(method, payload, status, value):
     if ("error" in value and (not isinstance(error, dict) or not isinstance(error.get("kind"), str))
             or not value["ok"] and not any(key in value for key in ("error", "outcome", "status"))):
         raise ResponseMismatch("invalid_envelope")
+    # Status has no operation or scenario identity; the common envelope
+    # checks above are sufficient, without constructing the whole registry.
+    if method == "status":
+        return
+    from .models import DURABLE_OPERATIONS, PRIVATE_DURABLE_OPERATIONS
     if method=="operator_account_add" and value["ok"]:
         result=value.get("result")
         if (not isinstance(result,dict) or result.get("network")!=payload.get("network")
@@ -276,7 +280,11 @@ async def request(state, method, payload=None, *, operator=False):
     payload = payload if payload is not None else {}
     fields = payload if isinstance(payload, dict) else {}
     # No retries across transport uncertainty. Mutations must retain their operation ID.
-    unknown = method in DURABLE_OPERATIONS | PRIVATE_DURABLE_OPERATIONS
+    unknown = local_write = False
+    if method != "status":
+        from .models import DURABLE_OPERATIONS, PRIVATE_DURABLE_OPERATIONS, CORE_METHODS
+        unknown = method in DURABLE_OPERATIONS | PRIVATE_DURABLE_OPERATIONS
+        local_write = method in CORE_METHODS and CORE_METHODS[method].effect == "local_write"
     phase = "request"
     status = None
     socket_name = OPERATOR_SOCKET if operator else API_SOCKET
@@ -317,7 +325,7 @@ async def request(state, method, payload=None, *, operator=False):
         if unknown:
             value.update(outcome="outcome_unknown", operation_id=fields.get("operation_id"))
         if not unknown and (method in ("operator_account_add","operator_account_remove","operator_applications_reassign","operator_account_replace_session","operator_application_remove","operator_access_set","scenario_cancel") or
-                            method in CORE_METHODS and CORE_METHODS[method].effect == "local_write"):
+                            local_write):
             value.update(outcome="local_effect_unknown")
             if method == "target_reconcile":
                 value["operation_id"] = fields.get("operation_id")

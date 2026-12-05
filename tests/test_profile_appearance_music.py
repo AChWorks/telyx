@@ -12,8 +12,8 @@ from datetime import datetime,timezone
 from telethon import errors,functions,types,utils
 from telyx.config import AccountAccess
 from telyx.peers import peer_id
-import test_peer_contexts as ctx
-from test_chat_management import channel_full
+import fixture_peers as ctx
+from fixture_chats import channel_full
 
 ACCOUNT={"network":"main","account":"alice"}
 ACTOR=ctx.SELF.id
@@ -27,9 +27,7 @@ def song(mid,voice=False):
         [types.DocumentAttributeAudio(2,voice=voice,title="Fixture",performer="Synthetic")])
 
 
-class AppearanceMusicTests(unittest.IsolatedAsyncioTestCase):
-    asyncSetUp=ctx.ContextTests.asyncSetUp
-    asyncTearDown=ctx.ContextTests.asyncTearDown
+class AppearanceMusicTests(ctx.ContextFixture, unittest.IsolatedAsyncioTestCase):
 
     async def call(self,method,**args):
         return await self.core.dispatch(method,{**ACCOUNT,**args})

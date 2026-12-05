@@ -95,11 +95,9 @@ output.
 
 ## Offline checks
 
-```sh
-.venv/bin/python -m unittest discover -s qualification -p 'test_*.py' -v
-```
+Use the repository-root [offline validation commands](../docs/RUNTIME.md#validation) for these tests.
 
-Unit tests supply synthetic update/result data and intercept the HTTPS client; they make no network calls and cannot demonstrate live network acceptance. A Main Network pass is not a Test Network pass. A successful run of this fixture with a real user account is not by itself proof of user-client behavior, session ownership/concurrency or actual ChatGPT and Agent integration. See the [release notes](https://github.com/AChWorks/telyx/releases) and revision-bound evidence in the [capability roadmap](https://github.com/AChWorks/telyx/issues/22).
+Unit tests supply synthetic update/result data and intercept the HTTPS client; they make no network calls and cannot demonstrate live network acceptance. A Main Network pass is not a Test Network pass. A successful run of this fixture with a real user account is not by itself proof of user-client behavior, session ownership/concurrency or actual ChatGPT and Agent integration. See the [release notes](https://github.com/AChWorks/telyx/releases) and revision-bound evidence in the [v0.2.0 historical qualification inventory](https://github.com/AChWorks/telyx/issues/22).
 
 ## Self-contained workload and fault qualification
 

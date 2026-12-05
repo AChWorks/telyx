@@ -13,7 +13,7 @@ from telyx.config import AccountAccess
 from telyx.core import Core
 from telyx.native_account_settings import PRIVACY_KEYS,_OUTPUT_RULES,_INPUT_RULES
 from telyx.peers import peer_id
-from test_peer_contexts import ContextTests,NativeContextSession,HUMAN,GROUP,CHANNEL,SUPERGROUP
+from fixture_peers import ContextFixture,NativeContextSession,HUMAN,GROUP,CHANNEL,SUPERGROUP
 
 ACCOUNT={"network":"main","account":"alice"}
 NOW=datetime(2026,12,3,tzinfo=timezone.utc)
@@ -22,9 +22,7 @@ GID=peer_id(GROUP)
 SID=peer_id(SUPERGROUP)
 
 
-class AccountSettingsTests(unittest.IsolatedAsyncioTestCase):
-    asyncSetUp=ContextTests.asyncSetUp
-    asyncTearDown=ContextTests.asyncTearDown
+class AccountSettingsTests(ContextFixture, unittest.IsolatedAsyncioTestCase):
 
     async def call(self,method,**args):
         return await self.core.dispatch(method,{**ACCOUNT,**args})
@@ -320,6 +318,3 @@ class AccountSettingsTests(unittest.IsolatedAsyncioTestCase):
             r=await self.call(method,operation_id=method,**args)
             self.assertEqual(r["error"]["kind"],"invalid_request",r)
         self.assertEqual(writes,[])
-
-
-del ContextTests

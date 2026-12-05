@@ -10,16 +10,13 @@ from datetime import datetime,timezone
 from telethon import errors,functions,types
 from telyx.config import AccountAccess
 from telyx.peers import peer_id
-from test_peer_contexts import ContextTests,HUMAN,SUPERGROUP,OTHER_CHANNEL,native_message
+from fixture_peers import ContextFixture,HUMAN,SUPERGROUP,OTHER_CHANNEL,native_message
 
 STAMP=datetime(2026,12,4,tzinfo=timezone.utc)
 EFFECT="5107584321108051014"
 
 
-class DeliveryTests(unittest.IsolatedAsyncioTestCase):
-    asyncSetUp=ContextTests.asyncSetUp
-    asyncTearDown=ContextTests.asyncTearDown
-    call=ContextTests.call
+class DeliveryTests(ContextFixture, unittest.IsolatedAsyncioTestCase):
 
     def grant(self,mode="full_management",**kwargs):
         self.core.accounts["alice"].ai_access=AccountAccess(mode=mode,**kwargs)
@@ -154,4 +151,3 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
 
 
 # The imported fixture is not a second copy of its own test suite.
-del ContextTests

@@ -11,18 +11,15 @@ from unittest.mock import Mock
 from telethon import functions,types,utils
 from telyx.config import AccountAccess
 from telyx.peers import peer_id
-from test_peer_contexts import ContextTests,CHANNEL,HUMAN,OTHER_CHANNEL,native_message
-from test_chat_management import ACCOUNT,PHOTO,channel_full
+from fixture_peers import ContextFixture,CHANNEL,HUMAN,OTHER_CHANNEL,native_message
+from fixture_chats import ACCOUNT,PHOTO,channel_full
 
 STAMP=datetime(2026,12,3,tzinfo=timezone.utc)
 ACTOR=101
 OTHER=types.User(513,first_name="Second fixture",access_hash=5)
 
 
-class MessageRouteTests(unittest.IsolatedAsyncioTestCase):
-    asyncSetUp=ContextTests.asyncSetUp
-    asyncTearDown=ContextTests.asyncTearDown
-    call=ContextTests.call
+class MessageRouteTests(ContextFixture, unittest.IsolatedAsyncioTestCase):
 
     async def mono_fixture(self,admin):
         self.core.accounts["alice"].ai_access=AccountAccess(mode="full_management")
@@ -142,7 +139,7 @@ class MessageRouteTests(unittest.IsolatedAsyncioTestCase):
                 if isinstance(req,functions.messages.SendMediaRequest):
                     media=req.media
                     if isinstance(media,types.InputMediaUploadedDocument):
-                        from test_media import document
+                        from fixture_media import document
                         m.media=document()
                     else:
                         m.media=types.MessageMediaContact(media.phone_number,media.first_name,media.last_name,media.vcard,0)
@@ -217,7 +214,7 @@ class MessageRouteTests(unittest.IsolatedAsyncioTestCase):
 
 
     async def check_monoforum_artifact_authority(self,admin):
-        from test_media import CONTENT,document
+        from fixture_media import CONTENT,document
         from hashlib import sha256
         alias,mid,thread,messages,_,_=await self.mono_fixture(admin)
         for m in messages.values():
@@ -302,7 +299,7 @@ class MessageRouteTests(unittest.IsolatedAsyncioTestCase):
             "schedule_at":"2027-01-01T00:00:00+00:00"})
         self.assertEqual(await self.call(alias,"suggested_post_propose_free",**request),result)
         self.assertEqual(len(sends),1)
-        from test_media import CONTENT,CONTENT64
+        from fixture_media import CONTENT,CONTENT64
         async def convert(stream,**options):
             self.assertEqual(stream.read(),CONTENT)
             return None,types.InputMediaUploadedDocument(types.InputFile(1,1,stream.name,""),
@@ -413,6 +410,3 @@ class MessageRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.call("channel","send",**args))["error"]["kind"],"authority_peer_denied")
         self.assertEqual((await self.call("channel","operation",operation_id="explicit"))["error"]["kind"],"authority_peer_denied")
         self.assertEqual((await self.good("channel","operation_list"))["operations"],[])
-
-
-del ContextTests

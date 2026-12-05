@@ -9,14 +9,11 @@ from telethon import functions,types,errors
 from telyx.config import AccountAccess
 from telyx.native_participants import banned_fields
 from telyx.peers import peer_id
-from test_peer_contexts import ContextTests,SUPERGROUP,GROUP
-from test_chat_management import channel_full,basic_full,PHOTO
+from fixture_peers import ContextFixture,SUPERGROUP,GROUP
+from fixture_chats import channel_full,basic_full,PHOTO
 
 
-class ChatSettingsTests(unittest.IsolatedAsyncioTestCase):
-    asyncSetUp=ContextTests.asyncSetUp
-    asyncTearDown=ContextTests.asyncTearDown
-    call=ContextTests.call
+class ChatSettingsTests(ContextFixture, unittest.IsolatedAsyncioTestCase):
 
     def fixture(self,mode="normal",basic=False):
         self.core.accounts["alice"].ai_access=AccountAccess(mode="full_management")
@@ -135,6 +132,3 @@ class ChatSettingsTests(unittest.IsolatedAsyncioTestCase):
         r=await self.call("supergroup","chat_configure",operation_id="denied",field="forum",value={"enabled":True})
         self.assertEqual(r["error"]["kind"],"authority_method_denied")
         self.assertEqual(calls,[])
-
-
-del ContextTests

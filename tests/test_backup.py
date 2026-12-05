@@ -23,7 +23,7 @@ from telyx.recovery import Recovery
 from telyx.retention import cleanup
 from telyx.scenario import ScenarioRun, operation_id
 from telyx.store import digest, encode
-from test_core import config, private_write, FakeSession, SCOPE, send
+from fixture_core import config, private_write, FakeSession, SCOPE, send
 
 DATA=b"synthetic backup media"
 REF={"sha256":hashlib.sha256(DATA).hexdigest(),"size":len(DATA)}

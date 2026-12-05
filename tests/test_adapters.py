@@ -27,7 +27,7 @@ from telyx.surface import PUBLIC_METHODS, method_schema
 from telyx.lifecycle import lifecycle_intent
 from telyx.store import binding_scope, digest, encode
 from telyx.scenario import ScenarioRun, ScenarioStatus, ScenarioList, ScenarioMatrix
-from test_core import config, private_write, FakeSession, SCOPE
+from fixture_core import config, private_write, FakeSession, SCOPE
 from test_backend import configure_hook, assertion, plan as backend_plan
 from qualification.probe_bot import publish_evidence
 
@@ -46,6 +46,37 @@ async def communicate_cli(process, payload, *, timeout=10):
         await asyncio.gather(task, return_exceptions=True)
         await process.wait()
         raise
+
+
+async def batched_cli_calls(directory, cases, logs):
+    """Run the actual CLI parser, stdin/stdout and Unix API per case.
+
+    Independent cold-start and termination tests still use real one-shot
+    entrypoints. This synthetic parity matrix need not reimport hundreds of
+    Pydantic models for each invalid payload or equivalent read.
+    """
+    program = """
+import contextlib, io, json, sys
+from unittest.mock import patch
+from telyx.cli import main
+cases = json.load(sys.stdin)
+results = []
+for method, payload in cases:
+    output = io.StringIO()
+    with (patch.object(sys, 'argv', ['telyx', '--state', sys.argv[1], 'call', method]),
+          patch.object(sys, 'stdin', io.StringIO(json.dumps(payload))),
+          contextlib.redirect_stdout(output)):
+        code = main()
+    results.append([code, json.loads(output.getvalue())])
+print(json.dumps(results))
+"""
+    process = await asyncio.create_subprocess_exec(
+        sys.executable, "-c", program, directory,
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=logs)
+    output, _ = await communicate_cli(process, json.dumps(cases).encode(), timeout=10 * len(cases))
+    if process.returncode != 0:
+        raise AssertionError(f"CLI parity worker exited {process.returncode}")
+    return json.loads(output)
 
 
 class AdapterTests(unittest.IsolatedAsyncioTestCase):
@@ -401,12 +432,20 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                         expected.append(direct)
                         response = await local.post("/v1/" + method, json=payload)
                         self.assertEqual(response.json(), direct)
-                        process = await asyncio.create_subprocess_exec(
-                            sys.executable, "-m", "telyx.cli", "--state", directory, "call", method,
-                            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=logs)
-                        output, _ = await communicate_cli(process, json.dumps(payload).encode())
-                        self.assertEqual(process.returncode, 1)
-                        self.assertEqual(json.loads(output), direct)
+                    # Exercise one cold invocation and every other invalid
+                    # payload through the same real CLI code in one child.
+                    method, payload = cases[0]
+                    process = await asyncio.create_subprocess_exec(
+                        sys.executable, "-m", "telyx.cli", "--state", directory, "call", method,
+                        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=logs)
+                    output, _ = await communicate_cli(process, json.dumps(payload).encode())
+                    self.assertEqual(process.returncode, 1)
+                    self.assertEqual(json.loads(output), expected[0])
+                    results = await batched_cli_calls(directory, cases[1:], logs)
+                    self.assertEqual(len(results), len(cases) - 1)
+                    for index, result in enumerate(results, 1):
+                        with self.subTest(method=cases[index][0], case=index):
+                            self.assertEqual(result, [1, expected[index]])
 
                     cap_args = {"scope": SCOPE, "method": "wait_event", "include_schema": True, "provider_types": "entities"}
                     capabilities = await core.dispatch("capabilities", cap_args)
@@ -448,19 +487,22 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                     list_result = await core.dispatch("scenario_list", list_args)
                     self.assertIn("typed-assertion", [row["run_id"] for row in list_result["result"]["runs"]])
                     self.assertEqual((await local.post("/v1/scenario_list", json=list_args)).json(), list_result)
-                    for method, payload, expected_result in (
-                        ("capabilities", setting_args, setting_result),
-                        ("capabilities", search_args, search_result),
-                        ("scenario_list", list_args, list_result),
-                        ("capabilities", cap_args, capabilities),
-                        ("scenario_run", typed_plan, typed_result),
-                    ):
-                        process = await asyncio.create_subprocess_exec(
-                            sys.executable, "-m", "telyx.cli", "--state", directory, "call", method,
-                            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=logs)
-                        output, _ = await communicate_cli(process, json.dumps(payload).encode())
-                        self.assertEqual(process.returncode, 0)
-                        self.assertEqual(json.loads(output), expected_result)
+                    reads = [("capabilities", search_args, search_result),
+                             ("scenario_list", list_args, list_result),
+                             ("capabilities", cap_args, capabilities),
+                             ("scenario_run", typed_plan, typed_result)]
+                    process = await asyncio.create_subprocess_exec(
+                        sys.executable, "-m", "telyx.cli", "--state", directory, "call", "capabilities",
+                        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=logs)
+                    output, _ = await communicate_cli(process, json.dumps(setting_args).encode())
+                    self.assertEqual(process.returncode, 0)
+                    self.assertEqual(json.loads(output), setting_result)
+                    results = await batched_cli_calls(directory,
+                        [(method, payload) for method, payload, _ in reads], logs)
+                    self.assertEqual(len(results), len(reads))
+                    for index, result in enumerate(results):
+                        with self.subTest(method=reads[index][0], case=index):
+                            self.assertEqual(result, [0, reads[index][2]])
 
                     backend = backend_plan("backend-api", assertion())
                     backend_response = (await local.post("/v1/scenario_run", json=backend)).json()

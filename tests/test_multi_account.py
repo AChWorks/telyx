@@ -27,7 +27,7 @@ from telyx.config import TelyxError
 from telyx.native_client import MainClient, TestClient, native_client
 from telyx.models import REQUESTS
 from telyx.local_api import PrivateSocket, api_app
-from test_core import config, private_write
+from fixture_core import config, private_write
 
 
 ALICE = {"network": "main", "account": "alice", "target": "probe"}

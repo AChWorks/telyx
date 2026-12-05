@@ -11,10 +11,10 @@ from datetime import datetime,timezone
 from telethon import functions,types,errors
 from telyx.config import AccountAccess
 from telyx.peers import peer_id
-from test_chat_management import channel_full,basic_full
-from test_peer_contexts import ContextTests,CHANNEL,GROUP,HUMAN,SUPERGROUP
-from test_scenario import step,ref
-from test_core import SCOPE
+from fixture_chats import channel_full,basic_full
+from fixture_peers import ContextFixture,CHANNEL,GROUP,HUMAN,SUPERGROUP
+from fixture_scenarios import step,ref
+from fixture_core import SCOPE
 
 NOW=datetime(2026,12,4,tzinfo=timezone.utc)
 
@@ -23,10 +23,7 @@ def fixture_photo(mid):
     return types.Photo(mid,91,b"private-photo-reference",NOW,[],1)
 
 
-class ChatMediaUsernameTests(unittest.IsolatedAsyncioTestCase):
-    asyncSetUp=ContextTests.asyncSetUp
-    asyncTearDown=ContextTests.asyncTearDown
-    call=ContextTests.call
+class ChatMediaUsernameTests(ContextFixture, unittest.IsolatedAsyncioTestCase):
 
     async def fixture(self,alias="channel",fault=None):
         self.core.accounts["alice"].ai_access=AccountAccess(mode="full_management")
@@ -287,6 +284,3 @@ class ChatMediaUsernameTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(r["result"]["primary_username"],"Inactive")
         self.assertEqual(await self.call("channel","chat_username_order",**args),r)
         self.assertEqual(len(writes),3)
-
-
-del ContextTests

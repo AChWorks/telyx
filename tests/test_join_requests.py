@@ -8,13 +8,10 @@ from datetime import datetime, timezone
 from telethon import errors, functions, types
 from telyx.config import AccountAccess
 from telyx.peers import peer_id
-from test_peer_contexts import ContextTests, HUMAN, CHANNEL
+from fixture_peers import ContextFixture, HUMAN, CHANNEL
 
 
-class JoinRequestTests(unittest.IsolatedAsyncioTestCase):
-    asyncSetUp = ContextTests.asyncSetUp
-    asyncTearDown = ContextTests.asyncTearDown
-    call = ContextTests.call
+class JoinRequestTests(ContextFixture, unittest.IsolatedAsyncioTestCase):
 
     def fixture(self, *, mode="normal", count=1):
         self.core.accounts["alice"].ai_access = AccountAccess(mode="full_management")
@@ -103,6 +100,3 @@ class JoinRequestTests(unittest.IsolatedAsyncioTestCase):
         result=await self.call("channel","participant_request_decide",operation_id="denied",participant_id=1000,approve=True)
         self.assertEqual(result["error"]["kind"],"authority_peer_denied")
         self.assertFalse(any(isinstance(c,functions.messages.HideChatJoinRequestRequest) for c in calls))
-
-
-del ContextTests

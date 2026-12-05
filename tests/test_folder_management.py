@@ -7,7 +7,7 @@ import unittest
 from telethon import functions,types,utils
 from telyx.config import AccountAccess
 from telyx.peers import peer_id
-from test_peer_contexts import ContextTests,HUMAN,CHANNEL,SUPERGROUP
+from fixture_peers import ContextFixture,HUMAN,CHANNEL,SUPERGROUP
 
 ACCOUNT={"network":"main","account":"alice"}
 HUMAN_ID=HUMAN.id
@@ -15,9 +15,7 @@ CHANNEL_ID=peer_id(CHANNEL)
 GROUP_ID=peer_id(SUPERGROUP)
 
 
-class FolderManagementTests(unittest.IsolatedAsyncioTestCase):
-    asyncSetUp=ContextTests.asyncSetUp
-    asyncTearDown=ContextTests.asyncTearDown
+class FolderManagementTests(ContextFixture, unittest.IsolatedAsyncioTestCase):
 
     async def call(self,method,**fields):
         return await self.core.dispatch(method,{**ACCOUNT,**fields})
@@ -154,6 +152,3 @@ class FolderManagementTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(r["ok"],r)
         self.assertEqual(await self.core.dispatch("scenario_run",plan),r)
         self.assertEqual(sum(isinstance(x,functions.messages.UpdateDialogFilterRequest) for x in calls),2)
-
-
-del ContextTests

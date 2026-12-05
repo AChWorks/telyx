@@ -17,10 +17,10 @@ from telyx.operator import Operator
 from telyx.scenario import SCENARIO_ACTIONS
 from telyx.store import binding_scope, encode
 from telyx.surface import PUBLIC_METHODS
-from test_core import private_write, send, FakeSession
+from fixture_core import private_write, send, FakeSession
 import test_live_account_registration as registration
 from test_live_account_registration import FileLeaseContext
-from test_operator import scripted
+from fixture_terminal import scripted
 
 
 REMOVE = "operator_account_remove"

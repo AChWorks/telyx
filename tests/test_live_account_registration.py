@@ -20,8 +20,8 @@ from telyx.operator import Operator
 from telyx.recovery import Recovery
 from telyx.surface import PUBLIC_METHODS
 from telyx.scenario import SCENARIO_ACTIONS
-from test_core import config,private_write,FakeSession,send
-from test_operator import scripted
+from fixture_core import config,private_write,FakeSession,send
+from fixture_terminal import scripted
 
 
 class LiveAccountTests(unittest.IsolatedAsyncioTestCase):

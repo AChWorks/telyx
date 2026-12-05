@@ -26,9 +26,9 @@ from telyx.operator_management import ManagementMenu
 from telyx.operator_scenarios import ScenarioFiles, ScenarioMenu, quick_bot_plan
 from telyx.operator_values import GuidedValues
 from telyx.terminal import Back
-from test_core import config, SCOPE, private_write
-from test_operator import scripted
-from test_media import CONTENT, document, message
+from fixture_core import config, SCOPE, private_write
+from fixture_terminal import scripted
+from fixture_media import CONTENT, document, message
 from telethon import types, errors
 from telyx.core import Core
 from telyx.local_api import PrivateSocket, api_app

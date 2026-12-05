@@ -20,7 +20,7 @@ from telyx.config import TelyxError, read_private_json, load_config, load_api_co
 from telyx.core import Core
 from telyx.diagnostic import exception_details, failure_log
 from telyx.local_api import request
-from test_core import FakeSession, config, send, SCOPE
+from fixture_core import FakeSession, config, send, SCOPE
 
 
 class DiagnosticTests(unittest.IsolatedAsyncioTestCase):

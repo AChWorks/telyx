@@ -16,9 +16,9 @@ from telyx.core import Core
 from telyx.models import SendMedia, SendAlbum
 from telyx.telegram import TelegramAccount
 from telyx.store import encode
-from test_core import FakeSession, SCOPE, config
-from test_media import CONTENT, CONTENT64, document, media_args, message, photo
-from test_scenario import ref, step
+from fixture_core import FakeSession, SCOPE, config
+from fixture_media import CONTENT, CONTENT64, document, media_args, message, photo
+from fixture_scenarios import ref, step
 
 
 def album_items():

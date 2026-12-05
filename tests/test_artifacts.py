@@ -19,9 +19,9 @@ from telyx.core import Core
 from telyx.models import SendMedia
 from telyx.store import encode, binding_scope
 from telyx.telegram import TelegramAccount
-from test_core import FakeSession, SCOPE, config, private_write
-from test_media import document, message
-from test_scenario import step, ref
+from fixture_core import FakeSession, SCOPE, config, private_write
+from fixture_media import document, message
+from fixture_scenarios import step, ref
 
 
 DATA = b"private synthetic fixture bytes"
