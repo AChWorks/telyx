@@ -48,7 +48,7 @@ def plan_journal(db, policy, stamp):
                   if action in DURABLE_OPERATIONS}
         unsettled = (status not in ("passed", "failed", "cancelled")
                      or any(record[2] for record in records)
-                     or any(ops[op] not in ("confirmed", "provider_rejected")
+                     or any(ops[op] not in ("confirmed", "provider_rejected", "not_submitted")
                             for op in linked if op in ops)
                      or any(record[4] in ("pending", "outcome_unknown", "local_effect_unknown") for record in records))
         # created_at is not a completion time; an unknown completion is retained.
@@ -61,7 +61,7 @@ def plan_journal(db, policy, stamp):
         unresolved_runs += int(unsettled)
     op_cutoff = cutoff(stamp, policy.operations_days)
     expired_ops = [(op, scope) for op, scope, updated in db.execute(
-        "SELECT id,scope,updated_at FROM operations WHERE outcome IN ('confirmed','provider_rejected')")
+        "SELECT id,scope,updated_at FROM operations WHERE outcome IN ('confirmed','provider_rejected','not_submitted')")
         if op_cutoff is not None and op not in protected_ops
         and datetime.fromisoformat(updated) < datetime.fromisoformat(op_cutoff)]
     # Retain all observations while any run is resumable/uncertain: the full
@@ -86,7 +86,7 @@ def plan_journal(db, policy, stamp):
         protected={}
         for scope,identity,raw in db.execute("""
             SELECT scope,identity,intent FROM operations
-            WHERE outcome NOT IN ('confirmed','provider_rejected')
+            WHERE outcome NOT IN ('confirmed','provider_rejected','not_submitted')
         """):
             intent=json.loads(raw) if raw else {}
             keys=list(intent.get("update_keys",[]))
@@ -119,7 +119,7 @@ def plan_journal(db, policy, stamp):
     protected_artifacts = set()
     hold_artifacts = bool(unresolved_runs)
     for raw_intent, raw_response in db.execute(
-            "SELECT intent,response FROM operations WHERE outcome NOT IN ('confirmed','provider_rejected')"):
+            "SELECT intent,response FROM operations WHERE outcome NOT IN ('confirmed','provider_rejected','not_submitted')"):
         intent = json.loads(raw_intent) if raw_intent else None
         if not intent:
             hold_artifacts = True

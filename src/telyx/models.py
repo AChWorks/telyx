@@ -786,6 +786,13 @@ class WallpaperSettings(StrictModel):
     rotation: Annotated[int, Field(ge=-(2**31), le=2**31-1)] | None = None
     emoticon: str | None = None
 
+    @model_serializer(mode="wrap")
+    def patch_fields(self, handler):
+        # Omitted and explicitly cleared fields have different effects.
+        # Preserve that distinction in operation fingerprints and intents.
+        return {key: value for key, value in handler(self).items()
+                if key in self.model_fields_set}
+
 
 class CloudWallpaperSet(AccountOperation):
     wallpaper: AppearanceSelector

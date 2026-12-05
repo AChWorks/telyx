@@ -4,16 +4,20 @@
 # Additional attribution terms: see NOTICE.
 
 """Exact native appearance effects, authorization and replay through Core."""
+import asyncio
 import copy
+import json
 import unittest
 from datetime import datetime, timezone
 
 from telethon import errors, functions, types
-from telyx.config import AccountAccess
-from telyx.models import CORE_METHODS
+from telyx.config import AccountAccess, RetentionConfig
+from telyx.models import CORE_METHODS, WallpaperSettings
 from telyx.peers import peer_id
 from telyx.surface import PUBLIC_METHODS, method_schema
-from telyx.scenario import SCENARIO_ACTIONS
+from telyx.scenario import SCENARIO_ACTIONS, ExpectedFailure
+from telyx.retention import plan_journal
+from telyx.native_appearance import APPEARANCE_SUBMISSION_STAGE, patched_settings, settings_projection
 import fixture_peers as ctx
 
 ACCOUNT = {"network": "main", "account": "alice"}
@@ -63,6 +67,15 @@ class NativeAppearanceTests(ctx.ContextFixture, unittest.IsolatedAsyncioTestCase
             bytes(req)
             fault = state["fault"]
             if isinstance(req, functions.account.GetContentSettingsRequest):
+                if not writes:
+                    if fault == "pre_read_rejected":
+                        raise errors.FloodWaitError(req, capture=3)
+                    if fault == "pre_read_unavailable":
+                        raise ConnectionError("private-fixture-diagnostic")
+                    if fault == "pre_read_cancelled":
+                        raise asyncio.CancelledError()
+                    if fault == "invalid_snapshot":
+                        return types.account.WallPapersNotModified()
                 if writes and fault == "readback":
                     raise ConnectionError()
                 return types.account.ContentSettings(sensitive_enabled=state["sensitive"], sensitive_can_change=state["can_change"])
@@ -81,6 +94,8 @@ class NativeAppearanceTests(ctx.ContextFixture, unittest.IsolatedAsyncioTestCase
             if isinstance(req, functions.account.GetWallPaperRequest):
                 return copy.deepcopy(state["available_wallpapers"][req.wallpaper.slug])
             if isinstance(req, functions.users.GetFullUserRequest):
+                if fault == "pre_read_rejected":
+                    raise errors.FloodWaitError(req, capture=3)
                 mid = peer_id(req.id)
                 if writes and fault == "readback":
                     raise ConnectionError()
@@ -112,7 +127,9 @@ class NativeAppearanceTests(ctx.ContextFixture, unittest.IsolatedAsyncioTestCase
                     raise errors.EmojiInvalidError(req)
                 raise errors.WallpaperInvalidError(req)
             if fault == "unknown":
-                raise ConnectionError()
+                raise ConnectionError("private-fixture-diagnostic")
+            if fault == "write_cancelled":
+                raise asyncio.CancelledError()
             apply = fault != "unchanged"
             if isinstance(req, functions.account.SetContentSettingsRequest):
                 if apply:
@@ -186,6 +203,9 @@ class NativeAppearanceTests(ctx.ContextFixture, unittest.IsolatedAsyncioTestCase
             self.assertEqual(result["outcome"], "provider_rejected" if fault == "rejected" else "outcome_unknown", result)
             self.assertEqual(await self.call("account_content_policy_set", **args), result)
             self.assertEqual(len(writes), 1)
+            self.assertEqual(result["progress"]["stage"],
+                             "native_appearance_ack" if fault in ("unchanged", "readback") else APPEARANCE_SUBMISSION_STAGE)
+            self.assertNotIn("private-fixture-diagnostic", str(result))
             if fault in ("unchanged", "readback"):
                 self.assertEqual(result["progress"]["requested"], {"sensitive_enabled": True})
                 self.assertFalse(result["progress"]["prior"]["sensitive_enabled"])
@@ -284,7 +304,9 @@ class NativeAppearanceTests(ctx.ContextFixture, unittest.IsolatedAsyncioTestCase
         self.assertEqual(r["error"]["kind"], "invalid_request", r)
         state["fault"] = "wrong_identity"
         r = await self.call("dialog_theme_set", target="human", emoticon="🌈", operation_id="bad-identity")
-        self.assertFalse(r["ok"], r)
+        self.assertEqual(r["outcome"], "not_submitted", r)
+        self.assertEqual(r["error"]["stage"], "operation_prepare")
+        self.assertIs(r["error"]["effect_dispatched"], False)
         self.assertFalse(writes)
         self.assertNotIn("private-file-reference", str(r))
 
@@ -296,7 +318,8 @@ class NativeAppearanceTests(ctx.ContextFixture, unittest.IsolatedAsyncioTestCase
         self.assertFalse(writes)
         state["fault"] = "unavailable_inventory"
         r = await self.call("account_wallpaper_set", wallpaper={"id": 11}, saved=False, operation_id="unavailable")
-        self.assertFalse(r["ok"], r)
+        self.assertEqual(r["outcome"], "not_submitted", r)
+        self.assertEqual(r["error"]["kind"], "appearance_inventory_unavailable")
         self.assertFalse(writes)
         state["fault"] = "rejected"
         r = await self.call("dialog_theme_set", target="human", emoticon="🌈", operation_id="bad-emoji")
@@ -304,6 +327,246 @@ class NativeAppearanceTests(ctx.ContextFixture, unittest.IsolatedAsyncioTestCase
         r = await self.call("dialog_wallpaper_set", target="human", action="set", wallpaper={"id": 0},
                             settings={"background_color": 1}, operation_id="bad-wallpaper")
         self.assertEqual(r["outcome"], "provider_rejected", r)
+
+    def test_native_gradient_encoding_and_explicit_presence(self):
+        # Exercise the real SDK serializer, including integer zero rather than
+        # false, and preserve unrelated native flag/value settings.
+        base = types.WallPaperSettings(blur=True, intensity=0, background_color=0)
+        def apply(native, patch, expected):
+            value = patched_settings(native, WallpaperSettings.model_validate(patch))
+            bytes(value)
+            self.assertEqual(settings_projection(value), expected)
+            return value
+        common = {"blur": True, "intensity": 0, "background_color": 0}
+        apply(base, {}, common)
+        gradient = apply(base, {"second_background_color": 0}, {
+            **common, "second_background_color": 0, "rotation": 0})
+        rotated = apply(gradient, {"rotation": 90}, {
+            **common, "second_background_color": 0, "rotation": 90})
+        apply(rotated, {"second_background_color": 12}, {
+            **common, "second_background_color": 12, "rotation": 90})
+        apply(rotated, {"second_background_color": None}, common)
+        apply(rotated, {"rotation": None}, common)
+        apply(rotated, {"second_background_color": None, "rotation": None}, common)
+        apply(rotated, {"rotation": 0, "third_background_color": 23,
+                        "fourth_background_color": 0}, {
+            **common, "second_background_color": 0, "rotation": 0,
+            "third_background_color": 23, "fourth_background_color": 0})
+        self.assertEqual(WallpaperSettings().model_dump(), {})
+        self.assertEqual(WallpaperSettings(rotation=None).model_dump(), {"rotation": None})
+
+    async def test_gradient_cloud_dialog_and_corrected_input_replay(self):
+        state, calls, writes = self.fixture()
+        cloud = {"wallpaper": {"id": 11}, "saved": True}
+        r = await self.call("account_wallpaper_set", **cloud,
+            operation_id="gradient-cloud", settings={"background_color": 0, "second_background_color": 8})
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["result"]["wallpaper"]["settings"],
+            {"blur": True, "background_color": 0, "second_background_color": 8, "rotation": 0})
+        r = await self.call("account_wallpaper_set", **cloud,
+            operation_id="gradient-rotate", settings={"rotation": 135})
+        self.assertTrue(r["ok"], r)
+        r = await self.call("account_wallpaper_set", **cloud,
+            operation_id="gradient-preserve", settings={"second_background_color": 10})
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["result"]["wallpaper"]["settings"]["rotation"], 135)
+        # A patch omitting rotation differs from one explicitly clearing it.
+        conflict = await self.call("account_wallpaper_set", **cloud,
+            operation_id="gradient-preserve", settings={"second_background_color": 10, "rotation": None})
+        self.assertEqual(conflict["error"]["kind"], "operation_identity_conflict")
+        self.assertEqual(len(writes), 3)
+        r = await self.call("account_wallpaper_set", **cloud,
+            operation_id="gradient-clear", settings={"second_background_color": None})
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["result"]["wallpaper"]["settings"], {"blur": True, "background_color": 0})
+        self.assertEqual(await self.call("account_wallpaper_set", **cloud,
+            operation_id="gradient-clear", settings={"second_background_color": None}), r)
+        self.assertEqual(len(writes), 4)
+
+        dialog = {"target": "human", "action": "set", "wallpaper": {"id": 0}}
+        for i, invalid in enumerate((
+                {"second_background_color": 7, "rotation": None},
+                {"second_background_color": None, "rotation": 0},
+                {"rotation": 90})):
+            args = {**dialog, "operation_id": f"gradient-invalid-{i}", "settings": invalid}
+            r = await self.call("dialog_wallpaper_set", **args)
+            self.assertEqual(r["outcome"], "not_submitted", r)
+            self.assertEqual(r["error"]["kind"], "wallpaper_gradient_fields_incompatible")
+            self.assertIs(r["error"]["effect_dispatched"], False)
+            self.assertEqual(await self.call("dialog_wallpaper_set", **args), r)
+        r = await self.call("account_wallpaper_set", **cloud,
+            operation_id="gradient-cloud-invalid", settings={"second_background_color": None, "rotation": 90})
+        self.assertEqual(r["outcome"], "not_submitted", r)
+        self.assertEqual(len(writes), 4)
+        conflict = await self.call("dialog_wallpaper_set", **dialog, operation_id="gradient-invalid-0",
+                                    settings={"background_color": 0, "second_background_color": 7})
+        self.assertEqual(conflict["error"]["kind"], "operation_identity_conflict")
+        r = await self.call("dialog_wallpaper_set", **dialog, operation_id="gradient-corrected",
+            settings={"background_color": 0, "second_background_color": 7,
+                      "third_background_color": 8, "fourth_background_color": 9})
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["result"]["wallpaper"]["settings"], {
+            "background_color": 0, "second_background_color": 7,
+            "third_background_color": 8, "fourth_background_color": 9, "rotation": 0})
+        self.assertEqual(len(writes), 5)
+        # Only actual valid requests reached the native sender, not merely
+        # the fixture's later write counter.
+        senders = [x for x in calls if isinstance(x, (
+            functions.account.SaveWallPaperRequest, functions.messages.SetChatWallPaperRequest))]
+        self.assertEqual(senders, writes)
+
+    async def test_reference_and_serialization_failures_are_durable_non_submission(self):
+        state, calls, writes = self.fixture()
+        account = {"format": "fixture", "saved": True}
+        cases = [
+            ("account_theme_set", {**account, "theme": {"id": 999}}, "appearance_reference_unavailable"),
+            ("dialog_wallpaper_set", {"target": "human", "action": "set", "wallpaper": {"id": 999}}, "wallpaper_reference_unavailable"),
+        ]
+        # Two distinct rows for the same native identity cannot resolve a
+        # unique reference. No native mutation is sent in either case.
+        state["themes"][3] = copy.deepcopy(state["themes"][1])
+        cases.append(("account_theme_set", {**account, "theme": {"id": 1}}, "appearance_selector_ambiguous"))
+        # A corrupted snapshot can construct a native request in Python but
+        # cannot pack the signed native ID/access hash. No raw field appears
+        # in diagnostics and the SDK write sender is never entered.
+        state["available_themes"]["second"].access_hash = 2**63
+        cases.append(("account_theme_set", {**account, "theme": {"slug": "second"}},
+                      "appearance_request_unrepresentable"))
+        for i, (method, fields, kind) in enumerate(cases):
+            args = {**fields, "operation_id": f"preparation-{i}"}
+            with self.assertLogs("telyx.diagnostics", level="WARNING") as logs:
+                result = await self.call(method, **args)
+            self.assertEqual(result["outcome"], "not_submitted", result)
+            self.assertEqual(result["error"]["kind"], kind)
+            self.assertNotIn(str(2**63), " ".join(logs.output))
+            self.assertNotIn("private-file-reference", " ".join(logs.output))
+            self.assertEqual(result["error"]["stage"], "operation_prepare")
+            self.assertIs(result["error"]["effect_dispatched"], False)
+            self.assertNotIn(str(2**63), json.dumps(result))
+            self.assertNotIn("private-file-reference", str(result))
+            self.assertNotIn("progress", result)
+            lookup = "operation" if "target" in fields else "account_operation"
+            lookup_args = {"target": fields["target"]} if "target" in fields else {}
+            self.assertEqual(await self.call(lookup, **lookup_args, operation_id=args["operation_id"]), result)
+            count = len(calls)
+            self.assertEqual(await self.call(method, **args), result)
+            self.assertEqual(len(calls), count)
+            self.assertTrue(ExpectedFailure(kind=kind).matches(result))
+        self.assertFalse(writes)
+        self.assertFalse(any(isinstance(x, (functions.account.SaveThemeRequest,
+                       functions.messages.SetChatWallPaperRequest)) for x in calls))
+
+    async def test_preliminary_provider_read_failures_and_cancelled_write(self):
+        cases = (
+            ("pre_read_rejected", "provider_read_rejected"),
+            ("pre_read_unavailable", "appearance_preparation_unavailable"),
+            ("invalid_snapshot", "content_policy_snapshot_unavailable"),
+            ("pre_read_cancelled", "appearance_preparation_interrupted"),
+            ("write_cancelled", "interrupted_operation"),
+        )
+        for fault, kind in cases:
+            state, calls, writes = self.fixture()
+            state["fault"] = fault
+            args = {"operation_id": fault, "sensitive_enabled": True}
+            if fault.endswith("cancelled"):
+                with self.assertRaises(asyncio.CancelledError):
+                    await self.call("account_content_policy_set", **args)
+                result = await self.call("account_operation", operation_id=fault)
+            else:
+                result = await self.call("account_content_policy_set", **args)
+            started = fault == "write_cancelled"
+            self.assertEqual(result["outcome"], "outcome_unknown" if started else "not_submitted", result)
+            self.assertEqual(result["error"]["kind"], kind)
+            self.assertEqual(len(writes), int(started))
+            self.assertEqual(sum(isinstance(x, functions.account.SetContentSettingsRequest) for x in calls), int(started))
+            if started:
+                self.assertEqual(result["progress"]["stage"], APPEARANCE_SUBMISSION_STAGE)
+                self.assertFalse(ExpectedFailure(kind=kind).matches(result))
+            else:
+                self.assertEqual(result["error"]["stage"], "operation_prepare")
+                self.assertIs(result["error"]["effect_dispatched"], False)
+                self.assertNotIn("progress", result)
+            if fault == "pre_read_rejected":
+                self.assertEqual(result["error"]["provider_request"], "GetContentSettingsRequest")
+                self.assertEqual(result["error"]["provider_error"], "FloodWaitError")
+                self.assertEqual(result["error"]["retry_after"], 3)
+            self.assertNotIn("private-fixture-diagnostic", str(result))
+            count = len(calls)
+            self.assertEqual(await self.call("account_content_policy_set", **args), result)
+            self.assertEqual(len(calls), count)
+
+    async def test_dialog_preliminary_rejection_and_later_correction(self):
+        from telyx.operator import Operator
+        from telyx.local_api import verify_response
+        state, calls, writes = self.fixture()
+        state["fault"] = "pre_read_rejected"
+        args = {"target": "human", "emoticon": "rainbow", "operation_id": "dialog-flood"}
+        r = await self.call("dialog_theme_set", **args)
+        self.assertEqual(r["outcome"], "not_submitted", r)
+        self.assertEqual(r["error"]["kind"], "provider_read_rejected")
+        self.assertEqual(r["error"]["provider_request"], "GetFullUserRequest")
+        self.assertEqual(r["error"]["retry_after"], 3)
+        self.assertFalse(writes)
+        self.assertTrue(Operator.resolved({"kind": "operation", "operation_id": "dialog-flood"}, r))
+        verify_response("dialog_theme_set", {**ACCOUNT, **args}, 200, r)
+        state["fault"] = None
+        self.assertEqual(await self.call("dialog_theme_set", **args), r)
+        self.assertFalse(writes)
+        r = await self.call("dialog_theme_set", **{**args, "operation_id": "dialog-flood-corrected"})
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(len(writes), 1)
+
+    async def test_non_submission_scenario_and_retention(self):
+        state, calls, writes = self.fixture()
+        plan = {"run_id": "appearance-known-failure", "steps": [
+            {"id": "missing", "action": "account_theme_set", "scope": ACCOUNT,
+             "args": {"format": "fixture", "theme": {"id": 999}, "saved": True},
+             "expect_error": {"kind": "appearance_reference_unavailable"}}]}
+        result = await self.core.dispatch("scenario_run", plan)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["steps"][0]["response"]["outcome"], "not_submitted")
+        self.assertFalse(writes)
+        old = "2025-01-01T00:00:00+00:00"
+        db = self.core.journal.db
+        with db:
+            db.execute("UPDATE operations SET updated_at=?", (old,))
+            db.execute("UPDATE scenario_steps SET record=json_set(record,'$.completed_at',?)", (old,))
+        expired_ops, expired_runs, _, _, _, hold, unresolved = plan_journal(db, RetentionConfig(), STAMP)
+        # Known non-submission is a settled failure, not a permanently
+        # protected unresolved effect or resumable scenario.
+        self.assertEqual(len(expired_ops), 1)
+        self.assertEqual(expired_runs, ["appearance-known-failure"])
+        self.assertFalse(hold)
+        self.assertEqual(unresolved, 0)
+
+    async def test_state_dependent_gradient_patch_stays_under_resource_lock(self):
+        state, calls, writes = self.fixture()
+        native = self.client.side_effect
+        entered, release = asyncio.Event(), asyncio.Event()
+        async def delayed(req):
+            if isinstance(req, functions.account.SaveWallPaperRequest) and not entered.is_set():
+                entered.set()
+                await release.wait()
+            return await native(req)
+        self.client.side_effect = delayed
+        common = {"wallpaper": {"id": 11}, "saved": True}
+        first = asyncio.create_task(self.call("account_wallpaper_set", **common,
+            operation_id="gradient-concurrent-1", settings={"second_background_color": 9, "rotation": 135}))
+        await entered.wait()
+        other = asyncio.create_task(self.call("account_wallpaper_set", **common,
+            operation_id="gradient-concurrent-2", settings={"motion": True}))
+        try:
+            for _ in range(20):
+                await asyncio.sleep(0)
+            self.assertEqual(sum(isinstance(x, functions.account.GetWallPapersRequest) for x in calls), 1)
+        finally:
+            release.set()
+            a, b = await asyncio.gather(first, other)
+        self.assertTrue(a["ok"], a)
+        self.assertTrue(b["ok"], b)
+        self.assertEqual(b["result"]["wallpaper"]["settings"],
+            {"blur": True, "motion": True, "second_background_color": 9, "rotation": 135})
+        self.assertEqual(len(writes), 2)
 
     def test_registered_contracts_and_schema(self):
         methods = {"account_content_policy_set", "account_themes_list", "account_theme_set",

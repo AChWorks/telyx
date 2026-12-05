@@ -274,6 +274,18 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                 result = await client.call_tool("telyx_dialog_wallpaper_set", appearance)
                 self.assertFalse(result.is_error)
                 invoke.assert_awaited_with(state, "dialog_wallpaper_set", appearance)
+                # Optional patch presence and definitive non-submission survive
+                # the MCP boundary unchanged; no coercion into a provider denial.
+                appearance["settings"] = {"background_color": 0, "second_background_color": None}
+                preparation_failure = {"ok": False, "operation_id": "appearance", "outcome": "not_submitted",
+                    "error": {"kind": "appearance_request_unrepresentable",
+                              "stage": "operation_prepare", "effect_dispatched": False}}
+                invoke.return_value = preparation_failure
+                result = await client.call_tool("telyx_dialog_wallpaper_set", appearance)
+                self.assertFalse(result.is_error)
+                self.assertEqual(result.structured_content, preparation_failure)
+                invoke.assert_awaited_with(state, "dialog_wallpaper_set", appearance)
+                invoke.return_value = {"ok": True, "result": "synthetic"}
                 wait = {**scope, "after": 5, "match": {"kind": "message",
                         "buttons": [[{"text": "Confirm"}]], "reply_to": None},
                         "timeout_seconds": 2}

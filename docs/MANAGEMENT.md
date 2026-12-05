@@ -116,6 +116,13 @@ account_content_policy_set. A reported capability is informational; the
 Telegram provider decides the actual permitted effect. No consent, content
 request or bypass is implicit. Acknowledgement and independent readback are
 separate; a lost response is not permission to repeat the write.
+For these appearance mutations, a failure definitely before the native
+sender is recorded as not_submitted, with operation_prepare and
+effect_dispatched=false. Preliminary provider rejection is distinct from
+rejection of the actual write. Correct the request using a new operation ID;
+the original ID retains its exact historical result and rejects changed
+input. Once submission starts, uncertain delivery or unconfirmed readback
+remains outcome_unknown. A submission milestone is not proof of delivery.
 
 The [cloud theme API](https://core.telegram.org/api/themes) keeps a list of
 themes for a particular native client format. Supply that format, rather than
@@ -123,7 +130,11 @@ assuming a platform. List, save or remove a selected theme by its observed
 inventory ID or explicit native slug. The native [wallpaper API](https://core.telegram.org/api/wallpapers)
 likewise lists cloud wallpapers (including preinstalled entries). Save/remove
 an exact selected entry and optionally patch its settings. Omitted fields
-retain the native baseline; explicit null clears a TL optional field. Fill
+retain the native baseline; explicit null clears a TL optional field.
+The second background color and rotation share one native flag: setting
+a new second color defaults rotation to zero unless specified or already
+observed, clearing either alone clears both, and explicitly contradictory
+pairs are not representable. Other native settings remain unchanged. Fill
 wallpapers are client-local globally, but can be used for native chat wallpaper
 changes. Saving a cloud item does not prove installation or rendering in a
 particular client. Raw access hashes and file references remain internal.

@@ -5,12 +5,13 @@
 
 """Native content preferences and cloud/dialog appearance, not client rendering."""
 from inspect import signature
+from struct import error as StructError
 
 from telethon import functions, types
 
 from .bot_api import redact_json
 from .config import TelyxError
-from .diagnostic import native_readback_error
+from .diagnostic import exception_details, native_readback_error
 from .native_chats import full_chat
 from .native_dialogs import dialog_context
 from .native_privacy import private_full_user, read_privacy_state
@@ -18,6 +19,7 @@ from .native_privacy import private_full_user, read_privacy_state
 APPEARANCE_READS = {"account_themes_list", "account_wallpapers_list", "chat_themes_list"}
 APPEARANCE_MUTATIONS = {"account_content_policy_set", "account_theme_set", "account_wallpaper_set"}
 DIALOG_APPEARANCE_MUTATIONS = {"dialog_theme_set", "dialog_wallpaper_set"}
+APPEARANCE_SUBMISSION_STAGE = "native_appearance_submission_started"
 WALLPAPER_FIELDS = tuple(signature(types.WallPaperSettings).parameters)
 UPDATE_ACKS = (types.Updates, types.UpdatesCombined, types.UpdateShort, types.UpdatesTooLong,
                types.UpdateShortMessage, types.UpdateShortChatMessage, types.UpdateShortSentMessage)
@@ -137,8 +139,24 @@ def patched_settings(native, patch):
     # Omitted fields preserve the selected provider representation. Explicit
     # null values clear optional TL flags; false clears flag-only booleans.
     settings = settings_projection(native)
-    if patch is not None:
-        settings.update(patch.model_dump(exclude_unset=True))
+    fields = patch.model_dump(exclude_unset=True) if patch is not None else {}
+    settings.update(fields)
+    # The second color and rotation share TL flags.4. Treat their removal
+    # as one flag; preserve an observed rotation or default a new gradient
+    # to zero. An explicit contradictory pair cannot be represented.
+    second, rotation = "second_background_color", "rotation"
+    if second in fields and rotation in fields:
+        if (fields[second] is None) != (fields[rotation] is None):
+            raise TelyxError("wallpaper_gradient_fields_incompatible")
+    elif second in fields:
+        if fields[second] is None:
+            settings[rotation] = None
+        elif settings.get(rotation) is None:
+            settings[rotation] = 0
+    elif rotation in fields and fields[rotation] is None:
+        settings[second] = None
+    if (settings.get(second) is None) != (settings.get(rotation) is None):
+        raise TelyxError("wallpaper_gradient_fields_incompatible")
     return types.WallPaperSettings(**settings)
 
 
@@ -163,14 +181,24 @@ async def read_appearance(client, req, method, check):
 
 async def verify_effect(client, request, read, matches, before, requested, check, authorize, progress, *, updates=False):
     """One selected native effect; do not retry a write on ambiguous delivery."""
+    # Exercise the actual pinned SDK encoding before calling its sender.
+    # A deterministic packing failure is a local preparation failure.
+    try:
+        bytes(request)
+    except (AssertionError, TypeError, ValueError, OverflowError, StructError) as exc:
+        raise TelyxError("appearance_request_unrepresentable", **exception_details(exc)) from None
+    evidence = redact_json({"prior": before, "requested": requested})
     authorize()
     check()
+    # Record the conservative submission boundary under the existing
+    # resource lock. This milestone is not an acknowledgement of delivery.
+    progress({"stage": APPEARANCE_SUBMISSION_STAGE, **evidence})
     ack = await client(request)
     try:
         check()
         if not (isinstance(ack, UPDATE_ACKS) if updates else ack is True):
             raise TelyxError("appearance_ack_unconfirmed")
-        progress(redact_json({"stage": "native_appearance_ack", "prior": before, "requested": requested}))
+        progress({"stage": "native_appearance_ack", **evidence})
         after = await read()
         if not matches(after):
             raise TelyxError("appearance_effect_unconfirmed")

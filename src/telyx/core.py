@@ -29,7 +29,7 @@ from .models import AccountOperation, PRIVATE_PHONEBOOK_METHODS, PRIVATE_PHONEBO
 from .native_phonebook import read_export
 from .native_folders import visible_folders, PEER_LISTS
 from .native_account_settings import SETTINGS_READS
-from .native_appearance import APPEARANCE_MUTATIONS, DIALOG_APPEARANCE_MUTATIONS
+from .native_appearance import APPEARANCE_MUTATIONS, DIALOG_APPEARANCE_MUTATIONS, APPEARANCE_SUBMISSION_STAGE
 from .native_authorizations import is_logout_acknowledgement, logout_acknowledgement_result
 from .diagnostic import exception_details, failure_log
 from .artifacts import ArtifactStore, ArtifactRef, disk_io
@@ -1382,6 +1382,16 @@ class Core:
         source_method=method
         source_session=None
         refresh_botfather = None
+        # Appearance has exactly one native write, with state-dependent
+        # preparation under the resource lock. Track the sender boundary
+        # without changing replay IDs or other mutation contracts.
+        appearance_submitted = False if method in APPEARANCE_MUTATIONS | DIALOG_APPEARANCE_MUTATIONS else None
+
+        def operation_progress(value):
+            nonlocal appearance_submitted
+            self.journal.progress(req.operation_id, value)
+            if appearance_submitted is not None and value.get("stage") == APPEARANCE_SUBMISSION_STAGE:
+                appearance_submitted = True
         if method in ("bot_create","bot_rotate") and req.manager_target is not None:
             source_scope=Scope(network=req.network,account=req.account,target=req.manager_target)
             _,source_key=self.select(source_scope)
@@ -1522,7 +1532,7 @@ class Core:
                         parent_progress=lambda value:self.journal.progress(req.export_operation_id,value,reconciliation=True))
                 else:
                     invoke, intent = await session.prepare_account(method, req, check_account_authority,
-                        progress=lambda value:self.journal.progress(req.operation_id,value))
+                        progress=operation_progress)
                     if method in ACCOUNT_FILE_MUTATIONS:
                         intent.update(media_intent(req))
                         if source_scope is not None:
@@ -1587,7 +1597,7 @@ class Core:
                         progress=lambda value:self.journal.progress(req.operation_id,value))
                 elif method.startswith("dialog_"):
                     invoke = await session.prepare_dialog(method,req,authorize_chat,
-                        progress=lambda value:self.journal.progress(req.operation_id,value))
+                        progress=operation_progress)
                 elif method.startswith("topic_"):
                     invoke = await session.prepare_topic(method,req,authorize_chat,
                         progress=lambda value:self.journal.progress(req.operation_id,value))
@@ -1752,7 +1762,8 @@ class Core:
         held = {scope} if source_key is None else {scope, source_key}
         for key in held:
             self.hold_scope(key)
-        task = asyncio.create_task(self._run_mutation(req.operation_id, record, invoke, method))
+        task = asyncio.create_task(self._run_mutation(req.operation_id, record, invoke, method,
+            before_submission=(lambda: not appearance_submitted) if appearance_submitted is not None else None))
         self.mutations[req.operation_id] = task
         def done(_):
             self.mutations.pop(req.operation_id, None)
@@ -1761,13 +1772,17 @@ class Core:
         task.add_done_callback(done)
         return await asyncio.shield(task)
 
-    async def _run_mutation(self, op_id, record, invoke, method):
+    async def _run_mutation(self, op_id, record, invoke, method, *, before_submission=None):
         response = {"ok": False, "operation_id": op_id, "outcome": "outcome_unknown"}
         try:
             value = await invoke()
             response.update(ok=True, outcome="confirmed", result=value)
         except asyncio.CancelledError:
             response["error"] = {"kind": "interrupted_operation"}
+            if before_submission is not None and before_submission():
+                response.update(outcome="not_submitted",
+                                error={"kind": "appearance_preparation_interrupted", "stage": "operation_prepare",
+                                       "effect_dispatched": False})
             self._finalize(op_id, record, response)
             raise
         except (ConfigurationRejected,InviteNotAccepted) as exc:
@@ -1789,6 +1804,14 @@ class Core:
             response.update(outcome="outcome_unknown" if method in LIFECYCLE_MUTATIONS or method == "send_album"
                             else error["kind"], error=error)
         if not response["ok"]:
+            if before_submission is not None and before_submission():
+                error = response["error"]
+                if error["kind"] == "provider_rejected":
+                    error["kind"] = "provider_read_rejected"
+                elif error["kind"] == "outcome_unknown":
+                    error["kind"] = "appearance_preparation_unavailable"
+                error.update(stage="operation_prepare", effect_dispatched=False)
+                response["outcome"] = "not_submitted"
             failure_log("operation_failed", response["error"], method=method, correlation=op_id)
         return self._finalize(op_id, record, response)
 

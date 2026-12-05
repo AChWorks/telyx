@@ -632,7 +632,7 @@ selected private state directory. They contain only the original operation
 scope and ID, run ID, or network and session path; no request bodies,
 credentials, results, or message history. The existing Core journal and
 registry remain authoritative. Acknowledged confirmed operation results,
-provider-rejected operations and passed runs remove their references.
+provider-rejected and known not-submitted operations, and passed runs, remove their references.
 After inspecting any other result, keep the reference or explicitly
 remove only that reference; the journal is unchanged. Independent
 operations are not blocked by unresolved references. If a retained
