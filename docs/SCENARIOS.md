@@ -7,6 +7,7 @@ evidence is asserted only through explicitly configured read-only hooks.
 
 **On this page**
 
+- [Practical bot QA recipes](#practical-bot-qa-recipes)
 - [Definition](#definition)
 - [Composed plans](#composed-plans)
 - [Typed predicates](#typed-predicates)
@@ -15,6 +16,89 @@ evidence is asserted only through explicitly configured read-only hooks.
 - [Selective scenario results](#selective-scenario-results)
 - [Qualification](#qualification)
 - [Retention and scenario recovery](#retention-and-scenario-recovery)
+
+## Practical bot QA recipes
+
+Start with the application's expected behavior, not the size of the Telegram
+method catalog. Use the selected dedicated test account and bot, and save the
+original plan privately before submitting it. The following routes share the
+same runner and recovery semantics:
+
+- **Test an independently running bot:** use the
+  [start and callback example](#dynamic-peers-and-negative-tests). After
+  the button action, observe the exact next message or edit, send the
+  application's expected input when prompted, and assert its correlated
+  response. The [menu/input regression](../tests/test_backend.py) includes
+  input and callback evidence from an independent synthetic publisher.
+  For invalid input, assert the application's actual rejection message and,
+  where it exports evidence, the unchanged business state. An application
+  rejection is not a Telegram transport error.
+- **Test a dedicated bot transport fixture:** the
+  [one-call polling and webhook plans](../qualification/README.md#one-call-hosted-coordination)
+  coordinate user and bot actors without an external orchestration loop.
+  Do not use those plans as a substitute for an independently running
+  application's own response or business logic.
+- **Test distinct roles:** reuse the
+  [multi-role example](#multi-role-application-journeys) with independent
+  same-network accounts and the product's own scoped exports.
+
+### Read-only target regression and matrix diagnosis
+
+Before an effectful bot test, a reusable identity check can compare the
+selected native peer with the independently known expected bot ID. If the
+same Core also owns that dedicated Bot API actor, verify the two identities
+agree. The following illustrative matrix does not send messages or change
+bot settings. Replace the scope, numeric expected bot ID, and both run IDs
+with your authorized fixture values; use the current replay prefix from
+capabilities. The second case deliberately substitutes an incorrect
+expected ID to exercise diagnostic handling, not a real provider failure.
+Ensure that substituted ID differs from the correct one.
+
+```json
+{
+  "scopes": {"bot":{"network":"test","account":"tester","target":"demo"}},
+  "steps": [
+    {"id":"expected","action":"fixture","args":{"value":123456789}},
+    {"id":"user_identity","action":"identity","scope":"bot"},
+    {"id":"actor_identity","action":"bot_actor_identity","scope":"bot"},
+    {"id":"expected_target","action":"assert","args":{
+      "actual":{"$ref":"user_identity","path":["result","bot_id"]},
+      "equals":{"$ref":"expected","path":["result"]}}},
+    {"id":"actor_matches","action":"assert","args":{
+      "actual":{"$ref":"actor_identity","path":["result","bot_id"]},
+      "equals":{"$ref":"user_identity","path":["result","bot_id"]}}},
+    {"id":"is_bot","action":"assert","args":{
+      "actual":{"$ref":"actor_identity","path":["result","is_bot"]},
+      "equals":true}}
+  ],
+  "cases": [
+    {"run_id":"example-target-ok"},
+    {"run_id":"example-target-mismatch","fixtures":{"expected":1}}
+  ],
+  "result_view":{"mode":"selected","step_ids":["expected_target","actor_matches"]}
+}
+```
+
+Submit the file with `telyx call scenario_matrix_run < plan.json` or the
+corresponding authorized MCP method. With correctly configured identities
+the first case passes all six steps. The deliberate mismatch fails
+`expected_target` with `assertion_failed`; the later steps are not
+recorded. An intentionally failing case makes the matrix unsuccessful
+(and the CLI exits nonzero); do not interpret that as a transport failure.
+For an ordinary positive regression, omit the deliberate mismatch case.
+If a consumer bot has no configured Bot API actor, use the user-side
+identity and expected-target assertions without actor-specific steps.
+
+For routine runs use `result_view: {"mode":"summary"}` when the outcome
+and diagnostics are enough, or selected evidence when the needed IDs are
+known. On failure, read the original run's exact records with
+`scenario_status`; do not resubmit effects with a fresh ID for diagnosis.
+Use full results when comparing all evidence, especially for small runs.
+Compare normalized expected business outcomes, exact actor/correlation
+and observed state across *distinct intended* regression runs; timestamps,
+run IDs and native message IDs need not be equal. A replay under the same
+ID checks retained evidence rather than rerunning the application. See
+[selective results](#selective-scenario-results).
 
 ## Definition
 
