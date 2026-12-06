@@ -608,9 +608,14 @@ without retained evidence still returns its original error envelope.
 A selection changes neither the immutable plan/fingerprint nor the
 execution, operation IDs, authority, cancellation, replay, retention,
 or saved evidence. Selection by original step ID precedes redaction;
-returned IDs/records retain the full evidence's redaction. If a
-transport cannot verify a redacted identity, reconcile the original
-run rather than substituting a new ID. Current scope and related-evidence
+returned IDs/records retain the full evidence's redaction. A durable
+recovery locator must have the existing scenario operation-ID format
+(`scenario:` followed by a lowercase SHA256 hexadecimal digest).
+For a redacted step ID, the format alone does not establish exact
+correlation with its hidden original; selected evidence can be checked
+against the original requested ID. If a transport cannot verify a
+redacted identity, reconcile the original run rather than substituting
+a new ID. Current scope and related-evidence
 checks still apply to all retained steps, not just the selected subset.
 
 For a failed test, inspect the summary first, then retrieve the exact

@@ -5,6 +5,7 @@
 
 """Explicit presentation of authorized scenario evidence, not execution intent."""
 from collections import Counter
+import re
 from typing import Annotated, Literal
 
 from pydantic import Field, model_validator
@@ -155,6 +156,11 @@ def verify_scenario_view(payload, value):
         locator = item.get("operation_id")
         if item["action"] in DURABLE_OPERATIONS and (
                 state == "unfinished" or "outcome" in item) and not isinstance(locator, str):
+            raise ValueError("scenario_result_diagnostics_mismatch")
+        # operation_id() derives scenario: + a SHA256 hexdigest. Even
+        # without the original step ID, reject impossible recovery locators.
+        # A valid format alone cannot establish exact hash correlation.
+        if locator is not None and not re.fullmatch(r"scenario:[0-9a-f]{64}", locator):
             raise ValueError("scenario_result_diagnostics_mismatch")
         # Only provably identical step identities are unique here. Different
         # original IDs can collapse to the same redacted display ID.

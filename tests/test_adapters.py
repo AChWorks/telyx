@@ -179,6 +179,16 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                 return JSONResponse({"ok": response["ok"], "result": {"cases": [
                     {"run_id": run_id, "status": state, "response": response}]},
                     **({"error": {"kind": "scenario_matrix_incomplete"}} if missing_operation else {})})
+            if run_id in ("matrix-redacted-locator-empty", "matrix-redacted-locator-invalid"):
+                response = {"ok": False, "status": "interrupted", "run_id": run_id,
+                    "result_view": "summary",
+                    "step_counts": {"passed": 0, "failed": 0, "skipped": 0, "unfinished": 1},
+                    "diagnostics": [{"id": "[redacted bot token]", "action": "send",
+                        "state": "unfinished", "operation_id": "" if run_id.endswith("empty")
+                        else "synthetic-foreign-evidence"}]}
+                return JSONResponse({"ok": False, "error": {"kind": "scenario_matrix_incomplete"},
+                    "result": {"cases": [{"run_id": run_id, "status": "interrupted",
+                                         "response": response}]}})
             if run_id == "matrix-rejection":
                 return JSONResponse({"ok": False, "error": {"kind": "backend_hook_configuration_changed",
                                                            "case_index": 0}})
@@ -284,14 +294,20 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                                                   "args": {"text": "synthetic"}}],
                     "cases": [{"run_id": "matrix-missing-operation"}],
                     "result_view": {"mode": "selected", "step_ids": ["send"]}}
-                remediated = [inventory, missing_operation]
+                redacted_locators = [{**missing_operation,
+                    "steps": [{"id": "12345:" + "x" * 28, "action": "send", "scope": SCOPE,
+                               "args": {"text": "synthetic"}}],
+                    "cases": [{"run_id": "matrix-redacted-locator-" + kind}],
+                    "result_view": {"mode": "summary"}} for kind in ("empty", "invalid")]
+                remediated = [inventory, missing_operation, *redacted_locators]
                 results = await batched_cli_calls(directory,
                     [("scenario_matrix_run", payload) for payload in remediated],
                     logs=asyncio.subprocess.DEVNULL)
                 async with Client(make_mcp(state)) as client:
                     for payload, (code, result), problem in zip(
                             remediated, results, ("scenario_result_selection_mismatch",
-                                                  "scenario_result_diagnostics_mismatch")):
+                                                  *("scenario_result_diagnostics_mismatch",) * 3),
+                            strict=True):
                         self.assertEqual(code, 1)
                         self.assertFalse(result["ok"])
                         self.assertEqual(result["status"], "outcome_unknown")
@@ -306,7 +322,9 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                                             "matrix-expected", "matrix-expected", *matrix_ids, *matrix_ids,
                                             "matrix-view-mismatch", "matrix-view-mismatch",
                                             "matrix-inventory-overflow", "matrix-missing-operation",
-                                            "matrix-inventory-overflow", "matrix-missing-operation"])
+                                            "matrix-redacted-locator-empty", "matrix-redacted-locator-invalid",
+                                            "matrix-inventory-overflow", "matrix-missing-operation",
+                                            "matrix-redacted-locator-empty", "matrix-redacted-locator-invalid"])
             finally:
                 server.should_exit = True
                 try:

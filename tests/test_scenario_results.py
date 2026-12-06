@@ -172,6 +172,61 @@ class ScenarioResultTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(final["cancel_requested"])
         self.assertEqual(await self.dispatch("scenario_run", plan, SUMMARY), final)
 
+    async def test_redacted_durable_locator_format_and_original_selection(self):
+        # Synthetic token-shaped ID, never a real credential. Exercise the
+        # actual retained running step and its terminal uncertain result.
+        original = "12345:" + "x" * 28
+        run_id = "redacted-durable-locator"
+        plan = {"run_id": run_id, "steps": [step(original, "send", {"text": "fixture"})]}
+        locator = operation_id(run_id, original)
+        args = {"run_id": run_id}
+        view = selected(original, original)
+        session = self.core.sessions["alice"]
+        session.release.clear()
+        task = asyncio.create_task(self.dispatch("scenario_run", plan, SUMMARY))
+
+        async def check_evidence(state):
+            summary = await self.dispatch("scenario_status", args, SUMMARY)
+            exact = await self.dispatch("scenario_status", args, view)
+            full = await self.dispatch("scenario_status", args)
+            self.assertEqual(summary["diagnostics"][0]["state"], state)
+            self.assertEqual(summary["diagnostics"][0]["id"], "[redacted bot token]")
+            self.assertEqual(summary["diagnostics"][0]["operation_id"], locator)
+            self.assertEqual(exact["diagnostics"], summary["diagnostics"])
+            self.assertEqual([x["record"] for x in exact["selected_steps"]], [full["steps"][0]] * 2)
+            self.assertNotIn(original, json.dumps(exact))
+            for invalid in ("", "other", "scenario:" + "0" * 63,
+                            "scenario:" + "0" * 65, "scenario:" + "g" * 64,
+                            "scenario:" + "A" * 64, "scenario:" + "0" * 64 + "\n"):
+                broken = deepcopy(summary)
+                broken["diagnostics"][0]["operation_id"] = invalid
+                with self.subTest(state=state, invalid=invalid), self.assertRaisesRegex(
+                        ResponseMismatch, "scenario_result_diagnostics_mismatch"):
+                    verify_response("scenario_status", {**args, "result_view": SUMMARY}, 200, broken)
+            # With the original requested ID, even a structurally possible
+            # but different hash cannot masquerade as its retained evidence.
+            broken = json.loads(json.dumps(exact))
+            other = operation_id(run_id, "another-step")
+            broken["diagnostics"][0]["operation_id"] = other
+            for item in broken["selected_steps"]:
+                record = item["record"]
+                (record if record["response"] is None else record["response"])["operation_id"] = other
+            with self.assertRaisesRegex(ResponseMismatch, "scenario_result_selection_mismatch"):
+                verify_response("scenario_status", {**args, "result_view": view}, 200, broken)
+
+        try:
+            await asyncio.wait_for(session.entered.wait(), 2)
+            await check_evidence("unfinished")
+            session.failure = TimeoutError()
+        finally:
+            session.release.set()
+            final = await asyncio.wait_for(task, 3)
+        self.assertEqual(final["status"], "failed")
+        self.assertEqual(final["diagnostics"][0]["outcome"], "outcome_unknown")
+        await check_evidence("failed")
+        self.assertEqual(await self.dispatch("scenario_run", plan, SUMMARY), final)
+        self.assertEqual(session.sent, [locator])
+
     async def test_interrupted_and_uncertain_effects_preserve_recovery(self):
         session = self.core.sessions["alice"]
         plan = {"run_id": "uncertain-view", "steps": [
