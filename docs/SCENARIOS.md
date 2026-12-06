@@ -469,6 +469,45 @@ The dedicated fixture can publish independent application evidence with
 That fixture demonstrates the contract without a consumer-specific DB
 or changes to the underlying Telegram session primitives.
 
+### Multi-role application journeys
+
+For a workflow shared by a customer and an administrator, use distinct
+enrolled accounts on the same network, with a verified association to the
+product's bot for each account. Give the two exact scopes descriptive
+names in `scopes`; configure a separate, appropriately scoped hook
+alias and product-owned evidence export for each role. The product's
+role checks and state transitions are independent of Telyx's account
+delegation: a successfully delivered customer command can legitimately
+receive a denial from the application. Assert the correlated denial
+message and unchanged application state, not a Telyx transport error.
+
+A useful sequence is: customer creates a synthetic request and observes
+its reply; customer attempts the restricted action and verifies the
+denial and unchanged approval count; administrator selects the same
+application correlation and clicks the button observed in that
+administrator's own chat; administrator checks the independently exported
+approval state; customer reads back the final state. Take role-specific
+checkpoints, use each message's exact reply-to or observed button key,
+and assert the original correlation in the appropriate hook. Do not
+assume message IDs or cursors from one account identify the other
+account's conversation.
+
+Reuse one template with distinct caller-owned case IDs and fresh
+correlations in fixture overrides. Cases may be submitted in one
+`scenario_matrix_run` call when their application resources are independent.
+If a later assertion fails, inspect the original case/run and operation
+IDs; a terminal replay does not issue the earlier commands again. A scope
+override is not a hook override: the literal hook alias must still match
+the resolved scope. The operator owns the configured evidence mapping.
+
+The [offline role-workflow regression](../tests/test_backend_roles.py)
+is a concrete example using two synthetic same-network identities, a
+shared application fixture with separate role exports, a positive
+approval journey, an intentionally failing backend assertion and exact
+retained replay through the private API. It proves the composition at
+the synthetic application/provider boundary, not the actual role policy,
+UI, database or live Telegram behavior of any consumer bot.
+
 ## Invoke and reconcile
 
 With the same core running, use the existing local API/CLI or either MCP
