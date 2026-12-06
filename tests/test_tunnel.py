@@ -4,6 +4,8 @@
 # Additional attribution terms: see NOTICE.
 """Offline lifecycle and fault injection with no real account or control plane."""
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from copy import deepcopy
+import errno
 import hashlib
 from http.server import BaseHTTPRequestHandler
 import io
@@ -23,6 +25,7 @@ from zipfile import ZipFile
 from telyx.cli import main
 from telyx.config import TelyxError
 from telyx.operator import Operator
+from telyx.presentation import tunnel_lines, tunnel_summary
 from telyx.tunnel import (TunnelManager, atomic_write, install_native, native_env,
                           private_directory, unit_arg)
 from fixture_core import private_write
@@ -141,6 +144,91 @@ class TunnelTests(unittest.TestCase):
         self.assertEqual((self.state / "config.json").read_bytes(), before)
         self.assertTrue(m.binary.exists())
         self.assertEqual(list(m.unit_dir.iterdir()), [])
+
+    def test_committed_configuration_cleanup_failure_remains_visible_in_original_report(self):
+        m = self.manager
+        m.configure_fixture()
+        old = m.load()
+        old_key = m.root / old["key_file"]
+        unlink = Path.unlink
+
+        def fail_old_key(path, *args, **kwargs):
+            if path == old_key:
+                raise PermissionError(errno.EACCES, "synthetic unlink failure")
+            return unlink(path, *args, **kwargs)
+
+        # Exercise the real configure producer, using only the existing
+        # isolated synthetic service manager and its disposable key files.
+        with patch.object(Path, "unlink", fail_old_key):
+            result = m.configure_fixture("replacement-synthetic-key")
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["connection_confirmed"])
+        self.assertNotEqual(m.load()["key_file"], old["key_file"])
+        self.assertTrue(old_key.exists())
+        self.assertFalse(m.pending.exists())
+        self.assertEqual(result["cleanup_error"]["errno_name"], "EACCES")
+        before = deepcopy(result)
+        label, color = tunnel_summary(result, action="configure")
+        self.assertIn("Configuration committed; previous runtime key cleanup failed", label)
+        self.assertEqual(color, "warning")
+        compact = "\n".join(line[0] if isinstance(line, tuple) else line
+                            for line in tunnel_lines(result))
+        self.assertIn("Cleanup error:", compact)
+        self.assertIn("errno_name: EACCES", compact)
+
+        terminal, out = scripted("\n" * 150, tty=True, columns=80, rows=12)
+        op = Operator(m.state, terminal, invoke=Mock(side_effect=AssertionError("no Core calls")),
+                      tunnel_manager=m)
+        actions = list(m.actions)
+        with patch.object(m, "status", side_effect=AssertionError("do not fetch a new snapshot")), \
+             patch.object(m, "action", side_effect=AssertionError("do not repeat the operation")), \
+             terminal.screen():
+            self.assertTrue(op.tunnel_result(result, action="configure"))
+        rendered = out.getvalue()
+        self.assertIn("Configuration committed; previous runtime key cleanup failed", rendered.replace("\\n", " "))
+        self.assertIn("errno_name: EACCES", rendered)
+        self.assertIn("cleanup_error:", rendered)
+        self.assertIn("doctor:", rendered)
+        self.assertIn("basis: local_service_and_native_health_observations", rendered)
+        self.assertIn("ok: true", rendered)
+        self.assertIn("More (", rendered)
+        self.assertNotIn("replacement-synthetic-key", rendered)
+        self.assertNotIn("synthetic-test-key", rendered)
+        self.assertEqual(m.actions, actions)
+        self.assertEqual(result, before)
+
+    def test_status_summary_tracks_real_producer_service_transitions(self):
+        m = self.manager
+        m.configure_fixture()
+        for state, expected, color in (
+                ("activating", "Starting", "warning"),
+                ("reloading", "Reloading", "warning"),
+                ("deactivating", "Stopping", "warning"),
+                ("refreshing", "Refreshing", "warning"),
+                ("failed", "Failed", "error"),
+                ("inactive", "Stopped", "muted")):
+            with self.subTest(state=state), self.observe_tunnel_state(state):
+                result = m.status()
+                self.assertTrue(result["ok"])
+                self.assertEqual(result["tunnel_service"]["ActiveState"], state)
+                self.assertFalse(result["health"]["ready"])
+                label, role = tunnel_summary(result)
+                self.assertEqual(label, f"Tunnel service: {expected}.")
+                self.assertEqual(role, color)
+                self.assertIn((f"Tunnel service: {expected}", color), tunnel_lines(result))
+        stopped = m.action("stop")
+        self.assertEqual(tunnel_summary(stopped, action="stop"), ("Stop completed. Tunnel service: Stopped.", "success"))
+        self.assertTrue(stopped["ok"])
+        m.poll_ok = False
+        m.poll_code = 503
+        with self.expire_start_wait():
+            started = m.action("start")
+        self.assertTrue(started["ok"])
+        self.assertFalse(started["connection_confirmed"])
+        label, role = tunnel_summary(started, action="start")
+        self.assertIn("Local service startup completed.", label)
+        self.assertIn("connection not yet verified", label)
+        self.assertEqual(role, "warning")
 
     def test_invalid_doctor_preserves_old_key_and_running_service(self):
         m = self.manager
@@ -655,15 +743,27 @@ class TunnelTests(unittest.TestCase):
         m.configure_fixture()
         m.action("stop")
         m.action("update-pause")
-        self.assertEqual(self.cli("update-resume")[0], 0)
+        code, result = self.cli("update-resume")
+        self.assertEqual(code, 0)
         self.assertEqual(m.running, {m.core_unit})
         self.assertEqual(m.enabled, {m.tunnel_unit})
+        self.assertTrue(result["local_services_restored"])
+        self.assertEqual(tunnel_summary(result, action="update-resume"),
+                         ("Local services restored to intended running and boot state. Tunnel service: Stopped.", "success"))
         m.pause_core()
         m.action("disable")
         m.action("update-pause")
-        self.assertEqual(self.cli("update-resume")[0], 0)
+        code, result = self.cli("update-resume")
+        self.assertEqual(code, 0)
         self.assertFalse(m.running)
         self.assertFalse(m.enabled)
+        self.assertTrue(result["local_services_restored"])
+        self.assertEqual(tunnel_summary(result, action="update-resume"),
+                         ("Local services restored to intended running and boot state. Tunnel service: Stopped.", "success"))
+        lines = tunnel_lines(result, action="update-resume")
+        self.assertIn(("Core service: Stopped", "muted"), lines)
+        self.assertIn(("Local readiness: Not ready (tunnel stopped)", "muted"), lines)
+        self.assertIn(("OpenAI polling: Not observed", "muted"), lines)
 
     def test_first_setup_can_retain_unconfirmed_activation_without_claiming_success(self):
         m = self.manager

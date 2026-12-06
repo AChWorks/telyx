@@ -16,6 +16,7 @@ from .scenario import ScenarioRun, ScenarioMatrix, SCENARIO_ACTIONS, ARGUMENTS, 
 from .store import digest
 from .bot_api import contains_token, redact_json
 from .recovery import sync_directory
+from .presentation import detail_lines
 from .terminal import Back
 from .operator import nonempty, integer, seconds
 from .surface import search_methods
@@ -401,7 +402,7 @@ class ScenarioMenu:
                     op.report({"ok":False,"error":exc.details}, "Invalid step change - previous plan kept")
                 continue
             plan = {"steps":steps}
-            if not t.show("Review scenario plan",json.dumps(display_plan(plan),ensure_ascii=False,indent=2).splitlines()):
+            if not t.show("Review scenario plan",detail_lines(display_plan(plan))):
                 continue
             self.files.save(name, plan, record[0] if record else None,
                             expected=record[1] if record else None)
@@ -424,7 +425,7 @@ class ScenarioMenu:
         elif action == 1:
             self.author((path,value))
         elif action == 2:
-            t.show(value["name"],json.dumps(display_plan(value["plan"]),ensure_ascii=False,indent=2).splitlines())
+            t.show(value["name"],detail_lines(display_plan(value["plan"])))
         else:
             if t.choice(["Remove reusable definition only", "Cancel"]) == 0:
                 self.files.remove(path, value)

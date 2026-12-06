@@ -388,11 +388,21 @@ PY_PAUSE
     ready_message=true
 fi
 if $managed && [[ -e "$selected_state/tunnel/update.json" || -L "$selected_state/tunnel/update.json" ]]; then
-    if ! recovery=$("$python" -I -m telyx.cli "${args[@]}" tunnel update-resume); then
-        printf '%s\n' "$recovery"
+    show_recovery() {
+        # The verified new package can render the already captured result.
+        # Keep unattended output and the original recovery decision intact.
+        if [[ -t 1 ]]; then
+            "$python" -I -c 'import json,sys; from telyx.presentation import write_cli_report; write_cli_report(json.load(sys.stdin), "tunnel", action="update-resume")' <<< "$recovery" ||
+                printf '%s\n' "$recovery"
+        else
+            printf '%s\n' "$recovery"
+        fi
+    }
+    if ! recovery=$("$python" -I -m telyx.cli "${args[@]}" tunnel update-resume --json); then
+        show_recovery
         fail "Package installed, but local service recovery is incomplete. Rerun the installer or use the installed menu to edit or remove the local tunnel."
     fi
-    printf '%s\n' "$recovery"
+    show_recovery
     if "$python" -I -c 'import json,sys; raise SystemExit(not bool(json.load(sys.stdin).get("connection_error")))' <<< "$recovery"; then
         warn "Package and local services restored, but OpenAI rejected the tunnel connection. Use MCP Tunnel Management > Configure / edit tunnel to correct it."
     fi

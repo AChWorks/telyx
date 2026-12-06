@@ -16,23 +16,48 @@ from .diagnostic import exception_details
 from .local_api import request
 
 
+def report_options(parser):
+    format_group = parser.add_mutually_exclusive_group()
+    format_group.add_argument("--json", action="store_true", help="Always emit the original machine-readable JSON")
+    format_group.add_argument("--verbose", action="store_true", help="Show a detailed human-readable report")
+
+
+def emit(result, args, *, ensure_ascii=False, flush=True):
+    # Machine APIs, protocol streams and unattended calls remain byte-for-byte
+    # JSON. Only explicitly human management commands negotiate presentation.
+    human = (args.command in ("status", "configure", "backup", "retention", "tunnel")
+             and getattr(args, "action", None) != "run"
+             and not getattr(args, "json", False)
+             and (getattr(args, "verbose", False) or sys.stdout.isatty()))
+    if human:
+        from .presentation import write_cli_report
+        write_cli_report(result, args.command, action=getattr(args, "action", None),
+                         verbose=getattr(args, "verbose", False))
+    else:
+        print(json.dumps(result, ensure_ascii=ensure_ascii),
+              file=sys.stderr if args.command in ("serve", "mcp") else sys.stdout, flush=flush)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state", type=Path,
                         default=xdg_base_directory("XDG_STATE_HOME", ".local/state") / "telyx")
     sub = parser.add_subparsers(dest="command")
     sub.add_parser("serve", help="Run the shared session core and private HTTP API")
-    sub.add_parser("status", help="Discover the running core and configured identities")
+    report_options(sub.add_parser("status", help="Discover the running core and configured identities"))
     interactive_parser = sub.add_parser("interactive", help="Open the interactive terminal menu")
     interactive_parser.add_argument("--offer-tunnel", action="store_true", help=argparse.SUPPRESS)
     sub.add_parser("enroll", help="Guided operator login or adoption of an enrolled account")
     edit = sub.add_parser("configure", help="Validate and install a private account configuration with the core stopped")
     edit.add_argument("file", type=Path)
+    report_options(edit)
     backup = sub.add_parser("backup",help="Create, verify or restore a private offline state snapshot")
     backup.add_argument("action",choices=("create","verify","restore"))
     backup.add_argument("snapshot",type=Path)
+    report_options(backup)
     retention = sub.add_parser("retention", help="Preview or explicitly apply configured retention with the core stopped")
     retention.add_argument("--apply", action="store_true", help="Apply the previewed retention policy and reclaim storage")
+    report_options(retention)
     call = sub.add_parser("call", help="Invoke a method with a JSON object on stdin")
     discovery = "Use 'telyx call capabilities' with a JSON query or method on stdin; {} lists all."
 
@@ -71,6 +96,7 @@ def main():
     tunnel = sub.add_parser("tunnel", help="Manage the optional local Secure MCP Tunnel")
     tunnel.add_argument("action", choices=("status", "start", "stop", "restart", "doctor", "enable",
                                            "disable", "remove", "recover", "run", "update-pause", "update-resume"))
+    report_options(tunnel)
     args = parser.parse_args()
     if args.command is None:
         args.command = "interactive"
@@ -85,11 +111,11 @@ def main():
             from .backup import create, verify, restore
             result=(create(args.state,args.snapshot) if args.action=="create" else
                     verify(args.snapshot) if args.action=="verify" else restore(args.state,args.snapshot))
-            print(json.dumps(result,ensure_ascii=False),flush=True)
+            emit(result, args)
             return 0 if result.get("ok") else 1
         state = state_directory(args.state, create=args.command == "configure")
         if args.command == "configure":
-            print(json.dumps(configure(state, args.file.expanduser().absolute()), ensure_ascii=False))
+            emit(configure(state, args.file.expanduser().absolute()), args, flush=False)
             return 0
         if args.command == "tunnel":
             from .tunnel import TunnelManager
@@ -97,28 +123,28 @@ def main():
             if args.action == "run":
                 manager.run_native()
             result = manager.action(args.action)
-            print(json.dumps(result, ensure_ascii=False), flush=True)
+            emit(result, args)
             return 0 if result.get("ok") else 1
         if args.command == "retention":
             from .retention import cleanup
             result = cleanup(state, apply=args.apply)
-            print(json.dumps(result, ensure_ascii=False))
+            emit(result, args, flush=False)
             return 0 if result.get("ok") else 1
         if args.command == "poll-updates":
             from .polling import consume_updates
             from pydantic import ValidationError
             options={key:getattr(args,key) for key in
                 ("network","account","target","limit","wait_seconds","timeout_seconds")}
-            def emit(value):
+            def emit_page(value):
                 print(json.dumps(value,ensure_ascii=False),flush=True)
             try:
                 result=asyncio.run(consume_updates(state,options,follow=args.follow,
-                                                   acknowledge=args.acknowledge,emit=emit))
+                                                   acknowledge=args.acknowledge,emit=emit_page))
             except ValidationError as exc:
                 from .models import BotActorUpdates
                 from .diagnostic import validation_issues
                 raise TelyxError("invalid_request",issues=validation_issues(exc,BotActorUpdates)) from None
-            emit({"phase":"finished",**result})
+            emit_page({"phase":"finished",**result})
             return 0 if result.get("ok") else 1
         if args.command == "serve":
             from .local_api import serve
@@ -144,7 +170,7 @@ def main():
                 result = asyncio.run(request(state, args.method, payload, operator=True))
             else:
                 result = asyncio.run(request(state, args.method, payload))
-        print(json.dumps(result, ensure_ascii=False), flush=True)
+        emit(result, args)
         return 0 if result.get("ok") is True else 1
     except TelyxError as exc:
         result = {"ok": False, "error": exc.details}
@@ -153,8 +179,7 @@ def main():
     except Exception as exc:
         result = {"ok": False, "error": {"kind": "local_failure", "type": type(exc).__name__,
                                          **exception_details(exc)}}
-    print(json.dumps(result), file=sys.stderr if args.command in ("serve", "mcp") else sys.stdout,
-          flush=True)
+    emit(result, args, ensure_ascii=True)
     return 1
 
 

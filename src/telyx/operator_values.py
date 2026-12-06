@@ -12,6 +12,7 @@ import json
 import math
 
 from .terminal import Back
+from .presentation import scalar
 
 
 class GuidedValues:
@@ -89,7 +90,7 @@ class GuidedValues:
                 return self.artifact(t.ask("Local file path"))
         if "enum" in schema:
             values = schema["enum"]
-            return values[t.choice([json.dumps(v, ensure_ascii=False) for v in values], prompt=title)]
+            return values[t.choice([scalar(v) if not isinstance(v, (dict, list)) else json.dumps(v, ensure_ascii=False) for v in values], prompt=title)]
         alternatives = schema.get("oneOf") or schema.get("anyOf")
         if alternatives:
             choices = [self.resolve(item) for item in alternatives]

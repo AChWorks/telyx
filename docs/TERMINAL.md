@@ -343,6 +343,41 @@ CLI has `tunnel status`, `start`, `stop`, `restart`, `doctor`, `enable`,
 `disable`, `recover` and `remove` actions; normal interactive setup needs
 none of those commands.
 
+## CLI reports and automation
+
+On a terminal, `telyx status`, `configure`, `backup`, `retention` and the
+local `tunnel` management actions display human-readable status and grouped
+evidence. The normal report does not imply a provider operation succeeded
+merely because local inspection succeeded. Tunnel service state, local HTTP
+readiness, OpenAI polling and observed MCP evidence are distinct. An
+unobserved MCP check is not a successful ChatGPT call or proof of a fault.
+`telyx tunnel doctor` verifies local client configuration, not remote
+authentication.
+
+Use the same commands with `--json` to always emit the original structured
+result, or `--verbose` for the detailed human report, including tunnel
+diagnostic fields. Redirected and piped stdout defaults to JSON for
+compatibility; `NO_COLOR` and `TERM=dumb` disable report colors. The human
+reports do not clear the terminal or wait for input. `call`, `operator-call`,
+`poll-updates`, `serve`, `mcp` and the native `tunnel run` service entry
+remain machine/protocol oriented, including on a TTY. Exit codes and
+operation/plan semantics are unchanged. For example:
+
+```sh
+telyx tunnel status
+telyx tunnel status --verbose
+telyx tunnel status --json
+telyx status --json
+```
+
+Interactive reports use the same presentation of safe structured fields,
+including scenario step outcomes, expected errors, validation details,
+settings and observed content. JSON remains available through the existing
+advanced input, private evidence export and plan files. The installer uses
+the verified new package's report for the captured service-restoration
+result on a terminal; prior-package/pre-install recovery diagnostics can
+still be JSON when the new package is not yet available.
+
 ## Use the menu
 
 The header shows installed version, source project, core availability,

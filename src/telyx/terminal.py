@@ -339,8 +339,9 @@ class Terminal:
         index = 0
         while index < len(content):
             self.clear()
-            self.line(title, "title")
-            capacity = max(1, self.size().lines - 6) if self.fullscreen else len(content)
+            self.line("Telyx | " + title, "title")
+            self.line("-" * min(self.width, 72), "muted")
+            capacity = max(1, self.size().lines - self.lines_written - 4) if self.fullscreen else len(content)
             for line, role in content[index:index+capacity]:
                 self.line(line, role)
             index += capacity
