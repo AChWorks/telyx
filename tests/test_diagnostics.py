@@ -129,6 +129,102 @@ class DiagnosticTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("private-error", json.dumps(result))
                 self.assertEqual(client.post.await_count, 1)
 
+    async def test_scenario_envelopes_distinguish_rejection_from_execution_evidence(self):
+        error = {"kind": "backend_hook_configuration_changed"}
+        preflight = {"ok": False, "error": error}
+        cases = [
+            ({**preflight, "steps": [{"id": "unrelated-step", "response": {"ok": True}}]},
+             "run_id_mismatch"),
+            ({**preflight, "run_id": "expected", "steps": []}, "scenario_status_mismatch"),
+            ({**preflight, "created_at": "unrelated-time"}, "run_id_mismatch"),
+            ({**preflight, "outcome": "confirmed"}, "scenario_outcome_mismatch"),
+            ({**preflight, "operation_id": "unrelated-operation"}, "scenario_outcome_mismatch"),
+            ({**preflight, "run_id": "expected", "status": "failed", "outcome": "confirmed"},
+             "scenario_outcome_mismatch"),
+            ({**preflight, "run_id": "expected", "status": "failed", "steps": {}},
+             "scenario_envelope_mismatch"),
+            ({**preflight, "run_id": "expected", "status": "failed", "result": {"foreign": True}},
+             "scenario_envelope_mismatch"),
+        ]
+        for nested, problem in cases:
+            for method in ("scenario_run", "scenario_status", "scenario_matrix_run"):
+                with self.subTest(method=method, problem=problem, fields=list(nested)):
+                    payload = {"run_id": "expected"}
+                    reply = nested
+                    if method == "scenario_matrix_run":
+                        payload = {"cases": [payload]}
+                        reply = {"ok": False, "result": {"cases": [
+                            {"run_id": "expected", "status": nested.get("status", "rejected"),
+                             "response": nested}]}, "error": {"kind": "scenario_matrix_incomplete"}}
+                    client = AsyncMock()
+                    client.__aenter__.return_value = client
+                    client.post.return_value = httpx.Response(200, json=reply)
+                    with patch("telyx.local_api.httpx.AsyncClient", return_value=client):
+                        result = await request(Path("/synthetic-state"), method, payload)
+                    self.assertFalse(result["ok"], result)
+                    self.assertEqual(result["error"]["kind"], "core_transport_unavailable")
+                    self.assertEqual(result["error"]["response_problem"], problem)
+                    self.assertNotIn("unrelated-", json.dumps(result))
+                    self.assertNotIn("foreign", json.dumps(result))
+                    if method == "scenario_run":
+                        self.assertEqual(result["status"], "outcome_unknown")
+                        self.assertEqual(result["run_id"], "expected")
+                    elif method == "scenario_matrix_run":
+                        self.assertEqual(result["status"], "outcome_unknown")
+                        self.assertEqual(result["case_run_ids"], ["expected"])
+                    self.assertEqual(client.post.await_count, 1)
+
+    async def test_matrix_top_level_rejection_and_uncertainty_classification(self):
+        payload = {"cases": [{"run_id": "expected"}]}
+        invalid = {"ok": False, "error": {"kind": "invalid_request"}}
+        for http_status, reply, valid in [
+            (200, invalid, True),
+            (200, {"ok": False, "error": {"kind": "backend_hook_configuration_changed",
+                                          "case_index": 0}}, True),
+            (400, invalid, True),
+            (200, {"ok": False, "status": "passed"}, False),
+            (200, {**invalid, "status": "outcome_unknown"}, False),
+            (200, {**invalid, "outcome": "confirmed"}, False),
+            (200, {**invalid, "run_id": "unrelated-run"}, False),
+            (200, {**invalid, "steps": [{"id": "unrelated-step"}]}, False),
+            (200, {**invalid, "result": None}, False),
+            (200, {**invalid, "result": {"cases": []}}, False),
+            (400, {**invalid, "steps": [{"id": "unrelated-step"}]}, False),
+            (400, {**invalid, "result": {"cases": []}}, False),
+        ]:
+            with self.subTest(http_status=http_status, reply=reply):
+                client = AsyncMock()
+                client.__aenter__.return_value = client
+                client.post.return_value = httpx.Response(http_status, json=reply)
+                with patch("telyx.local_api.httpx.AsyncClient", return_value=client):
+                    result = await request(Path("/synthetic-state"), "scenario_matrix_run", payload)
+                self.assertEqual(client.post.await_count, 1)
+                if valid:
+                    self.assertEqual(result, reply)
+                else:
+                    self.assertEqual(result["status"], "outcome_unknown")
+                    self.assertEqual(result["case_run_ids"], ["expected"])
+                    self.assertEqual(result["error"]["kind"], "core_transport_unavailable")
+                    self.assertNotIn("unrelated-", json.dumps(result))
+
+    async def test_scenario_http400_only_allows_request_rejection(self):
+        invalid = {"ok": False, "error": {"kind": "invalid_request"}}
+        for method in ("scenario_run", "scenario_status"):
+            for extra in ({}, {"steps": [{"id": "unrelated-step"}]}, {"result": {}}):
+                with self.subTest(method=method, extra=extra):
+                    client = AsyncMock()
+                    client.__aenter__.return_value = client
+                    reply = {**invalid, **extra}
+                    client.post.return_value = httpx.Response(400, json=reply)
+                    with patch("telyx.local_api.httpx.AsyncClient", return_value=client):
+                        result = await request(Path("/synthetic-state"), method, {"run_id": "expected"})
+                    if not extra:
+                        self.assertEqual(result, reply)
+                    else:
+                        self.assertEqual(result["error"]["kind"], "core_transport_unavailable")
+                        self.assertNotIn("unrelated-step", json.dumps(result))
+                    self.assertEqual(client.post.await_count, 1)
+
     async def test_matrix_transport_keeps_exact_valid_mixed_outcomes(self):
         rows = []
         for status in ("passed", "failed", "interrupted", "running", "cancelled", "outcome_unknown"):

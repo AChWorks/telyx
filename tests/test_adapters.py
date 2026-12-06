@@ -144,6 +144,16 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
             payload = await req.json()
             run_id = payload["cases"][0]["run_id"]
             requests.append(run_id)
+            if run_id == "matrix-rejection-evidence":
+                return JSONResponse({"ok": False, "error": {"kind": "scenario_matrix_incomplete"},
+                    "result": {"cases": [{"run_id": run_id, "status": "rejected",
+                        "response": {"ok": False, "error": {"kind": "backend_hook_configuration_changed"},
+                                     "steps": [{"id": "another-fixture", "response": {"ok": True}}]}}]}})
+            if run_id == "matrix-rejection":
+                return JSONResponse({"ok": False, "error": {"kind": "backend_hook_configuration_changed",
+                                                           "case_index": 0}})
+            if run_id == "matrix-contradictory-status":
+                return JSONResponse({"ok": False, "status": "passed"})
             return JSONResponse({"ok": True, "result": {"cases": [
                 {"run_id": run_id, "status": "passed",
                  "response": {"ok": True, "status": "passed", "run_id": "another-fixture"}}]}})
@@ -201,8 +211,29 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                     self.assertFalse(response.is_error)
                     self.assertEqual(response.structured_content, result)
                 self.assertNotIn("another-fixture", json.dumps(result))
+                matrix_ids = ["matrix-rejection-evidence", "matrix-contradictory-status", "matrix-rejection"]
+                plans = [{**matrix, "cases": [{"run_id": run_id}]} for run_id in matrix_ids]
+                results = await batched_cli_calls(directory,
+                    [("scenario_matrix_run", plan) for plan in plans], logs=asyncio.subprocess.DEVNULL)
+                self.assertEqual(len(results), len(plans))
+                async with Client(make_mcp(state)) as client:
+                    for run_id, plan, (code, result) in zip(matrix_ids, plans, results):
+                        self.assertEqual(code, 1)
+                        response = await client.call_tool("telyx_scenario_matrix_run", plan)
+                        self.assertFalse(response.is_error)
+                        self.assertEqual(response.structured_content, result)
+                        if run_id == "matrix-rejection":
+                            self.assertEqual(result, {"ok": False, "error": {
+                                "kind": "backend_hook_configuration_changed", "case_index": 0}})
+                        else:
+                            self.assertEqual(result["status"], "outcome_unknown")
+                            self.assertEqual(result["case_run_ids"], [run_id])
+                            self.assertEqual(result["error"]["response_problem"],
+                                "run_id_mismatch" if run_id == matrix_ids[0]
+                                else "scenario_matrix_envelope_mismatch")
+                            self.assertNotIn("another-fixture", json.dumps(result))
                 self.assertEqual(requests, ["bad-status", "bad-correlation",
-                                            "matrix-expected", "matrix-expected"])
+                                            "matrix-expected", "matrix-expected", *matrix_ids, *matrix_ids])
             finally:
                 server.should_exit = True
                 try:
