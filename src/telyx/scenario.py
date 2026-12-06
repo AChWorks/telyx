@@ -1500,6 +1500,21 @@ class ScenarioRunner:
             return "operation_pending"
         if response.get("error",{}).get("kind")=="core_stopping" and "outcome" not in response:
             return "core_stopping"
+        if recovering and (
+                response.get("operation_id") != operation_id(run_id,step.id)
+                or response.get("outcome") not in
+                    ("confirmed","provider_rejected","not_submitted","outcome_unknown","local_effect_unknown")):
+            # A failed lookup/replay (for example a changed source binding)
+            # says nothing about the submitted operation's outcome. Keep the
+            # original step unfinished and block fresh work, while other
+            # retained operations can still reconcile. Do not persist or
+            # expose inaccessible historical evidence in the step result.
+            failure_log("scenario_recovery_blocked", {
+                "kind":"operation_recovery_unavailable",
+                "stage":"scenario_recovery",
+                "recovery_error":response.get("error") or {"kind":"operation_outcome_unavailable"},
+            },method=step.action,correlation=operation_id(run_id,step.id))
+            return "operation_recovery_unavailable"
         if response.get("error",{}).get("kind")=="scenario_wait_cancelled":
             reason="cancel_requested"
         scope=step.scope.model_dump() if step.scope else None

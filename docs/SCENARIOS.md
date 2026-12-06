@@ -254,6 +254,15 @@ needed by a sibling is not abandoned solely because another lane failed).
 An uncertain effect or interrupted journal prevents further unsubmitted
 steps across lanes or independent parallel members. On resuming either kind
 of group, reconcile already submitted IDs before starting fresh work.
+
+If a retained outcome cannot be retrieved (for example because its
+source identity needs verification), the run remains interrupted with
+`operation_recovery_unavailable`. The original step remains unfinished;
+other accessible submitted IDs can reconcile, but no new sibling or
+cleanup work starts. Inspect the original operation through the applicable
+authorized lookup, restore the valid recovery prerequisites, and resume
+with the same plan and run ID. A lookup failure is not a provider outcome.
+
 Teardown also runs after success or cooperative cancellation; compensation
 is skipped on success.
 Cleanup must name its exact intended resources and use conditions to avoid
