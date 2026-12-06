@@ -51,9 +51,9 @@ def main():
     edit = sub.add_parser("configure", help="Validate and install a private account configuration with the core stopped")
     edit.add_argument("file", type=Path)
     report_options(edit)
-    backup = sub.add_parser("backup",help="Create, verify or restore a private offline state snapshot")
-    backup.add_argument("action",choices=("create","verify","restore"))
-    backup.add_argument("snapshot",type=Path)
+    backup = sub.add_parser("backup",help="Manage private state snapshots or portable settings")
+    backup.add_argument("action",choices=("create","verify","restore","export-settings","import-settings"))
+    backup.add_argument("snapshot",type=Path,metavar="PATH",help="Snapshot directory or settings JSON file")
     report_options(backup)
     retention = sub.add_parser("retention", help="Preview or explicitly apply configured retention with the core stopped")
     retention.add_argument("--apply", action="store_true", help="Apply the previewed retention policy and reclaim storage")
@@ -108,9 +108,16 @@ def main():
             return interactive(args.state, enroll=args.command == "enroll",
                                offer_tunnel=getattr(args, "offer_tunnel", False))
         if args.command=="backup":
-            from .backup import create, verify, restore
-            result=(create(args.state,args.snapshot) if args.action=="create" else
-                    verify(args.snapshot) if args.action=="verify" else restore(args.state,args.snapshot))
+            if args.action in ("export-settings", "import-settings"):
+                from .config import export_settings, import_settings
+                importing = args.action == "import-settings"
+                state = state_directory(args.state, create=importing)
+                action = import_settings if importing else export_settings
+                result = action(state, args.snapshot.expanduser().absolute())
+            else:
+                from .backup import create, verify, restore
+                result=(create(args.state,args.snapshot) if args.action=="create" else
+                        verify(args.snapshot) if args.action=="verify" else restore(args.state,args.snapshot))
             emit(result, args)
             return 0 if result.get("ok") else 1
         state = state_directory(args.state, create=args.command == "configure")

@@ -6,6 +6,7 @@ The [shared Core](RUNTIME.md) is the single session and journal owner. The follo
 
 - [Uncertainty and state](#uncertainty-and-state)
 - [Configurable local retention](#configurable-local-retention)
+- [Portable settings backup and restore](#portable-settings-backup-and-restore)
 - [Private state backup and restore](#private-state-backup-and-restore)
 - [Journal migration and recovery](#journal-migration-and-recovery)
 
@@ -149,6 +150,36 @@ otherwise they could silently repeat a retired operation. Before applying
 retention, take a private backup if needed for recovery; never restore an
 older snapshot over newer effects. Backups are operator-owned and not
 automatically created or purged by Telyx.
+
+## Portable settings backup and restore
+
+For another independent installation, export the basic local settings rather
+than the enrolled state. The current portable setting is the effective
+[retention policy](#configurable-local-retention), including default lifetimes
+and explicit null values. The file is ordinary JSON with a single
+`retention` object, using the same field names and validation as the private
+registry.
+
+```sh
+telyx backup export-settings settings.json
+# Transfer only this file to the destination installation.
+telyx backup import-settings settings.json
+```
+
+The export creates an owner-only file at a new path; it never overwrites an
+existing file. Export can read the effective policy while the Core runs.
+On the destination, stop the selected Core/session owner before importing,
+just as for `configure`. The imported file must be owner-only (0600), and
+the CLI can initialize a fresh private state before account enrollment.
+Use `--state` before `backup` to select another state directory.
+
+Import replaces only the local retention policy (omitted lifetime fields
+use their ordinary defaults). Existing accounts, targets, grants, hooks,
+Sessions, credentials, journal, artifacts and service settings are preserved.
+It does not enroll accounts, start services or apply retention cleanup.
+The operator enrolls accounts and configures local references separately
+when needed. The full private snapshot below remains available for local
+state recovery; these two commands do not change that format or behavior.
 
 ## Private state backup and restore
 
