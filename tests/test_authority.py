@@ -365,6 +365,117 @@ class ForwardAuthorityTests(NativeFixture, unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("steps",denied)
         self.assertEqual(self.client.await_count,count)
 
+    async def assert_recovery_unavailable(self, *, named, partial):
+        from telyx.config import AccountAccess
+        from telyx.scenario import ScenarioRun, operation_id
+        from telyx.store import binding_scope
+        from fixture_peers import native_message
+
+        scope = {**SCOPE, "target": "channel"}
+        source = binding_scope("main", "alice", ("target", "human"))
+        account = self.core.accounts["alice"]
+        self.configure_forward(partial=partial)
+        async def native_send(entity, text, **kwargs):
+            self.assertIs(entity, CHANNEL)
+            return native_message(entity, mid=100+self.client.send_message.await_count, text=text)
+        self.client.send_message.side_effect = native_send
+        run_id = f"recover-source-{named}-{partial}"
+        def member(identifier, action, args):
+            item = {"id": identifier, "action": action, "scope": scope,
+                    "args": args, "parallel_group": "batch"}
+            if named:
+                item["parallel_lane"] = identifier
+            return item
+        plan = {"run_id": run_id, "steps": [
+            member("fresh", "send", {"text": "fresh"}),
+            member("retained", "forward_messages", {"source_target": "human", "message_ids": [71,72]}),
+            member("known", "send", {"text": "known"}),
+            {"id":"compensate","action":"send","scope":scope,"args":{"text":"compensation"},"phase":"compensation"},
+            {"id":"cleanup","action":"send","scope":scope,"args":{"text":"teardown"},"phase":"teardown"},
+        ]}
+        parsed = ScenarioRun.model_validate(plan)
+        store = self.core.scenarios.store
+        self.core.scenarios.preflight(parsed)
+        store.reserve(parsed)
+        for position in (1,2):
+            store.start_step(run_id, position, parsed.steps[position])
+        retained_id, known_id = (operation_id(run_id, name) for name in ("retained","known"))
+        original = await self.core.dispatch("forward_messages", {
+            **scope, "operation_id":retained_id, "source_target":"human","message_ids":[71,72]})
+        self.assertEqual(original["outcome"], "outcome_unknown" if partial else "confirmed", original)
+        known = await self.core.dispatch("send", {**scope,"operation_id":known_id,"text":"known"})
+        self.assertTrue(known["ok"], known)
+        rpc_count = self.client.await_count
+        send_count = self.client.send_message.await_count
+        self.core.journal.invalidate(source)
+        direct = await self.core.dispatch("operation", {**scope, "operation_id":retained_id})
+        self.assertEqual(direct["error"]["kind"], "identity_verification_required", direct)
+        self.assertNotIn("outcome", direct)
+        result = await self.core.dispatch("scenario_run", plan)
+        self.assertEqual(result["status"], "interrupted", result)
+        self.assertEqual(result["error"]["kind"], "operation_recovery_unavailable")
+        self.assertEqual({r["id"] for r in result["steps"]}, {"retained","known"})
+        records = {r["id"]:r for r in result["steps"]}
+        self.assertIsNone(records["retained"]["response"])
+        self.assertEqual(records["retained"]["operation_id"], retained_id)
+        self.assertEqual(records["known"]["response"], known)
+        stamp = records["retained"]["started_at"]
+        self.assertEqual(self.client.await_count, rpc_count)
+        self.assertEqual(self.client.send_message.await_count, send_count)
+        self.assertEqual(await self.core.dispatch("scenario_status", {"run_id":run_id}), result)
+        self.assertEqual(await self.core.dispatch("scenario_run", plan), result)
+        self.assertEqual(self.client.await_count, rpc_count)
+        self.assertEqual(self.client.send_message.await_count, send_count)
+        methods=["scenario_run","scenario_status","send","forward_messages","operation"]
+        account.ai_access = AccountAccess(mode="custom_access",methods=methods,
+                                         peer_ids=[peer_id(CHANNEL)])
+        try:
+            denied = await self.core.dispatch("scenario_run", plan)
+            self.assertEqual(denied["error"]["kind"],"authority_peer_denied",denied)
+            self.assertNotIn("steps",denied)
+            denied = await self.core.dispatch("operation",{**scope,"operation_id":retained_id})
+            self.assertEqual(denied["error"]["kind"],"authority_peer_denied",denied)
+            self.assertNotIn("intent",denied)
+            self.assertEqual(self.client.send_message.await_count,send_count)
+        finally:
+            account.ai_access=None
+        # The real identity path resolves afresh after the stale in-memory
+        # peer cache is discarded (as on a Core restart).
+        self.session.targets.pop("human", None)
+        identity = await self.call("human","identity")
+        self.assertTrue(identity["ok"], identity)
+        self.assertEqual(await self.core.dispatch("operation", {**scope,"operation_id":retained_id}),original)
+        resumed = await self.core.dispatch("scenario_run",plan)
+        records={r["id"]:r for r in resumed["steps"]}
+        self.assertEqual(records["retained"]["response"],original)
+        self.assertEqual(records["retained"]["started_at"],stamp)
+        self.assertEqual(records["known"]["response"],known)
+        self.assertEqual(resumed["status"],"failed" if partial else "passed",resumed)
+        if partial:
+            self.assertEqual(resumed["error"]["kind"],"scenario_effect_unsettled")
+            self.assertEqual(set(records),{"retained","known"})
+            self.assertEqual(self.client.send_message.await_count,send_count)
+        else:
+            self.assertEqual(records["compensate"]["disposition"],"skipped")
+            self.assertTrue(records["fresh"]["response"]["ok"])
+            self.assertTrue(records["cleanup"]["response"]["ok"])
+            self.assertEqual(self.client.send_message.await_count,send_count+2)
+        self.assertEqual(self.client.await_count,rpc_count)
+        self.assertEqual(await self.core.dispatch("scenario_run",plan),resumed)
+        self.assertEqual(self.client.await_count,rpc_count)
+
+    async def test_ordinary_recovery_unavailable_confirmed(self):
+        await self.assert_recovery_unavailable(named=False, partial=False)
+
+    async def test_ordinary_recovery_unavailable_unknown(self):
+        await self.assert_recovery_unavailable(named=False, partial=True)
+
+    async def test_lane_recovery_unavailable_confirmed(self):
+        await self.assert_recovery_unavailable(named=True, partial=False)
+
+    async def test_lane_recovery_unavailable_unknown(self):
+        await self.assert_recovery_unavailable(named=True, partial=True)
+
 
 class DiscoveryAuthorityTests(unittest.IsolatedAsyncioTestCase):
     from fixture_peers import ContextFixture as _fixture

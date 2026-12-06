@@ -1273,8 +1273,13 @@ class ScenarioRunner:
                     if not batch:
                         self.store.settle(plan.run_id,"failed",{"kind":"scenario_effect_unsettled"})
                         return self.status(plan.run_id,method="scenario_run")
-                if any(step.parallel_lane is not None for step in plan.steps[pos:end]):
-                    interrupted=await self.execute_lanes(plan.run_id,plan.steps,pos,end,
+                # Ordinary groups can also be only partially submitted when
+                # interrupted. Use the same reconciliation barrier as named
+                # lanes before launching any previously unsubmitted sibling.
+                if first.parallel_group is not None and (
+                        any(step.parallel_lane is not None for step in plan.steps[pos:end])
+                        or any(self.store.has_operation(plan.run_id,step.id) for _,step in batch)):
+                    interrupted=await self.execute_parallel_group(plan.run_id,plan.steps,pos,end,
                         prior,records,results,started,reason,scenario_step_failed,uncertain)
                     if interrupted:
                         self.store.interrupt(plan.run_id,interrupted)
@@ -1341,7 +1346,7 @@ class ScenarioRunner:
                         "error":{"kind":"scenario_journal_unavailable",**details,
                                  "recovery_error":exception_details(recovery)}}
 
-    async def execute_lanes(self,run_id,steps,start,end,prior,records,results,started,
+    async def execute_parallel_group(self,run_id,steps,start,end,prior,records,results,started,
                             reason,failed,uncertain):
         # Each named lane has an ordered dependency chain; unnamed members
         # retain the independent sibling semantics of a legacy group.
@@ -1495,6 +1500,21 @@ class ScenarioRunner:
             return "operation_pending"
         if response.get("error",{}).get("kind")=="core_stopping" and "outcome" not in response:
             return "core_stopping"
+        if recovering and (
+                response.get("operation_id") != operation_id(run_id,step.id)
+                or response.get("outcome") not in
+                    ("confirmed","provider_rejected","not_submitted","outcome_unknown","local_effect_unknown")):
+            # A failed lookup/replay (for example a changed source binding)
+            # says nothing about the submitted operation's outcome. Keep the
+            # original step unfinished and block fresh work, while other
+            # retained operations can still reconcile. Do not persist or
+            # expose inaccessible historical evidence in the step result.
+            failure_log("scenario_recovery_blocked", {
+                "kind":"operation_recovery_unavailable",
+                "stage":"scenario_recovery",
+                "recovery_error":response.get("error") or {"kind":"operation_outcome_unavailable"},
+            },method=step.action,correlation=operation_id(run_id,step.id))
+            return "operation_recovery_unavailable"
         if response.get("error",{}).get("kind")=="scenario_wait_cancelled":
             reason="cancel_requested"
         scope=step.scope.model_dump() if step.scope else None

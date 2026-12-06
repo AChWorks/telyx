@@ -4,9 +4,17 @@
 # Additional attribution terms: see NOTICE.
 
 import asyncio
+from contextlib import closing
+import json
+import multiprocessing
+import os
+import signal
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
+
+from telethon import errors
 
 from telyx.config import AccountAccess
 from telyx.core import Core
@@ -19,6 +27,39 @@ SECOND={"network":"test","account":"bob","target":"other"}
 
 def phase(item,name,**extra):
     return {**item,"phase":name,**extra}
+
+
+def interrupted_parallel_core(state, ledger, plan, ready):
+    """Separate process: persist a synthetic provider effect, withhold its reply."""
+    async def run():
+        other_preparing = asyncio.Event()
+        blocked = asyncio.Event()
+
+        class CrashSession(JourneySession):
+            async def prepare(self, action, req, *, authorize=lambda: None):
+                if req.account == "bob":
+                    other_preparing.set()
+                    await blocked.wait()  # preparation, before journal reservation
+                await self.identity(req.target)
+
+                async def invoke():
+                    await other_preparing.wait()
+                    # A provider-side commit independent of the Core journal.
+                    with ledger.open("a", encoding="utf-8") as stream:
+                        stream.write(req.operation_id + "\n")
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                    ready.send(req.operation_id)
+                    await blocked.wait()  # no acknowledgement before process death
+                return invoke
+
+        core = Core(state, adapter=CrashSession)
+        try:
+            await core.dispatch("scenario_run", plan)
+        finally:
+            await core.close()
+
+    asyncio.run(run())
 
 
 class CompositionTests(unittest.IsolatedAsyncioTestCase):
@@ -95,6 +136,148 @@ class CompositionTests(unittest.IsolatedAsyncioTestCase):
         ]}
         self.assertFalse((await self.call("scenario_run",**bad))["ok"])
         self.assertEqual(len(self.alice.sent),1)
+
+    async def test_abrupt_parallel_recovery_never_submits_unstarted_sibling(self):
+        state = self.state / "crash-state"
+        state.mkdir(mode=0o700)
+        config(state)
+        ledger = self.state / "synthetic-provider-effects"
+        plan = {"run_id": "crash-recover", "steps": [
+            step("fresh", "send", {"text": "unsubmitted"}, SECOND)|{"parallel_group": "both"},
+            step("retained", "send", {"text": "submitted"})|{"parallel_group": "both"},
+            phase(step("cleanup", "send", {"text": "unsafe guess"}, SECOND), "teardown"),
+        ]}
+        retained = operation_id(plan["run_id"], "retained")
+        context = multiprocessing.get_context("spawn")
+        receiver, sender = context.Pipe(duplex=False)
+        process = context.Process(target=interrupted_parallel_core, args=(state, ledger, plan, sender))
+        try:
+            process.start()
+            sender.close()
+            self.assertTrue(await asyncio.to_thread(receiver.poll, 15), "provider commit not observed")
+            self.assertEqual(receiver.recv(), retained)
+            process.kill()
+            await asyncio.to_thread(process.join, 10)
+            self.assertEqual(process.exitcode, -signal.SIGKILL)
+        finally:
+            sender.close()
+            receiver.close()
+            if process.pid is not None:
+                if process.is_alive():
+                    process.kill()
+                    await asyncio.to_thread(process.join, 10)
+                process.close()
+
+        self.assertEqual(ledger.read_text().splitlines(), [retained])
+        # The real SQLite journal survived SIGKILL with exactly one pending
+        # effect, not a manufactured scenario or operation record.
+        with closing(sqlite3.connect((state / "journal.sqlite3").as_uri() + "?mode=ro", uri=True)) as db:
+            rows = db.execute("SELECT id,outcome,submitted_at,identity,intent FROM operations").fetchall()
+            self.assertEqual([(r[0], r[1]) for r in rows], [(retained, "pending")])
+            original = {"submitted_at": rows[0][2], "identity": json.loads(rows[0][3]),
+                        "intent": json.loads(rows[0][4])}
+            self.assertEqual(db.execute("SELECT status FROM scenario_runs").fetchall(), [("running",)])
+            self.assertEqual(db.execute("SELECT step_id,record FROM scenario_steps ORDER BY position").fetchall(),
+                             [("fresh", None), ("retained", None)])
+        core = Core(state, adapter=JourneySession)
+        try:
+            before = await core.dispatch("scenario_status", {"run_id": plan["run_id"]})
+            self.assertEqual(before["status"], "interrupted")
+            result = await core.dispatch("scenario_run", plan)
+            self.assertEqual(result["status"], "failed", result)
+            self.assertEqual(result["error"]["kind"], "scenario_effect_unsettled")
+            recovered = await core.dispatch("operation", {**SCOPE, "operation_id": retained})
+            self.assertEqual(recovered["outcome"], "outcome_unknown")
+            self.assertEqual(recovered["error"]["kind"], "interrupted_operation")
+            for field in ("submitted_at", "identity", "intent"):
+                self.assertEqual(recovered[field], original[field])
+            self.assertEqual([r["response"] for r in result["steps"] if r["id"] == "retained"], [recovered])
+            self.assertEqual(core.sessions["alice"].sent, [])
+            self.assertEqual(core.sessions["bob"].sent, [])
+            self.assertEqual(core.journal.db.execute("SELECT id FROM operations").fetchall(), [(retained,)])
+            self.assertEqual(await core.dispatch("scenario_run", plan), result)
+            self.assertEqual(ledger.read_text().splitlines(), [retained])
+        finally:
+            await core.close()
+
+    async def test_resumed_ordinary_group_pending_drains_before_fresh_work(self):
+        plan = {"run_id": "parallel-pending", "steps": [
+            step("fresh", "send", {"text": "fresh"}, SECOND)|{"parallel_group": "both"},
+            step("retained", "send", {"text": "retained"})|{"parallel_group": "both"},
+        ]}
+        parsed = ScenarioRun.model_validate(plan)
+        self.core.scenarios.preflight(parsed)
+        self.core.scenarios.store.reserve(parsed)
+        self.core.scenarios.store.start_step(plan["run_id"], 1, parsed.steps[1])
+        retained = operation_id(plan["run_id"], "retained")
+        self.alice.release.clear()
+        original = asyncio.create_task(self.call("send", **SCOPE, operation_id=retained, text="retained"))
+        try:
+            await asyncio.wait_for(self.alice.entered.wait(), 2)
+            pending = await self.call("scenario_run", **plan)
+            self.assertEqual(pending["status"], "interrupted", pending)
+            self.assertEqual(pending["error"]["kind"], "operation_pending")
+            self.assertEqual(self.bob.sent, [])
+        finally:
+            self.alice.release.set()
+            confirmed = await original
+        self.assertEqual(confirmed["outcome"], "confirmed")
+        result = await self.call("scenario_run", **plan)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["steps"][1]["response"], confirmed)
+        self.assertEqual(self.alice.sent, [retained])
+        self.assertEqual(self.bob.sent, [operation_id(plan["run_id"], "fresh")])
+        self.assertEqual(await self.call("scenario_run", **plan), result)
+
+    async def test_resumed_ordinary_group_known_rejection_preserves_independence(self):
+        plan = {"run_id": "parallel-known-negative", "steps": [
+            step("fresh", "send", {"text": "fresh"}, SECOND)|{"parallel_group": "both"},
+            step("retained", "send", {"text": "retained"})|{
+                "parallel_group": "both", "expect_error": {"kind": "provider_rejected", "provider_error": "FloodWaitError"}},
+        ]}
+        parsed = ScenarioRun.model_validate(plan)
+        self.core.scenarios.preflight(parsed)
+        self.core.scenarios.store.reserve(parsed)
+        self.core.scenarios.store.start_step(plan["run_id"], 1, parsed.steps[1])
+        retained = operation_id(plan["run_id"], "retained")
+        self.alice.failure = errors.FloodWaitError(request=None, capture=7)
+        known = await self.call("send", **SCOPE, operation_id=retained, text="retained")
+        self.assertEqual(known["outcome"], "provider_rejected")
+        result = await self.call("scenario_run", **plan)
+        self.assertEqual(result["steps"][1]["response"], known)
+        self.assertEqual(self.alice.sent, [retained])
+        self.assertEqual(self.bob.sent, [operation_id(plan["run_id"], "fresh")])
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(await self.call("scenario_run", **plan), result)
+
+    async def test_resumed_ordinary_group_cancel_recovers_all_submitted_effects(self):
+        plan = {"run_id": "parallel-cancel-unknown", "steps": [
+            step("fresh", "send", {"text": "fresh"}, SECOND)|{"parallel_group": "both"},
+            step("unknown", "send", {"text": "first"})|{"parallel_group": "both"},
+            step("known", "send", {"text": "second"}, SECOND)|{"parallel_group": "both"},
+            phase(step("cleanup", "send", {"text": "unsafe guess"}, SECOND), "teardown"),
+        ]}
+        parsed = ScenarioRun.model_validate(plan)
+        self.core.scenarios.preflight(parsed)
+        self.core.scenarios.store.reserve(parsed)
+        for position in (1, 2):
+            self.core.scenarios.store.start_step(plan["run_id"], position, parsed.steps[position])
+        unknown_id, known_id = (operation_id(plan["run_id"], name) for name in ("unknown", "known"))
+        self.alice.failure = TimeoutError()
+        unknown = await self.call("send", **SCOPE, operation_id=unknown_id, text="first")
+        known = await self.call("send", **SECOND, operation_id=known_id, text="second")
+        self.assertEqual(unknown["outcome"], "outcome_unknown")
+        self.assertEqual(known["outcome"], "confirmed")
+        self.assertTrue((await self.call("scenario_cancel", run_id=plan["run_id"]))["ok"])
+        result = await self.call("scenario_run", **plan)
+        self.assertEqual(result["status"], "failed", result)
+        self.assertEqual(result["error"]["kind"], "scenario_effect_unsettled")
+        self.assertTrue(result["cancel_requested"])
+        self.assertEqual({r["id"]: r["response"] for r in result["steps"]},
+                         {"unknown": unknown, "known": known})
+        self.assertEqual(self.alice.sent, [unknown_id])
+        self.assertEqual(self.bob.sent, [known_id])
+        self.assertEqual(await self.call("scenario_run", **plan), result)
 
     async def test_dependent_parallel_lanes_order_and_reference_isolation(self):
         def lane(item,name):
