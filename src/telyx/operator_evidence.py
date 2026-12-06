@@ -203,11 +203,11 @@ class EvidenceMenu:
         with op.offline_owner():
             stamp = datetime.now(timezone.utc)
             result = cleanup(op.state, stamp=stamp)
-            if not op.report(result,"Retention preview") or not result.get("ok"):
+            if not op.report(result,"Retention preview",command="retention") or not result.get("ok"):
                 return
             if t.choice(["Apply cleanup","Return without deleting data"],prompt="Remove only eligible retained evidence?") == 0:
                 op.report(cleanup(op.state,apply=True,stamp=stamp,
-                                  expected_preview=result["result"]["preview_id"]),"Retention cleanup")
+                                  expected_preview=result["result"]["preview_id"]),"Retention cleanup",command="retention")
 
     def menu(self):
         op,t = self.op,self.t

@@ -16,6 +16,8 @@ import sys
 import tempfile
 import unittest
 
+from fixture_terminal import pty_run
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -359,6 +361,31 @@ os.execv(os.environ["FIXTURE_REAL_MV"], [os.environ["FIXTURE_REAL_MV"], *sys.arg
         self.assertEqual(sum(c[:2] == ["pip", "install"] for c in calls), 2)
         self.assertEqual(sum("update-pause" in c for c in calls), 1)
         self.assertEqual(sum("update-resume" in c for c in calls), 2)
+
+    def test_tty_update_renders_captured_recovery_without_repeating_action(self):
+        self.assertEqual(self.install().returncode, 0)
+        self.log.unlink()
+        manager = self.managed()
+        renderer = self.source / "src/telyx/presentation.py"
+        renderer.write_text(
+            'def write_cli_report(result, command, *, action=None):\n'
+            '    assert command == "tunnel" and action == "update-resume"\n'
+            '    print("Fixture recovery report:", result.get("update_pending", False))\n')
+        env = {**self.env, "TERM": "xterm", "NO_COLOR": ""}
+        code, output = pty_run(self.command(), env={**env, "FIXTURE_RESUME_FAIL": "1"}, timeout=30)
+        self.assertNotEqual(code, 0, output)
+        self.assertIn("Fixture recovery report: True", output)
+        self.assertTrue(manager.update_marker.exists())
+        self.assertEqual(sum("update-resume" in c for c in self.calls()), 1)
+        code, output = pty_run(self.command(), env=env, timeout=30)
+        self.assertEqual(code, 0, output)
+        self.assertIn("Fixture recovery report: False", output)
+        resumes = [c for c in self.calls() if "update-resume" in c]
+        self.assertEqual(len(resumes), 2)
+        self.assertTrue(all("--json" in c for c in resumes))
+        self.assertFalse(manager.update_marker.exists())
+        self.assertEqual(json.loads(self.supervisor.read_text()), self.original_units)
+        self.assertEqual((self.state / "session.sentinel").read_bytes(), b"unchanged private state")
 
     def test_failed_managed_update_preserves_recovery_and_retry(self):
         initial = self.install()

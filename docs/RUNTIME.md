@@ -129,14 +129,16 @@ Local and Agent use do not require the optional tunnel or a second Agent
 connection. The CLI is a thin local API client:
 
 ```sh
-.venv/bin/telyx --state /private/telyx status
+.venv/bin/telyx --state /private/telyx status --json
 printf '%s\n' '{"network":"main","account":"test-user","target":"qualification"}' |
   .venv/bin/telyx --state /private/telyx call identity
 ```
 
 The installer registers the native `telyx` command, with the selected private
-state as its default. No subcommand opens the terminal menu; explicit CLI,
-API and MCP workflows remain machine-oriented. See
+state as its default. No subcommand opens the terminal menu; CLI machine calls, API and MCP
+workflows remain machine-oriented. Human management commands display a
+readable report on a TTY; use `--json` for the exact machine result, or pipe
+stdout as before. See [CLI reports and automation](TERMINAL.md#cli-reports-and-automation) and
 [shared launcher registration](TERMINAL.md#shared-command-from-root-and-the-installation-owner)
 for the root/owner command. A root invocation of that command runs as the
 selected owner and accesses the same Core, not a second privileged runtime.
@@ -436,7 +438,7 @@ checks and releases own implementation, review and delivery evidence.
 | Telegram provider behavior | `telegram.py` and `native_*.py` (user actor); `bot_api.py`, `bot_actor.py` and native bot helpers (bot actor) |
 | Identity / lifecycle | `config.py`, `registry.py`, `lifecycle.py`, `enrollment.py`, `private_state.py` |
 | Durable evidence / scenarios | `store.py`, `observations.py`, `artifacts.py`, `scenario.py`, `backend.py`, `predicates.py`, `retention.py`, `backup.py` |
-| Interfaces and installation | `cli.py`, `local_api.py`, `mcp_adapter.py`, `operator*.py`, `terminal.py`, `tunnel.py`, root installer and `scripts/launcher.py` |
+| Interfaces and installation | `cli.py`, `local_api.py`, `mcp_adapter.py`, `operator*.py`, `terminal.py`, `presentation.py`, `tunnel.py`, root installer and `scripts/launcher.py` |
 
 Runtime modules are under `src/telyx/`. Follow the existing owner instead of
 adding a second registry, adapter or executor. Reuse synthetic support

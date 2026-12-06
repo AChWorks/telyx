@@ -4,7 +4,6 @@
 # Additional attribution terms: see NOTICE.
 
 """Guided native content and observation over the shared Core."""
-import json
 from pathlib import Path
 
 from pydantic import TypeAdapter, ValidationError
@@ -15,6 +14,7 @@ from .predicates import Predicate
 from .operator_values import GuidedValues
 from .operator import integer, seconds, json_object
 from .terminal import Back
+from .presentation import detail_lines
 
 
 class ContentMenu:
@@ -98,7 +98,7 @@ class ContentMenu:
             # URL, auth, WebView and other client-only actions are observable,
             # not automatically followed or represented as completed clicks.
             t.show("Observed button - client interaction required", [
-                json.dumps(button, ensure_ascii=False, indent=2),
+                *detail_lines(button),
                 "This native button has no supported automatic action in this runtime. Use the appropriate Telegram client."
             ])
 

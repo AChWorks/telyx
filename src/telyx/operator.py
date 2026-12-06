@@ -27,151 +27,13 @@ import time
 from uuid import uuid4
 
 from .artifacts import BUFFER, hash_stream
-from .bot_api import redact_json
 from .config import FileLease, TelyxError, configure, private_stat, state_directory, registry_bytes, validate_registry, session_replacement_matches
 from .local_api import request
 from .models import PRIVATE_DURABLE_OPERATIONS
 from .operator_credentials import CredentialFiles, hidden_value, secret_entry
 from .recovery import Recovery
+from .presentation import ERRORS, describe, detail_lines, report_lines, tunnel_lines, tunnel_summary
 from .terminal import Back, EndInput, Terminal
-from .tunnel import connection_rejection
-
-
-ERRORS = {
-    "core_transport_unavailable": "The local Telyx core is not responding. Start it from Core service or check the existing service.",
-    "session_owner_active": "A core or session owner is active. Stop that owner before editing the registry. No existing service was stopped.",
-    "registry_changed": "Another process changed the registry. Reopen this screen and review the latest settings.",
-    "private_state_missing": "The required private file or directory is missing. Check its path.",
-    "private_state_permissions": "A private path is not owned by this user, is a symlink, has the wrong type, or grants other users access. Check ownership and permissions (0700 directories, 0600 files).",
-    "credential_registration_unconfirmed": "The credential was stored, but its registry update could not be confirmed. Inspect the current target before retrying.",
-    "credential_storage_failed": "Could not save the private credential. Check available disk space and owner-only state permissions. Existing credentials were not overwritten.",
-    "invalid_private_json": "The selected private JSON file is invalid. Correct the file and try again.",
-    "invalid_account_config": "The registry or API credential file does not match the configuration format. Check the account, network, session and API file.",
-    "session_file_extension": "Select an existing Telethon SQLite file ending in .session.",
-    "duplicate_session": "This physical session file is already registered. Select the existing account or a different session.",
-    "account_network_mismatch": "The account does not belong to the selected network. Select the correct configured account.",
-    "network_mismatch": "Telegram reported a different network from the selected one. Verify this session's network; no fallback was attempted.",
-    "authorized_user_required": "The session is not authorized as a Telegram user. Enroll the intended account in a trusted terminal.",
-    "user_identity_mismatch": "The connected user does not match the configured identity. Verify the account; do not reuse its alias for another user.",
-    "identity_verification_required": "The stored identity needs verification. Check the selected account and target, then verify identity.",
-    "identity_configuration_changed": "The stored identity association differs from the current configuration. Verify the intended account and target.",
-    "target_provisioning_pending": "This target is a preparation intent, not a verified bot. Complete bot creation or reconcile the original creation operation.",
-    "target_registration_changed": "The selected registration has changed. Refresh target details before removing it.",
-    "target_busy": "An operation or scenario is still using this target. Inspect its result, then retry the local change.",
-    "account_busy": "An operation, scenario or local lifecycle change is still using this account. Let it finish and retry the selected change.",
-    "application_in_use": "The application is referenced by a registered account or active private enrollment.",
-    "application_recovery_changed": "Enrollment recovery references changed. Reopen the application and review its current references before confirming removal.",
-    "application_changed": "The selected managed application changed. Reopen the current list before removing it.",
-    "application_removal_unconfirmed": "Local application removal could not be confirmed. Inspect the selected managed record before retrying.",
-    "target_has_backend_hooks": "This target has operator-configured backend hooks. Use local target management to review and remove the registration and its hooks.",
-    "creation_requires_reconciliation": "A previous creation is uncertain. Inspect its operation ID and reconcile retained credentials instead of creating again.",
-    "credential_operation_required": "Use the original bot_create or bot_rotate operation ID to reconcile its private credentials.",
-    "registration_verification_failed": "The proposed registration could not be verified. The previous registry was preserved. Review provider diagnostics.",
-    "scenario_sensitive_input": "Scenario definitions must not store credentials. Remove the token or private credential value; use the native private reference workflow.",
-    "scenario_plan_changed": "Another terminal changed this plan. Reopen the current definition before editing or removing it.",
-    "creation_credential_unavailable": "No private token from the original creation is available. Inspect the original operation and the provider dialog locally.",
-    "retention_preview_changed": "Eligible evidence or retention policy changed after the preview. Preview again before applying cleanup.",
-    "registry_commit_unconfirmed": "The registry change could not be confirmed. Inspect the original operation and current target list before a new intent.",
-    "registry_commit_not_applied": "The original local change was not committed. Retry the same target method and operation ID with its original arguments; do not create a new intent.",
-    "registry_transaction_conflict": "The registry changed after the original intent. Inspect the current registration and original operation; no stale change was applied.",
-    "invalid_bot_username": "Enter the intended bot username using letters, digits and underscores.",
-    "authority_method_denied": "The configured AI access does not permit this method. The local operator can inspect the access settings.",
-    "authority_peer_denied": "The verified peer is outside the configured AI access.",
-    "account_management_grant_required": "This account has no account-wide AI grant. Configure its access in Accounts & sessions.",
-    "peer_association_unavailable": "Telegram did not return a complete usable identity. Resolve this peer again or use an authorized dialog.",
-    "membership_semantics_unqualified": "This peer type does not use the supported ordinary membership operation.",
-    "basic_group_invite_required": "A basic group requires a native invitation. Ordinary channel join is not applicable.",
-    "membership_readback_unavailable": "The request may have reached Telegram. Inspect the original operation and current membership before retrying.",
-    "operator_required": "Use the trusted local operator surface for this setting.",
-    "unknown_target": "This target is not configured for the selected account. Select or configure a target.",
-    "button_identity_changed": "The button no longer matches the observed message or identity. Refresh chat history and choose the current button.",
-    "button_not_found": "The button is no longer present. Refresh history before selecting another button.",
-    "callback_button_required": "This button is not an ordinary inline callback. The current runtime cannot invoke it.",
-    "event_timeout": "No matching event was observed within the selected time. Inspect history and diagnostics; this does not prove an earlier mutation failed.",
-    "operation_identity_conflict": "The operation ID is already associated with a different request or scope. Inspect the original operation.",
-    "unknown_operation": "No matching operation was found for this scope and ID.",
-    "scenario_identity_conflict": "This run ID belongs to a different plan. Use the exact original plan to recover it.",
-    "unknown_scenario": "No scenario has been recorded with this run ID.",
-    "invalid_request": "The supplied fields are invalid. Review the field details and correct the input.",
-    "assertion_failed": "The observed value did not match the expected value.",
-    "journal_write_failed": "The operation may have completed, but its journal could not be finalized. Reconcile the original ID; do not repeat the action.",
-    "private_token_file_required": "Use Private bot token reference in Targets & bot lifecycle to enter a token or prepare automatic token storage.",
-    "private_token_unavailable": "The configured bot token file is unavailable. Check the private path.",
-    "provider_rejected": "Telegram rejected this request. Review the provider error and any retry-after value.",
-    "core_stopping": "The core is shutting down. Reconnect after it is ready.",
-    "invalid_recovery_locator": "The private recovery reference is invalid. Check the operation or run ID and local recovery files.",
-    "enrollment_cancelled": "Login was interrupted. A private session was retained for inspection before another attempt.",
-    "session_close_failed": "The native session did not close cleanly. Inspect the retained session and do not start a competing owner.",
-    "enrollment_existing_account_required": "Telegram requires an existing registered user. Create the account in the official client for the selected network before signing in.",
-    "enrollment_code_expired": "Telegram reports that the login code expired. No new code was requested. Inspect the retained session before starting another login.",
-    "enrollment_restart_required": "Telegram requested a fresh authentication attempt. No new code was requested. Inspect the retained session before starting another login.",
-    "enrollment_provider_payment_required": "Telegram returned a payment-required login response. No payment or additional authentication request was made. Inspect the provider requirements.",
-    "enrollment_qr_token_unavailable": "Telegram did not return a usable QR login token. Inspect the retained session before another login.",
-    "enrollment_qr_migration_unconfirmed": "Telegram QR login migration could not be confirmed. Inspect the retained session.",
-    "enrollment_qr_expiry_unavailable": "Telegram did not return a usable QR expiry. No QR was displayed.",
-    "enrollment_qr_expired_response": "Telegram returned an already-expired QR token. Inspect the retained session before another login.",
-    "enrollment_code_unavailable": "Telegram did not return a usable login-code reference. Inspect the retained session and provider outcome.",
-    "enrollment_failed": "Telegram login could not start. Check the API credentials, network access and provider error.",
-    "enrollment_recovery_unconfirmed": "The private recovery locator could not be confirmed. No login request was submitted; the session path was retained.",
-    "authorization_current_session_unconfirmed": "The current session could not be uniquely verified. No logout was submitted by this check.",
-    "authorization_reference_changed": "The session authorization changed. Inspect the current device again before attempting logout.",
-    "enrollment_authorization_unconfirmed": "Telegram did not return a usable authorization result. Inspect the retained session before another login.",
-    "enrollment_identity_mismatch": "The returned authorization and actual user differ. Inspect the retained session; it was not registered.",
-    "enrollment_unconfirmed": "Login may have changed the new session. Inspect the retained private session; do not request another login blindly.",
-    "account_alias_exists": "That account alias is already registered. Choose another alias or reuse the existing account.",
-    "target_alias_exists": "That target alias is already registered. Choose another alias or edit the existing private registry.",
-    "core_stop_pending": "The core is still finishing work. Check its status; it was not force-killed.",
-    "core_start_pending": "The previous startup is still in progress. Refresh status instead of creating another owner.",
-    "core_start_failed": "The core process stopped before becoming ready. Check the registry, session locks and local service diagnostics.",
-    "bot_token_identity_mismatch": "The token identifies a different bot from the configured target. Check the private token file.",
-    "botfather_dialogue_changed": "BotFather returned a different conversation state. Inspect the actual chat and original operation before attempting another change.",
-    "backend_evidence_unavailable": "The configured product evidence has not been published or is missing. Check the selected backend hook.",
-    "backend_evidence_permissions": "The configured backend evidence does not meet private file permissions. Check the publisher.",
-    "backend_evidence_invalid": "The product evidence is not a valid snapshot. Check the publisher and expected JSON format.",
-    "backend_correlation_missing": "The requested correlation was not found in the product evidence.",
-    "backend_evidence_path_missing": "The requested field or list index was not found in the correlated evidence.",
-    "journal_unavailable": "The local operation/event journal could not be accessed. Check disk space, ownership and database health.",
-    "bot_identity_required": "The configured username did not resolve to a bot. Check the target username and selected network.",
-    "bot_username_mismatch": "Telegram resolved a different username from the configured bot. Check the target registration.",
-    "bot_identity_mismatch": "The resolved bot ID does not match the recorded or configured bot identity.",
-    "bot_identity_already_bound": "This target already has a bot identity. Use its existing registration or a new alias for a different bot.",
-    "private_token_already_exists": "The requested token file already exists. Inspect the existing dedicated bot or select an unused private destination.",
-    "private_token_changed": "The token file changed during the operation. Reconcile the original operation before attempting a new change.",
-    "staged_token_requires_reconciliation": "A prior token operation has retained credential state. Reconcile the recorded operation before changing the token again.",
-    "media_message_unavailable": "This attachment message was not found in the selected bot chat. Refresh history and use its actual message ID.",
-    "downloadable_media_required": "The selected message does not contain a supported downloadable attachment.",
-    "callback_message_mismatch": "The message is not the expected incoming message from this bot. Refresh history and choose its current callback.",
-    "backend_hook_unknown": "No operator-configured backend hook has that alias. Check the private registry and scenario.",
-    "backend_hook_scope_mismatch": "This backend hook belongs to a different network/account/target. Correct the scenario scope.",
-    "scenario_reference_missing": "A prior step did not return the referenced field. Inspect the earlier step result and plan.",
-    "socket_path_conflict": "The API socket path is occupied by another file or owner. Inspect it; the script did not delete it.",
-    "unsupported_journal_version": "The local journal schema is not supported by this installed version. Preserve the journal and use the matching runtime.",
-    "request_unavailable": "The requested operation could not be prepared or read. Review the provider error and local diagnostics.",
-    "outcome_unknown": "The result cannot be confirmed. Inspect the original operation and actual history before doing anything again.",
-    "tunnel_linger_required": "Persistent operation needs the systemd user manager to remain active after logout.",
-    "tunnel_linger_failed": "Could not enable persistent user services. Check local loginctl authorization; no existing tunnel was changed.",
-    "tunnel_supervisor_unavailable": "The systemd user manager is unavailable. Check logind and the user service bus.",
-    "tunnel_supervisor_failed": "The service manager rejected the action. Check the action, exit code and service status.",
-    "tunnel_unit_conflict": "A service with this identity differs from Telyx's managed unit. It was not overwritten or stopped.",
-    "tunnel_unit_missing": "A managed service file is missing. Reopen tunnel configuration to inspect or repair it.",
-    "tunnel_core_not_ready": "The managed Core did not become ready. Check its private state, ownership and service diagnostics.",
-    "tunnel_client_incompatible": "The selected official tunnel-client lacks a required capability. Install a supported version or use the official download.",
-    "tunnel_doctor_failed": "Native client configuration checks failed. Review the failing check IDs.",
-    "tunnel_control_plane_rejected": "The OpenAI control plane rejected the connection. Verify the tunnel ID, runtime key and tunnel permissions.",
-    "tunnel_not_configured": "Configure the optional tunnel before using its service actions.",
-    "tunnel_setup_recovery_required": "A previous setup did not finish. Restore its previous configuration from Configure / edit tunnel.",
-    "tunnel_start_failed": "The managed tunnel stopped or failed during startup. Check service status and Diagnostics.",
-    "tunnel_start_unconfirmed": "Tunnel startup is not confirmed. Check service status and Diagnostics before retrying.",
-    "tunnel_stop_unconfirmed": "Tunnel stop is not confirmed. Check service status and Diagnostics before retrying.",
-    "tunnel_update_pause_incomplete": "The managed services did not fully stop or disable. The update record was kept; inspect status and rerun the installer.",
-    "tunnel_update_restore_incomplete": "The previous running or boot state was not restored. The update record was kept; inspect status and rerun the installer.",
-    "tunnel_removal_recovery_required": "A previous local tunnel removal did not finish. Resume it from Configure / edit tunnel.",
-    "tunnel_removal_recovery_conflict": "The retained removal no longer matches the local configuration or service state. Nothing unrelated was removed; inspect the conflict before retrying.",
-    "tunnel_removal_recovery_invalid": "The private removal recovery record is invalid. Inspect the retained record before retrying.",
-    "tunnel_removal_incomplete": "Local tunnel removal is incomplete. The recovery record was kept; check the service status and resume removal.",
-    "tunnel_new_connection_unconfirmed": "The changed connection was not confirmed within the setup wait. The previous configuration is restored unless rollback_error is reported.",
-    "tunnel_update_pending": "An installer update is incomplete. Rerun the installer; after package verification you can also edit or remove the local tunnel.",
-}
 
 
 def nonempty(value):
@@ -208,29 +70,6 @@ def json_object(value):
     if not isinstance(result, dict):
         raise ValueError("Enter a JSON object, not a list or scalar.")
     return result
-
-
-def describe(result):
-    error = result.get("error", {})
-    kind = error.get("kind", "unknown_error")
-    text = ERRORS.get(kind, kind.replace("_", " ").capitalize() + ". Review the details below.")
-    lines = [text, f"Code: {kind}"]
-    for key in ("stage", "provider_error", "provider_code", "retry_after", "type", "step_index", "retained_session", "retained_api_file", "application", "credential_unlinked"):
-        if key in error:
-            lines.append(f"{key.replace('_', ' ').capitalize()}: {error[key]}")
-    if error.get("retained_credential_path"):
-        lines.append("The new private credential or destination was retained. Check the current registry; the advanced file option can reuse: " +
-                     error["retained_credential_path"])
-    if error.get("issues"):
-        lines.append("Invalid fields: " + json.dumps(error["issues"], ensure_ascii=False))
-    if result.get("outcome") in ("pending", "outcome_unknown", "local_effect_unknown"):
-        lines.append("Result is not confirmed. Inspect this operation before any new attempt.")
-    if result.get("status") in ("running", "interrupted", "outcome_unknown"):
-        lines.append("Inspect the run and recover with its exact original plan and run ID.")
-    for key in ("operation_id", "run_id", "outcome", "status"):
-        if key in result:
-            lines.append(f"{key.replace('_', ' ').capitalize()}: {result[key]}")
-    return lines
 
 
 class Operator:
@@ -340,34 +179,9 @@ class Operator:
             t.line(*self.notice)
             self.notice = None
 
-    def report(self, result, title="Result"):
-        role = ("success" if result.get("ok") else
-                "warning" if result.get("outcome") in ("pending", "outcome_unknown", "local_effect_unknown") else "error")
-        if result.get("ok"):
-            state = result.get("result")
-            pending_approval = isinstance(state, dict) and state.get("state") == "pending_approval"
-            summary = (["Join request submitted. Membership is awaiting approval."] if pending_approval
-                       else ["Completed successfully."])
-            if pending_approval:
-                role = "warning"
-            if isinstance(state,dict) and state.get("basis")=="native_logout_acknowledgement" and state.get("remote_logout_acknowledged") is True:
-                summary = ["Telegram acknowledged logout of the selected session.",
-                           "Local disconnect: " + ("confirmed" if state.get("local_disconnect_confirmed") else "unconfirmed"),
-                           "Local identity invalidation: " + ("confirmed" if state.get("identity_invalidated") else "unconfirmed"),
-                           "Local session file and registry retained. Verify enrollment or replacement with the same actor before reuse."]
-                if not (state.get("local_disconnect_confirmed") and state.get("identity_invalidated")):
-                    role = "warning"
-            for key in ("outcome", "status", "operation_id", "run_id"):
-                if key in result:
-                    summary.append(f"{key.replace('_', ' ').capitalize()}: {result[key]}")
-        else:
-            summary = describe(result)
-        # Preserve safe result fields and correlation evidence without letting
-        # a screen redraw erase the human-readable status.
+    def report(self, result, title="Result", *, command=None, action=None):
         try:
-            return self.terminal.show(title, [(line, role) for line in summary] +
-                                      ["", ("Details", "muted")] +
-                                      json.dumps(redact_json(result), indent=2, ensure_ascii=False).splitlines())
+            return self.terminal.show(title, report_lines(result, command=command, action=action))
         except Back:
             return False
 
@@ -1379,7 +1193,7 @@ class Operator:
                     lines.append(f"#{message['message_id']}  {'You' if message.get('outgoing') else 'Peer'}")
                     lines.append(message.get("text", ""))
                     if message.get("media"):
-                        lines.append("Attachment: " + json.dumps(message["media"], ensure_ascii=False))
+                        lines.extend(detail_lines(message["media"], "Attachment"))
                     for row in message.get("buttons", []):
                         lines.append("  " + " | ".join(button["text"] for button in row))
                     lines.append("")
@@ -1502,25 +1316,8 @@ class Operator:
                 self.stop_owned()
                 self.notice = ("Menu-owned core stopped.", "success")
 
-    def tunnel_result(self, result, title="MCP Tunnel"):
-        # The operation may have configured/launched the service without
-        # proving a successful poll. Never render that as Connected.
-        if not result.get("ok"):
-            return self.report(result, title)
-        health = result.get("health", {})
-        control = health.get("control_plane", {})
-        if not result.get("configured", True):
-            label, role = "Tunnel is not configured.", "muted"
-        elif (rejection := connection_rejection(result)) is not None:
-            label, role = f"OpenAI rejected the connection (HTTP {rejection}). Check Configure / edit tunnel.", "warning"
-        elif health.get("ready") and control.get("poll_success_observed"):
-            label, role = "Ready; successful OpenAI polling observed. Verify actual ChatGPT calls.", "success"
-        elif result.get("tunnel_service", {}).get("ActiveState") == "active":
-            label, role = "Service running; connection not yet verified. Check Diagnostics.", "warning"
-        else:
-            label, role = "Tunnel is stopped or unavailable.", "warning"
-        return self.terminal.show(title, [(label, role), ""] +
-                                  json.dumps(redact_json(result), indent=2, ensure_ascii=False).splitlines())
+    def tunnel_result(self, result, title="MCP Tunnel", *, verbose=False):
+        return self.terminal.show(title, tunnel_lines(result, verbose=verbose))
 
     def configure_tunnel(self):
         t = self.terminal
@@ -1584,24 +1381,10 @@ class Operator:
             self.header("MCP Tunnel Management")
             try:
                 state = self.tunnel.status()
-                if not state.get("ok"):
-                    t.line(describe(state)[0], "warning")
-                elif not state.get("configured"):
-                    t.line("Not configured", "muted")
-                else:
-                    health = state["health"]
-                    control = health.get("control_plane", {})
-                    rejection = connection_rejection(state)
-                    connected = health.get("ready") and control.get("poll_success_observed") and rejection is None
-                    label = ("Ready; polling observed" if connected else
-                             f"Connection rejected (HTTP {rejection})" if rejection is not None else
-                             state["tunnel_service"].get("ActiveState", "unknown"))
-                    t.line(label, "success" if connected else "warning")
+                label, role = tunnel_summary(state, compact=True)
+                t.line(label, role)
+                if "auto_start" in state:
                     t.line("Auto-start: " + ("Enabled" if state["auto_start"] else "Disabled"), "muted")
-                    if state.get("update_pending"):
-                        t.line("Service recovery incomplete. Rerun the installer or use Configure / edit tunnel."
-                               if state.get("update_phase") == "restoring_services" else
-                               "Package update incomplete. Rerun the installer.", "warning")
             except TelyxError as exc:
                 t.line(describe({"error": exc.details})[0], "warning")
             try:
@@ -1613,8 +1396,8 @@ class Operator:
                 if action == 1:
                     self.configure_tunnel()
                 elif action == 5:
-                    self.tunnel_result(self.tunnel.status(), "Tunnel status")
-                    self.report(self.tunnel.action("doctor"), "Native configuration diagnostics")
+                    self.tunnel_result(self.tunnel.status(), "Tunnel status", verbose=True)
+                    self.tunnel_result(self.tunnel.action("doctor"), "Native configuration diagnostics")
                 elif action == 6:
                     enabled = t.choice(["Enable automatic startup", "Disable automatic startup"]) == 0
                     self.tunnel_result(self.tunnel.action("enable" if enabled else "disable"))
@@ -1631,7 +1414,7 @@ class Operator:
         self.header("Diagnostics")
         action = self.terminal.choice(["Core status", "Selected account and target", "Inspect operation"])
         if action == 0:
-            self.report(self.call("status"))
+            self.report(self.call("status"), "Core status", command="status")
         elif action == 1:
             self.report(self.call("diagnostics", self.scoped()))
         else:

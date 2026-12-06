@@ -15,6 +15,7 @@ from .bot_settings import BotCommand, Features, SETTINGS, public_certificate, no
 from .config import TelyxError
 from .operator_credentials import CredentialFiles, secret_entry
 from .terminal import Back
+from .presentation import detail_lines
 
 LABELS = {
     "name": "Name",
@@ -208,7 +209,8 @@ class BotSettingsMenu:
         selectors = self.selectors(setting)
         info = self.read(setting, selectors)
         current = info["settings"][setting]
-        self.t.line("Current: " + json.dumps(current, ensure_ascii=False), "muted")
+        for line in detail_lines(current, "Current"):
+            self.t.line(line, "muted")
         if setting == "profile_photo":
             self.profile_photo()
             return
@@ -287,7 +289,8 @@ class BotSettingsMenu:
         if action in (0, 3):
             self.op.report({"ok": True, "result": info}, "Webhook delivery status" if action == 3 else "Webhook")
             return
-        t.line("Current webhook: " + json.dumps(current, ensure_ascii=False), "muted")
+        for line in detail_lines(current, "Current webhook"):
+            t.line(line, "muted")
         if action == 1:
             value = {"url": t.ask("Webhook endpoint URL (do not include credentials)")}
             t.line("Omitted options follow Telegram's provider defaults or existing selection. Delivery must be checked separately.", "muted")
