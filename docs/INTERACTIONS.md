@@ -554,15 +554,17 @@ connection. Related current and desired identities are checked before effects
 and rechecked for retained evidence. Explicit Business bot text sends and
 edits use the verified Bot API connection; live entitlement-dependent
 qualification and remaining rich template construction are separate work.
-The new scheduled/Quick Reply raw observations retain resource IDs and
+Scheduled/Quick Reply raw observations retain resource IDs and
 safe metadata, not template or scheduled bodies. They are observations,
 not proof of complete provider delivery; use exact readback/recovery.
 
 These contracts have synthetic native-boundary coverage. Actual provider
-acceptance is recorded separately against exact revisions in the release-linked PRs;
-provider entitlement and real-client qualification must not be inferred from
-synthetic acceptance. No actual account mutation is part of automated tests.
-See [release notes](https://github.com/AChWorks/telyx/releases) for release-specific qualification and the [current development roadmap](https://github.com/AChWorks/telyx/issues/29) for possible future packages.
+acceptance is recorded separately against exact revisions in the owning
+Issues/PRs; provider entitlement and real-client qualification must not be
+inferred from synthetic acceptance. Offline automated tests do not mutate
+actual Telegram accounts. See [release notes](https://github.com/AChWorks/telyx/releases)
+for published qualification and the [current development roadmap](https://github.com/AChWorks/telyx/issues/29)
+for subsequent evidence and remaining capability-specific gaps.
 
 ## Explicit Bot API actor operations
 
@@ -880,5 +882,10 @@ separate deployment/qualification. See the existing webhook configuration
 contract and [Telegram Bot API](https://core.telegram.org/bots/api#getupdates).
 
 The native access setting is an explicit provider operation, not a change
-to application authority. Remaining actual Business, specialized bot content,
-public webhook delivery and client-specific acceptance are future opportunities; see the [current development roadmap](https://github.com/AChWorks/telyx/issues/29).
+to application authority. Actual Main Network public-webhook delivery was
+qualified in [Issue #1](https://github.com/AChWorks/telyx/issues/1); the
+original Test Network public dispatch was not established. The private
+ingress/polling paths do not establish that missing public path. The
+[current development roadmap](https://github.com/AChWorks/telyx/issues/29)
+links completed native specialized-content journeys and records the
+remaining entitled Business, provider/actor and client-specific paths.

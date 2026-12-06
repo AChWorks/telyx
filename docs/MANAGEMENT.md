@@ -393,7 +393,7 @@ cannot prove absence.
 The account owner's explicit phonebook workflow is separate from ordinary
 Telegram-ID contacts and delegated AI grants. It uses the existing private
 owner Unix socket and the machine CLI command `operator-call`, with JSON
-on stdin. These new owner methods and their retained operations are not
+on stdin. These owner methods and their retained operations are not
 exposed by public `call`, MCP discovery, or scenario actions. Existing
 `contacts_list`, `contact_add`, `contact_remove`, notes and their grants are
 unchanged. A raw phonebook entry may not have a verified Telegram identity;
@@ -705,8 +705,9 @@ topic or user-thread route. Explicit topic/thread artifact namespaces remain
 distinct. An ordinary Monoforum participant's omitted thread resolves to
 that participant's own native thread; an administrator selects the exact
 user thread. Free suggested posts use the same Monoforum route; see the
-interaction contracts below. Actual provider and real-client qualification,
-paid effects and remaining rich content are future opportunities; see the [current development roadmap](https://github.com/AChWorks/telyx/issues/29).
+interaction contracts below. For actual native qualification and remaining
+provider/client, paid-effect and rich-content gaps, see the
+[current development roadmap](https://github.com/AChWorks/telyx/issues/29).
 
 ### Topics
 
