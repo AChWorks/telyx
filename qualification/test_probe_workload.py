@@ -118,6 +118,30 @@ class WorkloadTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["counts"], {"outcome_unknown": 1})
         self.assertEqual(result["runs"][0]["error_kind"], "workload_response_diagnostics_mismatch")
 
+    async def test_inconsistent_inventory_and_missing_recovery_locator_are_unknown(self):
+        calls = []
+        async def invoke(value):
+            run_id = value["run_id"]
+            calls.append(run_id)
+            if run_id == "duplicate":
+                item = {"id": "first", "action": "assert", "state": "failed",
+                        "error": {"kind": "assertion_failed", "detail": "synthetic-foreign-evidence"}}
+                return summary(run_id, "failed", step_counts={
+                    "passed": 0, "failed": 2, "skipped": 0, "unfinished": 0},
+                    diagnostics=[item, dict(item)])
+            return summary(run_id, "interrupted", step_counts={
+                "passed": 0, "failed": 0, "skipped": 0, "unfinished": 1},
+                diagnostics=[{"id": "send", "action": "send", "state": "unfinished"}])
+        ids = ["duplicate", "missing-recovery"]
+        result = await run_workload([plan(key) for key in ids], 1, invoke)
+        self.assertEqual(calls, ids)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["counts"], {"outcome_unknown": 2})
+        self.assertEqual([row["run_id"] for row in result["runs"]], ids)
+        self.assertTrue(all(row["error_kind"] == "workload_response_diagnostics_mismatch"
+                            for row in result["runs"]))
+        self.assertNotIn("synthetic-foreign-evidence", json.dumps(result))
+
     async def test_installed_core_private_api_and_exact_replay(self):
         with tempfile.TemporaryDirectory() as tmp:
             state = Path(tmp)

@@ -145,6 +145,19 @@ class ScenarioResultTests(unittest.IsolatedAsyncioTestCase):
             broken["diagnostics"][0]["operation_id"] = operation_id("different-run", "send")
             with self.assertRaises(ResponseMismatch):
                 verify_response("scenario_status", {**args, "result_view": selected("send", "later")}, 200, broken)
+            # Missing IDs are as invalid as wrong IDs. A selected record
+            # and its diagnostic cannot jointly discard the recovery locator.
+            summary = await self.dispatch("scenario_status", args, SUMMARY)
+            del summary["diagnostics"][0]["operation_id"]
+            with self.assertRaisesRegex(ResponseMismatch, "scenario_result_diagnostics_mismatch"):
+                verify_response("scenario_status", {**args, "result_view": SUMMARY}, 200, summary)
+            for omit_diagnostic in (False, True):
+                broken = deepcopy(view)
+                del broken["selected_steps"][0]["record"]["operation_id"]
+                if omit_diagnostic:
+                    del broken["diagnostics"][0]["operation_id"]
+                with self.assertRaisesRegex(ResponseMismatch, "scenario_result_.*_mismatch"):
+                    verify_response("scenario_status", {**args, "result_view": selected("send", "later")}, 200, broken)
             self.assertIsNone(view["selected_steps"][0]["record"]["response"])
             self.assertEqual(view["selected_steps"][1]["availability"], "not_recorded")
             self.assertTrue((await self.core.dispatch("scenario_cancel", args))["ok"])
@@ -174,6 +187,10 @@ class ScenarioResultTests(unittest.IsolatedAsyncioTestCase):
             interrupted = await self.dispatch("scenario_status", {"run_id": plan["run_id"]}, SUMMARY)
             self.assertEqual(interrupted["status"], "interrupted")
             self.assertEqual(interrupted["diagnostics"][0]["operation_id"], operation_id(plan["run_id"], "send"))
+            broken = deepcopy(interrupted)
+            del broken["diagnostics"][0]["operation_id"]
+            with self.assertRaisesRegex(ResponseMismatch, "scenario_result_diagnostics_mismatch"):
+                verify_response("scenario_status", {"run_id": plan["run_id"], "result_view": SUMMARY}, 200, broken)
             session.failure = TimeoutError()
         finally:
             session.release.set()
@@ -182,6 +199,12 @@ class ScenarioResultTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["status"], "failed")
         self.assertEqual(result["diagnostics"][0]["outcome"], "outcome_unknown")
         self.assertEqual(result["diagnostics"][0]["operation_id"], operation_id(plan["run_id"], "send"))
+        broken = deepcopy(result)
+        del broken["diagnostics"][0]["operation_id"]
+        del broken["selected_steps"][0]["record"]["response"]["operation_id"]
+        with self.assertRaisesRegex(ResponseMismatch, "scenario_result_diagnostics_mismatch"):
+            verify_response("scenario_status", {"run_id": plan["run_id"],
+                            "result_view": selected("send", "later")}, 200, broken)
         self.assertEqual(result["selected_steps"][1]["availability"], "not_recorded")
         self.assertEqual(session.sent, [operation_id(plan["run_id"], "send")])
         self.assertEqual(await self.dispatch("scenario_run", plan, selected("send", "later")), result)
@@ -218,6 +241,102 @@ class ScenarioResultTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(first, json.dumps(result))
         self.assertNotIn(second, json.dumps(result))
 
+    async def test_distinct_selection_inventory_and_duplicate_consistency(self):
+        plan = {"run_id": "inventory", "steps": [fixture("first", 1), fixture("second", 2)]}
+        view = selected("first", "second", "first", "missing", "missing")
+        args = {"run_id": plan["run_id"], "result_view": view}
+        result = await self.dispatch("scenario_run", plan, view)
+        self.assertEqual(result["step_counts"]["passed"], 2)
+        self.assertEqual(result["selected_steps"][0], result["selected_steps"][2])
+        self.assertEqual(result["selected_steps"][3], result["selected_steps"][4])
+        for name, corrupt in (
+            ("distinct_count", lambda r: r["step_counts"].update(passed=1)),
+            ("different_payload", lambda r: r["selected_steps"][2]["record"]["response"].update(result=2)),
+            ("coercible_payload", lambda r: r["selected_steps"][2]["record"]["response"].update(result=True)),
+            ("different_availability", lambda r: r["selected_steps"][2].update(
+                availability="not_recorded", record=None)),
+        ):
+            broken = deepcopy(result)
+            # Fixture results in the Core may share references. Detach the
+            # repeated item as an actual JSON transport would do.
+            broken["selected_steps"][2] = deepcopy(broken["selected_steps"][2])
+            corrupt(broken)
+            with self.subTest(name=name), self.assertRaisesRegex(
+                    ResponseMismatch, "scenario_result_selection_mismatch"):
+                verify_response("scenario_status", args, 200, broken)
+
+    async def test_diagnostic_inventory_and_expectation_consistency(self):
+        plan = {"run_id": "diagnostic-inventory", "steps": [
+            assertion("first", 1, 2, parallel_group="both"),
+            assertion("second", 1, 2, parallel_group="both",
+                      expect_error={"kind": "different_error"})]}
+        result = await self.dispatch("scenario_run", plan, SUMMARY)
+        self.assertEqual(result["step_counts"]["failed"], 2)
+        args = {"run_id": plan["run_id"], "result_view": SUMMARY}
+        for name, corrupt in (
+            ("duplicate_identity", lambda r: r["diagnostics"].__setitem__(
+                1, deepcopy(r["diagnostics"][0]))),
+            ("contradictory_expected_failure", lambda r: r["diagnostics"][1]["expectation"].update(
+                matched=True)),
+        ):
+            broken = deepcopy(result)
+            corrupt(broken)
+            with self.subTest(name=name), self.assertRaisesRegex(
+                    ResponseMismatch, "scenario_result_diagnostics_mismatch"):
+                verify_response("scenario_status", args, 200, broken)
+        view = selected("first", "second", "first")
+        selected_result = await self.dispatch("scenario_status", {"run_id": plan["run_id"]}, view)
+        broken = deepcopy(selected_result)
+        broken["selected_steps"][1].update(availability="not_recorded", record=None)
+        with self.assertRaisesRegex(ResponseMismatch, "scenario_result_selection_mismatch"):
+            verify_response("scenario_status", {**args, "result_view": view}, 200, broken)
+
+    async def test_redacted_diagnostic_multiplicity_is_not_a_duplicate_identity(self):
+        first, second = ("12345:" + char * 28 for char in "xy")
+        plan = {"run_id": "redacted-diagnostics", "steps": [
+            assertion(first, 1, 2, parallel_group="both"),
+            assertion(second, 1, 2, parallel_group="both")]}
+        view = selected(second, first, second)
+        result = await self.dispatch("scenario_run", plan, view)
+        self.assertEqual(result["diagnostics"][0], result["diagnostics"][1])
+        self.assertEqual(result["step_counts"]["failed"], 2)
+        full = await self.dispatch("scenario_status", {"run_id": plan["run_id"]})
+        self.assertEqual([r["record"] for r in result["selected_steps"]],
+                         [full["steps"][1], full["steps"][0], full["steps"][1]])
+        broken = deepcopy(result)
+        broken["step_counts"]["failed"] = 1
+        broken["diagnostics"].pop()
+        with self.assertRaisesRegex(ResponseMismatch, "scenario_result_selection_mismatch"):
+            verify_response("scenario_status", {"run_id": plan["run_id"], "result_view": view},
+                            200, broken)
+
+    async def test_unfinished_non_durable_step_needs_no_operation_locator(self):
+        # Use the actual runner and hold a read at its existing adapter
+        # boundary. The snapshot, rather than a fabricated record, supplies
+        # the real non-durable unfinished state.
+        entered, release = asyncio.Event(), asyncio.Event()
+        session = self.core.sessions["alice"]
+        history = session.history
+        async def blocked_history(*args, **kwargs):
+            entered.set()
+            await release.wait()
+            return await history(*args, **kwargs)
+        session.history = blocked_history
+        plan = {"run_id": "read-progress", "steps": [step("read", "history")]}
+        args = {"run_id": plan["run_id"]}
+        task = asyncio.create_task(self.dispatch("scenario_run", plan, SUMMARY))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            progress = await self.dispatch("scenario_status", args, selected("read", "read"))
+            self.assertEqual(progress["step_counts"]["unfinished"], 1)
+            self.assertNotIn("operation_id", progress["diagnostics"][0])
+            self.assertNotIn("operation_id", progress["selected_steps"][0]["record"])
+            self.assertEqual(progress["selected_steps"][0], progress["selected_steps"][1])
+        finally:
+            release.set()
+            final = await asyncio.wait_for(task, 3)
+        self.assertTrue(final["ok"], final)
+
     async def test_view_cannot_bypass_original_scope_validation(self):
         plan = {"run_id": "scoped-view", "steps": [fixture("local", 1), step("send", "send", {"text": "fixture"})]}
         await self.dispatch("scenario_run", plan)
@@ -229,6 +348,20 @@ class ScenarioResultTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("step_counts", result)
                 self.assertNotIn("steps", result)
         self.assertEqual(len(self.core.sessions["alice"].sent), 1)
+
+    async def test_pre_submission_durable_failure_has_no_operation_locator(self):
+        from telyx.config import TelyxError
+        session = self.core.sessions["alice"]
+        async def rejected_prepare(*args, **kwargs):
+            raise TelyxError("synthetic_pre_submission_rejection")
+        session.prepare = rejected_prepare
+        plan = {"run_id": "pre-submit", "steps": [step("send", "send", {"text": "never"})]}
+        result = await self.dispatch("scenario_run", plan, selected("send"))
+        self.assertFalse(result["ok"], result)
+        self.assertEqual(result["diagnostics"][0]["error"]["kind"], "synthetic_pre_submission_rejection")
+        self.assertNotIn("operation_id", result["diagnostics"][0])
+        self.assertNotIn("operation_id", result["selected_steps"][0]["record"]["response"])
+        self.assertEqual(self.core.sessions["alice"].sent, [])
 
     async def test_transport_rejects_mismatched_view_selection_and_diagnostics(self):
         plan = {"run_id": "transport-view", "steps": [step("send", "send", {"text": "fixture"}),
@@ -242,6 +375,7 @@ class ScenarioResultTests(unittest.IsolatedAsyncioTestCase):
             lambda x: x["step_counts"].update(failed=True),
             lambda x: x["selected_steps"].reverse(),
             lambda x: x["selected_steps"][0]["record"]["response"].update(operation_id="other"),
+            lambda x: x["selected_steps"][0]["record"]["response"].pop("operation_id"),
             lambda x: x["selected_steps"][1]["record"].update(id="other"),
             lambda x: x["selected_steps"][2].update(record=x["selected_steps"][0]["record"]),
             lambda x: x.update(ok=True, status="passed"),
