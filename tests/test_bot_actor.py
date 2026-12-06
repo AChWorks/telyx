@@ -1082,6 +1082,203 @@ class BotActorTests(LifecycleFixture):
             self.assertEqual((await client.post(route,json=update,headers=headers)).status_code,404)
         self.assertNotIn("fixture-private-webhook-secret",str(self.core.journal.db.execute("SELECT payload FROM events").fetchall()))
 
+    async def test_webhook_journey_uses_private_ingress_without_polling_or_repeated_effects(self):
+        import httpx2 as httpx
+        from qualification.hosted_plan import native_plan
+        from telyx.bot_actor import update_projection
+        from telyx.local_api import api_app, request, run_private_http
+        from telyx.webhook_ingress import webhook_app
+        from telyx.scenario import operation_id
+
+        secret_file=self.state/"probe.webhook-secret"
+        secret_file.write_text("fixture-webhook-journey-secret")
+        secret_file.chmod(0o600)
+        self.account.targets["probe"].webhook_secret_file=str(secret_file)
+        scope=encode(["main","alice","probe"])
+        route="/v1/webhook/main/alice/probe"
+        headers={"X-Telegram-Bot-Api-Secret-Token":"fixture-webhook-journey-secret"}
+        run_id="webhook-journey"
+        plan=native_plan(SCOPE,run_id,3,webhook=True)
+        challenge="telyx-lanes:"+hashlib.sha256(run_id.encode()).hexdigest()[:32]
+        session=self.core.sessions["alice"]
+        answered=asyncio.Event()
+        effects=[]
+        user_messages={7:{"message_id":7,"text":"prior history"}}
+        self.updates=[self.update_message(7,text="prior queue")]
+        prior_queue=copy.deepcopy(self.updates)
+        prior_history=copy.deepcopy(user_messages)
+        original_api=self.core.lifecycle.api
+
+        # Keep the actual Core, journal and BotActor boundary. Only the
+        # provider and MTProto client observations are synthetic.
+        def api_for(token,network,timeout):
+            api=original_api(token,network,timeout)
+            original=api.call
+            async def call(method,**params):
+                if method=="getUpdates":
+                    self.calls.append((method,copy.deepcopy(params)))
+                    raise TelyxError("provider_rejected",provider_code=409)
+                result=await original(method,**params)
+                if method=="sendMessage":
+                    self.assertEqual(params["reply_parameters"]["message_id"],81)
+                    self.assertEqual(params["text"],challenge+":ready")
+                    user_messages[172]={"kind":"message","message_id":172,"outgoing":False,
+                        "reply_to":171,"text":params["text"],"buttons":[[
+                        {"text":"Confirm","callback_key":"v2:fixture-webhook-button"}]]}
+                    self.core.journal.observe(scope,user_messages[172])
+                elif method=="answerCallbackQuery":
+                    self.assertEqual(params["callback_query_id"],"exact-callback")
+                    answered.set()
+                elif method=="editMessageText":
+                    self.assertEqual(params["text"],challenge+":done")
+                    user_messages[172].update(kind="edit",text=params["text"],buttons=[])
+                    self.core.journal.observe(scope,user_messages[172])
+                elif method=="deleteMessage":
+                    self.assertEqual(params["message_id"],31)
+                    user_messages.pop(172)
+                return result
+            api.call=call
+            return api
+        self.core.lifecycle.api=api_for
+
+        server=asyncio.create_task(run_private_http(
+            api_app(self.core),self.state/"api.sock",lifespan="off",
+            additional=((webhook_app(self.core),self.state/"webhook.sock","off"),)))
+        try:
+            async with asyncio.timeout(5):
+                while not (await request(self.state,"status"))["ok"]:
+                    await asyncio.sleep(.01)
+            async with httpx.AsyncClient(
+                    transport=httpx.AsyncHTTPTransport(uds=str(self.state/"webhook.sock"),retries=0),
+                    base_url="http://localhost",trust_env=False) as ingress:
+                async def deliver(update):
+                    response=await ingress.post(route,json=update,headers=headers)
+                    self.assertEqual(response.status_code,200,response.text)
+                    self.assertEqual(response.json(),{"ok":True})
+
+                async def history(target,limit,before_id):
+                    await session.identity(target)
+                    return [copy.deepcopy(user_messages[mid]) for mid in sorted(user_messages,reverse=True)
+                            if before_id is None or mid<before_id][:limit]
+
+                async def prepare(action,req,*,authorize=lambda:None):
+                    await session.identity(req.target)
+                    async def invoke():
+                        authorize()
+                        effects.append((action,req.operation_id))
+                        if action=="send":
+                            self.assertEqual(req.text,challenge+":request")
+                            update=self.update_message(81,text=req.text)
+                            # Correct text in a different native chat, then
+                            # matching polling evidence after the cursor.
+                            await deliver(self.update_message(79,chat=405,text=req.text))
+                            polling=update_projection(self.update_message(80,text=req.text))
+                            polling["capture_transport"]="polling"
+                            self.core.journal.capture_bot_updates(scope,[polling])
+                            self.assertEqual((await ingress.post(route,json=update)).status_code,401)
+                            await deliver(update)
+                            await deliver(update)
+                            user_messages[171]={"message_id":171,"text":req.text,"outgoing":True}
+                            return copy.deepcopy(user_messages[171])
+                        self.assertEqual(action,"delete_message")
+                        self.assertEqual(req.message_id,171)
+                        user_messages.pop(req.message_id)
+                        return {"message_id":req.message_id,"deleted":True}
+                    return invoke
+
+                async def prepare_click(req,authorize,*,progress):
+                    await session.identity(req.target)
+                    self.assertEqual(req.message_id,172)
+                    self.assertEqual(req.callback_key,"v2:fixture-webhook-button")
+                    async def invoke():
+                        authorize()
+                        effects.append(("click",req.operation_id))
+                        # Wait until the bot lane is actually observing; no
+                        # sleeps used to guess the provider delivery order.
+                        async with asyncio.timeout(2):
+                            while not any(row[1]=="callback" and row[-1] is None
+                                    for row in self.core.scenarios.store.rows(run_id)):
+                                await asyncio.sleep(.01)
+                        message=copy.deepcopy(self.messages[(101,31)])
+                        wrong={"update_id":82,"callback_query":{"id":"wrong-callback",
+                            "from":{"id":101},"message":{**message,"message_id":99},"data":challenge}}
+                        exact={"update_id":83,"callback_query":{"id":"exact-callback",
+                            "from":{"id":101},"message":message,"data":challenge}}
+                        await deliver(wrong)
+                        await deliver(exact)
+                        await deliver(exact)
+                        await asyncio.wait_for(answered.wait(),2)
+                        return {"message_id":req.message_id,"callback_acknowledged":True}
+                    return invoke,{}
+
+                session.prepare=prepare
+                session.prepare_context_click=prepare_click
+                session.history=history
+                # LifecycleSession is a deliberately small provider fixture.
+                # Reuse the shared fake client diagnostics for timeout reads.
+                from fixture_core import FakeSession
+                session.local_status=FakeSession.local_status.__get__(session)
+                # Discriminator: the unchanged polling plan cannot run
+                # with an active webhook; no user or bot mutation starts.
+                old=await request(self.state,"scenario_run",native_plan(SCOPE,"polling-conflict",1))
+                self.assertEqual(old["status"],"failed",old)
+                self.assertEqual(old["steps"][0]["response"]["error"]["kind"],"provider_rejected",old)
+                self.assertEqual(old["steps"][0]["response"]["error"]["provider_code"],409)
+                self.assertEqual(effects,[])
+                self.assertEqual(self.count("sendMessage"),0)
+                polls=self.count("getUpdates")
+                self.assertGreater(polls,0)
+                result=await request(self.state,"scenario_run",plan)
+                self.assertTrue(result["ok"],result)
+                self.assertEqual(result["status"],"passed")
+                rows={row["id"]:row["response"] for row in result["steps"]}
+                for name,update_id in (("incoming",81),("callback",83)):
+                    event=rows[name]["result"]
+                    self.assertEqual(event["update"]["capture_transport"],"authenticated_webhook")
+                    self.assertEqual(event["update"]["update_id"],update_id)
+                    self.assertEqual(self.core.journal.bot_update(scope,event["update_key"])["seq"],event["seq"])
+                self.assertEqual(rows["answer"]["intent"]["update_key"],rows["callback"]["result"]["update_key"])
+                self.assertEqual(rows["observed_edit"]["result"]["message_id"],172)
+                self.assertEqual(self.count("getUpdates"),polls)
+                self.assertEqual(self.offset_calls,[])
+                self.assertEqual(self.updates,prior_queue)
+                self.assertEqual(effects,[(action,operation_id(run_id,step)) for action,step in
+                    (("send","send"),("click","click"),("delete_message","cleanup_send"))])
+                for method in ("sendMessage","answerCallbackQuery","editMessageText","deleteMessage"):
+                    self.assertEqual(self.count(method),1)
+                self.assertFalse(any(method in ("setWebhook","deleteWebhook") for method,_ in self.calls))
+                self.assertEqual(user_messages,prior_history)
+                self.assertEqual((await request(self.state,"history",{**SCOPE,"limit":10}))["result"],
+                                 list(prior_history.values()))
+                self.assertEqual(self.messages,{})
+                retained=await request(self.state,"events",{**SCOPE,"after":0})
+                native=[event for event in retained["result"] if event.get("kind")=="bot_update"]
+                self.assertEqual([event["update"]["update_id"] for event in native],[79,80,81,82,83])
+                before_calls=copy.deepcopy(self.calls)
+                self.assertEqual(await request(self.state,"scenario_run",plan),result)
+                self.assertEqual(self.calls,before_calls)
+
+                # A delegated wait cannot reveal a webhook row outside the
+                # selected peer grant, even though ingress is operator-owned.
+                self.account.ai_access=AccountAccess(mode="custom_access",
+                    methods=["wait_event"],peer_ids=[self.mid,101])
+                miss=await request(self.state,"wait_event",{**SCOPE,"after":0,
+                    "timeout_seconds":0,"match":{"kind":"bot_update"},
+                    "predicate":{"op":"equals","path":["update","update_id"],"value":79}})
+                self.assertFalse(miss["ok"],miss)
+                self.assertEqual(miss["error"]["kind"],"event_timeout")
+                self.assertNotIn("update",miss.get("result",{}))
+                poll_only=await request(self.state,"wait_event",{**SCOPE,"after":0,
+                    "timeout_seconds":0,"match":{"kind":"bot_update"},
+                    "predicate":{"op":"all","conditions":[
+                        {"op":"equals","path":["update","update_id"],"value":80},
+                        {"op":"equals","path":["update","capture_transport"],"value":"authenticated_webhook"}]}})
+                self.assertEqual(poll_only["error"]["kind"],"event_timeout",poll_only)
+                self.assertEqual(self.count("getUpdates"),polls)
+        finally:
+            server.cancel()
+            await asyncio.gather(server,return_exceptions=True)
+
     async def test_answer_retained_callback_after_ack_and_replay(self):
         sent=await self.good("bot_actor_send","keyboard-retained",chat_id=101,text="Click",
                             inline_keyboard=[[{"text":"Confirm","callback_data":"fixture"}]])

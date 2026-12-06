@@ -166,6 +166,61 @@ verify the hosted client exposes the new schema. If the provider's queue
 page cannot expose a new matching update, preserve the timeout and queue,
 rather than consuming unrelated entries.
 
+## One-call webhook coordination
+
+For a dedicated bot **already configured and authorized for webhook
+delivery**, the same plan builder can use the retained authenticated
+ingress events rather than native polling:
+
+```python
+from hosted_plan import native_plan
+
+plan = native_plan({"network": "test", "account": "test-lab",
+                    "target": "YOUR_DEDICATED_WEBHOOK_BOT_ALIAS"},
+                   "fresh-webhook-run-id", 20, webhook=True)
+```
+
+Before submitting, independently verify the exact bot identity and
+`bot_inspect(setting="webhook")` readback for the intended HTTPS route,
+including applicable update subscriptions. Confirm that the explicitly
+authorized proxy routes only to the existing private
+[`webhook.sock` ingress](../docs/INTERACTIONS.md#continuous-capture-and-authenticated-webhook-ingress)
+and that the intended secret is provisioned privately. A configured
+URL alone proves neither ingress reachability nor secret agreement.
+Use a dedicated isolated bot/chat with authorized ownership of delivery;
+do not turn a retained polling fixture into a webhook consumer merely
+to run this plan. Registering or restoring a webhook and handling its
+pending queue are separate operator decisions.
+
+Save the exact original plan privately, then submit it through the same
+`scenario_run` interface in one call. The webhook variant starts from a
+scoped checkpoint and matches `bot_update` events through `wait_event`
+with the exact authored challenge, native actor/message identity and
+`update.capture_transport = "authenticated_webhook"`. It passes the
+retained update key to the corresponding bot-side action; no initial or
+final polling page, offset, acknowledgement, subscription change or
+`setWebhook`/deletion is performed. The existing recipient-side MTProto
+reply and edit checks remain independent. It supports the same plan
+shapes for eligible inline variants; validate their own native feature
+prerequisites separately.
+
+Confirm terminal replay and independent native history absence for the
+exact fixture messages. An observation timeout or missing webhook
+evidence is not proof of failed Telegram delivery. Inspect the original
+plan, operation IDs, scoped events and native webhook diagnostics
+before any additional effect. Deduplication preserves the first durable
+capture's transport; a row originally retained by polling does not
+become webhook evidence on retry. This variant intentionally does not
+claim visibility of the native unacknowledged queue.
+
+Offline tests run the real private HTTP ingress, Core, authority,
+journal and scenario machinery with synthetic provider/user boundaries.
+They prove exact matching, duplicate ingress handling, grant filtering,
+callback correlation, task-only cleanup, no polling and terminal replay.
+They do not establish genuine public HTTPS dispatch by Telegram or
+positive native inline eligibility. The historical Test Network public
+delivery gap remains until separately authorized native qualification.
+
 ## Installed media and deletion qualification
 
 With the installed core and its separate private Streamable HTTP MCP adapter

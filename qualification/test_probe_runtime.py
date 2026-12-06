@@ -291,6 +291,43 @@ class HostedPlanTests(unittest.TestCase):
             self.assertEqual(len(captures),1 if inline else 2)
             self.assertTrue(all(step.args["wait_match"]["predicate"]["op"]=="all" for step in captures))
 
+    def test_webhook_variants_use_exact_retained_events_without_native_polling(self):
+        from hosted_plan import native_plan, reference
+        from telyx.scenario import ScenarioRun, plan_fingerprint, validate_literals
+        scope={"network":"test","account":"fixture","target":"bot"}
+        for variant in ({},{"inline":True},{"inline_delivery":True},{"rich_inline_delivery":True}):
+            with self.subTest(variant=variant):
+                raw=native_plan(scope,"webhook-fixture",10,webhook=True,**variant)
+                plan=ScenarioRun.model_validate(raw)
+                self.assertEqual(plan_fingerprint(plan),plan_fingerprint(ScenarioRun.model_validate(
+                    native_plan(scope,"webhook-fixture",10,webhook=True,**variant))))
+                by_id={step.id:step for step in plan.steps}
+                self.assertFalse({"bot_actor_updates_capture","bot_actor_updates_peek",
+                    "bot_actor_updates_ack","bot_configure"} & {s.action for s in plan.steps})
+                self.assertNotIn("initial",by_id)
+                self.assertNotIn("final_queue",by_id)
+                for step in plan.steps:
+                    validate_literals(step,plan.run_id)
+                waits=[s for s in plan.steps if s.args.get("match",{}).get("kind")=="bot_update"]
+                self.assertEqual(len(waits),1 if variant=={"inline":True} else 2)
+                for wait in waits:
+                    self.assertEqual(wait.action,"wait_event")
+                    self.assertIn({"op":"equals","path":["update","capture_transport"],
+                        "value":"authenticated_webhook"},wait.args["predicate"]["conditions"])
+                if variant:
+                    self.assertEqual(by_id["answer"].args["query_id"],reference("native_query","result","update","id"))
+                    self.assertEqual(by_id["answer"].args["update_key"],reference("native_query","result","update_key"))
+                    if "inline_callback" in by_id:
+                        self.assertEqual(by_id["inline_callback"].args["after"],reference("native_query","result","seq"))
+                        self.assertEqual(by_id["callback_answer"].args["update_key"],
+                            reference("inline_callback","result","update_key"))
+                        self.assertEqual(by_id["edit"].args["update_key"],by_id["callback_answer"].args["update_key"])
+                else:
+                    self.assertEqual(by_id["reply"].args["reply_to"],
+                        reference("incoming","result","update","message","message_id"))
+                    self.assertEqual(by_id["callback"].args["after"],reference("incoming","result","seq"))
+                    self.assertEqual(by_id["answer"].args["update_key"],reference("callback","result","update_key"))
+
     def test_inline_delivery_plan_is_exact_scoped_and_keeps_legacy_query(self):
         from hosted_plan import native_plan, reference
         from telyx.scenario import ScenarioRun,plan_fingerprint,validate_literals
