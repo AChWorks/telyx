@@ -1273,8 +1273,13 @@ class ScenarioRunner:
                     if not batch:
                         self.store.settle(plan.run_id,"failed",{"kind":"scenario_effect_unsettled"})
                         return self.status(plan.run_id,method="scenario_run")
-                if any(step.parallel_lane is not None for step in plan.steps[pos:end]):
-                    interrupted=await self.execute_lanes(plan.run_id,plan.steps,pos,end,
+                # Ordinary groups can also be only partially submitted when
+                # interrupted. Use the same reconciliation barrier as named
+                # lanes before launching any previously unsubmitted sibling.
+                if first.parallel_group is not None and (
+                        any(step.parallel_lane is not None for step in plan.steps[pos:end])
+                        or any(self.store.has_operation(plan.run_id,step.id) for _,step in batch)):
+                    interrupted=await self.execute_parallel_group(plan.run_id,plan.steps,pos,end,
                         prior,records,results,started,reason,scenario_step_failed,uncertain)
                     if interrupted:
                         self.store.interrupt(plan.run_id,interrupted)
@@ -1341,7 +1346,7 @@ class ScenarioRunner:
                         "error":{"kind":"scenario_journal_unavailable",**details,
                                  "recovery_error":exception_details(recovery)}}
 
-    async def execute_lanes(self,run_id,steps,start,end,prior,records,results,started,
+    async def execute_parallel_group(self,run_id,steps,start,end,prior,records,results,started,
                             reason,failed,uncertain):
         # Each named lane has an ordered dependency chain; unnamed members
         # retain the independent sibling semantics of a legacy group.
