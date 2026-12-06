@@ -877,9 +877,16 @@ a locally submitted request. Wrong credentials fail closed.
 No public HTTPS listener, proxy, webhook URL registration, subscription
 change or queue takeover is automatic. Expose only this socket's intended
 route through an explicitly authorized HTTPS reverse proxy, never the
-Core management or operator sockets. Native public delivery requires
-separate deployment/qualification. See the existing webhook configuration
-contract and [Telegram Bot API](https://core.telegram.org/bots/api#getupdates).
+Core management or operator sockets. For an already configured webhook,
+use scoped `wait_event` with the retained `bot_update` envelope and
+`update.capture_transport` predicate, then pass its exact `update_key`
+to supported bot-side actions. Matched polling capture can call
+`getUpdates` when no retained match exists, so it is not a substitute
+for waiting on webhook delivery. See the
+[webhook qualification plan](../qualification/README.md#one-call-webhook-coordination).
+Native public delivery requires separate deployment/qualification. See
+the existing webhook configuration contract and
+[Telegram Bot API](https://core.telegram.org/bots/api#getupdates).
 
 The native access setting is an explicit provider operation, not a change
 to application authority. Actual Main Network public-webhook delivery was

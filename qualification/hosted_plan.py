@@ -11,8 +11,8 @@ def reference(step,*path):
     return {"$ref":step,"path":list(path)}
 
 
-def native_plan(scope,run_id,seconds,*,inline=False,inline_delivery=False,rich_inline_delivery=False):
-    """Build a private-chat callback, inline query or inline delivery fixture."""
+def native_plan(scope,run_id,seconds,*,inline=False,inline_delivery=False,rich_inline_delivery=False,webhook=False):
+    """Build a native fixture for an existing polling or webhook delivery route."""
     # A fresh operator-selected run ID makes both native message content
     # and provider result identities specific to this fixture.
     challenge="telyx-lanes:"+hashlib.sha256(run_id.encode()).hexdigest()[:32]
@@ -31,15 +31,27 @@ def native_plan(scope,run_id,seconds,*,inline=False,inline_delivery=False,rich_i
     def exact(path,value):
         return {"op":"equals","path":path,"value":value}
     def capture(name,kind,after,conditions,**extra):
-        return step(name,"bot_actor_updates_capture",{"wait_seconds":1,"wait_match":{
-            "after":after,"timeout_seconds":seconds,"match":{"kind":"bot_update","update_kind":kind},
-            "predicate":{"op":"all","conditions":conditions}}},**extra)
+        match={"after":after,"timeout_seconds":seconds,"match":{"kind":"bot_update","update_kind":kind},
+               "predicate":{"op":"all","conditions":conditions}}
+        if webhook:
+            # An already configured webhook delivers asynchronously to the
+            # same journal. Never poll or switch the bot's native transport.
+            match["predicate"]["conditions"]=[
+                exact(["update","capture_transport"],"authenticated_webhook"),*conditions]
+            return step(name,"wait_event",match,**extra)
+        return step(name,"bot_actor_updates_capture",{"wait_seconds":1,"wait_match":match},**extra)
+    def update_ref(name,*path):
+        return ref(name,"result","update",*path) if webhook else ref(name,"result","updates",0,*path)
+    def key_ref(name):
+        return ref(name,"result","update_key") if webhook else ref(name,"result","update_keys",0)
+    def cursor_ref(name):
+        return ref(name,"result","seq") if webhook else ref(name,"result","matched_event","seq")
     def asserted(name,actual,expected,**extra):
         return step(name,"assert",{"actual":actual,"equals":expected},**extra)
     before=ref("before","result","cursor")
     uid=ref("before","result","user_id")
-    start=[step("initial","bot_actor_updates_capture",phase="setup"),
-           step("before","checkpoint",phase="setup"),
+    start=[] if webhook else [step("initial","bot_actor_updates_capture",phase="setup")]
+    start+=[step("before","checkpoint",phase="setup"),
            step("actor","bot_actor_identity",phase="setup"),
            asserted("actor_match",ref("actor","result","bot_id"),ref("before","result","bot_id"),phase="setup")]
     inline_delivery=inline_delivery or rich_inline_delivery
@@ -72,8 +84,8 @@ def native_plan(scope,run_id,seconds,*,inline=False,inline_delivery=False,rich_i
                 exact(["update","sender_id"],uid),exact(["update","query"],challenge),
                 exact(["update","offset"],"")],lane="bot"),
             step("answer","bot_actor_inline_answer",{"sender_id":uid,
-                "query_id":ref("native_query","result","updates",0,"id"),
-                "update_key":ref("native_query","result","update_keys",0),
+                "query_id":update_ref("native_query","id"),
+                "update_key":key_ref("native_query"),
                 **answer_content,"cache_time":0,"is_personal":True},lane="bot"),
             asserted("result_id",ref("query","result","results",0,"native_result_id"),challenge)]
         if rich_inline_delivery:
@@ -90,8 +102,8 @@ def native_plan(scope,run_id,seconds,*,inline=False,inline_delivery=False,rich_i
         if inline_delivery:
             bot_id=ref("before","result","bot_id")
             sent=ref("choose","result","message_id")
-            callback=ref("inline_callback","result","updates",0,"inline_message_id")
-            update=ref("inline_callback","result","update_keys",0)
+            callback=update_ref("inline_callback","inline_message_id")
+            update=key_ref("inline_callback")
             steps += [
                 step("choose","inline_result_send",{"source_target":scope["target"],
                     "query_ref":ref("query","result","query_ref"),
@@ -106,12 +118,12 @@ def native_plan(scope,run_id,seconds,*,inline=False,inline_delivery=False,rich_i
                 step("click","click",{"message_id":sent,"row":0,"column":0,
                     "callback_key":ref("delivered","result",0,"buttons",0,0,"callback_key")},
                     lane="user",group="interaction"),
-                capture("inline_callback","callback_query",ref("native_query","result","matched_event","seq"),[
+                capture("inline_callback","callback_query",cursor_ref("native_query"),[
                     exact(["update","sender_id"],uid),exact(["update","callback_data"],challenge),
                     {"op":"type","path":["update","inline_message_id"],"value":"string"}],
                     lane="bot",group="interaction"),
                 step("callback_answer","bot_actor_inline_callback",{"sender_id":uid,
-                    "callback_query_id":ref("inline_callback","result","updates",0,"callback_query_id"),
+                    "callback_query_id":update_ref("inline_callback","callback_query_id"),
                     "inline_message_id":callback,"update_key":update,"text":"Confirmed"},
                     lane="bot",group="interaction"),
                 asserted("bot_ack",ref("callback_answer","result","callback_answered"),True,
@@ -132,12 +144,13 @@ def native_plan(scope,run_id,seconds,*,inline=False,inline_delivery=False,rich_i
                          ref("edited","result",0,field),expected_edited),
                 step("cleanup_inline","delete_message",{"message_id":sent,"revoke":True},phase="teardown",
                     when={"actual":ref("choose","ok"),"equals":True})]
-        steps.append(step("final_queue","bot_actor_updates_peek",phase="teardown"))
+        if not webhook:
+            steps.append(step("final_queue","bot_actor_updates_peek",phase="teardown"))
         return {"run_id":run_id,"steps":steps}
     bmid=ref("reply","result","message_id")
     umid=ref("seen","result","message_id")
     sent=ref("send","result","message_id")
-    incoming=ref("incoming","result","updates",0,"message","message_id")
+    incoming=update_ref("incoming","message","message_id")
     steps=start+[
         step("send","send",{"text":challenge+":request"},phase="setup"),
         capture("incoming","message",before,[
@@ -150,12 +163,12 @@ def native_plan(scope,run_id,seconds,*,inline=False,inline_delivery=False,rich_i
             "kind":"message","outgoing":False,"reply_to":sent,"text":challenge+":ready"}},phase="setup"),
         step("click","click",{"message_id":umid,"row":0,"column":0,
             "callback_key":ref("seen","result","buttons",0,0,"callback_key")},lane="user"),
-        capture("callback","callback_query",ref("incoming","result","matched_event","seq"),[
+        capture("callback","callback_query",cursor_ref("incoming"),[
             exact(["update","sender_id"],uid),exact(["update","callback_data"],challenge),
             exact(["update","message","chat_id"],uid),exact(["update","message","message_id"],bmid)],lane="bot"),
         step("answer","bot_actor_answer_callback",{"chat_id":uid,"message_id":bmid,
-            "callback_query_id":ref("callback","result","updates",0,"callback_query_id"),
-            "update_key":ref("callback","result","update_keys",0),"text":"Confirmed"},lane="bot"),
+            "callback_query_id":update_ref("callback","callback_query_id"),
+            "update_key":key_ref("callback"),"text":"Confirmed"},lane="bot"),
         asserted("bot_ack",ref("answer","result","callback_answered"),True,lane="bot"),
         step("edit","bot_actor_edit",{"chat_id":uid,"message_id":bmid,
             "text":challenge+":done","inline_keyboard":[]},lane="bot"),
@@ -165,6 +178,7 @@ def native_plan(scope,run_id,seconds,*,inline=False,inline_delivery=False,rich_i
         step("cleanup_reply","bot_actor_delete",{"chat_id":uid,"message_id":bmid},phase="teardown",
             when={"actual":ref("reply","ok"),"equals":True}),
         step("cleanup_send","delete_message",{"message_id":sent,"revoke":True},phase="teardown",
-            when={"actual":ref("send","ok"),"equals":True}),
-        step("final_queue","bot_actor_updates_peek",phase="teardown")]
+            when={"actual":ref("send","ok"),"equals":True})]
+    if not webhook:
+        steps.append(step("final_queue","bot_actor_updates_peek",phase="teardown"))
     return {"run_id":run_id,"steps":steps}
