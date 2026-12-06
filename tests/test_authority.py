@@ -267,9 +267,13 @@ class AuthorityTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(changed["ok"],changed)
         self.assertEqual((await core.dispatch("history",SCOPE))["result"],[])
         for method,payload in (("scenario_status",{"run_id":plan["run_id"]}),("scenario_run",plan)):
-            denied=await core.dispatch(method,payload)
-            self.assertEqual(denied["error"]["kind"],"authority_peer_denied",denied)
-            self.assertNotIn("synthetic related-peer evidence",json.dumps(denied))
+            for view in ({}, {"result_view": {"mode": "summary"}},
+                         {"result_view": {"mode": "selected", "step_ids": ["read"]}}):
+                denied=await core.dispatch(method,{**payload, **view})
+                self.assertEqual(denied["error"]["kind"],"authority_peer_denied",denied)
+                self.assertNotIn("synthetic related-peer evidence",json.dumps(denied))
+                self.assertNotIn("step_counts", denied)
+                self.assertNotIn("selected_steps", denied)
         self.assertEqual((await core.dispatch("scenario_list",{}))["result"]["runs"],[])
         restored={**grant,"peer_ids":[202,303]}
         self.assertTrue((await core.dispatch("operator_access_set",{

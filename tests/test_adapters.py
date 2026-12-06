@@ -26,7 +26,7 @@ from telyx.models import REQUESTS
 from telyx.surface import PUBLIC_METHODS, method_schema
 from telyx.lifecycle import lifecycle_intent
 from telyx.store import binding_scope, digest, encode
-from telyx.scenario import ScenarioRun, ScenarioStatus, ScenarioList, ScenarioMatrix
+from telyx.scenario import ScenarioRunRequest, ScenarioStatusRequest, ScenarioStatus, ScenarioList, ScenarioMatrixRequest
 from fixture_core import config, private_write, FakeSession, SCOPE
 from test_backend import configure_hook, assertion, plan as backend_plan
 from qualification.probe_bot import publish_evidence
@@ -149,6 +149,46 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                     "result": {"cases": [{"run_id": run_id, "status": "rejected",
                         "response": {"ok": False, "error": {"kind": "backend_hook_configuration_changed"},
                                      "steps": [{"id": "another-fixture", "response": {"ok": True}}]}}]}})
+            if run_id == "matrix-view-mismatch":
+                return JSONResponse({"ok": True, "result": {"cases": [
+                    {"run_id": run_id, "status": "passed",
+                     "response": {"ok": True, "status": "passed", "run_id": run_id,
+                         "result_view": "selected",
+                         "step_counts": {"passed": 1, "failed": 0, "skipped": 0, "unfinished": 0},
+                         "diagnostics": [],
+                         "selected_steps": [{"step_id": "check", "availability": "retained",
+                             "record": {"id": "another-fixture", "action": "assert", "response": {"ok": True}}}]}}]}})
+            if run_id in ("matrix-inventory-overflow", "matrix-missing-operation"):
+                missing_operation = run_id == "matrix-missing-operation"
+                state = "running" if missing_operation else "passed"
+                response = {"ok": not missing_operation, "status": state, "run_id": run_id,
+                    "result_view": "selected",
+                    "step_counts": {"passed": int(not missing_operation), "failed": 0,
+                                    "skipped": 0, "unfinished": int(missing_operation)},
+                    "diagnostics": [], "selected_steps": []}
+                if missing_operation:
+                    response["diagnostics"] = [{"id": "send", "action": "send", "state": "unfinished"}]
+                    response["selected_steps"] = [{"step_id": "send", "availability": "retained",
+                        "record": {"id": "send", "action": "send", "response": None}}]
+                else:
+                    response["selected_steps"] = [
+                        {"step_id": step_id, "availability": "retained", "record": {
+                            "id": step_id, "action": "fixture",
+                            "response": {"ok": True, "result": "synthetic-foreign-evidence"}}}
+                        for step_id in ("first", "second")]
+                return JSONResponse({"ok": response["ok"], "result": {"cases": [
+                    {"run_id": run_id, "status": state, "response": response}]},
+                    **({"error": {"kind": "scenario_matrix_incomplete"}} if missing_operation else {})})
+            if run_id in ("matrix-redacted-locator-empty", "matrix-redacted-locator-invalid"):
+                response = {"ok": False, "status": "interrupted", "run_id": run_id,
+                    "result_view": "summary",
+                    "step_counts": {"passed": 0, "failed": 0, "skipped": 0, "unfinished": 1},
+                    "diagnostics": [{"id": "[redacted bot token]", "action": "send",
+                        "state": "unfinished", "operation_id": "" if run_id.endswith("empty")
+                        else "synthetic-foreign-evidence"}]}
+                return JSONResponse({"ok": False, "error": {"kind": "scenario_matrix_incomplete"},
+                    "result": {"cases": [{"run_id": run_id, "status": "interrupted",
+                                         "response": response}]}})
             if run_id == "matrix-rejection":
                 return JSONResponse({"ok": False, "error": {"kind": "backend_hook_configuration_changed",
                                                            "case_index": 0}})
@@ -232,8 +272,59 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                                 "run_id_mismatch" if run_id == matrix_ids[0]
                                 else "scenario_matrix_envelope_mismatch")
                             self.assertNotIn("another-fixture", json.dumps(result))
+                invalid_view = {**matrix, "cases": [{"run_id": "matrix-view-mismatch"}],
+                                "result_view": {"mode": "selected", "step_ids": ["check"]}}
+                code, rejected = (await batched_cli_calls(directory, [("scenario_matrix_run", invalid_view)],
+                                                           logs=asyncio.subprocess.DEVNULL))[0]
+                self.assertEqual(code, 1)
+                self.assertEqual(rejected["status"], "outcome_unknown")
+                self.assertEqual(rejected["case_run_ids"], ["matrix-view-mismatch"])
+                self.assertEqual(rejected["error"]["response_problem"], "scenario_result_selection_mismatch")
+                self.assertNotIn("another-fixture", json.dumps(rejected))
+                async with Client(make_mcp(state)) as client:
+                    response = await client.call_tool("telyx_scenario_matrix_run", invalid_view)
+                    self.assertFalse(response.is_error)
+                    self.assertEqual(response.structured_content, rejected)
+                inventory = {"steps": [
+                    {"id": step_id, "action": "fixture", "args": {"value": 1}}
+                    for step_id in ("first", "second")],
+                    "cases": [{"run_id": "matrix-inventory-overflow"}],
+                    "result_view": {"mode": "selected", "step_ids": ["first", "second"]}}
+                missing_operation = {"steps": [{"id": "send", "action": "send", "scope": SCOPE,
+                                                  "args": {"text": "synthetic"}}],
+                    "cases": [{"run_id": "matrix-missing-operation"}],
+                    "result_view": {"mode": "selected", "step_ids": ["send"]}}
+                redacted_locators = [{**missing_operation,
+                    "steps": [{"id": "12345:" + "x" * 28, "action": "send", "scope": SCOPE,
+                               "args": {"text": "synthetic"}}],
+                    "cases": [{"run_id": "matrix-redacted-locator-" + kind}],
+                    "result_view": {"mode": "summary"}} for kind in ("empty", "invalid")]
+                remediated = [inventory, missing_operation, *redacted_locators]
+                results = await batched_cli_calls(directory,
+                    [("scenario_matrix_run", payload) for payload in remediated],
+                    logs=asyncio.subprocess.DEVNULL)
+                async with Client(make_mcp(state)) as client:
+                    for payload, (code, result), problem in zip(
+                            remediated, results, ("scenario_result_selection_mismatch",
+                                                  *("scenario_result_diagnostics_mismatch",) * 3),
+                            strict=True):
+                        self.assertEqual(code, 1)
+                        self.assertFalse(result["ok"])
+                        self.assertEqual(result["status"], "outcome_unknown")
+                        self.assertEqual(result["case_run_ids"], [payload["cases"][0]["run_id"]])
+                        self.assertEqual(result["error"]["response_problem"], problem)
+                        self.assertNotIn("result", result)
+                        self.assertNotIn("synthetic-foreign-evidence", json.dumps(result))
+                        response = await client.call_tool("telyx_scenario_matrix_run", payload)
+                        self.assertFalse(response.is_error)
+                        self.assertEqual(response.structured_content, result)
                 self.assertEqual(requests, ["bad-status", "bad-correlation",
-                                            "matrix-expected", "matrix-expected", *matrix_ids, *matrix_ids])
+                                            "matrix-expected", "matrix-expected", *matrix_ids, *matrix_ids,
+                                            "matrix-view-mismatch", "matrix-view-mismatch",
+                                            "matrix-inventory-overflow", "matrix-missing-operation",
+                                            "matrix-redacted-locator-empty", "matrix-redacted-locator-invalid",
+                                            "matrix-inventory-overflow", "matrix-missing-operation",
+                                            "matrix-redacted-locator-empty", "matrix-redacted-locator-invalid"])
             finally:
                 server.should_exit = True
                 try:
@@ -317,7 +408,7 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                                   "telyx_scheduled_edit_media", "telyx_scheduled_edit_payload",
                                   "telyx_quick_reply_append_media", "telyx_quick_reply_edit_media",
                                   "telyx_suggested_post_propose_media_free", "telyx_suggested_post_propose_payload_free"})
-                models = {**REQUESTS, "scenario_run": ScenarioRun, "scenario_status": ScenarioStatus, "scenario_list": ScenarioList, "scenario_cancel": ScenarioStatus, "scenario_matrix_run": ScenarioMatrix}
+                models = {**REQUESTS, "scenario_run": ScenarioRunRequest, "scenario_status": ScenarioStatusRequest, "scenario_list": ScenarioList, "scenario_cancel": ScenarioStatus, "scenario_matrix_run": ScenarioMatrixRequest}
                 for tool in tools.tools:
                     method = tool.name.removeprefix("telyx_")
                     self.assertEqual(tool.output_schema, {"type": "object", "additionalProperties": True})
@@ -595,6 +686,26 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(await batched_cli_calls(directory, [("scenario_matrix_run", matrix)], logs),
                                      [[1, matrix_result]])
 
+                    summary_view = {"mode": "summary"}
+                    selected_view = {"mode": "selected", "step_ids": ["check", "not-recorded"]}
+                    projected_cases = []
+                    for method, payload in (
+                        ("scenario_run", {**typed_plan, "result_view": summary_view}),
+                        ("scenario_status", {"run_id": typed_plan["run_id"], "result_view": selected_view}),
+                        ("scenario_matrix_run", {**matrix, "result_view": summary_view}),
+                        ("scenario_matrix_run", {**matrix, "result_view": selected_view}),
+                    ):
+                        direct = await core.dispatch(method, payload)
+                        self.assertNotIn("steps", direct)
+                        self.assertEqual((await local.post("/v1/" + method, json=payload)).json(), direct)
+                        self.assertEqual(await request(state, method, payload), direct)
+                        projected_cases.append((method, payload, direct))
+                    self.assertEqual(projected_cases[0][2]["step_counts"]["passed"], 1)
+                    self.assertEqual(projected_cases[1][2]["selected_steps"][0]["record"], typed_result["steps"][0])
+                    self.assertEqual(projected_cases[1][2]["selected_steps"][1]["availability"], "not_recorded")
+                    results = await batched_cli_calls(directory, [(m, p) for m, p, _ in projected_cases], logs)
+                    self.assertEqual(results, [[0 if r["ok"] else 1, r] for _, _, r in projected_cases])
+
                     backend = backend_plan("backend-api", assertion())
                     backend_response = (await local.post("/v1/scenario_run", json=backend)).json()
                     self.assertTrue(backend_response["ok"], backend_response)
@@ -667,10 +778,12 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                             ("capabilities", cap_args, capabilities),
                             ("scenario_run", typed_plan, typed_result),
                             ("scenario_matrix_run", matrix, matrix_result),
+                            *projected_cases,
                         ):
                             result = await session.call_tool("telyx_" + method, payload)
                             self.assertFalse(result.is_error)
                             self.assertEqual(result.structured_content, expected_result)
+                            self.assertEqual(json.loads(result.content[0].text), expected_result)
                         recorded = await session.call_tool("telyx_scenario_run", backend)
                         self.assertEqual(recorded.structured_content, backend_response)
                         fresh = await session.call_tool("telyx_scenario_run",

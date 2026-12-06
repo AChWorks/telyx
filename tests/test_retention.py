@@ -164,8 +164,14 @@ class RetentionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["result"]["operations"], 1)
         prefix = result["result"]["new_id_prefix"]
         await self.restart()
-        result = await self.core.dispatch("scenario_run", plan)
-        self.assertEqual(result["error"]["kind"], "history_unavailable")
+        for view in ({}, {"result_view": {"mode": "summary"}},
+                     {"result_view": {"mode": "selected", "step_ids": ["send"]}}):
+            for method, payload in (("scenario_run", plan),
+                                    ("scenario_status", {"run_id": plan["run_id"]})):
+                result = await self.core.dispatch(method, {**payload, **view})
+                self.assertEqual(result["error"]["kind"], "history_unavailable")
+                self.assertNotIn("step_counts", result)
+                self.assertNotIn("selected_steps", result)
         self.assertEqual(self.core.sessions["alice"].sent, [])
         new_plan = {**plan, "run_id": prefix+"fresh-run"}
         self.assertTrue((await self.core.dispatch("scenario_run", new_plan))["ok"])

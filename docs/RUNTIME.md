@@ -407,13 +407,17 @@ Scenario Runner for repeatable tests with durable replay/recovery. Both
 paths retain the same Core authority and operation identity.
 
 For bounded results, use existing history/event pagination, scenario_list
-for summaries and scenario_status for one exact run, scoped operation
-search and digest-only media evidence or explicit artifact retrieval.
+for run inventory, [selective scenario results](SCENARIOS.md#selective-scenario-results)
+for explicit run/matrix/status summaries or exact selected step evidence,
+scoped operation search and digest-only media evidence or explicit artifact
+retrieval.
 Request complete relevant evidence when needed. MCP structuredContent
 contains the original application object; its compact JSON text fallback
 retains the same data for clients that do not consume structured results
 (see the [MCP tools specification](https://modelcontextprotocol.io/specification/2025-11-25/server/tools)).
-No result fields are silently removed to save tokens. Measure actual
+Default full results are unchanged; smaller scenario views are explicit and
+never remove retained evidence. No result fields are silently removed to save
+tokens. Measure actual
 input/output usage and task success in the target client before claiming
 token savings.
 
