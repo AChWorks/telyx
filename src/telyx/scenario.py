@@ -27,6 +27,14 @@ from .values import MISSING, select_path
 
 SCENARIO_ACTIONS = frozenset(name for name, spec in CORE_METHODS.items() if spec.scenario) | {"assert", "backend_assert", "fixture"}
 
+ScenarioState = Literal["passed", "failed", "running", "interrupted", "cancelled"]
+
+
+def scenario_step_failed(record):
+    """Whether a completed step is a failure, including negative-test expectations."""
+    return record.get("disposition") != "skipped" and not record.get("expectation", {}).get(
+        "matched", bool(record["response"].get("ok")))
+
 
 class PeerScopeReference(AccountScope):
     """An exact scope returned by an earlier verified peer association."""
@@ -99,7 +107,7 @@ class Fixture(StrictModel):
 
 class ScenarioList(StrictModel):
     scope: Scope | AccountScope | None = None
-    status: Literal["passed", "failed", "running", "interrupted", "cancelled"] | None = None
+    status: ScenarioState | None = None
     offset: int = Field(default=0, ge=0)
     limit: int = Field(default=50, gt=0)
 
@@ -1221,9 +1229,6 @@ class ScenarioRunner:
                     record=json.loads(raw)
                     records[step_id]=record
                     results[step_id]=record["response"]
-            def failed(record):
-                return record.get("disposition")!="skipped" and not record.get("expectation",{}).get(
-                    "matched",bool(record["response"].get("ok")))
             def uncertain(record):
                 return record["response"].get("outcome") in ("outcome_unknown","local_effect_unknown","pending")
             pos=0
@@ -1243,7 +1248,7 @@ class ScenarioRunner:
                 # batch, even if a sibling had failed or cancellation arrived.
                 unresolved=any(uncertain(record) for record in records.values())
                 cancelled=self.store.cancel_requested(plan.run_id)
-                prior_failed=any(failed(records[step.id]) for step in plan.steps[:pos] if step.id in records)
+                prior_failed=any(scenario_step_failed(records[step.id]) for step in plan.steps[:pos] if step.id in records)
                 reason=None
                 if not structured:
                     if unresolved or prior_failed:
@@ -1270,7 +1275,7 @@ class ScenarioRunner:
                         return self.status(plan.run_id,method="scenario_run")
                 if any(step.parallel_lane is not None for step in plan.steps[pos:end]):
                     interrupted=await self.execute_lanes(plan.run_id,plan.steps,pos,end,
-                        prior,records,results,started,reason,failed,uncertain)
+                        prior,records,results,started,reason,scenario_step_failed,uncertain)
                     if interrupted:
                         self.store.interrupt(plan.run_id,interrupted)
                         return self.status(plan.run_id,method="scenario_run")
@@ -1303,7 +1308,7 @@ class ScenarioRunner:
                 pos=end
             if any(uncertain(record) for record in records.values()):
                 self.store.settle(plan.run_id,"failed",{"kind":"scenario_effect_unsettled"} if structured else None)
-            elif any(failed(record) for record in records.values()):
+            elif any(scenario_step_failed(record) for record in records.values()):
                 self.store.settle(plan.run_id,"failed")
             elif self.store.cancel_requested(plan.run_id):
                 self.store.settle(plan.run_id,"cancelled",{"kind":"scenario_cancelled"})

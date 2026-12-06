@@ -171,12 +171,26 @@ class CatalogTests(unittest.TestCase):
             ("read current profile photo", "account_profile_photos_list"),
             ("inspect group details", "chat_inspect"),
             ("read channel details", "chat_inspect"),
+            ("find a telegram user", "peer_resolve"),
+            ("find a user by username", "peer_resolve"),
+            ("find a bot by username", "peer_resolve"),
+            ("read chat membership as user", "membership_read"),
+            ("read selected account membership", "membership_read"),
+            ("read chat membership as bot", "bot_actor_member_read"),
         ):
             with self.subTest(query=query):
                 result = describe_methods(Capabilities(query=query), {})
                 self.assertEqual(result["actions"][0]["method"], expected)
                 self.assertEqual(result["actions"][0]["effect"], "read")
                 self.assertNotIn("bot_configure", [a["method"] for a in result["actions"]])
+        # An unspecified actor must not hide either distinct native contract.
+        self.assertTrue({"membership_read", "bot_actor_member_read"} <=
+                        set(search_methods("read chat membership")))
+        self.assertEqual(search_methods("find my bots")[0], "account_owned_bots_list")
+        self.assertEqual(search_methods("read chat membership as user", scenario=True)[0],
+                         "membership_read")
+        self.assertEqual(search_methods("read chat membership as bot", scenario=True)[0],
+                         "bot_actor_member_read")
         inspect = describe_methods(Capabilities(method="bot_inspect", include_schema=True), {})
         self.assertIn("webhook", inspect["actions"][0]["input_schema"]["properties"]["setting"]["enum"])
         self.assertIn("webhook", inspect["bot_settings"])
