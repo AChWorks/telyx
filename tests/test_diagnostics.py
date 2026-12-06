@@ -88,6 +88,68 @@ class DiagnosticTests(unittest.IsolatedAsyncioTestCase):
                 with patch("telyx.local_api.httpx.AsyncClient", return_value=client):
                     self.assertEqual(await request(Path("/synthetic-state"), method, args), reply)
 
+    async def test_matrix_transport_rejects_malformed_or_mismatched_case_evidence(self):
+        payload = {"cases": [{"run_id": "expected"}]}
+        valid = {"ok": True, "run_id": "expected", "status": "passed"}
+        variants = [
+            ({"run_id": "expected", "status": "passed",
+              "response": {**valid, "run_id": "unrelated-secret"}}, "run_id_mismatch"),
+            ({"run_id": "expected", "response": valid}, "scenario_matrix_case_mismatch"),
+            ({"run_id": "expected", "status": "passed",
+              "response": {**valid, "ok": 1}}, "invalid_envelope"),
+            ({"run_id": "expected", "status": "passed",
+              "response": {"ok": True, "status": "passed"}}, "run_id_mismatch"),
+            ({"run_id": "expected", "status": "failed",
+              "response": {**valid, "status": "failed"}}, "scenario_status_mismatch"),
+            ({"run_id": "expected", "status": "unknown",
+              "response": {"ok": False, "run_id": "expected", "status": "unknown"}},
+             "scenario_status_mismatch"),
+            ({"run_id": "expected", "status": "rejected",
+              "response": {"ok": False, "error": "private-error"}}, "invalid_envelope"),
+            ({"run_id": "expected", "status": "rejected",
+              "response": {"ok": False, "outcome": "pending"}}, "scenario_matrix_case_mismatch"),
+            ({"run_id": "expected", "status": "rejected",
+              "response": {"ok": False, "run_id": "unrelated-secret",
+                           "error": {"kind": "backend_hook_configuration_changed"}}}, "run_id_mismatch"),
+        ]
+        for row, problem in variants:
+            with self.subTest(problem=problem, row=row):
+                client = AsyncMock()
+                client.__aenter__.return_value = client
+                reply = {"ok": row.get("status") == "passed",
+                         "result": {"cases": [row]}, "error": {"kind": "scenario_matrix_incomplete"}}
+                client.post.return_value = httpx.Response(200, json=reply)
+                with patch("telyx.local_api.httpx.AsyncClient", return_value=client):
+                    result = await request(Path("/synthetic-state"), "scenario_matrix_run", payload)
+                self.assertFalse(result["ok"], result)
+                self.assertEqual(result["status"], "outcome_unknown")
+                self.assertEqual(result["case_run_ids"], ["expected"])
+                self.assertEqual(result["error"]["response_problem"], problem)
+                self.assertNotIn("unrelated-secret", json.dumps(result))
+                self.assertNotIn("private-error", json.dumps(result))
+                self.assertEqual(client.post.await_count, 1)
+
+    async def test_matrix_transport_keeps_exact_valid_mixed_outcomes(self):
+        rows = []
+        for status in ("passed", "failed", "interrupted", "running", "cancelled", "outcome_unknown"):
+            rows.append({"run_id": status, "status": status,
+                         "response": {"ok": status == "passed", "run_id": status, "status": status}})
+        rows.extend([
+            {"run_id": "rejected", "status": "rejected",
+             "response": {"ok": False, "error": {"kind": "backend_hook_configuration_changed"}}},
+            {"run_id": "unavailable", "status": "rejected",
+             "response": {"ok": False, "run_id": "unavailable", "error": {"kind": "identity_configuration_changed"}}},
+        ])
+        payload = {"cases": [{"run_id": row["run_id"]} for row in rows]}
+        reply = {"ok": False, "result": {"cases": rows, "parallel": True, "basis": "independent_scenario_runs"},
+                 "error": {"kind": "scenario_matrix_incomplete"}}
+        client = AsyncMock()
+        client.__aenter__.return_value = client
+        client.post.return_value = httpx.Response(200, json=reply)
+        with patch("telyx.local_api.httpx.AsyncClient", return_value=client):
+            self.assertEqual(await request(Path("/synthetic-state"), "scenario_matrix_run", payload), reply)
+        self.assertEqual(client.post.await_count, 1)
+
     def test_config_reports_safe_nested_fields_without_rejected_aliases_or_values(self):
         with tempfile.TemporaryDirectory() as tmp:
             state = Path(tmp)

@@ -458,6 +458,50 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["ok"], result)
         self.assertEqual(self.core.sessions["alice"].sent, [])
 
+    async def test_matrix_checks_retained_hook_before_any_fresh_case(self):
+        # The second case already has a confirmed effect and an unfinished
+        # assertion. A changed source is a known preflight failure, not an
+        # independent case outcome to discover after the first case sends.
+        for parallel in (False, True):
+            with self.subTest(parallel=parallel):
+                configure_hook(self.state)
+                self.evidence({"state": "callback_accepted"})
+                await self.restart()
+                steps = [step("send", "send", {"text": "challenge"}), assertion()]
+                original_id = f"interrupted-{parallel}"
+                fresh_id = f"fresh-{parallel}"
+                original = plan(original_id, *steps)
+                finish = self.core.scenarios.store.finish_step
+
+                def fail_backend(run_id, pos, record, status):
+                    if pos == 1:
+                        raise OSError("synthetic persistence error")
+                    return finish(run_id, pos, record, status)
+
+                with patch.object(self.core.scenarios.store, "finish_step", side_effect=fail_backend):
+                    retained = await self.run_plan(original)
+                self.assertEqual(retained["status"], "interrupted")
+                self.assertEqual(self.core.sessions["alice"].sent, [operation_id(original_id, "send")])
+                other = f"other-{parallel}.json"
+                configure_hook(self.state, other)
+                publish_evidence(self.state / other, "challenge", {"state": "callback_accepted"})
+                await self.restart()
+                matrix = {"steps": steps, "cases": [{"run_id": fresh_id},
+                    {"run_id": original_id}], "parallel": parallel}
+                denied = await self.core.dispatch("scenario_matrix_run", matrix)
+                self.assertEqual(self.core.sessions["alice"].sent, [])
+                self.assertIsNone(self.core.scenarios.store.run(fresh_id))
+                self.assertEqual(denied["error"]["kind"], "backend_hook_configuration_changed")
+                self.assertEqual(denied["error"]["case_index"], 1)
+                self.assertEqual(await self.status(original_id), retained)
+                configure_hook(self.state)
+                await self.restart()
+                result = await self.core.dispatch("scenario_matrix_run", matrix)
+                self.assertTrue(result["ok"], result)
+                self.assertEqual(self.core.sessions["alice"].sent, [operation_id(fresh_id, "send")])
+                self.assertEqual(await self.core.dispatch("scenario_matrix_run", matrix), result)
+                self.assertEqual(self.core.sessions["alice"].sent, [operation_id(fresh_id, "send")])
+
     async def test_completed_assertion_not_rechecked_when_later_step_interrupted(self):
         self.evidence({"state": "callback_accepted"})
         payload = plan("completed", assertion(),

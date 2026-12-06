@@ -254,15 +254,19 @@ def verify_response(method, payload, status, value):
         from .bot_api import redact
         cases=payload.get("cases")
         rows=(value.get("result") or {}).get("cases") if isinstance(value.get("result"),dict) else None
-        if not isinstance(cases,list) or not isinstance(rows,list) or len(cases)!=len(rows):
+        if not isinstance(cases,list) or not cases or not isinstance(rows,list) or len(cases)!=len(rows):
             raise ResponseMismatch("scenario_matrix_cases_mismatch")
         for case,row in zip(cases,rows):
             expected=case.get("run_id") if isinstance(case,dict) else None
             if (not isinstance(expected,str) or not isinstance(row,dict)
                     or row.get("run_id") not in (expected,redact(expected))
                     or not isinstance(row.get("response"),dict)
-                    or row["status"]!=row["response"].get("status","rejected")):
+                    or row.get("status")!=row["response"].get("status","rejected")
+                    or ("status" not in row["response"] and "error" not in row["response"])):
                 raise ResponseMismatch("scenario_matrix_case_mismatch")
+            # A correlated outer row does not establish the identity or
+            # outcome of its nested application response.
+            verify_response("scenario_run", {"run_id": expected}, status, row["response"])
         if value["ok"]!=all(row["status"]=="passed" and row["response"].get("ok") is True for row in rows):
             raise ResponseMismatch("scenario_matrix_outcome_mismatch")
     if method=="scenario_cancel" and value["ok"]:
@@ -282,8 +286,13 @@ def verify_response(method, payload, status, value):
             expected = payload.get("run_id")
             if not isinstance(expected, str) or value.get("run_id") not in (expected, redact(expected)):
                 raise ResponseMismatch("run_id_mismatch")
-            if (value["ok"] or "status" in value) and value["ok"] != (value.get("status") == "passed"):
-                raise ResponseMismatch("scenario_status_mismatch")
+            if value["ok"] or "status" in value:
+                from typing import get_args
+                from .scenario import ScenarioState
+                run_status = value.get("status")
+                if (run_status not in (*get_args(ScenarioState), "outcome_unknown")
+                        or value["ok"] != (run_status == "passed")):
+                    raise ResponseMismatch("scenario_status_mismatch")
 
 
 async def request(state, method, payload=None, *, operator=False):
