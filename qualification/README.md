@@ -283,9 +283,12 @@ Supply unique, caller-owned run IDs (including the currently required replay
 prefix when applicable). The driver validates the plan envelopes before
 submission, uses the same private API and scenario contract, and reports
 per-run status and elapsed time plus aggregate counts, safe transport/error details
-and the failed step identity when available (inspect the original run for full
-assertion evidence). It neither invents
-new run IDs nor retries an uncertain effect. Each input plan is independently
+and the actual failed step identity when available (inspect the original run for full
+assertion evidence). Cancelled runs retain their terminal status; skipped steps
+and matched negative-test expectations are not failures. An unmet expected
+error is identified even when the underlying action succeeded. Use the
+qualification checkout matching the tested runtime's scenario contract.
+The driver neither invents new run IDs nor retries an uncertain effect. Each input plan is independently
 authorized and may run even when another fails; this is not an atomic batch.
 Only use dedicated authorized accounts, targets and synthetic test data.
 Respect actual Telegram provider limits. Inspect the journal with

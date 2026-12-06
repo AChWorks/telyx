@@ -10,13 +10,17 @@ import json
 from pathlib import Path
 import sys
 import time
+from typing import get_args
 
 from pydantic import ValidationError
 from telyx.bot_api import redact_json
 from telyx.config import TelyxError, state_directory
 from telyx.diagnostic import exception_details
 from telyx.local_api import request
-from telyx.scenario import ScenarioRun
+from telyx.scenario import ScenarioRun, ScenarioState, scenario_step_failed
+
+
+RUN_STATES = get_args(ScenarioState)
 
 
 class WorkloadError(Exception):
@@ -59,13 +63,12 @@ async def run_workload(plans, parallel, invoke):
                                       "error_type": type(response).__name__}}
             status = response.get("status")
             if (response.get("run_id") not in (None, run_id) or
-                    (status in ("passed", "failed", "running", "interrupted")
-                     and response.get("run_id") != run_id) or
-                    (status == "passed" and response.get("ok") is not True) or
-                    (status == "failed" and response.get("ok") is not False)):
+                    (status in RUN_STATES
+                     and (response.get("run_id") != run_id
+                          or response.get("ok") is not (status == "passed")))):
                 status = "outcome_unknown"
                 response = {"error": {"kind": "workload_response_identity_or_status_mismatch"}}
-            if status not in ("passed", "failed", "running", "interrupted", "outcome_unknown"):
+            if status not in (*RUN_STATES, "outcome_unknown"):
                 status = "unconfirmed"
             record = {"run_id": run_id, "status": status,
                       "elapsed_ms": round((time.monotonic() - began) * 1000)}
@@ -81,10 +84,14 @@ async def run_workload(plans, parallel, invoke):
                     if not isinstance(step, dict):
                         continue
                     result = step.get("response")
-                    if isinstance(result, dict) and result.get("ok") is False:
+                    expectation = step.get("expectation", {})
+                    if (isinstance(result, dict) and type(result.get("ok")) is bool
+                            and isinstance(expectation, dict) and scenario_step_failed(step)):
                         record["failed_step"] = {"id": step.get("id"), "action": step.get("action")}
                         if isinstance(result.get("error"), dict):
                             record["failed_step"]["error"] = result["error"]
+                        if expectation.get("matched") is False:
+                            record["failed_step"]["expectation_matched"] = False
                         break
             records[index] = record
 

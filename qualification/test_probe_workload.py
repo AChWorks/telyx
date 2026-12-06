@@ -80,6 +80,28 @@ class WorkloadTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["runs"][0]["error_kind"],
                          "workload_response_identity_or_status_mismatch")
 
+    async def test_cancelled_and_inconsistent_known_outcomes(self):
+        replies = {
+            "cancel": {"ok": False, "status": "cancelled", "run_id": "cancel",
+                       "error": {"kind": "scenario_cancelled"}},
+            "wrong-id": {"ok": False, "status": "cancelled", "run_id": "other"},
+            "no-id": {"ok": False, "status": "cancelled"},
+            "wrong-ok": {"ok": True, "status": "cancelled", "run_id": "wrong-ok"},
+            "running-ok": {"ok": True, "status": "running", "run_id": "running-ok"},
+            "interrupt-ok": {"ok": True, "status": "interrupted", "run_id": "interrupt-ok"},
+        }
+
+        async def invoke(value):
+            return replies[value["run_id"]]
+
+        result = await run_workload([plan(key) for key in replies], 2, invoke)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["counts"], {"cancelled": 1, "outcome_unknown": 5})
+        self.assertEqual(result["runs"][0]["error_kind"], "scenario_cancelled")
+        self.assertEqual(result["runs"][0]["run_id"], "cancel")
+        self.assertTrue(all(row["error_kind"] == "workload_response_identity_or_status_mismatch"
+                            for row in result["runs"][1:]))
+
     async def test_installed_core_private_api_and_exact_replay(self):
         with tempfile.TemporaryDirectory() as tmp:
             state = Path(tmp)
@@ -118,6 +140,35 @@ class WorkloadTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(mixed["runs"][1]["failed_step"]["id"], "check")
                 self.assertEqual(mixed["runs"][1]["failed_step"]["action"], "assert")
                 self.assertEqual((await run_workload([failing], 1, invoke))["counts"], {"failed": 1})
+
+                # Real Core records a skipped branch and an expected negative
+                # result as ok=False, but neither is the reason the run fails.
+                composed = {"run_id": "composed", "steps": [
+                    {"id": "skip", "action": "assert", "args": {"actual": 1, "equals": 2},
+                     "when": {"actual": False, "equals": True}},
+                    {"id": "expected", "action": "assert", "args": {"actual": 1, "equals": 2},
+                     "expect_error": {"kind": "assertion_failed"}},
+                    {"id": "real-failure", "action": "assert",
+                     "args": {"actual": 1, "equals": 3}},
+                ]}
+                unexpected = {"run_id": "unexpected-success", "steps": [
+                    {"id": "expected-error", "action": "assert", "args": {"actual": 1, "equals": 1},
+                     "expect_error": {"kind": "assertion_failed"}},
+                ]}
+                result = await run_workload([composed, unexpected], 2, invoke)
+                self.assertEqual(result["counts"], {"failed": 2})
+                self.assertEqual(result["runs"][0]["failed_step"]["id"], "real-failure")
+                self.assertEqual(result["runs"][0]["failed_step"]["error"]["kind"], "assertion_failed")
+                self.assertEqual(result["runs"][1]["failed_step"]["id"], "expected-error")
+                self.assertFalse(result["runs"][1]["failed_step"]["expectation_matched"])
+                retained = await request(state, "scenario_status", {"run_id": "composed"})
+                self.assertEqual(retained["steps"][0]["disposition"], "skipped")
+                self.assertTrue(retained["steps"][1]["expectation"]["matched"])
+                replay = await run_workload([composed, unexpected], 2, invoke)
+                self.assertEqual([r["failed_step"] for r in replay["runs"]],
+                                 [r["failed_step"] for r in result["runs"]])
+                self.assertEqual(await request(state, "scenario_status", {"run_id": "composed"}),
+                                 retained)
             finally:
                 server.should_exit = True
                 await task

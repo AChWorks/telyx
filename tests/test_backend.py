@@ -162,6 +162,75 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.run_plan(payload), result)
         self.assertEqual(len(session.sent), 2)
 
+    async def test_menu_input_backend_diagnosis_and_original_run_recovery(self):
+        # The synthetic application boundary owns its input commit. Neither
+        # the scenario nor its backend assertion manufactures the evidence.
+        session = self.core.sessions["alice"]
+        prepare = session.prepare
+        app = {"callback_count": 0}
+        input_text = "synthetic profile"
+
+        async def with_application(action, req, *, authorize=lambda: None):
+            if action == "send" and req.text == input_text:
+                await session.identity(req.target)
+
+                async def save_input():
+                    session.sent.append(req.operation_id)
+                    await session.release.wait()
+                    if session.failure is not None:
+                        raise session.failure
+                    await asyncio.to_thread(publish_evidence, self.source, req.text,
+                                            {**app, "value": req.text, "state": "saved"})
+                    session.observe(req.target, {"kind": "message", "message_id": 23,
+                        "reply_to": 22, "text": "profile saved", "outgoing": False})
+                    return {"message_id": 22, "text": req.text}
+                return save_input
+
+            invoke = await prepare(action, req, authorize=authorize)
+
+            async def effect():
+                result = await invoke()
+                if action == "click":
+                    app["callback_count"] += 1
+                return result
+            return effect
+
+        payload = journey("menu-input")
+        payload["steps"].extend([
+            step("input", "send", {"text": input_text}),
+            step("saved", "wait_event", {
+                "after": ref("edit", "result", "seq"),
+                "match": {"kind": "message", "reply_to": ref("input", "result", "message_id"),
+                          "text": "profile saved", "outgoing": False},
+                "timeout_seconds": 1,
+            }),
+            assertion(ref("input", "result", "text"), path=["value"], equals=input_text),
+            assertion(ref("input", "result", "text"), path=["callback_count"],
+                      equals=1, step_id="callback-count"),
+        ])
+        with patch.object(session, "prepare", side_effect=with_application):
+            result = await self.run_plan(payload)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["steps"][-1]["response"]["result"]["actual"], 1)
+        self.assertEqual(result["steps"][-2]["response"]["result"]["actual"], input_text)
+        self.assertEqual(session.sent, [operation_id("menu-input", item)
+                                       for item in ("send", "click", "input")])
+
+        negative = plan("menu-input-negative",
+                        assertion(input_text, path=["value"], equals="not saved"),
+                        step("unreached", "send", {"text": "must not send"}))
+        failed = await self.run_plan(negative)
+        self.assertEqual(failed["status"], "failed", failed)
+        self.assertEqual(failed["steps"][0]["response"]["error"]["kind"], "assertion_failed")
+        self.assertEqual(len(failed["steps"]), 1)
+        self.assertEqual(len(session.sent), 3)
+
+        await self.restart()
+        for original, retained in ((payload, result), (negative, failed)):
+            self.assertEqual(await self.status(original["run_id"]), retained)
+            self.assertEqual(await self.run_plan(original), retained)
+        self.assertEqual(self.core.sessions["alice"].sent, [])
+
     async def test_invalid_resource_or_literal_is_preflight_only(self):
         first = step("send", "send", {"text": "not sent"})
         invalid = [

@@ -460,7 +460,11 @@ python3 scripts/ci_plan.py plan BASE_COMMIT HEAD_COMMIT
 Use actual commit SHAs for the planner; it does not analyze uncommitted
 edits. Reinstall in the development environment when dependencies, package
 metadata or entry points change; use installed-package tests for installer
-and distribution changes. Do not update the live runtime just to test code.
+and distribution changes. For full offline validation, install the exact
+candidate in an isolated development environment: MCP stdio subprocesses
+use a sanitized environment and may not inherit PYTHONPATH. A source-only
+parent can otherwise test a different installed runtime in its children.
+Do not update the live runtime just to test code.
 
 The single Offline validation workflow uses the same exact-tree planner.
 Markdown and verified Python comments (including launcher scripts) skip
