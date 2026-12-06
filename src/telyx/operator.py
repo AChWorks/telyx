@@ -1316,8 +1316,10 @@ class Operator:
                 self.stop_owned()
                 self.notice = ("Menu-owned core stopped.", "success")
 
-    def tunnel_result(self, result, title="MCP Tunnel", *, verbose=False):
-        return self.terminal.show(title, tunnel_lines(result, verbose=verbose))
+    def tunnel_result(self, result, title="MCP Tunnel", *, action=None):
+        # Diagnostics may read a later snapshot. Always preserve the exact
+        # original action evidence in the existing paginated report.
+        return self.terminal.show(title, tunnel_lines(result, verbose=True, action=action))
 
     def configure_tunnel(self):
         t = self.terminal
@@ -1335,14 +1337,14 @@ class Operator:
                 t.line("An interrupted setup has retained the prior private settings and service state.", "warning")
                 action = "Restore previous settings"
             if t.choice([action, "Keep for later recovery"]) == 0:
-                self.tunnel_result(self.tunnel.action("recover"))
+                self.tunnel_result(self.tunnel.action("recover"), action="recover")
             return
         old = self.tunnel.load() if self.tunnel.configured() else None
         if old:
             action = t.choice(["Edit connection", "Remove local tunnel configuration (keep Telegram state and remote tunnel)"])
             if action == 1:
                 if t.choice(["Keep configuration", "Stop managed Core and tunnel; remove local tunnel configuration"]) == 1:
-                    self.tunnel_result(self.tunnel.action("remove"))
+                    self.tunnel_result(self.tunnel.action("remove"), action="remove")
                 return
         tunnel_id = t.ask("Tunnel ID" + (" (blank keeps current)" if old else ""),
                           lambda x: nonempty(x) if x else old["tunnel_id"],
@@ -1373,7 +1375,7 @@ class Operator:
             raise
         finally:
             key = None
-        self.tunnel_result(result)
+        self.tunnel_result(result, action="configure")
 
     def tunnel_menu(self):
         t = self.terminal
@@ -1396,13 +1398,15 @@ class Operator:
                 if action == 1:
                     self.configure_tunnel()
                 elif action == 5:
-                    self.tunnel_result(self.tunnel.status(), "Tunnel status", verbose=True)
-                    self.tunnel_result(self.tunnel.action("doctor"), "Native configuration diagnostics")
+                    self.tunnel_result(self.tunnel.status(), "Tunnel status", action="status")
+                    self.tunnel_result(self.tunnel.action("doctor"), "Native configuration diagnostics", action="doctor")
                 elif action == 6:
                     enabled = t.choice(["Enable automatic startup", "Disable automatic startup"]) == 0
-                    self.tunnel_result(self.tunnel.action("enable" if enabled else "disable"))
+                    operation = "enable" if enabled else "disable"
+                    self.tunnel_result(self.tunnel.action(operation), action=operation)
                 else:
-                    self.tunnel_result(self.tunnel.action({0: "status", 2: "start", 3: "stop", 4: "restart"}[action]))
+                    operation = {0: "status", 2: "start", 3: "stop", 4: "restart"}[action]
+                    self.tunnel_result(self.tunnel.action(operation), action=operation)
             except Back:
                 continue
             except TelyxError as exc:

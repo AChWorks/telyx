@@ -144,6 +144,83 @@ class PresentationTests(unittest.TestCase):
         self.assertIn("Run id: fixture-run", output)
         self.assertIn("Scenario cancelled", text(report_lines({"ok": False, "status": "cancelled", "steps": []})))
 
+    def test_scenario_lifecycle_independent_of_pass_boolean(self):
+        stamp = "2026-12-06T01:00:00Z"
+        unfinished = {"id": "work", "action": "send", "scope": None,
+                      "started_at": stamp, "response": None, "operation_id": "original-effect-id"}
+        expected = {"id": "expected", "action": "assert", "scope": None, "started_at": stamp,
+                    "completed_at": stamp, "expectation": {"matched": True},
+                    "response": {"ok": False, "error": {"kind": "assertion_failed"}}}
+        for status, error, steps, message, color in (
+                ("running", None, [unfinished], "Scenario running.", "warning"),
+                ("interrupted", {"kind": "inactive_run"}, [unfinished], "Scenario interrupted.", "warning"),
+                ("cancelled", {"kind": "scenario_cancelled"}, [], "Scenario cancelled.", "warning"),
+                ("cancelled", None, [], "Scenario cancelled.", "warning"),
+                ("failed", {"kind": "assertion_failed"}, [], "Scenario failed.", "error"),
+                ("failed", None, [], "Scenario failed.", "error"),
+                ("passed", None, [expected], "Scenario passed.", "success"),
+                ("outcome_unknown", None, [unfinished], "Scenario outcome is not confirmed.", "warning"),
+                ("future_state", None, [], "Scenario status is unknown.", "warning")):
+            with self.subTest(status=status, error=error):
+                result = {"ok": status == "passed", "run_id": "original-run", "status": status,
+                          "created_at": stamp, "steps": steps}
+                if error is not None:
+                    result["error"] = error
+                before = deepcopy(result)
+                lines = report_lines(result)
+                rendered = text(lines)
+                self.assertIn(message, lines[0][0])
+                self.assertEqual(lines[0][1], color)
+                self.assertIn("Run id: original-run", rendered)
+                self.assertIn("Status: " + status, rendered)
+                self.assertNotIn("unknown_error", rendered)
+                self.assertNotIn("Unknown error.", rendered)
+                if error:
+                    self.assertIn("Code: " + error["kind"], rendered)
+                else:
+                    self.assertNotIn("Code:", rendered)
+                if status == "running":
+                    self.assertNotIn("recover with", rendered)
+                    self.assertIn("Not completed", rendered)
+                    self.assertIn("original-effect-id", rendered)
+                if status == "passed":
+                    self.assertIn("Expected error matched", rendered)
+                self.assertEqual(result, before)
+
+    def test_pending_without_reported_error_preserves_uncertainty(self):
+        result = {"ok": False, "outcome": "pending", "operation_id": "original-intent"}
+        lines = report_lines(result)
+        self.assertEqual(lines[0][1], "warning")
+        self.assertIn("Result is not confirmed", text(lines))
+        self.assertIn("Operation id: original-intent", text(lines))
+        self.assertNotIn("Code:", text(lines))
+
+    def test_tunnel_status_distinguishes_absent_unknown_and_core_transition(self):
+        for state, expected in (
+                ({"LoadState": "not-found", "ActiveState": "inactive"}, "Unavailable (unit not found)"),
+                ({"LoadState": "loaded"}, "Unknown"),
+                ({"LoadState": "loaded", "ActiveState": "future_state"}, "Unknown (future_state)")):
+            with self.subTest(state=state):
+                result = healthy()
+                result["tunnel_service"] = state
+                result["health"] = {"live": False, "ready": False}
+                label, role = tunnel_summary(result)
+                self.assertIn(expected, label)
+                self.assertEqual(role, "warning")
+                self.assertNotIn("Stopped", label)
+        result = healthy()
+        result["core_service"].update(ActiveState="activating", SubState="start")
+        label, role = tunnel_summary(result)
+        self.assertIn("Core service: Starting", label)
+        self.assertNotIn("Ready;", label)
+        self.assertEqual(role, "warning")
+        result = healthy()
+        result["core_service"].update(SubState="exited")
+        label, role = tunnel_summary(result)
+        self.assertIn("Core service: Active (exited)", label)
+        self.assertNotIn("Ready;", label)
+        self.assertEqual(role, "warning")
+
     def test_core_and_retention_and_diagnostic_semantics(self):
         value = {"ok": True, "accounts": {"fixture-main": {"network": "main", "targets": ["fixture-bot"],
                             "ai_access": {"mode": "full_management", "methods": None}}}}

@@ -9,6 +9,7 @@ from __future__ import annotations
 from importlib.metadata import PackageNotFoundError, version
 
 from .bot_api import redact_json
+from .managed_units import ManagedUnits
 from .terminal import Terminal
 
 ERRORS = {
@@ -151,9 +152,14 @@ ERRORS = {
 def describe(result):
     result = redact_json(result)
     error = result.get("error") or {}
-    kind = error.get("kind", "unknown_error")
-    text = ERRORS.get(kind, kind.replace("_", " ").capitalize() + ". Review the details below.")
-    lines = [text, f"Code: {kind}"]
+    kind = error.get("kind")
+    if kind:
+        text = ERRORS.get(kind, kind.replace("_", " ").capitalize() + ". Review the details below.")
+        lines = [text, f"Code: {kind}"]
+    else:
+        # The result may be unfinished or unsuccessful without an error
+        # envelope. Never invent a diagnostic code the producer did not emit.
+        lines = ["No error code was reported. Review the details below."]
     for key in ("stage", "provider_error", "provider_code", "retry_after", "type", "step_index", "retained_session", "retained_api_file", "application", "credential_unlinked"):
         if key in error:
             lines.append(f"{key.replace('_', ' ').capitalize()}: {error[key]}")
@@ -164,7 +170,9 @@ def describe(result):
         lines.extend(detail_lines(error["issues"], "Invalid fields"))
     if result.get("outcome") in ("pending", "outcome_unknown", "local_effect_unknown"):
         lines.append("Result is not confirmed. Inspect this operation before any new attempt.")
-    if result.get("status") in ("running", "interrupted", "outcome_unknown"):
+    if result.get("status") == "running":
+        lines.append("Inspect the running scenario with its original run ID.")
+    elif result.get("status") in ("interrupted", "outcome_unknown"):
         lines.append("Inspect the run and recover with its exact original plan and run ID.")
     for key in ("operation_id", "run_id", "outcome", "status"):
         if key in result:
@@ -220,7 +228,14 @@ def detail_lines(value, label=None, *, indent=0):
 
 
 UNCERTAIN = ("pending", "outcome_unknown", "local_effect_unknown")
-UNFINISHED = ("running", "interrupted", "outcome_unknown")
+SCENARIO_SUMMARIES = {
+    "running": ("Scenario running. Inspect progress with the original run ID.", "warning"),
+    "interrupted": ("Scenario interrupted. Inspect retained evidence; recover with the exact original plan and run ID.", "warning"),
+    "cancelled": ("Scenario cancelled. Inspect retained step results.", "warning"),
+    "failed": ("Scenario failed. Inspect the step results.", "error"),
+    "passed": ("Completed successfully. Scenario passed.", "success"),
+    "outcome_unknown": ("Scenario outcome is not confirmed. Inspect retained evidence and the original run ID.", "warning"),
+}
 
 
 def report_lines(result, *, command=None, action=None, verbose=False):
@@ -229,9 +244,20 @@ def report_lines(result, *, command=None, action=None, verbose=False):
     role = ("success" if result.get("ok") else
             "warning" if result.get("outcome") in UNCERTAIN else "error")
     state = result.get("result")
-    if result.get("outcome") in UNCERTAIN or result.get("status") in UNFINISHED:
-        summary = (describe(result) if not result.get("ok") else
-                   ["Result is not confirmed or is still in progress. Inspect the original record."])
+    lifecycle = SCENARIO_SUMMARIES.get(result.get("status"))
+    # ScenarioRunner.status uses ok to mean *passed*, not a successful
+    # status read. Interpret its lifecycle separately from that boolean.
+    if isinstance(result.get("steps"), list) and (lifecycle or result.get("run_id")):
+        label, role = lifecycle or ("Scenario status is unknown. Inspect retained evidence.", "warning")
+        summary = [label]
+        if result.get("cancel_requested") and result.get("status") in ("running", "interrupted"):
+            summary.append("Cancellation requested; inspect the retained progress before any retry.")
+        if result.get("error"):
+            summary.extend(describe(result))
+    elif result.get("outcome") in UNCERTAIN:
+        summary = ["Result is not confirmed or is still in progress. Inspect the original record."]
+        if result.get("error"):
+            summary.extend(describe(result))
         role = "warning"
     elif result.get("ok"):
         summary = ["Completed successfully."]
@@ -268,10 +294,6 @@ def report_lines(result, *, command=None, action=None, verbose=False):
                        "Local session file and registry retained. Verify enrollment or replacement with the same actor before reuse."]
             if not (state.get("local_disconnect_confirmed") and state.get("identity_invalidated")):
                 role = "warning"
-    elif result.get("status") == "failed" and not result.get("error"):
-        summary = ["Scenario failed. Inspect the step results."]
-    elif result.get("status") == "cancelled" and not result.get("error"):
-        summary, role = ["Scenario cancelled. Inspect retained step results."], "warning"
     else:
         summary = describe(result)
     for key in ("outcome", "status", "operation_id", "run_id"):
@@ -279,7 +301,7 @@ def report_lines(result, *, command=None, action=None, verbose=False):
             line = f"{key.replace('_', ' ').capitalize()}: {result[key]}"
             if line not in summary:
                 summary.append(line)
-    lines = [(line, role) for line in summary]
+    lines = [(line, role) for line in dict.fromkeys(summary)]
     if result.get("run_id") and isinstance(result.get("steps"), list):
         # Reuse the runner's failure predicate; a matched expected error is
         # not a failed test, and skipped steps are not failed effects.
@@ -348,8 +370,64 @@ def _rejection(result):
             (result.get("connection_error") or {}).get("http_status"))
 
 
-def tunnel_summary(result, *, compact=False, action=None):
-    """Distinguish local lifecycle success, readiness, and actual MCP evidence."""
+def _service(value):
+    """Present the supervisor's service states, not a second lifecycle policy."""
+    state = value.get("ActiveState")
+    sub = value.get("SubState")
+    if value.get("LoadState") == "not-found":
+        label, role = "Unavailable (unit not found)", "warning"
+    elif state == "failed":
+        label, role = "Failed", "error"
+    elif ManagedUnits.running_service(value):
+        label, role = ("Running" if sub in (None, "running") else "Active"), "success"
+    elif ManagedUnits.stopped_service(value):
+        label, role = "Stopped", "muted"
+    elif state in ("activating", "reloading", "deactivating", "refreshing"):
+        label = {"activating": "Starting", "reloading": "Reloading",
+                 "deactivating": "Stopping", "refreshing": "Refreshing"}[state]
+        role = "warning"
+    elif state:
+        label, role = f"Unknown ({state})", "warning"
+    else:
+        label, role = "Unknown", "warning"
+    if sub and sub != state and (label, sub) not in (("Running", "running"), ("Stopped", "dead")):
+        label += f" ({sub})"
+    return label, role
+
+
+def _connection_summary(result, *, compact=False):
+    """Use the exact observed service state before interpreting health."""
+    core = result.get("core_service") or {}
+    tunnel = result.get("tunnel_service") or {}
+    health = result.get("health") or {}
+    control = health.get("control_plane") or {}
+    tunnel_label, tunnel_role = _service(tunnel)
+    core_label, core_role = _service(core)
+    if not ManagedUnits.running_service(tunnel):
+        label = f"Tunnel service: {tunnel_label}."
+        # An inactive tunnel is normal, but should not obscure another
+        # unavailable/failed/transitional managed service.
+        if core_role in ("warning", "error"):
+            label += f" Core service: {core_label}."
+            if tunnel_role == "muted" or core_role == "error":
+                tunnel_role = core_role
+        return label, tunnel_role
+    if not ManagedUnits.running_service(core):
+        return f"Tunnel service: {tunnel_label}. Core service: {core_label}. Connection not verified.", (
+            "error" if core_role == "error" else "warning")
+    if (all(service.get("SubState") in (None, "running") for service in (core, tunnel))
+            and health.get("live") is not False and health.get("ready") is True
+            and control.get("poll_success_observed") is True
+            and result.get("connection_confirmed") is not False):
+        return (("Ready; polling observed" if compact else
+                 "Ready; successful OpenAI polling observed. Verify actual ChatGPT calls."), "success")
+    if tunnel_label != "Running" or core_label != "Running":
+        return f"Tunnel service: {tunnel_label}. Core service: {core_label}. Connection not verified.", "warning"
+    return "Service running; connection not yet verified. Check Diagnostics.", "warning"
+
+
+def _tunnel_summary(result, *, compact=False, action=None):
+    """Separate local action completion from current connection readiness."""
     if not result.get("ok"):
         return describe(result)[0], "warning" if result.get("outcome") in UNCERTAIN else "error"
     if action == "update-pause" and result.get("update_pending") is True:
@@ -362,39 +440,56 @@ def tunnel_summary(result, *, compact=False, action=None):
         label = ("Service recovery incomplete. Rerun the installer or use Configure / edit tunnel."
                  if result.get("update_phase") == "restoring_services"
                  else "Package update incomplete. Rerun the installer.")
+        if action == "stop":
+            label = "Stop completed. " + label
+        elif action == "recover":
+            label = "Local recovery action completed. " + label
         return label, "warning"
     if result.get("configured") is False:
+        if action == "remove":
+            return "Local tunnel removal completed. Tunnel is not configured.", "success"
+        if action == "recover":
+            return "Local recovery action completed. Tunnel is not configured.", "success"
         return ("Not configured" if compact else "Tunnel is not configured."), "muted"
     rejection = _rejection(result)
     if rejection is not None:
-        return ((f"Connection rejected (HTTP {rejection})" if compact else
-                 f"OpenAI rejected the connection (HTTP {rejection}). Check Configure / edit tunnel."), "warning")
-    if "health" not in result and "tunnel_service" not in result:
+        label, role = ((f"Connection rejected (HTTP {rejection})" if compact else
+                       f"OpenAI rejected the connection (HTTP {rejection}). Check Configure / edit tunnel."), "warning")
+    elif "health" not in result and "tunnel_service" not in result:
         if result.get("update_pending") is False:
             return "No pending package update.", "success"
         return "Local tunnel action completed.", "success"
-    health = result.get("health") or {}
-    control = health.get("control_plane") or {}
-    tunnel = result.get("tunnel_service") or {}
-    core = result.get("core_service") or {}
-    running = all(s.get("ActiveState") == "active" and s.get("SubState", "running") == "running"
-                  for s in (core, tunnel))
-    if (running and health.get("live") is not False and health.get("ready") is True and control.get("poll_success_observed") is True
-            and result.get("connection_confirmed") is not False):
-        return (("Ready; polling observed" if compact else
-                 "Ready; successful OpenAI polling observed. Verify actual ChatGPT calls."), "success")
-    if tunnel.get("ActiveState") == "active":
-        return "Service running; connection not yet verified. Check Diagnostics.", "warning"
-    return "Tunnel is stopped or unavailable.", "warning"
+    else:
+        label, role = _connection_summary(result, compact=compact)
+    if result.get("local_services_restored") is True:
+        # This flag is emitted only after the producer verifies the saved
+        # running/boot intent. A deliberately stopped tunnel is not a fault.
+        return "Local services restored to intended running and boot state. " + label, (
+            "success" if role == "muted" else role)
+    if action == "stop":
+        # The producer has already verified stopped_service (which includes
+        # failed units). Preserve the observed failure state if present.
+        return "Stop completed. " + label, "success" if role == "muted" else role
+    if action in ("start", "restart"):
+        return "Local service " + ("startup" if action == "start" else "restart") + " completed. " + label, role
+    if action in ("enable", "disable"):
+        return "Auto-start setting saved. " + label, "success" if role == "muted" else role
+    if action == "recover":
+        return "Local recovery action completed. " + label, "success" if role == "muted" else role
+    if action == "configure" and not result.get("cleanup_error"):
+        return "Configuration committed. " + label, role
+    return label, role
 
 
-def _service(value):
-    state = value.get("ActiveState", "unknown")
-    sub = value.get("SubState")
-    if state == "active" and sub == "running":
-        return "Running", "success"
-    return (f"{state.capitalize()}" + (f" ({sub})" if sub and sub != state else ""),
-            "error" if state == "failed" else "warning")
+def tunnel_summary(result, *, compact=False, action=None):
+    label, role = _tunnel_summary(result, compact=compact, action=action)
+    if result.get("cleanup_error"):
+        # The only top-level tunnel cleanup_error is emitted after the
+        # configuration commits. Do not turn it into an operation failure.
+        label = "Configuration committed; previous runtime key cleanup failed. " + label
+        if role != "error":
+            role = "warning"
+    return label, role
 
 
 def tunnel_lines(result, *, verbose=False, action=None):
@@ -403,6 +498,8 @@ def tunnel_lines(result, *, verbose=False, action=None):
     lines = [(label, role)]
     if not result.get("ok"):
         lines += [(line, role) for line in describe(result)[1:]]
+    if result.get("cleanup_error"):
+        lines.extend(detail_lines(result["cleanup_error"], "Cleanup error"))
     if "checks" in result:
         lines += ["", ("Local configuration checks", "title")]
         for check in result["checks"]:
@@ -441,12 +538,23 @@ def tunnel_lines(result, *, verbose=False, action=None):
         label = "Ready" if ready is True else "Not ready" if ready is False else "Unknown"
         if "ready_http_status" in health:
             label += f" (HTTP {health['ready_http_status']})"
-        lines.append((f"Local readiness: {label}", "success" if ready is True else "warning"))
+        tunnel_state = result.get("tunnel_service") or {}
+        stopped = (ManagedUnits.stopped_service(tunnel_state)
+                   and tunnel_state.get("LoadState") == "loaded"
+                   and tunnel_state.get("ActiveState") != "failed")
+        # current_status emits live=false/ready=false without a health
+        # probe when the tunnel is not active. A confirmed stopped
+        # service is not evidence of an active connection failure.
+        if stopped and ready is False:
+            label += " (tunnel stopped)"
+        lines.append((f"Local readiness: {label}", "success" if ready is True else "muted" if stopped else "warning"))
         observed = control.get("poll_success_observed")
         rejected = _rejection(result)
         label = (f"Rejected (HTTP {rejected})" if rejected is not None else
                  "Successful" if observed is True else "Not confirmed" if observed is False else "Not observed")
-        lines.append((f"OpenAI polling: {label}", "success" if rejected is None and observed is True else "warning"))
+        polling_role = ("success" if rejected is None and observed is True else
+                        "muted" if stopped and rejected is None and observed is None else "warning")
+        lines.append((f"OpenAI polling: {label}", polling_role))
         for key, title in (("state", "Control plane state"), ("reason_code", "Control plane reason")):
             if key in control:
                 lines.append(f"{title}: {control[key]}")
