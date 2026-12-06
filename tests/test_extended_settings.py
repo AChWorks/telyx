@@ -193,6 +193,22 @@ class ExtendedSettingTests(unittest.IsolatedAsyncioTestCase):
         rejected = await self.write("rejected","features",{"supports_inline_queries":True})
         self.assertEqual(rejected["outcome"],"provider_rejected")
 
+    async def test_configuration_read_failure_before_setter_is_definite(self):
+        from unittest.mock import AsyncMock
+        value = {"can_manage_chat": True}
+        with patch.object(self.core.lifecycle, "read_setting", new_callable=AsyncMock,
+                          side_effect=TelyxError("outcome_unknown", http_status=503)):
+            result = await self.write("pre-read", "admin_rights", value)
+        self.assertEqual(result["outcome"], "not_submitted", result)
+        self.assertEqual(result["error"]["kind"], "bot_configuration_preparation_unavailable")
+        self.assertEqual(result["error"]["http_status"], 503)
+        self.assertFalse(result["error"]["effect_dispatched"])
+        self.assertEqual(self.provider.requests, [])
+        self.assertEqual(await self.write("pre-read", "admin_rights", value), result)
+        self.assertEqual(self.provider.requests, [])
+        self.assertTrue((await self.write("explicit-new", "admin_rights", value))["ok"])
+        self.assertEqual(len(self.provider.requests), 1)
+
     async def test_webhook_private_secret_and_endpoint_readback(self):
         url = "https://example.invalid/private-route?token=synthetic-endpoint-secret"
         value = {"url":url, "max_connections":25, "allowed_updates":["message","future_update"],

@@ -544,7 +544,18 @@ class Journal:
         if exact is not None:
             return {"ack_operation_id":exact}
         prefix=self.replay_policy()["new_id_prefix"]
-        return {"ack_operation_id":prefix+"bot-poll-"+digest([scope,bot_id,keys])}
+        base=prefix+"bot-poll-"+digest([scope,bot_id,keys])
+        # The unresolved/confirmed overlap check above must win before
+        # allocating any fresh intent. A definite failed preparation (or
+        # legacy explicit no-dispatch record) may already own the original
+        # deterministic ID. A fresh captured page must not replay that
+        # failure forever. Keep the next unused ID stable until reserved.
+        candidate=base
+        attempt=1
+        while self.db.execute("SELECT 1 FROM operations WHERE id=?",(candidate,)).fetchone():
+            attempt+=1
+            candidate=f"{base}-{attempt}"
+        return {"ack_operation_id":candidate}
 
     def bot_poll_context(self,scope,poll_id):
         identity=encode(self.recorded_identity(scope,verified=True))

@@ -30,6 +30,9 @@ from .bot_settings import (SETTINGS, LEGACY_SETTINGS, setting_params, setter_par
                            read_value, public_setting, verify_setting, verify_adaptive_feature_inputs, Features, public_certificate)
 
 
+CONFIGURATION_SUBMISSION_STAGE = "configuration_intent"
+
+
 def username_key(value):
     return (value or "").lstrip("@").casefold()
 
@@ -560,7 +563,7 @@ class Lifecycle:
             progress({"stage":"managed_replacement_staged","manager_bot_id":manager_id,"bot_id":child_id})
             return token
 
-    async def prepare(self, method, req, session):
+    async def prepare(self, method, req, session, *, progress):
         target = self.target(req)
         path = self.token_path(req)
         stage = token_stage_path(path, req.operation_id)
@@ -602,9 +605,6 @@ class Lifecycle:
             intent.update(manager_target=req.manager_target,manager_bot_id=manager_id)
             if method=="bot_rotate":
                 intent["old_credential_sha256"]=digest(token)
-
-        def progress(value):
-            self.core.journal.progress(req.operation_id, value)
 
         authorize = self.core.route_authorizer(req, method)
         async def invoke():
@@ -719,7 +719,7 @@ class Lifecycle:
         try:
             if upload is None:
                 authorize()
-                progress("configuration_intent")
+                progress(CONFIGURATION_SUBMISSION_STAGE)
                 result = await api.call(setter, **arguments)
             else:
                 store, ref = upload
@@ -733,7 +733,7 @@ class Lifecycle:
                         file_field = "profile"
                         filename = "profile.jpg" if value["type"] == "static" else "profile.mp4"
                     authorize()
-                    progress("configuration_intent")
+                    progress(CONFIGURATION_SUBMISSION_STAGE)
                     result = await api.call_file(setter, file_field, filename, stream, ref.size, **arguments)
         except TelyxError as exc:
             if exc.details["kind"] == "provider_rejected":

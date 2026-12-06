@@ -770,6 +770,99 @@ class BotActorTests(LifecycleFixture):
         with __import__("contextlib").closing(Journal(self.state/"journal.sqlite3")) as reopened:
             self.assertEqual(reopened.bot_update(encode(["main","alice","probe"]),keys[0])["seq"],events[0]["seq"])
 
+    async def test_poll_ack_recovers_after_definite_preparation_failures(self):
+        from pathlib import Path
+        from telyx.polling import consume_updates
+        original = [self.update_message(11), self.update_message(12)]
+        self.updates = copy.deepcopy(original)
+        page = await self.good("bot_actor_updates_capture")
+        keys = page["update_keys"]
+        first = page["ack_operation_id"]
+        self.updates = copy.deepcopy(original[1:])
+        stale = await self.call("bot_actor_updates_ack", first, update_keys=keys)
+        self.assertEqual(stale["error"]["kind"], "bot_actor_queue_prefix_changed")
+        self.assertEqual(stale["outcome"], "not_submitted")
+        self.assertFalse(stale["error"]["effect_dispatched"])
+        self.assertEqual(self.offset_calls, [])
+        self.assertEqual(await self.call("bot_actor_updates_ack", first, update_keys=keys), stale)
+        self.updates = copy.deepcopy(original)
+        second = (await self.good("bot_actor_updates_capture"))["ack_operation_id"]
+        self.assertNotEqual(second, first)
+        self.assertEqual((await self.good("bot_actor_updates_capture"))["ack_operation_id"], second)
+        self.reject = "getUpdates"
+        rejected = await self.call("bot_actor_updates_ack", second, update_keys=keys)
+        self.assertEqual(rejected["outcome"], "not_submitted")
+        self.assertEqual(rejected["error"]["kind"], "provider_read_rejected")
+        self.assertEqual(rejected["error"]["provider_code"], 400)
+        self.assertEqual(self.offset_calls, [])
+        self.reject = None
+        third = (await self.good("bot_actor_updates_capture"))["ack_operation_id"]
+        self.assertNotIn(third, (first, second))
+        from unittest.mock import patch
+        with patch.object(self.core.bot_actor, "fetch_updates", new_callable=AsyncMock,
+                          side_effect=TelyxError("outcome_unknown", http_status=503)):
+            unavailable = await self.call("bot_actor_updates_ack", third, update_keys=keys)
+        self.assertEqual(unavailable["outcome"], "not_submitted")
+        self.assertEqual(unavailable["error"]["kind"], "bot_actor_queue_preparation_unavailable")
+        self.assertEqual(unavailable["error"]["http_status"], 503)
+        self.assertEqual(self.offset_calls, [])
+        fourth = (await self.good("bot_actor_updates_capture"))["ack_operation_id"]
+        self.assertNotIn(fourth, (first, second, third))
+        output = []
+        async def call(state, method, payload):
+            return await self.core.dispatch(method, payload)
+        result = await consume_updates(Path(self.state), SCOPE, acknowledge=True,
+                                       emit=output.append, call=call)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["acknowledged"], 2)
+        self.assertEqual(output[1]["operation_id"], fourth)
+        self.assertEqual(self.offset_calls, [13])
+        self.assertEqual(self.updates, [])
+        self.assertEqual(await self.call("bot_actor_updates_ack", second, update_keys=keys), rejected)
+        self.assertEqual(self.offset_calls, [13])
+
+    async def test_poll_ack_keeps_unknown_intents_and_legacy_no_dispatch_recovery(self):
+        original = [self.update_message(11), self.update_message(12)]
+        self.updates = copy.deepcopy(original)
+        page = await self.good("bot_actor_updates_capture")
+        first, keys = page["ack_operation_id"], page["update_keys"]
+        scope = encode(["main", "alice", "probe"])
+        # Existing releases recorded explicit no-dispatch failures as
+        # outcome_unknown. Their exact historical result remains immutable.
+        journal = self.core.journal
+        journal.begin(first, scope, "legacy-fixture", {"action":"bot_actor_updates_ack", "update_keys":keys})
+        journal.finish(first, {"ok":False, "outcome":"outcome_unknown",
+                               "error":{"kind":"bot_actor_queue_prefix_changed", "effect_dispatched":False}})
+        second = (await self.good("bot_actor_updates_capture"))["ack_operation_id"]
+        self.assertNotEqual(first, second)
+        self.ack_response_lost = True
+        lost = await self.call("bot_actor_updates_ack", second, update_keys=keys)
+        self.assertEqual(lost["outcome"], "outcome_unknown")
+        self.assertEqual(lost["progress"]["stage"], "bot_actor_queue_ack_intent")
+        self.assertNotIn("effect_dispatched", lost["error"])
+        self.assertEqual(self.offset_calls, [13])
+        # Simulate an inconclusive later queue observation with the old page.
+        # Neither an exact nor overlapping capture permits a fresh offset.
+        self.updates = copy.deepcopy(original)
+        self.assertEqual((await self.good("bot_actor_updates_capture"))["ack_operation_id"], second)
+        partial = await self.good("bot_actor_updates_capture", limit=1)
+        self.assertTrue(partial["ack_recovery_required"])
+        self.assertNotIn("ack_operation_id", partial)
+        self.assertEqual(await self.call("bot_actor_updates_ack", second, update_keys=keys), lost)
+        self.assertEqual(self.offset_calls, [13])
+
+    async def test_poll_ack_definite_negative_scenario(self):
+        plan = {"run_id":"ack-negative", "steps":[
+            {"id":"uncaptured", "action":"bot_actor_updates_ack", "scope":SCOPE,
+             "args":{"update_keys":["0"*64]}, "expect_error":{"kind":"bot_actor_update_not_captured"}},
+            {"id":"next", "action":"assert", "args":{"actual":True,"equals":True}}]}
+        result = await self.core.dispatch("scenario_run", plan)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["steps"][0]["response"]["outcome"], "not_submitted")
+        self.assertTrue(result["steps"][0]["expectation"]["matched"])
+        self.assertEqual(self.offset_calls, [])
+        self.assertEqual(await self.core.dispatch("scenario_run", plan), result)
+
     async def test_matched_capture_selects_exact_native_update_without_ack(self):
         self.updates=[self.update_message(11,text="old"),self.update_message(12,text="other")]
         initial=await self.good("bot_actor_updates_capture")
