@@ -175,6 +175,9 @@ def verify_response(method, payload, status, value):
     if (status == 400 and value["ok"] is False and isinstance(error, dict)
             and error.get("kind") == "invalid_request"
             and not any(key in value for key in ("outcome", "status", "operation_id", "run_id"))):
+        # The scenario request-decoding rejection has no execution evidence.
+        if method in ("scenario_run", "scenario_status", "scenario_matrix_run") and value.keys() != {"ok", "error"}:
+            raise ResponseMismatch("invalid_envelope")
         return
     if not 200 <= status < 300:
         raise ResponseMismatch("unexpected_http_status")
@@ -250,19 +253,30 @@ def verify_response(method, payload, status, value):
     if method == "target_reconcile" and (value["ok"] or "operation_id" in value):
         if value.get("operation_id") != payload.get("operation_id") or not isinstance(value.get("operation_id"), str):
             raise ResponseMismatch("operation_id_mismatch")
-    if method=="scenario_matrix_run" and (value["ok"] or "result" in value):
+    if method=="scenario_matrix_run":
+        # Matrix execution evidence is carried by result.cases, not by a
+        # top-level scenario or operation status/identity. A rejection before
+        # execution has only the common error envelope.
+        if not value["ok"] and value.keys() == {"ok", "error"}:
+            return
+        if value.keys() - {"ok", "result", "error"}:
+            raise ResponseMismatch("scenario_matrix_envelope_mismatch")
         from .bot_api import redact
         cases=payload.get("cases")
         rows=(value.get("result") or {}).get("cases") if isinstance(value.get("result"),dict) else None
-        if not isinstance(cases,list) or not isinstance(rows,list) or len(cases)!=len(rows):
+        if not isinstance(cases,list) or not cases or not isinstance(rows,list) or len(cases)!=len(rows):
             raise ResponseMismatch("scenario_matrix_cases_mismatch")
         for case,row in zip(cases,rows):
             expected=case.get("run_id") if isinstance(case,dict) else None
             if (not isinstance(expected,str) or not isinstance(row,dict)
                     or row.get("run_id") not in (expected,redact(expected))
                     or not isinstance(row.get("response"),dict)
-                    or row["status"]!=row["response"].get("status","rejected")):
+                    or row.get("status")!=row["response"].get("status","rejected")
+                    or ("status" not in row["response"] and "error" not in row["response"])):
                 raise ResponseMismatch("scenario_matrix_case_mismatch")
+            # A correlated outer row does not establish the identity or
+            # outcome of its nested application response.
+            verify_response("scenario_run", {"run_id": expected}, status, row["response"])
         if value["ok"]!=all(row["status"]=="passed" and row["response"].get("ok") is True for row in rows):
             raise ResponseMismatch("scenario_matrix_outcome_mismatch")
     if method=="scenario_cancel" and value["ok"]:
@@ -274,16 +288,31 @@ def verify_response(method, payload, status, value):
                 or type(result.get("cancel_requested")) is not bool):
             raise ResponseMismatch("scenario_cancel_mismatch")
     if method in ("scenario_run", "scenario_status"):
-        recorded = value["ok"] or "status" in value or "run_id" in value
-        if recorded:
-            # The scenario result is projected through the existing public
-            # token redactor. Compare the corresponding public run ID.
-            from .bot_api import redact
-            expected = payload.get("run_id")
-            if not isinstance(expected, str) or value.get("run_id") not in (expected, redact(expected)):
-                raise ResponseMismatch("run_id_mismatch")
-            if (value["ok"] or "status" in value) and value["ok"] != (value.get("status") == "passed"):
+        # A scenario envelope cannot also be a durable operation envelope.
+        # Operation outcomes inside a correlated step response are distinct.
+        if "outcome" in value or "operation_id" in value:
+            raise ResponseMismatch("scenario_outcome_mismatch")
+        rejection = (not value["ok"] and "error" in value
+                     and value.keys() <= {"ok", "error", "run_id"})
+        if rejection and "run_id" not in value:
+            return
+        # Any other envelope carries (or purports to carry) run evidence.
+        # Require the exact run identity and compatible scenario state even
+        # for unsuccessful responses. An error field alone is not sufficient.
+        from .bot_api import redact
+        expected = payload.get("run_id")
+        if not isinstance(expected, str) or value.get("run_id") not in (expected, redact(expected)):
+            raise ResponseMismatch("run_id_mismatch")
+        if not rejection:
+            from typing import get_args
+            from .scenario import ScenarioState
+            run_status = value.get("status")
+            if (run_status not in (*get_args(ScenarioState), "outcome_unknown")
+                    or value["ok"] != (run_status == "passed")):
                 raise ResponseMismatch("scenario_status_mismatch")
+            if ("result" in value or "case_run_ids" in value
+                    or ("steps" in value and not isinstance(value["steps"], list))):
+                raise ResponseMismatch("scenario_envelope_mismatch")
 
 
 async def request(state, method, payload=None, *, operator=False):

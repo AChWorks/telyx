@@ -755,6 +755,15 @@ class ScenarioStore:
                 scopes.add(encode({"network":step.scope.network,"account":step.args["source_account"]}))
         return encode(sorted(scopes))
 
+    def check_bindings(self, run_id, bindings):
+        if not bindings:
+            return
+        record = self.db.execute(
+            "SELECT bindings FROM scenario_hook_bindings WHERE run_id=?", (run_id,)).fetchone()
+        saved = json.loads(record[0]) if record else {}
+        if any(saved.get(step) != value for step, value in bindings.items()):
+            raise TelyxError("backend_hook_configuration_changed")
+
     def reserve(self, plan, bindings=None, *, checked=None):
         row, fingerprint = self.check_plan(plan) if checked is None else checked
         bindings = bindings or {}
@@ -768,12 +777,8 @@ class ScenarioStore:
                 if bindings:
                     self.db.execute("INSERT INTO scenario_hook_bindings VALUES (?,?)",
                                     (plan.run_id, encode(bindings)))
-        elif bindings:
-            record = self.db.execute(
-                "SELECT bindings FROM scenario_hook_bindings WHERE run_id=?", (plan.run_id,)).fetchone()
-            saved = json.loads(record[0]) if record else {}
-            if any(saved.get(step) != value for step, value in bindings.items()):
-                raise TelyxError("backend_hook_configuration_changed")
+        else:
+            self.check_bindings(plan.run_id, bindings)
         if row is not None and row[2]=="interrupted":
             from .authority import is_operator
             with self.db:
@@ -1144,13 +1149,22 @@ class ScenarioRunner:
                     details = dict(exc.details)
                     raise TelyxError(details.pop("kind"), **details, stage="scenario_preflight",
                                      step_index=index, action=step.action) from None
+        # Retained source compatibility is part of preflight, not merely
+        # reservation. Matrix preflight must discover a known rejection
+        # before a different case can reserve or submit an effect.
+        if checked[0] is not None:
+            self.store.check_bindings(plan.run_id, bindings)
         return checked,current,False,bindings
 
     async def matrix(self,req):
         plans=req.plans()
         # Validate every case before any case submits an effect.
-        for plan in plans:
-            self.preflight(plan)
+        for index, plan in enumerate(plans):
+            try:
+                self.preflight(plan)
+            except TelyxError as exc:
+                details = {**exc.details, "case_index": index}
+                raise TelyxError(details.pop("kind"), **details) from None
         async def case_run(plan):
             try:
                 return await self.run(plan)

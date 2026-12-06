@@ -501,3 +501,6 @@ class CompositionTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result["ok"],result)
         self.assertEqual(self.alice.sent,[])
         self.assertIsNone(self.core.scenarios.store.run("valid-case"))
+        self.assertEqual(result["error"]["case_index"], 1)
+        self.assertEqual(result["error"]["kind"], "account_network_mismatch")
+        self.assertEqual(result["error"]["step_index"], 1)

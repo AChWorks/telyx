@@ -140,10 +140,29 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
             return JSONResponse({"ok": True, "operation_id": "another-fixture",
                                  "outcome": "confirmed"})
 
+        async def broken_matrix(req):
+            payload = await req.json()
+            run_id = payload["cases"][0]["run_id"]
+            requests.append(run_id)
+            if run_id == "matrix-rejection-evidence":
+                return JSONResponse({"ok": False, "error": {"kind": "scenario_matrix_incomplete"},
+                    "result": {"cases": [{"run_id": run_id, "status": "rejected",
+                        "response": {"ok": False, "error": {"kind": "backend_hook_configuration_changed"},
+                                     "steps": [{"id": "another-fixture", "response": {"ok": True}}]}}]}})
+            if run_id == "matrix-rejection":
+                return JSONResponse({"ok": False, "error": {"kind": "backend_hook_configuration_changed",
+                                                           "case_index": 0}})
+            if run_id == "matrix-contradictory-status":
+                return JSONResponse({"ok": False, "status": "passed"})
+            return JSONResponse({"ok": True, "result": {"cases": [
+                {"run_id": run_id, "status": "passed",
+                 "response": {"ok": True, "status": "passed", "run_id": "another-fixture"}}]}})
+
         with tempfile.TemporaryDirectory() as directory:
             state = Path(directory)
             listener = PrivateSocket(state / "api.sock")
-            app = Starlette(routes=[Route("/v1/send", broken_reply, methods=["POST"])])
+            app = Starlette(routes=[Route("/v1/send", broken_reply, methods=["POST"]),
+                                   Route("/v1/scenario_matrix_run", broken_matrix, methods=["POST"])])
             server = uvicorn.Server(uvicorn.Config(app, lifespan="off",
                                                    log_level="warning", access_log=False))
             task = asyncio.create_task(server.serve(sockets=[listener.sock]))
@@ -174,7 +193,47 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(result["operation_id"], second["operation_id"])
                     self.assertEqual(result["error"]["response_problem"], "operation_id_mismatch")
                     self.assertNotIn("another-fixture", json.dumps(result))
-                self.assertEqual(requests, ["bad-status", "bad-correlation"])
+                matrix = {"steps": [{"id": "check", "action": "assert",
+                                     "args": {"actual": 1, "equals": 1}}],
+                          "cases": [{"run_id": "matrix-expected"}]}
+                cli = await asyncio.create_subprocess_exec(
+                    sys.executable, "-m", "telyx.cli", "--state", directory, "call", "scenario_matrix_run",
+                    stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE)
+                out, err = await communicate_cli(cli, json.dumps(matrix).encode())
+                self.assertEqual(cli.returncode, 1, err)
+                result = json.loads(out)
+                self.assertEqual(result["status"], "outcome_unknown")
+                self.assertEqual(result["case_run_ids"], ["matrix-expected"])
+                self.assertEqual(result["error"]["response_problem"], "run_id_mismatch")
+                async with Client(make_mcp(state)) as client:
+                    response = await client.call_tool("telyx_scenario_matrix_run", matrix)
+                    self.assertFalse(response.is_error)
+                    self.assertEqual(response.structured_content, result)
+                self.assertNotIn("another-fixture", json.dumps(result))
+                matrix_ids = ["matrix-rejection-evidence", "matrix-contradictory-status", "matrix-rejection"]
+                plans = [{**matrix, "cases": [{"run_id": run_id}]} for run_id in matrix_ids]
+                results = await batched_cli_calls(directory,
+                    [("scenario_matrix_run", plan) for plan in plans], logs=asyncio.subprocess.DEVNULL)
+                self.assertEqual(len(results), len(plans))
+                async with Client(make_mcp(state)) as client:
+                    for run_id, plan, (code, result) in zip(matrix_ids, plans, results):
+                        self.assertEqual(code, 1)
+                        response = await client.call_tool("telyx_scenario_matrix_run", plan)
+                        self.assertFalse(response.is_error)
+                        self.assertEqual(response.structured_content, result)
+                        if run_id == "matrix-rejection":
+                            self.assertEqual(result, {"ok": False, "error": {
+                                "kind": "backend_hook_configuration_changed", "case_index": 0}})
+                        else:
+                            self.assertEqual(result["status"], "outcome_unknown")
+                            self.assertEqual(result["case_run_ids"], [run_id])
+                            self.assertEqual(result["error"]["response_problem"],
+                                "run_id_mismatch" if run_id == matrix_ids[0]
+                                else "scenario_matrix_envelope_mismatch")
+                            self.assertNotIn("another-fixture", json.dumps(result))
+                self.assertEqual(requests, ["bad-status", "bad-correlation",
+                                            "matrix-expected", "matrix-expected", *matrix_ids, *matrix_ids])
             finally:
                 server.should_exit = True
                 try:
@@ -521,6 +580,21 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                         with self.subTest(method=reads[index][0], case=index):
                             self.assertEqual(result, [0, reads[index][2]])
 
+                    matrix = {"steps": [
+                        {"id": "value", "action": "fixture", "args": {"value": 1}},
+                        {"id": "check", "action": "assert",
+                         "args": {"actual": {"$ref": "value", "path": ["result"]}, "equals": 1}}],
+                        "cases": [{"run_id": "matrix-pass"},
+                                  {"run_id": "matrix-fail", "fixtures": {"value": 2}}],
+                        "parallel": True}
+                    matrix_result = (await local.post("/v1/scenario_matrix_run", json=matrix)).json()
+                    self.assertFalse(matrix_result["ok"])
+                    self.assertEqual([row["status"] for row in matrix_result["result"]["cases"]],
+                                     ["passed", "failed"])
+                    self.assertEqual(await request(state, "scenario_matrix_run", matrix), matrix_result)
+                    self.assertEqual(await batched_cli_calls(directory, [("scenario_matrix_run", matrix)], logs),
+                                     [[1, matrix_result]])
+
                     backend = backend_plan("backend-api", assertion())
                     backend_response = (await local.post("/v1/scenario_run", json=backend)).json()
                     self.assertTrue(backend_response["ok"], backend_response)
@@ -592,6 +666,7 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                             ("scenario_list", list_args, await core.dispatch("scenario_list", list_args)),
                             ("capabilities", cap_args, capabilities),
                             ("scenario_run", typed_plan, typed_result),
+                            ("scenario_matrix_run", matrix, matrix_result),
                         ):
                             result = await session.call_tool("telyx_" + method, payload)
                             self.assertFalse(result.is_error)
@@ -698,7 +773,7 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                                      "identity_verification_required")
                     self.assertEqual(core.journal.db.execute(
                         "SELECT * FROM operations ORDER BY id").fetchall(), historical_rows)
-                    self.assertEqual(core.journal.db.execute("SELECT COUNT(*) FROM scenario_runs").fetchone()[0], 8)
+                    self.assertEqual(core.journal.db.execute("SELECT COUNT(*) FROM scenario_runs").fetchone()[0], 10)
             finally:
                 try:
                     if http_mcp is not None and http_mcp.returncode is None:

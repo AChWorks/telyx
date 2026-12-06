@@ -289,11 +289,17 @@ Use `scenario_matrix_run` with one `steps` template, optional shared named
 `scopes`, explicit `cases` (each with its own distinct stable `run_id`,
 optional named scope overrides, and `fixtures` mapping fixture step IDs
 to replacement JSON values), and optional `parallel: true`. Each case is
-expanded and preflighted before any case begins. Cases are independent,
+expanded and preflighted before any case begins, including the saved
+backend-source bindings of unfinished runs. A preflight rejection identifies
+the zero-based `case_index` when the expanded case is known. Cases are independent,
 use the same scenario-run authority, journal and operation IDs, and retain
-separate outcomes. There is no second matrix journal, implicit retry,
-automatic Cartesian expansion or cross-case rollback. A repeated request
-uses the same case IDs; inspect/recover/cancel individual runs as needed.
+separate outcomes. Each case rechecks preflight at execution; a later change
+can still reject an independent case. There is no second matrix journal,
+implicit retry, automatic Cartesian expansion or cross-case rollback. A
+repeated request uses the same case IDs; inspect/recover/cancel individual
+runs as needed. If the transport cannot correlate a nested result to its
+requested run, reconcile the original `case_run_ids` rather than resubmitting
+under new IDs.
 Import the same JSON through the Terminal to retain each expanded input.
 
 ## Typed predicates
