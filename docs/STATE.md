@@ -157,6 +157,10 @@ then recover the state at its original or a new absolute location when the
 original state is lost or has been explicitly retired. This is a local maintenance
 command, not a delegated API/MCP method or a remote credential export.
 
+This existing full private snapshot is not a portable settings-only export.
+For independent installations, Session migration is not a product requirement;
+see [PROJECT-SPEC](PROJECT-SPEC.md#reliability-recovery-and-delivery).
+
 1. Stop the selected Core, MCP/tunnel services, other session owners and
    interactive writers. Do not back up while another terminal is enrolling
    or editing local state. The command takes the existing Core, session,
