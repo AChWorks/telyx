@@ -336,8 +336,9 @@ array of explicit `scenario_run` plans to the workload driver:
 Choose concurrency for the intended dedicated workload. The default is one.
 Supply unique, caller-owned run IDs (including the currently required replay
 prefix when applicable). The driver validates the plan envelopes before
-submission, uses the same private API and scenario contract, and reports
-per-run status and elapsed time plus aggregate counts, safe transport/error details
+submission, uses the same private API and scenario contract with an
+explicit summary result_view, and reports per-run status and elapsed time
+plus aggregate counts, safe transport/error details
 and the actual failed step identity when available (inspect the original run for full
 assertion evidence). Cancelled runs retain their terminal status; skipped steps
 and matched negative-test expectations are not failures. An unmet expected
