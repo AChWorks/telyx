@@ -17,7 +17,8 @@ from telyx.bot_api import redact_json
 from telyx.config import TelyxError, state_directory
 from telyx.diagnostic import exception_details
 from telyx.local_api import request
-from telyx.scenario import ScenarioRun, ScenarioState, scenario_step_failed
+from telyx.scenario import ScenarioRun, ScenarioState
+from telyx.scenario_results import verify_scenario_view
 
 
 RUN_STATES = get_args(ScenarioState)
@@ -54,7 +55,7 @@ async def run_workload(plans, parallel, invoke):
             run_id = plan["run_id"]
             began = time.monotonic()
             try:
-                response = await invoke(plan)
+                response = await invoke({**plan, "result_view": {"mode": "summary"}})
             except Exception as exc:
                 response = {"ok": False, "status": "outcome_unknown",
                             "error": {"kind": "workload_transport_failure", **exception_details(exc)}}
@@ -68,6 +69,12 @@ async def run_workload(plans, parallel, invoke):
                           or response.get("ok") is not (status == "passed")))):
                 status = "outcome_unknown"
                 response = {"error": {"kind": "workload_response_identity_or_status_mismatch"}}
+            if status in RUN_STATES:
+                try:
+                    verify_scenario_view({"run_id": run_id, "result_view": {"mode": "summary"}}, response)
+                except ValueError:
+                    status = "outcome_unknown"
+                    response = {"error": {"kind": "workload_response_diagnostics_mismatch"}}
             if status not in (*RUN_STATES, "outcome_unknown"):
                 status = "unconfirmed"
             record = {"run_id": run_id, "status": status,
@@ -77,22 +84,17 @@ async def run_workload(plans, parallel, invoke):
                 record["error_kind"] = error["kind"]
                 record["error"] = error
             if status == "failed":
-                # Identify the actual failed step, without copying fixtures,
-                # messages or full assertion values into the workload report.
-                steps = response.get("steps")
-                for step in steps if isinstance(steps, list) else []:
-                    if not isinstance(step, dict):
+                # The Core already identifies actual failed expectations,
+                # including unexpected success; don't load all step payloads.
+                for step in response["diagnostics"]:
+                    if step["state"] != "failed":
                         continue
-                    result = step.get("response")
-                    expectation = step.get("expectation", {})
-                    if (isinstance(result, dict) and type(result.get("ok")) is bool
-                            and isinstance(expectation, dict) and scenario_step_failed(step)):
-                        record["failed_step"] = {"id": step.get("id"), "action": step.get("action")}
-                        if isinstance(result.get("error"), dict):
-                            record["failed_step"]["error"] = result["error"]
-                        if expectation.get("matched") is False:
-                            record["failed_step"]["expectation_matched"] = False
-                        break
+                    record["failed_step"] = {"id": step["id"], "action": step["action"]}
+                    if "error" in step:
+                        record["failed_step"]["error"] = step["error"]
+                    if step.get("expectation", {}).get("matched") is False:
+                        record["failed_step"]["expectation_matched"] = False
+                    break
             records[index] = record
 
     await asyncio.gather(*(worker() for _ in range(min(parallel, len(plans)))))

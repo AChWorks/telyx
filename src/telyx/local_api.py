@@ -276,7 +276,8 @@ def verify_response(method, payload, status, value):
                 raise ResponseMismatch("scenario_matrix_case_mismatch")
             # A correlated outer row does not establish the identity or
             # outcome of its nested application response.
-            verify_response("scenario_run", {"run_id": expected}, status, row["response"])
+            verify_response("scenario_run", {"run_id": expected, "result_view": payload.get("result_view")},
+                            status, row["response"])
         if value["ok"]!=all(row["status"]=="passed" and row["response"].get("ok") is True for row in rows):
             raise ResponseMismatch("scenario_matrix_outcome_mismatch")
     if method=="scenario_cancel" and value["ok"]:
@@ -313,6 +314,11 @@ def verify_response(method, payload, status, value):
             if ("result" in value or "case_run_ids" in value
                     or ("steps" in value and not isinstance(value["steps"], list))):
                 raise ResponseMismatch("scenario_envelope_mismatch")
+            from .scenario_results import verify_scenario_view
+            try:
+                verify_scenario_view(payload, value)
+            except ValueError as exc:
+                raise ResponseMismatch(exc.args[0]) from None
 
 
 async def request(state, method, payload=None, *, operator=False):

@@ -38,7 +38,8 @@ from .native_participants import InviteNotAccepted
 from .peers import identity_peer
 from .store import Journal, binding_scope, digest, encode
 from .telegram import TelegramAccount, provider_error
-from .scenario import ScenarioRunner, ScenarioRun, ScenarioStatus, ScenarioList, ScenarioMatrix
+from .scenario import (ScenarioRunner, ScenarioRunRequest, ScenarioStatusRequest,
+                       ScenarioStatus, ScenarioList, ScenarioMatrixRequest)
 from .observations import Observations
 from .surface import describe_methods, runtime_identity
 from .lifecycle import ConfigurationRejected, Lifecycle, username_key
@@ -591,20 +592,20 @@ class Core:
                             "error": {"kind": "registry_commit_unconfirmed",
                                       **exception_details(exc)}}
             if method == "scenario_run":
-                model = ScenarioRun
-                plan = model.model_validate(payload)
+                model = ScenarioRunRequest
+                req = model.model_validate(payload)
                 stage = "scenario_run"
-                return await self.scenarios.run(plan)
+                return await self.scenarios.run(req.execution_plan(), result_view=req.result_view)
             if method=="scenario_matrix_run":
-                model=ScenarioMatrix
+                model=ScenarioMatrixRequest
                 req=model.model_validate(payload)
                 stage="scenario_matrix"
-                return await self.scenarios.matrix(req)
+                return await self.scenarios.matrix(req, result_view=req.result_view)
             if method == "scenario_status":
-                model = ScenarioStatus
-                plan = model.model_validate(payload)
+                model = ScenarioStatusRequest
+                req = model.model_validate(payload)
                 stage = "scenario_status"
-                return self.scenarios.status(plan.run_id)
+                return self.scenarios.status(req.run_id, result_view=req.result_view)
             if method=="scenario_cancel":
                 model=ScenarioStatus
                 req=model.model_validate(payload)

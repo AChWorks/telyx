@@ -17,6 +17,13 @@ from telyx.core import Core
 from telyx.local_api import PrivateSocket, api_app, request
 
 
+def summary(run_id, status="passed", **extra):
+    return {"ok": status == "passed", "status": status, "run_id": run_id,
+            "result_view": "summary", "step_counts": {
+                "passed": 0, "failed": 0, "skipped": 0, "unfinished": 0},
+            "diagnostics": [], **extra}
+
+
 def plan(run_id):
     return {"run_id": run_id, "steps": [
         {"id": "input", "action": "fixture", "args": {"value": run_id}},
@@ -49,6 +56,7 @@ class WorkloadTests(unittest.IsolatedAsyncioTestCase):
         async def invoke(value):
             nonlocal active, maximum
             calls.append(value["run_id"])
+            self.assertEqual(value["result_view"], {"mode": "summary"})
             active += 1
             maximum = max(maximum, active)
             if active == 2:
@@ -57,7 +65,7 @@ class WorkloadTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.wait_for(overlap.wait(), 2)
                 if value["run_id"] == "b":
                     raise TimeoutError("synthetic lost response")
-                return {"ok": True, "status": "passed", "run_id": value["run_id"]}
+                return summary(value["run_id"])
             finally:
                 active -= 1
 
@@ -82,8 +90,7 @@ class WorkloadTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_cancelled_and_inconsistent_known_outcomes(self):
         replies = {
-            "cancel": {"ok": False, "status": "cancelled", "run_id": "cancel",
-                       "error": {"kind": "scenario_cancelled"}},
+            "cancel": summary("cancel", "cancelled", error={"kind": "scenario_cancelled"}),
             "wrong-id": {"ok": False, "status": "cancelled", "run_id": "other"},
             "no-id": {"ok": False, "status": "cancelled"},
             "wrong-ok": {"ok": True, "status": "cancelled", "run_id": "wrong-ok"},
@@ -101,6 +108,15 @@ class WorkloadTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["runs"][0]["run_id"], "cancel")
         self.assertTrue(all(row["error_kind"] == "workload_response_identity_or_status_mismatch"
                             for row in result["runs"][1:]))
+
+    async def test_malformed_compact_diagnosis_is_unknown_not_passed(self):
+        async def invoke(value):
+            return summary(value["run_id"], step_counts={
+                "passed": 0, "failed": 1, "skipped": 0, "unfinished": 0})
+        result = await run_workload([plan("malformed")], 1, invoke)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["counts"], {"outcome_unknown": 1})
+        self.assertEqual(result["runs"][0]["error_kind"], "workload_response_diagnostics_mismatch")
 
     async def test_installed_core_private_api_and_exact_replay(self):
         with tempfile.TemporaryDirectory() as tmp:

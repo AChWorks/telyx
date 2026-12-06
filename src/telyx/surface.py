@@ -19,16 +19,17 @@ from .models import CORE_METHODS, MethodContract
 from .bot_settings import SETTINGS
 from .message_content import TYPED_ENTITIES
 from .provider_catalog import native_type_catalog
-from .scenario import ScenarioRun, ScenarioStatus, ScenarioList, ScenarioMatrix, SCENARIO_ACTIONS
+from .scenario import (ScenarioRunRequest, ScenarioStatusRequest, ScenarioStatus,
+                       ScenarioList, ScenarioMatrixRequest, SCENARIO_ACTIONS)
 
 
 PUBLIC_METHODS = {
     "status": MethodContract(None, "Discover configured account aliases, networks and bot targets."),
     **CORE_METHODS,
-    "scenario_run": MethodContract(ScenarioRun, "Run reusable bot tests or execute and recover an interrupted declarative scenario using its stable run ID.", "scenario"),
-    "scenario_matrix_run": MethodContract(ScenarioMatrix, "Run explicit fixture/scope cases through the ordinary scenario journal; recover each original run ID.", "scenario"),
+    "scenario_run": MethodContract(ScenarioRunRequest, "Run reusable bot tests or execute and recover an interrupted declarative scenario using its stable run ID.", "scenario"),
+    "scenario_matrix_run": MethodContract(ScenarioMatrixRequest, "Run explicit fixture/scope cases through the ordinary scenario journal; recover each original run ID.", "scenario"),
     "scenario_cancel": MethodContract(ScenarioStatus,"Cancel a running scenario cooperatively by exact run ID; drain in-flight effects and run explicitly declared cleanup.", "local_write"),
-    "scenario_status": MethodContract(ScenarioStatus, "Inspect failed test or current scenario status by run ID, with durable step results; no execution."),
+    "scenario_status": MethodContract(ScenarioStatusRequest, "Inspect failed test or current scenario status by run ID, with durable step results; no execution."),
     "scenario_list": MethodContract(ScenarioList, "List recorded scenarios, including active runs, with status, scope and pagination; no Telegram call."),
 }
 

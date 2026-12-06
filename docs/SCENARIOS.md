@@ -12,6 +12,7 @@ evidence is asserted only through explicitly configured read-only hooks.
 - [Typed predicates](#typed-predicates)
 - [Backend assertion hooks](#backend-assertion-hooks)
 - [Invoke and reconcile](#invoke-and-reconcile)
+- [Selective scenario results](#selective-scenario-results)
 - [Qualification](#qualification)
 - [Retention and scenario recovery](#retention-and-scenario-recovery)
 
@@ -573,6 +574,61 @@ the stop request; inspect the actual run status to confirm settlement.
   returns the terminal result, not a new execution.
 - `outcome_unknown`: the caller or runner could not obtain a reliable
   run state. Reconcile by run ID before doing anything further.
+
+### Selective scenario results
+
+By default, `scenario_run`, `scenario_matrix_run` and `scenario_status` still
+return the full recorded step evidence. Machine callers can opt into a
+response-only selection by adding a top-level `result_view` object:
+
+- `{"mode":"full"}` (or omit `result_view`): unchanged complete result.
+- `{"mode":"summary"}`: original run identity, status, ok, timestamps,
+  error and cancellation fields, plus `step_counts` and `diagnostics`.
+  Counts distinguish passed, failed, skipped and unfinished *recorded*
+  steps (not a guessed total plan length). Matched negative expectations
+  count as passed, and an unexpected success counts as failed. All
+  failed and unfinished steps and unsettled effects are represented,
+  including available scope, expectation mismatch, error, outcome and
+  original operation ID. An unfinished durable step may have a derived
+  operation ID before submission: it is not proof that the operation
+  was submitted or pending. Inspect that exact operation if needed.
+- `{"mode":"selected","step_ids":["check","send"]}`: the same summary
+  with `selected_steps` in request order. Each entry identifies `step_id`,
+  `availability` ("retained" or "not_recorded"), and `record` (the exact
+  redacted full step record, or null). A retained unfinished step has
+  `response:null`; `not_recorded` means there is no started record for that
+  ID, which may be unstarted or unknown. The journal does not retain a
+  second plan definition from which to distinguish those cases.
+
+Compact results explicitly report `result_view`, omit the full `steps`
+array, and do not silently truncate diagnostics or selected records.
+Matrix applies the requested view independently to every case while
+retaining the outer case IDs and statuses; a rejected or unknown case
+without retained evidence still returns its original error envelope.
+A selection changes neither the immutable plan/fingerprint nor the
+execution, operation IDs, authority, cancellation, replay, retention,
+or saved evidence. Selection by original step ID precedes redaction;
+returned IDs/records retain the full evidence's redaction. If a
+transport cannot verify a redacted identity, reconcile the original
+run rather than substituting a new ID. Current scope and related-evidence
+checks still apply to all retained steps, not just the selected subset.
+
+For a failed test, inspect the summary first, then retrieve the exact
+step records needed for diagnosis, without replaying the run:
+
+```sh
+printf '%s\n' '{"run_id":"existing-run","result_view":{"mode":"summary"}}' | telyx call scenario_status
+printf '%s\n' '{"run_id":"existing-run","result_view":{"mode":"selected","step_ids":["check","send"]}}' | telyx call scenario_status
+```
+
+Use the same fields on the authorized MCP tools or private REST calls.
+A missing/expired or inaccessible run still returns the ordinary
+rejection, not an empty successful summary. The guided Terminal keeps
+its full-evidence workflow; its imported plans are execution intent,
+not response-view requests. For exact recovery preserve the original
+plan and run ID.
+
+### Immutable intent and recovery
 
 The immutable plan fingerprint prevents changing the plan under an
 existing run ID. Preserve the definition separately; the journal stores

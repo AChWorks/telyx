@@ -23,17 +23,12 @@ from .backend import BackendAssertion, assert_backend, hook_for
 from .predicates import Assertion
 from .message_content import TextContent, FormattingEntity, validate_text_spans
 from .values import MISSING, select_path
+from .scenario_results import ScenarioViewRequest, scenario_result_view, scenario_step_failed
 
 
 SCENARIO_ACTIONS = frozenset(name for name, spec in CORE_METHODS.items() if spec.scenario) | {"assert", "backend_assert", "fixture"}
 
 ScenarioState = Literal["passed", "failed", "running", "interrupted", "cancelled"]
-
-
-def scenario_step_failed(record):
-    """Whether a completed step is a failure, including negative-test expectations."""
-    return record.get("disposition") != "skipped" and not record.get("expectation", {}).get(
-        "matched", bool(record["response"].get("ok")))
 
 
 class PeerScopeReference(AccountScope):
@@ -221,6 +216,23 @@ class ScenarioMatrix(StrictModel):
     def valid_cases(self):
         self.plans()
         return self
+
+
+class ScenarioStatusRequest(ScenarioStatus, ScenarioViewRequest):
+    """Public status request; cancellation keeps its original exact schema."""
+
+
+class ScenarioRunRequest(ScenarioRun, ScenarioViewRequest):
+    """Public submission plus a caller-local view of its response."""
+
+    def execution_plan(self):
+        # These fields have already passed ScenarioRun's complete validation.
+        # Keep presentation out of the execution task and stored plan model.
+        return ScenarioRun.model_construct(run_id=self.run_id, scopes=self.scopes, steps=self.steps)
+
+
+class ScenarioMatrixRequest(ScenarioMatrix, ScenarioViewRequest):
+    """Apply the same response view to each ordinary expanded case."""
 
 
 def action_arguments(model, *, omit=()):
@@ -962,7 +974,11 @@ class ScenarioRunner:
             "next_offset": req.offset + len(rows) if len(rows) == req.limit else None,
             "skipped_unavailable": skipped}})
 
-    def status(self, run_id, *, method="scenario_status"):
+    def status(self, run_id, *, method="scenario_status", result_view=None):
+        return scenario_result_view(self._status_snapshot(run_id, method=method), result_view)
+
+    def _status_snapshot(self, run_id, *, method):
+        # Shared authorized evidence, before response-only presentation.
         row = self.store.run(run_id)
         if row is None:
             self.core.journal.require_new_id(run_id)
@@ -993,7 +1009,7 @@ class ScenarioRunner:
             result["error"] = json.loads(row[3])
         if self.store.cancel_requested(run_id):
             result["cancel_requested"]=True
-        return redact_json(result)
+        return result
 
     def cancel(self,run_id):
         row=self.store.run(run_id)
@@ -1022,7 +1038,7 @@ class ScenarioRunner:
         checked = self.store.check_plan(plan)
         if checked[0] is None:
             self.core.journal.require_new_id(plan.run_id)
-        current = self.status(plan.run_id, method="scenario_run") if checked[0] is not None else None
+        current = self._status_snapshot(plan.run_id, method="scenario_run") if checked[0] is not None else None
         if current and (current.get("error") or {}).get("kind")=="restored_snapshot_requires_reconciliation":
             # Missing steps may have executed after the snapshot. Preserve
             # the old run and require explicit new intent after reconciliation.
@@ -1156,7 +1172,7 @@ class ScenarioRunner:
             self.store.check_bindings(plan.run_id, bindings)
         return checked,current,False,bindings
 
-    async def matrix(self,req):
+    async def matrix(self,req, *, result_view=None):
         plans=req.plans()
         # Validate every case before any case submits an effect.
         for index, plan in enumerate(plans):
@@ -1184,7 +1200,7 @@ class ScenarioRunner:
         for index, (plan, response) in enumerate(zip(plans, responses)):
             if "steps" in response:
                 try:
-                    responses[index] = self.status(plan.run_id, method="scenario_run")
+                    responses[index] = self.status(plan.run_id, method="scenario_run", result_view=result_view)
                 except TelyxError as exc:
                     responses[index] = {"ok": False, "error": exc.details}
         rows=[{"run_id":plan.run_id,"status":response.get("status","rejected"),
@@ -1194,10 +1210,10 @@ class ScenarioRunner:
                            "basis":"independent_scenario_runs"},
                            **({} if ok else {"error":{"kind":"scenario_matrix_incomplete"}})})
 
-    async def run(self, plan):
+    async def run(self, plan, *, result_view=None):
         checked,current,replay,bindings=self.preflight(plan)
         if replay:
-            return current
+            return scenario_result_view(current, result_view)
         # Bind all unfinished source selections before executing any effect.
         self.store.reserve(plan, bindings, checked=checked)
         self.store.running(plan.run_id)
@@ -1230,7 +1246,7 @@ class ScenarioRunner:
                 self.core.release_scope(key)
         task.add_done_callback(finished)
         result = await asyncio.shield(task)
-        return self.status(plan.run_id, method="scenario_run") if "steps" in result else result
+        return self.status(plan.run_id, method="scenario_run", result_view=result_view) if "steps" in result else result
 
     async def execute(self,plan):
         structured=structured_plan(plan)
