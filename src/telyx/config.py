@@ -20,7 +20,7 @@ from .diagnostic import exception_details, validation_issues
 # Re-export the shared dependency-free storage primitives for callers.
 from .private_state import (TelyxError, xdg_base_directory, private_stat,
                             private_directory, atomic_write, state_directory,
-                            read_private_json, FileLease)
+                            read_private_json, FileLease, sync_directory)
 
 
 class StrictModel(BaseModel):
@@ -118,6 +118,10 @@ class RetentionConfig(StrictModel):
     scenarios_days: int | None = Field(default=90, gt=0)
     artifacts_days: int | None = Field(default=30, gt=0)
     message_peers_days: int | None = Field(default=90, gt=0)
+
+
+class PortableSettings(StrictModel):
+    retention: RetentionConfig
 
 
 class Config(StrictModel):
@@ -297,6 +301,11 @@ def configure(state: Path, source: Path, *, expected_config=..., verify=None):
     An optional expected_config snapshot (bytes, or None for absent) detects
     concurrent registry changes before applying an interactive edit.
     """
+    return _apply_registry(state, lambda: load_config(source),
+                           expected_config=expected_config, verify=verify)
+
+
+def _apply_registry(state, read, *, expected_config=..., verify=None):
     leases = []
     try:
         leases.append(FileLease(state / "core.lock", create=True))
@@ -309,7 +318,7 @@ def configure(state: Path, source: Path, *, expected_config=..., verify=None):
                 current = None
             if current != expected_config:
                 raise TelyxError("registry_changed")
-        config = load_config(source)
+        config = read()
         accounts = load_accounts(state, config)
         load_backend_hooks(state, config)
         for account in accounts.values():
@@ -325,3 +334,37 @@ def configure(state: Path, source: Path, *, expected_config=..., verify=None):
     finally:
         for lease in reversed(leases):
             lease.close()
+
+
+def _local_registry(state):
+    path = state / "config.json"
+    return load_config(path) if path.exists() or path.is_symlink() else Config(accounts={})
+
+
+def export_settings(state: Path, destination: Path):
+    """Export only the effective portable policy, never the private registry."""
+    settings = PortableSettings(retention=_local_registry(state).retention or RetentionConfig())
+    data = settings.model_dump()
+    content = (json.dumps(data, indent=2) + "\n").encode()
+    try:
+        atomic_write(destination, content, replace=False)
+    except FileExistsError:
+        raise TelyxError("settings_destination_exists") from None
+    sync_directory(destination.parent)
+    return {"ok": True, "result": data}
+
+
+def import_settings(state: Path, source: Path):
+    """Apply the portable policy under the ordinary offline registry leases."""
+    try:
+        settings = PortableSettings.model_validate(read_private_json(source))
+    except ValidationError as exc:
+        raise TelyxError("invalid_portable_settings", issues=validation_issues(exc, PortableSettings)) from None
+
+    def read():
+        config = _local_registry(state)
+        config.retention = settings.retention
+        return config
+
+    _apply_registry(state, read)
+    return {"ok": True, "result": settings.model_dump()}

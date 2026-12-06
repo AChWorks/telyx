@@ -324,6 +324,8 @@ class CLIFormatTests(unittest.TestCase):
             (["status"], "telyx.cli.request", AsyncMock(return_value={"ok": True, "accounts": {}})),
             (["configure", "registry.json"], "telyx.cli.configure", Mock(return_value={"ok": True, "accounts": {}})),
             (["backup", "verify", "snapshot.zip"], "telyx.backup.verify", Mock(return_value={"ok": True, "result": {"integrity_verified": True}})),
+            (["backup", "export-settings", "settings.json"], "telyx.config.export_settings", Mock(return_value={"ok": True, "result": {"retention": {"events_days": None}}})),
+            (["backup", "import-settings", "settings.json"], "telyx.config.import_settings", Mock(return_value={"ok": True, "result": {"retention": {"events_days": None}}})),
             (["retention"], "telyx.retention.cleanup", Mock(return_value={"ok": True, "result": {"applied": False}})),
         ]
         for args, target, fake in cases:

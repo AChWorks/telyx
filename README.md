@@ -58,7 +58,7 @@ Use the [runtime guide](docs/RUNTIME.md) for the delegated Unix-socket REST API,
 | [Account and bot lifecycle](docs/LIFECYCLE.md) | Private registry, session ownership, dedicated bots and recovery |
 | [Interactions](docs/INTERACTIONS.md) | Native content, messages, media, bot actors, Business and observation |
 | [Scenarios](docs/SCENARIOS.md) | Reusable tests, backend assertions, run results and recovery |
-| [State and recovery](docs/STATE.md) | Uncertain operations, retention, private backup and restore |
+| [State and recovery](docs/STATE.md) | Uncertain operations, retention, portable settings and private backup/restore |
 | [Selected method reference](docs/METHODS.md) | Usage notes; installed capabilities remain the exact schema source |
 | [Qualification](qualification/README.md) | Dedicated fixture, provider evidence, offline/fault and Mini App tests |
 | [Project specification](docs/PROJECT-SPEC.md) | Durable product direction, architecture and boundaries |

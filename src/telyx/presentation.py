@@ -21,6 +21,8 @@ ERRORS = {
     "credential_registration_unconfirmed": "The credential was stored, but its registry update could not be confirmed. Inspect the current target before retrying.",
     "credential_storage_failed": "Could not save the private credential. Check available disk space and owner-only state permissions. Existing credentials were not overwritten.",
     "invalid_private_json": "The selected private JSON file is invalid. Correct the file and try again.",
+    "invalid_portable_settings": "The settings file must contain only a valid retention policy. Check its field values.",
+    "settings_destination_exists": "The selected settings export path already exists. Choose a new file; nothing was overwritten.",
     "invalid_account_config": "The registry or API credential file does not match the configuration format. Check the account, network, session and API file.",
     "session_file_extension": "Select an existing Telethon SQLite file ending in .session.",
     "duplicate_session": "This physical session file is already registered. Select the existing account or a different session.",
@@ -270,7 +272,9 @@ def report_lines(result, *, command=None, action=None, verbose=False):
             role = "muted"
         elif command == "backup":
             summary = [{"create": "Private snapshot created.", "verify": "Snapshot verification completed.",
-                        "restore": "Local snapshot restored. Verify the actual account connection before use."
+                        "restore": "Local snapshot restored. Verify the actual account connection before use.",
+                        "export-settings": "Portable settings exported.",
+                        "import-settings": "Portable settings saved. No retention cleanup was performed."
                         }.get(action, "Backup action completed.")]
         if isinstance(state, dict) and state.get("basis") == "local_runtime" and isinstance(state.get("connection"), dict):
             connection = state["connection"]

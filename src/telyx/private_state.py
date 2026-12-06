@@ -70,8 +70,8 @@ def private_directory(path):
     return path
 
 
-def atomic_write(path, content, mode=0o600):
-    if path.exists() or path.is_symlink():
+def atomic_write(path, content, mode=0o600, *, replace=True):
+    if replace and (path.exists() or path.is_symlink()):
         private_stat(path)
     fd, tmp = tempfile.mkstemp(prefix=".telyx-", dir=path.parent)
     try:
@@ -80,7 +80,10 @@ def atomic_write(path, content, mode=0o600):
             stream.flush()
             os.fsync(stream.fileno())
             os.fchmod(stream.fileno(), mode)
-        os.replace(tmp, path)
+        if replace:
+            os.replace(tmp, path)
+        else:
+            os.link(tmp, path, follow_symlinks=False)
     finally:
         Path(tmp).unlink(missing_ok=True)
 
