@@ -263,9 +263,17 @@ printf '%s\n' '{"method":"send","include_schema":true}' |
 Use `{"query":"create bot"}` to find matching public methods by name and
 description, with exact names and practical task phrases ranked first; then
 request the schema of the selected method. Search accepts concise phrases
-such as `send a message to a bot`, `send as bot`, `show recent messages` and
-`change bot commands`. It is lexical discovery, not a decision to execute
-a matching action: check the actor, effect, scope and exact method contract.
+such as `send file to bot`, `send file as bot`, `poll bot updates`,
+`list failed scenarios`, `list uncertain operations` and
+`read webhook delivery errors`. A list of operations is distinct from an
+exact operation read; select the account-scoped or target-scoped contract as
+appropriate. It is lexical discovery, not a decision to execute a matching
+action: check the actor, effect, scope and exact method contract. When the
+method is already known, request it directly instead of searching or loading
+the full inventory. In particular, `{"method":"capabilities"}` returns the
+current replay policy with one metadata entry and no unrelated schemas.
+These explicit lookups reduce returned JSON; native MCP tool loading still
+depends on the client and the full MCP inventory remains available.
 Schemas omit automatic, name-derived field titles while retaining explicit
 annotations, defaults, type definitions, references and constraints. A filtered lookup returns only
 matching scenario actions, not the entire unrelated action list; scenario-only
