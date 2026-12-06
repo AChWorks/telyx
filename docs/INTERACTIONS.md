@@ -860,7 +860,12 @@ including metadata-only rows. The CLI emits each durable page and
 operation ID before acknowledgement, stops on partial authority,
 conflict or uncertain effect, and never changes webhook settings.
 The Core supplies `ack_operation_id` for an exact captured page, respecting
-the current retention epoch and any unresolved exact operation.
+the current retention epoch and any unresolved exact operation. If preparation
+fails before the native offset request, the reserved operation is definitively
+`not_submitted` (`effect_dispatched:false`). Its original ID remains immutable.
+After resolving the cause, a new capture supplies a fresh stable ID for the
+next explicitly requested acknowledgement of that page; the CLI still stops on
+the first failure and never retries an offset automatically.
 `ack_recovery_required` means overlapping evidence needs reconciliation;
 no new automatic acknowledgement is dispatched. Retention preserves
 referenced events for unresolved effects.

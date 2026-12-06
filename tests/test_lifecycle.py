@@ -387,6 +387,8 @@ class LifecycleTests(LifecycleFixture):
         result = await task
         self.assertFalse(result["ok"],result)
         self.assertEqual(result["error"]["kind"],"authority_method_denied")
+        self.assertEqual(result["outcome"],"not_submitted")
+        self.assertFalse(result["error"]["effect_dispatched"])
         self.assertEqual(self.provider.actions,[])
         self.assertEqual(self.provider.settings["synthetic_bot"]["Commands"],[])
         await self.set_grant(read_only,full)
@@ -930,18 +932,20 @@ class LifecycleTests(LifecycleFixture):
         started = asyncio.Event()
         release = asyncio.Event()
         count = 0
-        async def slow_prepare(*args):
+        async def slow_prepare(*args, **kwargs):
             nonlocal count
             count += 1
             if count == 1:
                 started.set()
                 await release.wait()
-            return await real_prepare(*args)
+            return await real_prepare(*args, **kwargs)
         with patch.object(self.core.lifecycle, "prepare", side_effect=slow_prepare):
             delayed = asyncio.create_task(self.call("bot_create", "same", username="synthetic_bot", name="Synthetic"))
-            await started.wait()
-            first = await self.call("bot_create", "same", username="synthetic_bot", name="Synthetic")
-            release.set()
+            try:
+                await asyncio.wait_for(started.wait(), 2)
+                first = await self.call("bot_create", "same", username="synthetic_bot", name="Synthetic")
+            finally:
+                release.set()
             self.assertTrue(first["ok"])
             self.assertEqual(await delayed, first)
             self.assertEqual(len([a for a in self.provider.actions if a == ("BotFather", "/newbot")]), 1)

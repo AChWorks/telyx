@@ -19,6 +19,9 @@ from .native_bot_membership import MEMBERSHIP_MUTATIONS,execute_membership
 from .native_payload import (comparable_contact,comparable_payload,bot_payload_arguments,bot_observed_payload,
                              evidence as payload_evidence,compare_payload,bot_live_fields)
 
+ACK_SUBMISSION_STAGE = "bot_actor_queue_ack_intent"
+
+
 ENTITIES = {
     "MessageEntityMention":"mention", "MessageEntityHashtag":"hashtag",
     "MessageEntityCashtag":"cashtag", "MessageEntityBotCommand":"bot_command",
@@ -1059,7 +1062,7 @@ class BotActor:
         self.authorize(req,method,*affected)
         return affected
 
-    async def prepare(self,method,req,session):
+    async def prepare(self,method,req,session,*,progress):
         self.authorize(req,method,*self.input_ids(req))
         await session.connect()
         _,_,bot=await self.lifecycle.existing(req,session)
@@ -1315,7 +1318,7 @@ class BotActor:
                     affected.update(mid for row in current for mid in row["related_peer_ids"])
                     self.authorize(req,method,*affected)
                     offset=ids[-1]+1
-                    self.core.journal.progress(req.operation_id,{"stage":"bot_actor_queue_ack_intent",
+                    progress({"stage":ACK_SUBMISSION_STAGE,
                         "offset":offset,"bot_actor_id":expected,"affected_peer_ids":sorted(affected)})
                     # The provider may acknowledge upon receiving this
                     # request, even if the response is subsequently lost.

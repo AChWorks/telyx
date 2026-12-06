@@ -274,6 +274,11 @@ or mismatched readback is unconfirmed. No arbitrary Bot API method proxy.
 For example, use the existing scope and a new operation ID with
 `{"setting":"commands","audience":"account_chat","language_code":"en","value":[{"command":"start","description":"Start test"}]}`.
 Inspect that setting with identical selectors to verify its value.
+If a reserved configuration operation fails before the native setter is
+submitted, its outcome is `not_submitted` with `effect_dispatched:false`.
+Resolve the preparation failure and use a new operation ID for an explicit
+new attempt. A setter acknowledgement followed by failed readback remains
+uncertain; do not repeat it under a new ID merely to obtain confirmation.
 
 Webhook configuration is an explicit remote effect; changing/removing the
 endpoint can interrupt delivery, and dropping pending updates is destructive.
