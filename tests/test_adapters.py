@@ -8,6 +8,7 @@ import json
 import sys
 import tempfile
 import unittest
+from contextlib import asynccontextmanager
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -19,7 +20,7 @@ from mcp.client.stdio import StdioServerParameters, stdio_client
 from mcp.client.streamable_http import streamable_http_client
 
 import telyx
-from telyx.local_api import PrivateSocket, api_app, request
+from telyx.local_api import PrivateSocket, api_app, delegated_requests, request
 from telyx.mcp_adapter import make_mcp
 from telyx.config import TelyxError
 from telyx.core import Core
@@ -126,6 +127,106 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(scenario["status"], "outcome_unknown")
             self.assertEqual(scenario["run_id"], "run")
 
+    async def test_delegated_requests_reuse_lifetime_and_recover_after_core_restart(self):
+        from telyx import local_api
+
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            calls = []
+            all_arrived = asyncio.Event()
+            release = asyncio.Event()
+            # Deliberately exceed HTTPX's default active pool size, which
+            # previously did not constrain independent private requests.
+            count = 101
+            core = AsyncMock()
+
+            async def dispatch(method, payload, *, trusted_caller):
+                calls.append((method, payload, trusted_caller))
+                if method == "history":
+                    if sum(m == "history" for m, _, _ in calls) == count:
+                        all_arrived.set()
+                    await release.wait()
+                    return {"ok": True, "result": payload}
+                if method == "send":
+                    return {"ok": True, "operation_id": "different-id",
+                            "outcome": "confirmed"}
+                return {"ok": True, "result": {"available": True}}
+
+            core.dispatch.side_effect = dispatch
+
+            @asynccontextmanager
+            async def running_api():
+                listener = PrivateSocket(state / "api.sock")
+                server = uvicorn.Server(uvicorn.Config(
+                    api_app(core), lifespan="off", log_level="warning",
+                    access_log=False))
+                task = asyncio.create_task(server.serve(sockets=[listener.sock]))
+                try:
+                    async with asyncio.timeout(10):
+                        while not server.started:
+                            self.assertFalse(task.done())
+                            await asyncio.sleep(.02)
+                    yield
+                finally:
+                    server.should_exit = True
+                    try:
+                        await asyncio.wait_for(task, 10)
+                    finally:
+                        listener.close()
+
+            clients = []
+            create = local_api._http_client
+
+            def record_client(*args, **kwargs):
+                client = create(*args, **kwargs)
+                clients.append(client)
+                return client
+
+            with patch.object(local_api, "_http_client", side_effect=record_client):
+                async with delegated_requests(state) as call:
+                    self.assertEqual(clients, [])
+                    async with running_api():
+                        self.assertTrue((await call("status"))["ok"])
+                        self.assertTrue((await call("status"))["ok"])
+                        self.assertEqual(len(clients), 1)
+                        self.assertFalse(clients[0].is_closed)
+
+                        mismatch = await call("send", {"operation_id": "expected"})
+                        self.assertFalse(mismatch["ok"])
+                        self.assertEqual(mismatch["operation_id"], "expected")
+                        self.assertEqual(mismatch["outcome"], "outcome_unknown")
+                        self.assertEqual(mismatch["error"]["response_problem"],
+                                         "operation_id_mismatch")
+                        self.assertEqual(sum(m == "send" for m, _, _ in calls), 1)
+
+                        tasks = [asyncio.create_task(call("history", {"n": n}))
+                                 for n in range(count)]
+                        try:
+                            await asyncio.wait_for(all_arrived.wait(), 15)
+                        finally:
+                            release.set()
+                            results = await asyncio.gather(*tasks)
+                        self.assertEqual(results, [
+                            {"ok": True, "result": {"n": n}} for n in range(count)])
+                        self.assertEqual(len(clients), 1)
+
+                    # The same pool must report uncertainty, without an
+                    # automatic reissue, when the Core socket disappears.
+                    unavailable = await call("send", {"operation_id": "offline"})
+                    self.assertFalse(unavailable["ok"])
+                    self.assertEqual(unavailable["outcome"], "outcome_unknown")
+                    self.assertEqual(unavailable["operation_id"], "offline")
+                    self.assertEqual(unavailable["error"]["kind"],
+                                     "core_transport_unavailable")
+                    self.assertEqual(sum(m == "send" for m, _, _ in calls), 1)
+
+                    # A later explicit call reconnects to a replacement Core.
+                    async with running_api():
+                        self.assertTrue((await call("status"))["ok"])
+                        self.assertEqual(len(clients), 1)
+                    self.assertTrue(all(role == "delegated" for _, _, role in calls))
+                self.assertTrue(clients[0].is_closed)
+
     async def test_inconsistent_private_http_reply_is_not_success_through_cli_or_mcp(self):
         from starlette.applications import Starlette
         from starlette.responses import JSONResponse
@@ -225,7 +326,8 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result["error"]["http_status"], 503)
                 self.assertEqual(result["error"]["response_problem"], "unexpected_http_status")
                 second = {**first, "operation_id": "bad-correlation"}
-                async with Client(make_mcp(state)) as client:
+                async with (delegated_requests(state) as call,
+                            Client(make_mcp(state, call=call)) as client):
                     response = await client.call_tool("telyx_send", second)
                     result = response.structured_content
                     self.assertFalse(response.is_error)
@@ -247,7 +349,8 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result["status"], "outcome_unknown")
                 self.assertEqual(result["case_run_ids"], ["matrix-expected"])
                 self.assertEqual(result["error"]["response_problem"], "run_id_mismatch")
-                async with Client(make_mcp(state)) as client:
+                async with (delegated_requests(state) as call,
+                            Client(make_mcp(state, call=call)) as client):
                     response = await client.call_tool("telyx_scenario_matrix_run", matrix)
                     self.assertFalse(response.is_error)
                     self.assertEqual(response.structured_content, result)
@@ -257,7 +360,8 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                 results = await batched_cli_calls(directory,
                     [("scenario_matrix_run", plan) for plan in plans], logs=asyncio.subprocess.DEVNULL)
                 self.assertEqual(len(results), len(plans))
-                async with Client(make_mcp(state)) as client:
+                async with (delegated_requests(state) as call,
+                            Client(make_mcp(state, call=call)) as client):
                     for run_id, plan, (code, result) in zip(matrix_ids, plans, results):
                         self.assertEqual(code, 1)
                         response = await client.call_tool("telyx_scenario_matrix_run", plan)
@@ -282,7 +386,8 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(rejected["case_run_ids"], ["matrix-view-mismatch"])
                 self.assertEqual(rejected["error"]["response_problem"], "scenario_result_selection_mismatch")
                 self.assertNotIn("another-fixture", json.dumps(rejected))
-                async with Client(make_mcp(state)) as client:
+                async with (delegated_requests(state) as call,
+                            Client(make_mcp(state, call=call)) as client):
                     response = await client.call_tool("telyx_scenario_matrix_run", invalid_view)
                     self.assertFalse(response.is_error)
                     self.assertEqual(response.structured_content, rejected)
@@ -304,7 +409,8 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                 results = await batched_cli_calls(directory,
                     [("scenario_matrix_run", payload) for payload in remediated],
                     logs=asyncio.subprocess.DEVNULL)
-                async with Client(make_mcp(state)) as client:
+                async with (delegated_requests(state) as call,
+                            Client(make_mcp(state, call=call)) as client):
                     for payload, (code, result), problem in zip(
                             remediated, results, ("scenario_result_selection_mismatch",
                                                   *("scenario_result_diagnostics_mismatch",) * 3),

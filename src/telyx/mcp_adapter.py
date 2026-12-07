@@ -14,10 +14,10 @@ from mcp.types import CallToolResult, ListToolsResult, TextContent, Tool
 
 from .config import FileLease
 from .surface import PUBLIC_METHODS, method_schema
-from .local_api import MCP_SOCKET, request, run_private_http
+from .local_api import MCP_SOCKET, delegated_requests, request, run_private_http
 
 
-def make_mcp(state):
+def make_mcp(state, *, call=None):
     logging.getLogger("mcp").setLevel(logging.WARNING)
     tools = {
         "telyx_" + method: Tool(
@@ -38,7 +38,10 @@ def make_mcp(state):
         # The SDK owns the protocol envelope, not the application's arguments.
         # Preserve raw JSON types/keys and let Core return its safe structured
         # validation result. No SDK-generated models, coercion or error formatting.
-        result = await request(state, params.name.removeprefix("telyx_"), params.arguments or {})
+        method = params.name.removeprefix("telyx_")
+        arguments = params.arguments or {}
+        result = (await request(state, method, arguments) if call is None
+                  else await call(method, arguments))
         return CallToolResult(
             content=[TextContent(type="text", text=json.dumps(result, ensure_ascii=False, separators=(",", ":")))],
             structured_content=result,
@@ -70,17 +73,19 @@ def make_mcp(state):
 
 
 async def serve_stdio(state):
-    server = make_mcp(state)
-    async with stdio_server() as (read_stream, write_stream):
-        await server.run(read_stream, write_stream, server.create_initialization_options())
+    async with delegated_requests(state) as call:
+        server = make_mcp(state, call=call)
+        async with stdio_server() as (read_stream, write_stream):
+            await server.run(read_stream, write_stream, server.create_initialization_options())
 
 
 async def serve_mcp(state):
     # Separate adapter socket: exposing only this app never exposes the local REST API.
     lease = FileLease(state / "mcp.lock", create=True)
     try:
-        mcp = make_mcp(state)
-        app = mcp.streamable_http_app(stateless_http=True, json_response=True)
-        await run_private_http(app, state / MCP_SOCKET, lifespan="on")
+        async with delegated_requests(state) as call:
+            mcp = make_mcp(state, call=call)
+            app = mcp.streamable_http_app(stateless_http=True, json_response=True)
+            await run_private_http(app, state / MCP_SOCKET, lifespan="on")
     finally:
         lease.close()

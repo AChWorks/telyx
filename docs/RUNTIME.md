@@ -190,6 +190,44 @@ Exit 0 means the application result has `ok:true`; otherwise exit 1.
 The local API exposes GET `/v1/status` and POST `/v1/{method}` using the same
 JSON request/result. Invalid command/method usage exits with code 2. Inspect exact typed arguments via the discovery interface below; the [selected method reference](METHODS.md) provides additional usage notes.
 
+For repeated software reads, reuse one ordinary HTTP client rather than
+starting the CLI or constructing a new client for each request. For example,
+with the existing Python runtime's HTTPX dependency (replace the socket and
+scope with your own authorized fixture):
+
+```python
+import httpx2 as httpx
+
+scope = {"network": "test", "account": "tester", "target": "demo"}
+
+with httpx.Client(
+    transport=httpx.HTTPTransport(uds="/private/telyx/api.sock", retries=0),
+    base_url="http://localhost",
+    timeout=httpx.Timeout(None, connect=5.0),
+    trust_env=False,
+) as client:
+    for method, payload in (
+        ("capabilities", {"method": "identity", "include_schema": True}),
+        ("identity", scope),
+        ("history", {**scope, "limit": 20}),
+    ):
+        response = client.post("/v1/" + method, json=payload)
+        response.raise_for_status()
+        value = response.json()
+        if not isinstance(value, dict) or value.get("ok") is not True:
+            # Retain the application result privately for diagnosis.
+            raise RuntimeError(f"{method}: application result not successful")
+        result = value["result"]
+        # Consume the result before making decisions or subsequent calls.
+```
+
+This is a read-only example, not a complete mutation or Scenario response
+verifier. Validate the relevant response identity and application outcome
+when using mutation or Scenario methods. Preserve the original operation
+or run ID and reconcile uncertain effects; a network error must not become
+an automatic retry with a new ID. The existing CLI and MCP adapter perform
+their canonical response verification.
+
 ## Configured authority
 
 Each account may optionally have an `ai_access` object with
@@ -339,6 +377,11 @@ telyx_send_media, telyx_send_album, telyx_send_payload, telyx_download_media,
 telyx_download_artifact, artifact storage, evidence queries, click and operation tools), plus the
 [scenario tools](SCENARIOS.md) and [account/lifecycle tools](LIFECYCLE.md),
 with structured application results. Neither owns another Telegram session.
+Each running MCP adapter reuses its private delegated HTTP client across
+calls and closes it when the adapter stops. Every request still reaches
+the same Core authority checks and response verification; the shared
+connection pool does not add an active-request quota or retry uncertain
+operations.
 An approved authenticated remote connector/tunnel would expose only the MCP
 adapter, not the local API. Offline qualification exercises independent native MCP HTTP client
 sessions sharing this core, including concurrent distinct synthetic Main
@@ -398,7 +441,7 @@ existing delegated Unix-socket API (`api.sock`, not `operator.sock`) in a
 single execution when practical. Each concrete CLI method call loads the existing typed
 registry; help and status do not need that registry. Direct HTTP avoids
 repeated CLI startup without changing the Core or its grants. Use the
-[local API example](#install-and-configure) or a normal reusable HTTP client
+[local API examples](#cli-and-rest-requests) or a reusable HTTP client
 over that Unix socket. Check the application `ok`, error and outcome fields,
 and correlate original operation/run IDs for mutations and recovery; HTTP
 success alone is not application success. Never retry an uncertain effect
