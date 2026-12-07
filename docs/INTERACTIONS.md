@@ -836,6 +836,18 @@ widget data edits require the observed inline message and sender. Actual
 provider eligibility and real-client rendering/interaction qualification
 remain future opportunities; see the [current development roadmap](https://github.com/AChWorks/telyx/issues/29).
 
+For the single-effect interactive Bot API operations (inline/guest,
+ephemeral, rich messages, drafts, widgets, topics and live photos), the
+durable submission marker is written only when preparation is complete
+and all required upload streams have been opened and verified. A definite
+failure after reservation but before that marker is `not_submitted`
+with `effect_dispatched:false`; a rejected provider preparation read is
+`provider_read_rejected`, distinct from a rejected native write. A lost
+or inconsistent response after submission remains `outcome_unknown`;
+retain the exact acknowledgement evidence if available. Replay the same
+operation ID to inspect the retained outcome, not to repeat an uncertain
+effect.
+
 Bot API acknowledgements are not independent message readback. Confirm
 delivery/edit/delete separately through the enrolled user when applicable.
 Album files use the same scoped Artifact and streamed multipart transport as

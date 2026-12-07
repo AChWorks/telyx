@@ -51,12 +51,14 @@ class ContentFiles:
             return value
         return visit(content)
 
-    async def call(self,api,method,**params):
+    async def call(self,api,method,*,before_submit,**params):
         if not self.files:
+            before_submit()
             return await api.call(method,**params)
         async with AsyncExitStack() as stack:
             uploads=[]
             for field,item in self.files:
                 stream=await stack.enter_async_context(item.open_content())
                 uploads.append((field,item.filename,stream,item.content_ref.size))
+            before_submit()
             return await api.call_files(method,uploads,**params)

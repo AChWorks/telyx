@@ -22,6 +22,18 @@ from .native_payload import (comparable_contact,comparable_payload,bot_payload_a
 ACK_SUBMISSION_STAGE = "bot_actor_queue_ack_intent"
 COMMERCE_MUTATIONS = frozenset({"bot_actor_stars_invoice_send","bot_actor_pre_checkout_answer"})
 COMMERCE_SUBMISSION_STAGE = "bot_actor_commerce_submission"
+# These operations have one native write after scope/identity/content preparation.
+INTERACTIVE_MUTATIONS = frozenset({
+    "bot_actor_inline_answer", "bot_actor_inline_callback", "bot_actor_guest_answer",
+    "bot_actor_inline_edit", "bot_actor_inline_widget_edit",
+    "bot_actor_ephemeral_send", "bot_actor_ephemeral_edit", "bot_actor_ephemeral_delete",
+    "bot_actor_ephemeral_callback", "bot_actor_rich_send", "bot_actor_rich_edit",
+    "bot_actor_draft_send", "bot_actor_widget_send", "bot_actor_shared_widget_send",
+    "bot_actor_widget_answer", "bot_actor_widget_edit", "bot_actor_shared_widget_edit",
+    "bot_actor_topic_create", "bot_actor_topic_edit", "bot_actor_topic_action",
+    "bot_actor_live_photo_send", "bot_actor_live_photo_edit",
+})
+INTERACTIVE_SUBMISSION_STAGE = "bot_actor_interactive_submission"
 
 
 ENTITIES = {
@@ -1111,10 +1123,10 @@ class BotActor:
         if method=="bot_actor_send_payload":
             bot_payload_arguments(req.payload)
         if method=="bot_actor_inline_answer":
-            for item in req.articles if req.articles is not None else req.results:
-                inline_result(item)
+            prepared["inline_results"]=[inline_result(item) for item in
+                (req.articles if req.articles is not None else req.results)]
         elif method=="bot_actor_guest_answer":
-            inline_result(req.result)
+            prepared["guest_result"]=inline_result(req.result)
         intent={"action":method,"username":bot["username"].casefold(),
                 "bot_actor_id":expected,"affected_peer_ids":sorted(set(self.input_ids(req))),
                 "parameters_sha256":digest(req.model_dump(mode="json",exclude={"operation_id"}))}
@@ -1350,7 +1362,7 @@ class BotActor:
                         "complete":False,"basis":"native_queue_offset_acknowledgement",
                         "affected_peer_ids":sorted(affected)},token)
                 self.authorize(req,method,*affected)
-                if method not in COMMERCE_MUTATIONS:
+                if method not in COMMERCE_MUTATIONS | INTERACTIVE_MUTATIONS:
                     self.core.journal.progress(req.operation_id,{"stage":"bot_actor_prepared",
                         "bot_actor_id":expected,"affected_peer_ids":sorted(affected)})
                 if method in MEMBERSHIP_MUTATIONS:
@@ -1373,12 +1385,12 @@ class BotActor:
                                 "topic_id","business_connection_id","thread_peer_id","direct_messages_topic_id",
                                 "receiver_user_id","ephemeral_message_id") if k in row}
                                 for row in rows]},token))
-                    def record_commerce_submission():
-                        progress({"stage":COMMERCE_SUBMISSION_STAGE,"bot_actor_id":expected,
+                    def record_submission(stage):
+                        progress({"stage":stage,"bot_actor_id":expected,
                                   "affected_peer_ids":sorted(affected)})
                     result=await self.effect(method,req,api,actor,business,expected_entities,expected_markup,
                                              record_media_ack,content,prepared,ephemeral_route,
-                                             record_commerce_submission=record_commerce_submission)
+                                             record_submission=record_submission)
                 except TelyxError as exc:
                     # A native 4xx on a single effect is definitive. A
                     # rejection of post-effect readback is not.
@@ -1438,8 +1450,14 @@ class BotActor:
         return params
 
     async def effect(self,method,req,api,actor,business,entities,keyboard,record_media_ack,content,prepared,ephemeral_route,
-                     *,record_commerce_submission):
+                     *,record_submission):
         basis="native_bot_api_acknowledgement"
+
+        async def submit_interactive(native,**params):
+            # Persist the boundary only after local files have been opened
+            # and verified, immediately before the single native request.
+            return await content.call(api,native,
+                before_submit=lambda: record_submission(INTERACTIVE_SUBMISSION_STAGE),**params)
         if method in MEMBERSHIP_MUTATIONS:
             return await execute_membership(self,method,req,api,actor,prepared)
         if method=="bot_actor_transfer":
@@ -1538,16 +1556,16 @@ class BotActor:
                     "basis":"native_bot_api_poll_acknowledgement"}
         if method=="bot_actor_inline_answer":
             items=req.articles if req.articles is not None else req.results
-            params={"inline_query_id":req.query_id,"results":[inline_result(item) for item in items]}
+            params={"inline_query_id":req.query_id,"results":prepared["inline_results"]}
             for key in ("cache_time","is_personal","next_offset"):
                 if getattr(req,key) is not None:
                     params[key]=getattr(req,key)
-            if await api.call("answerInlineQuery",**params) is not True:
+            if await submit_interactive("answerInlineQuery",**params) is not True:
                 raise TelyxError("bot_actor_inline_answer_unconfirmed")
             return {"sender_id":req.sender_id,"query_id":req.query_id,"result_ids":[item.id for item in items],
                     "answered":True,"basis":basis}
         if method=="bot_actor_guest_answer":
-            value=await api.call("answerGuestQuery",guest_query_id=req.guest_query_id,result=inline_result(req.result))
+            value=await submit_interactive("answerGuestQuery",guest_query_id=req.guest_query_id,result=prepared["guest_result"])
             if not isinstance(value,dict) or not isinstance(value.get("inline_message_id"),str) or not value["inline_message_id"]:
                 raise TelyxError("bot_actor_guest_answer_unconfirmed")
             return {"chat_id":req.chat_id,"guest_query_id":req.guest_query_id,
@@ -1582,7 +1600,7 @@ class BotActor:
                 params["media"]=prepared["media"]
             else:
                 native=prefix+"ReplyMarkup"
-            if await content.call(api,native,**params) is not True:
+            if await submit_interactive(native,**params) is not True:
                 raise TelyxError("bot_actor_inline_edit_unconfirmed" if inline else "bot_actor_ephemeral_edit_unconfirmed")
             return {**result,"edited":True,"content_verified":False,"basis":basis}
         if method=="bot_actor_ephemeral_send":
@@ -1606,7 +1624,7 @@ class BotActor:
                 params["text"]=req.text
                 if entities is not None:
                     params["entities"]=entities
-            row=message_projection(await content.call(api,native,**params))
+            row=message_projection(await submit_interactive(native,**params))
             if ("ephemeral_message_id" not in row or row.get("receiver_user_id")!=ephemeral_route["receiver_user_id"]
                     or ephemeral_route["chat_id"] is not None and row["chat_id"]!=ephemeral_route["chat_id"]
                     or row.get("sender_id")!=actor["bot_id"]
@@ -1633,7 +1651,7 @@ class BotActor:
                 if req.text is not None:
                     params["text"]=req.text
                 result["callback_answered"]=True
-            if await api.call(native,**params) is not True:
+            if await submit_interactive(native,**params) is not True:
                 raise TelyxError("bot_actor_ephemeral_effect_unconfirmed")
             return {**result,"delivery_verified":False,"basis":basis}
         if method in ("bot_actor_live_photo_send","bot_actor_live_photo_edit"):
@@ -1653,7 +1671,7 @@ class BotActor:
                 params.pop("message_thread_id",None)
                 params.update(message_id=req.message_id,
                     media={"type":"live_photo","media":prepared["video"],"photo":prepared["photo"],**fields})
-            row=verify_route(await content.call(api,native,**params),req,actor["bot_id"],business)
+            row=verify_route(await submit_interactive(native,**params),req,actor["bot_id"],business)
             record_media_ack([row])
             if ("live_photo" not in row.get("media",{}) or "live_photo_static" not in row
                     or row.get("caption","")!=req.caption):
@@ -1667,7 +1685,7 @@ class BotActor:
                 params.pop("message_thread_id",None)
                 params["message_id"]=req.message_id
             params["rich_message"]=prepared["rich_message"]
-            value=await content.call(api,"sendRichMessage" if method=="bot_actor_rich_send" else "editMessageText",**params)
+            value=await submit_interactive("sendRichMessage" if method=="bot_actor_rich_send" else "editMessageText",**params)
             row=verify_route(value,req,actor["bot_id"],business)
             record_media_ack([row])
             if "rich_content" not in row:
@@ -1687,7 +1705,7 @@ class BotActor:
             for key in ("can_stop","keep_on_stop"):
                 if getattr(req,key) is not None:
                     params[key]=getattr(req,key)
-            if await api.call("sendRichMessageDraft" if req.rich_message is not None else "sendMessageDraft",**params) is not True:
+            if await submit_interactive("sendRichMessageDraft" if req.rich_message is not None else "sendMessageDraft",**params) is not True:
                 raise TelyxError("bot_actor_draft_unconfirmed")
             return {"chat_id":req.chat_id,"topic_id":req.topic_id,"draft_id":req.draft_id,
                     "ephemeral":True,"persisted_message":False,"basis":basis}
@@ -1708,7 +1726,7 @@ class BotActor:
             else:
                 native="sendSharedWidget"
                 params["widget_id"]=req.widget_id
-            value=await api.call(native,**params)
+            value=await submit_interactive(native,**params)
             row=verify_route(value,req,actor["bot_id"],None)
             record_media_ack([row])
             widget=row.get("widget")
@@ -1729,7 +1747,7 @@ class BotActor:
             params={"widget_query_id":req.widget_query_id}
             if req.data is not None:
                 params["data"]=req.data
-            if await api.call("answerWidgetQuery",**params) is not True:
+            if await submit_interactive("answerWidgetQuery",**params) is not True:
                 raise TelyxError("bot_actor_widget_answer_unconfirmed")
             return {"sender_id":req.sender_id,"widget_query_id":req.widget_query_id,"answered":True,
                     **private_refs(params,("data",)),"basis":basis}
@@ -1746,7 +1764,7 @@ class BotActor:
                 params={"widget_id":req.widget_id,"public_data":req.public_data}
                 if req.cache_time is not None:
                     params["cache_time"]=req.cache_time
-            if await api.call(native,**params) is not True:
+            if await submit_interactive(native,**params) is not True:
                 raise TelyxError("bot_actor_widget_edit_unconfirmed")
             return {**{key:params[key] for key in ("chat_id","message_id","inline_message_id","widget_id","cache_time") if key in params},
                     **private_refs(params,("public_data","chat_data")),"edited":True,
@@ -1754,7 +1772,7 @@ class BotActor:
         if method=="bot_actor_topic_action":
             native={"close":"closeForumTopic","reopen":"reopenForumTopic","delete":"deleteForumTopic",
                     "unpin_all":"unpinAllForumTopicMessages"}[req.action]
-            if await api.call(native,chat_id=req.chat_id,message_thread_id=req.topic_id) is not True:
+            if await submit_interactive(native,chat_id=req.chat_id,message_thread_id=req.topic_id) is not True:
                 raise TelyxError("bot_actor_topic_unconfirmed")
             return {"chat_id":req.chat_id,"topic_id":req.topic_id,"action":req.action,"basis":basis}
         if method in ("bot_actor_topic_create","bot_actor_topic_edit"):
@@ -1763,7 +1781,7 @@ class BotActor:
                 if getattr(req,key,None) is not None:
                     params[key]=getattr(req,key)
             if method=="bot_actor_topic_create":
-                value=await api.call("createForumTopic",**params)
+                value=await submit_interactive("createForumTopic",**params)
                 if not isinstance(value,dict) or value.get("name")!=req.name:
                     raise TelyxError("bot_actor_topic_unconfirmed")
                 topic=require_id(value.get("message_thread_id"),"bot_actor_topic_unconfirmed")
@@ -1771,14 +1789,14 @@ class BotActor:
                         **native_fields(value,{"icon_color":int,"icon_custom_emoji_id":str,
                                                "is_name_implicit":bool}),"basis":basis}
             params["message_thread_id"]=req.topic_id
-            if await api.call("editForumTopic",**params) is not True:
+            if await submit_interactive("editForumTopic",**params) is not True:
                 raise TelyxError("bot_actor_topic_unconfirmed")
             return {"chat_id":req.chat_id,"topic_id":req.topic_id,"edited":True,"basis":basis}
         if method=="bot_actor_inline_callback":
             params={"callback_query_id":req.callback_query_id,"show_alert":req.show_alert}
             if req.text is not None:
                 params["text"]=req.text
-            if await api.call("answerCallbackQuery",**params) is not True:
+            if await submit_interactive("answerCallbackQuery",**params) is not True:
                 raise TelyxError("bot_actor_callback_unconfirmed")
             return {"sender_id":req.sender_id,"inline_message_id":req.inline_message_id,
                     "callback_answered":True,"basis":basis}
@@ -1914,7 +1932,7 @@ class BotActor:
             for key in ("start_parameter","photo_url","photo_size","photo_width","photo_height"):
                 if getattr(req,key) is not None:
                     params[key]=getattr(req,key)
-            record_commerce_submission()
+            record_submission(COMMERCE_SUBMISSION_STAGE)
             value=await api.call("sendInvoice",**params)
             row=verify_route(value,req,actor["bot_id"],None)
             record_media_ack([row])
@@ -1931,7 +1949,7 @@ class BotActor:
             params={"pre_checkout_query_id":prepared["pre_checkout_query_id"],"ok":req.ok}
             if req.error_message is not None:
                 params["error_message"]=req.error_message
-            record_commerce_submission()
+            record_submission(COMMERCE_SUBMISSION_STAGE)
             value=await api.call("answerPreCheckoutQuery",**params)
             if value is not True:
                 raise TelyxError("bot_actor_pre_checkout_answer_unconfirmed")
