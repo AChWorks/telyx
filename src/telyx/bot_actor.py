@@ -20,6 +20,8 @@ from .native_payload import (comparable_contact,comparable_payload,bot_payload_a
                              evidence as payload_evidence,compare_payload,bot_live_fields)
 
 ACK_SUBMISSION_STAGE = "bot_actor_queue_ack_intent"
+COMMERCE_MUTATIONS = frozenset({"bot_actor_stars_invoice_send","bot_actor_pre_checkout_answer"})
+COMMERCE_SUBMISSION_STAGE = "bot_actor_commerce_submission"
 
 
 ENTITIES = {
@@ -1348,8 +1350,9 @@ class BotActor:
                         "complete":False,"basis":"native_queue_offset_acknowledgement",
                         "affected_peer_ids":sorted(affected)},token)
                 self.authorize(req,method,*affected)
-                self.core.journal.progress(req.operation_id,{"stage":"bot_actor_prepared",
-                    "bot_actor_id":expected,"affected_peer_ids":sorted(affected)})
+                if method not in COMMERCE_MUTATIONS:
+                    self.core.journal.progress(req.operation_id,{"stage":"bot_actor_prepared",
+                        "bot_actor_id":expected,"affected_peer_ids":sorted(affected)})
                 if method in MEMBERSHIP_MUTATIONS:
                     prepared["membership_affected_peer_ids"]=sorted(affected)
                 # A provider success is a native acknowledgement, not an
@@ -1370,8 +1373,12 @@ class BotActor:
                                 "topic_id","business_connection_id","thread_peer_id","direct_messages_topic_id",
                                 "receiver_user_id","ephemeral_message_id") if k in row}
                                 for row in rows]},token))
+                    def record_commerce_submission():
+                        progress({"stage":COMMERCE_SUBMISSION_STAGE,"bot_actor_id":expected,
+                                  "affected_peer_ids":sorted(affected)})
                     result=await self.effect(method,req,api,actor,business,expected_entities,expected_markup,
-                                             record_media_ack,content,prepared,ephemeral_route)
+                                             record_media_ack,content,prepared,ephemeral_route,
+                                             record_commerce_submission=record_commerce_submission)
                 except TelyxError as exc:
                     # A native 4xx on a single effect is definitive. A
                     # rejection of post-effect readback is not.
@@ -1430,7 +1437,8 @@ class BotActor:
             params["link_preview_options"]=preview.model_dump(exclude_none=True)
         return params
 
-    async def effect(self,method,req,api,actor,business,entities,keyboard,record_media_ack,content,prepared,ephemeral_route):
+    async def effect(self,method,req,api,actor,business,entities,keyboard,record_media_ack,content,prepared,ephemeral_route,
+                     *,record_commerce_submission):
         basis="native_bot_api_acknowledgement"
         if method in MEMBERSHIP_MUTATIONS:
             return await execute_membership(self,method,req,api,actor,prepared)
@@ -1906,6 +1914,7 @@ class BotActor:
             for key in ("start_parameter","photo_url","photo_size","photo_width","photo_height"):
                 if getattr(req,key) is not None:
                     params[key]=getattr(req,key)
+            record_commerce_submission()
             value=await api.call("sendInvoice",**params)
             row=verify_route(value,req,actor["bot_id"],None)
             record_media_ack([row])
@@ -1922,6 +1931,7 @@ class BotActor:
             params={"pre_checkout_query_id":prepared["pre_checkout_query_id"],"ok":req.ok}
             if req.error_message is not None:
                 params["error_message"]=req.error_message
+            record_commerce_submission()
             value=await api.call("answerPreCheckoutQuery",**params)
             if value is not True:
                 raise TelyxError("bot_actor_pre_checkout_answer_unconfirmed")

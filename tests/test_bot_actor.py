@@ -486,6 +486,38 @@ class BotActorTests(LifecycleFixture):
         rejected=await self.call("bot_actor_stars_invoice_send","native-reject",**self.invoice_args())
         self.assertEqual(rejected["outcome"],"provider_rejected")
 
+    async def test_commerce_identity_recheck_failure_is_not_submitted(self):
+        from unittest.mock import patch
+        from telyx.store import digest
+        self.updates=[self.checkout_update()]
+        row=(await self.good("bot_actor_updates_capture"))["updates"][0]
+        checkout={"update_key":row["update_key"],"sender_id":101,"currency":"XTR","total_amount":3,
+                  "invoice_payload_sha256":digest("fixture-order-private-ref"),"ok":True}
+        original=self.core.lifecycle.existing
+        for method,native,args in (
+            ("bot_actor_stars_invoice_send","sendInvoice",self.invoice_args()),
+            ("bot_actor_pre_checkout_answer","answerPreCheckoutQuery",checkout),
+        ):
+            calls=0
+            async def existing(*params):
+                nonlocal calls
+                calls+=1
+                if calls==2:
+                    raise TelyxError("provider_rejected",provider_code=400)
+                return await original(*params)
+            with patch.object(self.core.lifecycle,"existing",side_effect=existing):
+                result=await self.call(method,"identity-recheck-"+native,**args)
+                self.assertEqual(calls,2)
+                self.assertEqual(result["outcome"],"not_submitted")
+                self.assertEqual(result["error"]["kind"],"provider_read_rejected")
+                self.assertFalse(result["error"]["effect_dispatched"])
+                self.assertEqual(self.count(native),0)
+                self.assertEqual(await self.call(method,"identity-recheck-"+native,**args),result)
+                self.assertEqual(calls,2)
+            confirmed=await self.call(method,"new-attempt-"+native,**args)
+            self.assertTrue(confirmed["ok"],confirmed)
+            self.assertEqual(self.count(native),1)
+
     def checkout_update(self,uid=222,kind="pre_checkout_query",**patch):
         return {"update_id":uid,kind:{"id":"fixture-query-"+str(uid),"from":{"id":101},
                 "currency":"XTR","total_amount":3,"invoice_payload":"fixture-order-private-ref",
@@ -505,6 +537,10 @@ class BotActorTests(LifecycleFixture):
             denied=await self.call("bot_actor_pre_checkout_answer","wrong-checkout-"+str(i),**{**args,"ok":True,**patch})
             self.assertFalse(denied["ok"],denied)
             self.assertEqual(denied["error"]["kind"],"bot_actor_pre_checkout_not_observed")
+            self.assertEqual(denied["outcome"],"not_submitted")
+            self.assertFalse(denied["error"]["effect_dispatched"])
+            self.assertEqual(await self.call("bot_actor_pre_checkout_answer","wrong-checkout-"+str(i),
+                **{**args,"ok":True,**patch}),denied)
         self.assertEqual(self.count("answerPreCheckoutQuery"),0)
         for i,patch in enumerate(({"ok":False},{"ok":True,"error_message":"unexpected"})):
             invalid=await self.call("bot_actor_pre_checkout_answer","invalid-checkout-"+str(i),**{**args,**patch})

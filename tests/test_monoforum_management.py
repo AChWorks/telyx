@@ -155,6 +155,104 @@ class MonoforumManagementTests(ContextFixture, unittest.IsolatedAsyncioTestCase)
         self.assertFalse(denied["ok"],denied)
         self.assertEqual(self.client.delete_messages.await_count,1)
 
+    async def moderation_batches(self,mode):
+        alias,mid,channel,mono,users,_,_,_,enable=await self.fixture(count=2)
+        enable()
+        channel.creator=False
+        channel.admin_rights=types.ChatAdminRights(manage_direct_messages=True)
+        ids=list(range(1,206))
+        batches=[ids[:100],ids[100:200],ids[200:]]
+        messages={}
+        for ident,thread in [(i,users[0].id) for i in ids]+[(999,users[1].id)]:
+            msg=native_message(mono,mid=ident,outgoing=False)
+            msg.saved_peer_id=types.PeerUser(thread)
+            messages[ident]=msg
+        reads=[]
+        writes=[]
+        async def read(entity,ids):
+            reads.append(list(ids))
+            self.assertEqual(peer_id(entity),mid)
+            if mode=="late_scope_change" and len(reads)>1 and 205 in ids:
+                messages[205].saved_peer_id=types.PeerUser(users[1].id)
+            if mode=="second_readback_lost" and len(writes)==2:
+                raise ConnectionError("synthetic readback failure")
+            result=[messages.get(i) for i in ids]
+            if mode=="first_role_loss" and len(reads)==1:
+                channel.admin_rights=types.ChatAdminRights(delete_messages=True)
+            return result
+        async def remove(entity,ids,revoke):
+            writes.append(list(ids))
+            self.assertTrue(revoke)
+            self.assertEqual(peer_id(entity),mid)
+            if (mode=="first_provider_failure" and len(writes)==1 or
+                    mode=="second_provider_failure" and len(writes)==2):
+                raise ConnectionError("synthetic provider failure")
+            for i in ids:
+                del messages[i]
+            if mode=="role_loss" and len(writes)==1:
+                channel.admin_rights=types.ChatAdminRights(delete_messages=True)
+            return [types.messages.AffectedMessages(1,len(ids))]
+        self.client.get_messages.side_effect=read
+        self.client.delete_messages.side_effect=remove
+        args={"operation_id":"multi-"+mode,"message_ids":ids,"thread_peer_id":users[0].id}
+        result=await self.call(alias,"message_moderate_delete",**args)
+        snapshot=(list(reads),list(writes))
+        self.assertEqual(await self.call(alias,"message_moderate_delete",**args),result)
+        self.assertEqual((reads,writes),snapshot)
+        self.assertIn(999,messages)
+        return result,ids,batches,messages,reads,writes
+
+    async def test_multibatch_moderation_avoids_redundant_first_batch_read(self):
+        result,ids,batches,messages,reads,writes=await self.moderation_batches("normal")
+        self.assertTrue(result["ok"],result)
+        self.assertEqual(result["result"]["message_ids"],ids)
+        self.assertEqual(writes,batches)
+        self.assertEqual(reads,[ids,ids[100:]]+[part for batch in batches for part in (batch,batch)])
+        self.assertEqual(sum(map(len,reads)),4*len(ids)-100)
+        self.assertEqual(list(messages),[999])
+
+    async def test_multibatch_moderation_role_loss_preserves_verified_progress(self):
+        result,ids,batches,messages,_,writes=await self.moderation_batches("role_loss")
+        self.assertEqual(result["outcome"],"outcome_unknown")
+        self.assertEqual(result["error"]["kind"],"moderation_delete_incomplete")
+        self.assertEqual(result["error"]["reason"],"native_moderation_right_unavailable")
+        self.assertEqual(result["progress"]["deleted_message_ids"],batches[0])
+        self.assertEqual(writes,batches[:1])
+        self.assertEqual(list(messages),ids[100:]+[999])
+
+    async def test_first_moderation_submission_lost_remains_uncertain(self):
+        result,ids,batches,messages,_,writes=await self.moderation_batches("first_provider_failure")
+        self.assertEqual(result["outcome"],"outcome_unknown")
+        self.assertEqual(result["progress"]["stage"],"moderation_delete_submission")
+        self.assertEqual(result["progress"]["batch_message_ids"],batches[0])
+        self.assertEqual(writes,batches[:1])
+        self.assertEqual(list(messages),ids+[999])
+
+    async def test_multibatch_moderation_provider_failure_preserves_verified_progress(self):
+        result,ids,batches,messages,_,writes=await self.moderation_batches("second_provider_failure")
+        self.assertEqual(result["outcome"],"outcome_unknown")
+        self.assertEqual(result["error"]["kind"],"moderation_delete_incomplete")
+        self.assertEqual(result["progress"]["deleted_message_ids"],batches[0])
+        self.assertEqual(writes,batches[:2])
+        self.assertEqual(list(messages),ids[100:]+[999])
+
+    async def test_multibatch_moderation_readback_failure_distinguishes_verified_and_acknowledged(self):
+        result,ids,batches,messages,_,writes=await self.moderation_batches("second_readback_lost")
+        self.assertEqual(result["outcome"],"outcome_unknown")
+        self.assertEqual(result["error"]["kind"],"moderation_delete_readback_unconfirmed")
+        self.assertEqual(result["progress"]["acknowledged_ids"],ids[:200])
+        self.assertEqual(result["progress"]["deleted_message_ids"],batches[0])
+        self.assertEqual(writes,batches[:2])
+        self.assertEqual(list(messages),ids[200:]+[999])
+
+    async def test_multibatch_moderation_pre_dispatch_failures_are_not_submitted(self):
+        for mode in ("first_role_loss","late_scope_change"):
+            result,ids,_,messages,_,writes=await self.moderation_batches(mode)
+            self.assertEqual(result["outcome"],"not_submitted",result)
+            self.assertFalse(result["error"]["effect_dispatched"])
+            self.assertEqual(writes,[])
+            self.assertEqual(list(messages),ids+[999])
+
     async def test_thread_moderation_denies_non_admin_own_thread_and_wrong_grant(self):
         alias,mid,channel,mono,users,_,_,_,enable=await self.fixture(count=1)
         enable()
