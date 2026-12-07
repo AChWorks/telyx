@@ -105,18 +105,27 @@ def _word_forms(term):
 # Read/discovery verb synonyms are fallback evidence only; never blur
 # mutation verbs or identities.
 _READ_WORDS = frozenset({"read", "get", "show", "list", "inspect", "check"})
+# Verification can be an observation or a declared effect-bearing operation.
+# Recognize the intent without making "verify" an interchangeable read synonym.
+_READ_INTENT_WORDS = _READ_WORDS | {"verify"}
 
 
-def _search_rank(query_words, phrase, terms, forms, name, description, read_fallback):
+def _search_rank(query_words, phrase, terms, forms, effect_starts,
+                 name, description, read_fallback, label):
     """Rank literal matches first; allow a read synonym only as fallback."""
     name_words = _words(name)
-    # An explicit read task must not recommend a mutation just because its
-    # name or readback description mentions "read", "check", etc. Exact
-    # method names and explicit mutation verbs (e.g. mark topic read) still
-    # discover the original contract. This is not an execution/access gate.
-    if phrase[0] in _READ_WORDS and not read_fallback and name_words != query_words:
+    # For a read-led task, an incidental mention of readback or verification
+    # is not evidence for a mutation. Keep an exact name or a declared action
+    # explicitly requested at the start of the task or after "and".
+    guard_effect = effect_starts is not None and not read_fallback and name_words != query_words
+    if guard_effect and not effect_starts:
         return None
     description_words = [word for word in _words(description) if word not in _SEARCH_NOISE]
+    label_words = [word for word in _words(label) if word not in _SEARCH_NOISE] if label else []
+    # Terminal labels remain searchable without obscuring the canonical action.
+    if guard_effect and effect_starts.isdisjoint(description_words[:1] + label_words[:1]):
+        return None
+    description_words = label_words + description_words
     name_terms = set(name_words)
     searchable = name_terms | set(description_words)
     missing = {term for term in terms if forms[term].isdisjoint(searchable)}
@@ -151,7 +160,7 @@ def _search_rank(query_words, phrase, terms, forms, name, description, read_fall
 
 
 def search_entries(query, entries):
-    """Rank (key, name, description, read_fallback) from canonical contracts."""
+    """Rank (key, name, description, read_fallback, label) from canonical contracts."""
     query = query.strip()
     if query.casefold().startswith("telyx_"):
         query = query[6:]
@@ -163,9 +172,17 @@ def search_entries(query, entries):
     # Build query forms once, rather than recomputing plural and synonym
     # comparisons for every word of every method. Do not cache user queries.
     forms = {word: _word_forms(word) for word in phrase}
+    # A coordinated action ("read and mark ...") is explicit lexical evidence,
+    # not a request to execute or split a compound workflow. Other mentions of
+    # action words (e.g. "read send status") do not carry that intent.
+    effect_starts = None
+    if phrase[0] in _READ_INTENT_WORDS:
+        effect_starts = ({phrase[0]} | {following for word, following in
+                         zip(phrase, phrase[1:]) if word == "and"}) - _READ_WORDS
     ranked = []
-    for key, name, description, read_fallback in entries:
-        rank = _search_rank(words, phrase, terms, forms, name, description, read_fallback)
+    for key, name, description, read_fallback, label in entries:
+        rank = _search_rank(words, phrase, terms, forms, effect_starts,
+                            name, description, read_fallback, label)
         if rank is not None:
             ranked.append((rank, key))
     if not ranked:
@@ -190,7 +207,7 @@ def search_methods(query, *, scenario=False):
     return search_entries(query, (
         (name, name, PUBLIC_METHODS[name].description if name in PUBLIC_METHODS
          else _SCENARIO_PRIMITIVES.get(name, ""),
-         PUBLIC_METHODS[name].effect == "read" if name in PUBLIC_METHODS else True)
+         PUBLIC_METHODS[name].effect == "read" if name in PUBLIC_METHODS else True, "")
         for name in sorted(names)))
 
 

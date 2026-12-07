@@ -704,11 +704,20 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                         ({"query": "click message button"}, "click"),
                         ({"query": "read forum topic messages"}, "history"),
                         ({"query": "mark topic history read"}, "topic_read_history"),
+                        ({"query": "verify peer identity"}, "identity"),
+                        ({"query": "verify bot API actor"}, "bot_actor_identity"),
+                        ({"query": "read and mark topic history read"}, "topic_read_history"),
                         ({"method": "capabilities"}, "capabilities"),
                     ):
                         direct = await core.dispatch("capabilities", payload)
                         self.assertTrue(direct["ok"], direct)
                         self.assertEqual(direct["result"]["actions"][0]["method"], selected)
+                        if selected in {"identity", "bot_actor_identity", "history"}:
+                            self.assertTrue(all(a["effect"] == "read"
+                                                for a in direct["result"]["actions"]))
+                        if selected == "topic_read_history":
+                            self.assertEqual(direct["result"]["actions"][0]["effect"],
+                                             "membership_mutation")
                         self.assertEqual(direct["result"]["replay"], full["replay"])
                         self.assertNotIn("input_schema", direct["result"]["actions"][0])
                         self.assertEqual((await local.post("/v1/capabilities", json=payload)).json(), direct)

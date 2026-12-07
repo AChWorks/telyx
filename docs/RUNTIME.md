@@ -270,11 +270,14 @@ such as `send file to bot`, `send file as bot`, `poll bot updates`,
 `click message button` (user action), or `wait for message edit` (observation).
 `read forum topic messages` discovers history with a topic ID, while
 `mark topic history read` changes the native read pointer. Explicit read-task
-phrases do not recommend mutation contracts solely because their names or
-descriptions mention readback; exact method names and explicit mutation tasks
-remain available. A list of operations is distinct from an
-exact operation read; select the account-scoped or target-scoped contract as
-appropriate. It is lexical discovery, not a decision to execute a matching
+phrases (including identity verification) do not recommend mutation contracts
+solely because their names or descriptions mention readback. Exact names and
+explicitly requested effect-bearing actions remain discoverable, including
+`read and mark topic history read` and `verify and reconcile retained creation
+credentials`. A compound search still selects existing candidate contracts;
+it neither executes nor decomposes a workflow. A list of operations is distinct
+from an exact operation read; select the account-scoped or target-scoped
+contract as appropriate. It is lexical discovery, not a decision to execute a matching
 action: check the actor, effect, scope and exact method contract. When the
 method is already known, request it directly instead of searching or loading
 the full inventory. In particular, `{"method":"capabilities"}` returns the
