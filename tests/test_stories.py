@@ -30,7 +30,8 @@ class StoryTests(ContextFixture, unittest.IsolatedAsyncioTestCase):
         self.effects = []
         self.uploads = []
         self.remaining = 5
-        self.fail = None
+        self.failure = None
+        self.rejection = None
         self.client.side_effect = self.native
         self.client.upload_file.side_effect = self.upload
 
@@ -38,7 +39,7 @@ class StoryTests(ContextFixture, unittest.IsolatedAsyncioTestCase):
         content = stream.read()
         self.assertEqual(len(content), file_size)
         self.uploads.append(content)
-        if self.fail == "upload":
+        if self.failure == "upload":
             raise ConnectionError("fixture")
         return types.InputFile(9, 1, file_name, "hash")
 
@@ -78,14 +79,20 @@ class StoryTests(ContextFixture, unittest.IsolatedAsyncioTestCase):
         owner=self.owner(req.peer)
         rows=self.rows(owner)
         if isinstance(req,S.CanSendStoryRequest):
-            if self.fail=="eligibility":
+            if self.failure=="prepare_rejected":
+                raise self.rejection(req)
+            if self.failure=="eligibility":
                 raise errors.PremiumAccountRequiredError(req)
             return types.stories.CanSendStoryCount(self.remaining)
         if isinstance(req,S.GetStoriesByIDRequest):
-            if self.fail=="readback" and self.effects:
+            if self.failure=="readback_rejected" and self.effects:
+                raise self.rejection(req)
+            if self.failure=="readback" and self.effects:
                 raise ConnectionError("fixture")
             return types.stories.Stories(len(rows),[copy.deepcopy(rows.get(i,types.StoryItemDeleted(i))) for i in req.id],[],[])
         if isinstance(req,S.GetPeerStoriesRequest):
+            if self.failure=="pointer_readback_rejected" and self.effects:
+                raise self.rejection(req)
             return types.stories.PeerStories(types.PeerStories(self.native_peer(owner),
                 [copy.deepcopy(i) for i in rows.values()],max_read_id=self.pointers.get(owner,0)),[],[])
         if isinstance(req,(S.GetStoriesArchiveRequest,S.GetPinnedStoriesRequest)):
@@ -97,19 +104,23 @@ class StoryTests(ContextFixture, unittest.IsolatedAsyncioTestCase):
         if isinstance(req,S.GetStoriesViewsRequest):
             return types.stories.StoryViews([types.StoryViews(9,has_viewers=True,reactions_count=2)],[])
         if isinstance(req,S.GetStoryViewsListRequest):
+            if self.failure=="viewer_history_unavailable":
+                return types.stories.StoryViewsList(0,9,0,2,[],[],[])
             return types.stories.StoryViewsList(1,9,0,2,[types.StoryView(HUMAN.id,NOW)],[],[])
         if isinstance(req,S.GetStoryReactionsListRequest):
             return types.stories.StoryReactionsList(1,[types.StoryReaction(types.PeerUser(HUMAN.id),NOW,types.ReactionEmoji("👍"))],[],[])
         self.effects.append(req)
-        if self.fail=="submit":
+        if self.failure=="effect_rejected":
+            raise self.rejection(req)
+        if self.failure=="submit":
             raise ConnectionError("fixture")
         if isinstance(req,S.SendStoryRequest):
             mid=max(rows,default=0)+1
             item=self.item(mid,caption=req.caption,entities=req.entities or [],privacy=self.privacy(req.privacy_rules),
                            pinned=req.pinned,noforwards=req.noforwards)
             rows[mid]=item
-            random_id=req.random_id if self.fail!="wrong_ack" else req.random_id+1
-            if self.fail=="mapping_only":
+            random_id=req.random_id if self.failure!="wrong_ack" else req.random_id+1
+            if self.failure=="mapping_only":
                 return types.Updates([types.UpdateStoryID(mid,random_id)],[],[],NOW,0)
             return self.response(owner,item,types.UpdateStoryID(mid,random_id))
         if isinstance(req,S.EditStoryRequest):
@@ -202,7 +213,7 @@ class StoryTests(ContextFixture, unittest.IsolatedAsyncioTestCase):
         for failure,expected in [("eligibility","not_submitted"),("upload","not_submitted"),
                                  ("submit","outcome_unknown"),("wrong_ack","outcome_unknown"),
                                  ("readback","outcome_unknown")]:
-            self.fail=failure
+            self.failure=failure
             args=self.send_args(failure)
             response=await self.call("saved","story_send",**args)
             self.assertFalse(response["ok"],response)
@@ -245,14 +256,16 @@ class StoryTests(ContextFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.uploads,[])
 
     async def test_mapping_only_and_provider_rejections(self):
-        self.fail="mapping_only"
+        self.failure="mapping_only"
         self.result(await self.call("saved","story_send",**self.send_args()))
         req=S.CanSendStoryRequest(types.InputPeerSelf())
-        for ident in ("BOOSTS_REQUIRED","STORIES_TOO_MUCH","STORY_SEND_FLOOD_WEEKLY_123"):
+        for ident in ("BOOSTS_REQUIRED","STORIES_TOO_MUCH","STORY_SEND_FLOOD_WEEKLY_123",
+                      "STORIES_NEVER_CREATED","MAX_ID_INVALID","STORY_ID_EMPTY"):
             error=provider_error(errors.RPCError(req,ident,400),story_effect=True)
             self.assertEqual(error["kind"],"provider_rejected")
             self.assertEqual(error["provider_identifier"],ident)
-        self.assertEqual(provider_error(errors.RPCError(req,"UNKNOWN",400),story_effect=True)["kind"],"outcome_unknown")
+        for code,ident in ((400,"UNKNOWN"),(500,"MAX_ID_INVALID")):
+            self.assertEqual(provider_error(errors.RPCError(req,ident,code),story_effect=True)["kind"],"outcome_unknown")
 
     async def test_artifact_download_and_send_uses_same_scope(self):
         self.rows(SELF.id)[1]=self.item(1,media=document(types.DocumentAttributeVideo(2,100,150),mime_type="video/mp4"))
@@ -335,3 +348,138 @@ class StoryTests(ContextFixture, unittest.IsolatedAsyncioTestCase):
                                privacy_rules=[{"kind":"allow_all"}])
         self.assertEqual(denied["outcome"],"not_submitted")
         self.assertEqual(len(self.effects),1)
+
+    async def test_generated_story_rejection_boundaries_and_replay(self):
+        # Exercise the actual generated SDK classes, not only a generic
+        # RPCError whose message still contains the native identifier.
+        for failure,cls,expected,dispatches in (
+                ("prepare_rejected",errors.ChannelInvalidError,"not_submitted",0),
+                ("effect_rejected",errors.MediaCaptionTooLongError,"provider_rejected",1),
+                ("effect_rejected",errors.MediaEmptyError,"provider_rejected",1),
+                ("effect_rejected",errors.ImageProcessFailedError,"provider_rejected",1),
+                ("effect_rejected",errors.PhotoInvalidDimensionsError,"provider_rejected",1),
+                ("effect_rejected",errors.ChannelInvalidError,"provider_rejected",1),
+                ("readback_rejected",errors.ChannelInvalidError,"outcome_unknown",1)):
+            self.failure,self.rejection=failure,cls
+            self.effects.clear()
+            args=self.send_args(f"{failure}-{cls.__name__}")
+            response=await self.call("saved","story_send",**args)
+            self.assertEqual(response["outcome"],expected,response)
+            self.assertEqual(response["error"]["provider_error"],cls.__name__,response)
+            if expected=="not_submitted":
+                self.assertEqual(response["error"]["kind"],"provider_read_rejected")
+                self.assertIs(response["error"]["effect_dispatched"],False)
+                self.assertEqual(response["error"]["stage"],"operation_prepare")
+            elif expected=="provider_rejected":
+                self.assertEqual(response["progress"]["stage"],"native_story_submission_started")
+            else:
+                self.assertEqual(response["error"]["kind"],"story_readback_unconfirmed")
+            self.assertEqual(len(self.effects),dispatches)
+            self.assertEqual(await self.call("saved","story_send",**args),response)
+            self.assertEqual(len(self.effects),dispatches)
+        self.rows(HUMAN.id)[1]=self.item(1,out=False)
+        for failure,expected in (("effect_rejected","provider_rejected"),
+                                  ("pointer_readback_rejected","outcome_unknown")):
+            self.failure,self.rejection=failure,errors.MaxIdInvalidError
+            self.effects.clear()
+            self.pointers[HUMAN.id]=0
+            args={"max_story_id":1,"operation_id":failure+"-read"}
+            response=await self.call("human","story_mark_read",**args)
+            self.assertEqual(response["outcome"],expected,response)
+            self.assertEqual(response["error"]["provider_error"],"MaxIdInvalidError",response)
+            self.assertEqual(len(self.effects),1)
+            self.assertEqual(await self.call("human","story_mark_read",**args),response)
+            self.assertEqual(len(self.effects),1)
+
+    async def test_read_pointer_checks_selected_and_affected_range(self):
+        marked=peer_id(CHANNEL)
+        related=peer_id(OTHER_CHANNEL)
+        rows=self.rows(marked)
+        rows[1]=self.item(1,from_id=types.PeerChannel(OTHER_CHANNEL.id))
+        rows[2]=self.item(2,from_id=types.PeerUser(HUMAN.id),min=True)
+        rows[3]=types.StoryItemSkipped(3,NOW,NOW+dt.timedelta(days=1))
+        rows[4]=self.item(4,from_id=types.PeerChannel(OTHER_CHANNEL.id))
+        self.pointers[marked]=1
+        self.core.accounts["alice"].ai_access=AccountAccess(mode="custom_access",
+             methods=["story_mark_read","operation"],peer_ids=[marked])
+        # Both the exact selection and an intervening active story must
+        # obey the already-approved related-peer contract.
+        for maximum in (2,3):
+            denied=await self.call("channel","story_mark_read",
+                max_story_id=maximum,operation_id=f"denied-{maximum}")
+            self.assertFalse(denied["ok"],denied)
+            self.assertEqual(denied["error"]["kind"],"authority_peer_denied",denied)
+            self.assertEqual(denied["outcome"],"not_submitted",denied)
+        self.assertEqual(self.effects,[])
+        self.assertEqual(self.pointers[marked],1)
+
+        self.core.accounts["alice"].ai_access=AccountAccess(mode="custom_access",
+             methods=["story_mark_read","operation"],peer_ids=[marked,HUMAN.id])
+        args={"max_story_id":3,"operation_id":"allowed"}
+        response=await self.call("channel","story_mark_read",**args)
+        result=self.result(response)
+        self.assertEqual(result["max_read_id"],3)
+        self.assertEqual(result["affected_peer_ids"],[HUMAN.id])
+        self.assertEqual(response["progress"]["affected_peer_ids"],[HUMAN.id])
+        self.assertEqual(len(self.effects),1)
+        self.assertEqual(self.effects[0].max_id,3)
+        self.assertEqual(await self.call("channel","story_mark_read",**args),response)
+        # A previously read story outside the newly affected range, or a
+        # later story, does not impose an additional peer prerequisite.
+        self.core.accounts["alice"].ai_access=AccountAccess(mode="custom_access",
+             methods=["story_mark_read","operation"],peer_ids=[marked])
+        again=self.result(await self.call("channel","story_mark_read",max_story_id=3,
+                                                operation_id="already"))
+        self.assertEqual(again["transition"],"already_in_requested_state")
+        self.assertEqual(len(self.effects),1)
+        for method,payload in (("story_mark_read",args),("operation",{"operation_id":"allowed"})):
+            denied=await self.call("channel",method,**payload)
+            self.assertEqual(denied["error"]["kind"],"authority_peer_denied",denied)
+            self.assertNotIn("result",denied)
+        self.assertEqual(len(self.effects),1)
+        self.assertNotIn(related,result["affected_peer_ids"])
+
+    async def test_read_pointer_retained_scenario_and_unknown_outcome_authority(self):
+        marked=peer_id(CHANNEL)
+        rows=self.rows(marked)
+        rows[1]=self.item(1,from_id=types.PeerUser(HUMAN.id))
+        rows[2]=self.item(2)
+        scope={**SCOPE,"target":"channel"}
+        plan={"run_id":"story-pointer","steps":[step("mark","story_mark_read",
+            {"max_story_id":1},scope)]}
+        run=await self.core.dispatch("scenario_run",plan)
+        self.assertTrue(run["ok"],run)
+        response=run["steps"][0]["response"]
+        self.assertEqual(response["result"]["affected_peer_ids"],[HUMAN.id])
+        self.assertEqual(response["progress"]["affected_peer_ids"],[HUMAN.id])
+        self.assertEqual(await self.core.dispatch("scenario_run",plan),run)
+        # An uncertain post-dispatch response must retain the submitted
+        # related identities even without a successful result.
+        rows[2].from_id=types.PeerUser(HUMAN.id)
+        self.effects.clear()
+        self.failure,self.rejection="pointer_readback_rejected",errors.MaxIdInvalidError
+        args={"max_story_id":2,"operation_id":"pointer-unknown"}
+        unknown=await self.call("channel","story_mark_read",**args)
+        self.assertEqual(unknown["outcome"],"outcome_unknown",unknown)
+        self.assertEqual(unknown["progress"]["affected_peer_ids"],[HUMAN.id])
+        self.assertEqual(await self.call("channel","story_mark_read",**args),unknown)
+        self.core.accounts["alice"].ai_access=AccountAccess(mode="custom_access",
+            methods=["story_mark_read","operation","scenario_run","scenario_status"],peer_ids=[marked])
+        for method,payload in (("scenario_run",plan),("scenario_status",{"run_id":plan["run_id"]})):
+            denied=await self.core.dispatch(method,payload)
+            self.assertEqual(denied["error"]["kind"],"authority_peer_denied",denied)
+        for op in (response["operation_id"],args["operation_id"]):
+            denied=await self.call("channel","operation",operation_id=op)
+            self.assertEqual(denied["error"]["kind"],"authority_peer_denied",denied)
+            self.assertNotIn("result",denied)
+        self.assertEqual(len(self.effects),1)
+
+    async def test_empty_fetchable_viewers_are_not_zero_historical_views(self):
+        self.failure="viewer_history_unavailable"
+        page=self.result(await self.call("saved","story_interactions_list",story_id=1))
+        self.assertTrue(page["complete"])
+        self.assertEqual(page["interactions"],[])
+        self.assertEqual(page["total"],0)
+        self.assertEqual(page["views_count"],9)
+        self.assertEqual(self.client.call_count,1)
+        self.assertEqual(self.effects,[])

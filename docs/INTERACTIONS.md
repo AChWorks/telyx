@@ -79,8 +79,12 @@ the selected story owner, never the ordinary message-ID namespace.
 - `story_views_read` returns available aggregate counts;
   `story_interactions_list` returns personal-story viewers or channel
   reactions, not a claim to a full channel-viewer inventory. Follow
-  `next_offset` unchanged. Explicit related peers and retained results
-  remain subject to the existing account/peer grant.
+  `next_offset` unchanged. Here `complete` concerns the provider-fetchable
+  interaction rows, not all historical viewer identities: an empty complete
+  page may coexist with a nonzero view count. Use `story_views_read` for
+  aggregate counts and the native `has_viewers` indication when needed.
+  Explicit related peers and retained results remain subject to the
+  existing account/peer grant.
 - `story_send` accepts a photo or video from the existing inline-base64
   or complete scoped artifact source. Supply ordered `privacy_rules`
   explicitly for a personal story. For a channel/supergroup use
@@ -105,7 +109,10 @@ the selected story owner, never the ordinary message-ID namespace.
   The returned digest and size describe the downloaded bytes, not a
   promise that Telegram retained the original uploaded bytes.
 - `story_mark_read` explicitly advances the selected peer's read pointer
-  through an active story. `story_record_view` is a separate deliberate
+  through an active story. The selected story and observed newly affected
+  range must satisfy the existing related-peer grant; missing optional
+  details on skipped/minimal stories do not by themselves prevent an
+  authorized transition. `story_record_view` is a separate deliberate
   native effect after viewing; its acknowledgement does not establish a
   counter increment. Neither action is implicit in fetching content.
 

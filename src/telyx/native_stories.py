@@ -83,6 +83,16 @@ def related_ids(row):
     return ids
 
 
+def read_range_related_ids(rows, prior, maximum):
+    # ReadStories advances a peer-wide pointer through maximum. Include
+    # the selected story and all observed newly affected active stories,
+    # but not unrelated older/already-read or later stories. Skipped and
+    # minimal representations contribute only identities actually known.
+    return {mid for row in rows
+            if row["story_id"] == maximum or (prior or 0) < row["story_id"] <= maximum
+            for mid in related_ids(row)}
+
+
 def visible_rows(rows, authorize):
     visible = []
     affected = set()
@@ -398,27 +408,37 @@ async def change_story(client, entity, actor, req, method, check, authorize, pro
     result = {"marked_id": marked, "basis": "native_story"}
     if method == "story_mark_read":
         rows, prior = await active(client, peer, native, check)
-        if prior is not None and prior >= req.max_story_id:
-            return {**result, "max_read_id": prior, "transition": "already_in_requested_state"}
-        if not any(row["story_id"] == req.max_story_id and row["state"] in ("available", "partial", "skipped") for row in rows):
+        already_read = prior is not None and prior >= req.max_story_id
+        if not already_read and not any(row["story_id"] == req.max_story_id and row["state"] in ("available", "partial", "skipped") for row in rows):
             raise TelyxError("story_read_selection_unavailable")
-        request = functions.stories.ReadStoriesRequest(native, req.max_story_id)
+        affected = read_range_related_ids(rows, prior, req.max_story_id)
+        for mid in affected:
+            authorize(mid)
         authorize()
+        if already_read:
+            return {**result, "max_read_id": prior, "transition": "already_in_requested_state",
+                    "affected_peer_ids": sorted(affected)}
+        request = functions.stories.ReadStoriesRequest(native, req.max_story_id)
         check()
-        progress({"stage": STORY_SUBMISSION_STAGE, "max_story_id": req.max_story_id})
+        receipt = {"max_story_id": req.max_story_id, "affected_peer_ids": sorted(affected)}
+        progress({"stage": STORY_SUBMISSION_STAGE, **receipt})
         ack = await client(request)
         try:
             check()
             if not isinstance(ack, list) or any(type(i) is not int or not 0 < i <= req.max_story_id for i in ack):
                 raise TelyxError("story_read_ack_unconfirmed")
-            progress({"stage": "native_story_read_ack", "max_story_id": req.max_story_id})
-            _, after = await active(client, peer, native, check)
+            progress({"stage": "native_story_read_ack", **receipt})
+            after_rows, after = await active(client, peer, native, check)
             if after is None or after < req.max_story_id:
                 raise TelyxError("story_read_pointer_unconfirmed")
+            affected.update(read_range_related_ids(after_rows, prior, req.max_story_id))
+            for mid in affected:
+                authorize(mid)
             authorize()
         except Exception as exc:
             raise native_readback_error("story_readback_unconfirmed", exc) from None
-        return {**result, "max_read_id": after, "transition": "requested_state_verified"}
+        return {**result, "max_read_id": after, "transition": "requested_state_verified",
+                "affected_peer_ids": sorted(affected)}
 
     if method != "story_record_view":
         owner_required(peer)

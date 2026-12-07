@@ -334,6 +334,15 @@ def provider_error(exc, *, membership_effect=False, profile_effect=False, contac
     if phonebook_effect:
         definitive += (errors.PhoneNumberInvalidError, errors.ContactIdInvalidError,
                        errors.FirstNameInvalidError, errors.TakeoutInitDelayError)
+    if story_effect:
+        # Telethon's generated exceptions inherit generic BAD_REQUEST /
+        # FORBIDDEN messages. Recognize the SDK types for the documented
+        # story rejections, in addition to the identifier fallback below.
+        definitive += (errors.ChannelInvalidError, errors.ChatAdminRequiredError,
+                       errors.ImageProcessFailedError, errors.MediaCaptionTooLongError,
+                       errors.MediaEmptyError, errors.PhotoInvalidDimensionsError,
+                       errors.PremiumAccountRequiredError, errors.ReactionInvalidError,
+                       errors.MaxIdInvalidError)
     # New native error identifiers can precede generated SDK classes.
     # Keep exact documented rejection identifiers, not arbitrary provider text.
     topic_error=(getattr(exc,"message",None) if isinstance(exc,errors.RPCError)
@@ -354,7 +363,10 @@ def provider_error(exc, *, membership_effect=False, profile_effect=False, contac
                  (story_identifier in ("BOOSTS_REQUIRED","STORIES_TOO_MUCH","STORY_PERIOD_INVALID",
                    "STORY_ID_INVALID","STORY_NOT_MODIFIED","PREMIUM_ACCOUNT_REQUIRED","CHAT_ADMIN_REQUIRED",
                    "MEDIA_CAPTION_TOO_LONG","MEDIA_EMPTY","MEDIA_FILE_INVALID","MEDIA_TYPE_INVALID",
-                   "IMAGE_PROCESS_FAILED","PHOTO_INVALID_DIMENSIONS","VIDEO_DURATION_INVALID")
+                   "IMAGE_PROCESS_FAILED","PHOTO_INVALID_DIMENSIONS","VIDEO_DURATION_INVALID",
+                   "CHANNEL_INVALID","PEER_ID_INVALID","REACTION_INVALID","MAX_ID_INVALID",
+                   "STORIES_NEVER_CREATED","STORY_ID_EMPTY","MEDIA_VIDEO_STORY_MISSING","VENUE_ID_INVALID",
+                   "BOT_ACCESS_FORBIDDEN","BUSINESS_CONNECTION_INVALID")
                   or re.fullmatch(r"STORY_SEND_FLOOD_(WEEKLY|MONTHLY)_[0-9]+",story_identifier))
                  else None)
     error = {"kind": "provider_rejected" if isinstance(exc, definitive) or topic_error or appearance_error or transcription_error or story_error else "outcome_unknown",
