@@ -642,6 +642,8 @@ not a safe invitation to repeat an effect with a new operation ID.
 | account_entitlements_read, account_premium_options | Verified own Premium status, observed native config flags/limits/features and subscription options; no purchases or eligibility inferred from missing fields |
 | account_stars_balance, account_stars_transactions, account_stars_subscriptions | Exact Stars/nanos, directional native pages, receipt digest references, subscription status and continuation; absent vectors are not treated as complete |
 | account_stars_topup_options, account_premium_gift_options, account_star_gifts_catalog | Native catalog and prices (currency minor units or Stars); no purchase, redemption or transfer |
+| account_star_gifts_inventory | Owned/received gifts, native continuation, individual receipt references, hidden/refunded status and scoped sender metadata |
+| paid_message_revenue_read | Exact user or verified seller Monoforum thread; native non-refunded Stars spent, not net settlement |
 | account_autosave_read, account_autosave_set, account_ringtones_list | Native autosave defaults and exact peer exceptions; patch one scope with readback, and list sound metadata without file references |
 | account_profile_photos_list, account_profile_photo_upload, account_profile_photo_select, account_profile_photo_delete | Own current/fallback profile and paged photo/video inventory; upload with kind, fallback and optional video_start_ts; select or delete an exact photo_id with native readback |
 | account_ringtone_upload, account_ringtone_remove | Upload/save with filename and mime_type, verify the original or provider-converted document_id; remove an exact saved sound with verified absence |
@@ -676,8 +678,8 @@ Saved-sound upload/removal does not implicitly change notification selection;
 use the explicit notification patch above.
 
 Stars and Premium inspection does not perform financial effects. Existing
-peer grants apply to transaction counterparties, affiliates, subscriptions
-and autosave exceptions, including retained scenario evidence. Native
+peer grants apply to transaction counterparties, affiliates, subscriptions,
+received gift senders and autosave exceptions, including retained scenario evidence. Native
 autosave, saved-ringtone, emoji-status and Stars balance notifications are
 journal observations requiring readback, not proof of a requested mutation.
 Provider entitlement and acceptance are independent from local contract

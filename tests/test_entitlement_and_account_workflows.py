@@ -91,6 +91,16 @@ class NativeAccountWorkflows(context.ContextFixture, unittest.IsolatedAsyncioTes
                 return [types.StarsTopupOption(100,"USD",200,store_product="private-product")]
             if isinstance(req,functions.payments.GetPremiumGiftCodeOptionsRequest):
                 return [types.PremiumGiftCodeOption(1,3,"USD",1200)]
+            if isinstance(req,functions.payments.GetSavedStarGiftsRequest):
+                self.assertIsInstance(req.peer,types.InputPeerSelf)
+                self.assertTrue(req.exclude_hosted)
+                return types.payments.SavedStarGifts(2,[
+                    types.SavedStarGift(STAMP,types.StarGift(12,doc,100,50),msg_id=81,
+                        from_id=types.PeerUser(HUMAN),unsaved=True,
+                        message=types.TextWithEntities("private-gift-message",[])),
+                    types.SavedStarGift(STAMP,types.StarGift(12,doc,100,50),msg_id=82,
+                        from_id=types.PeerChannel(OTHER.id))] if not req.offset else [],[],[],
+                    next_offset="next-gifts" if not req.offset else None)
             if isinstance(req,functions.payments.GetStarGiftsRequest):
                 return types.payments.StarGifts(1,[types.StarGift(12,doc,100,50,limited=True,
                                                                availability_remains=3)],[],[])
@@ -167,6 +177,27 @@ class NativeAccountWorkflows(context.ContextFixture, unittest.IsolatedAsyncioTes
         self.assertTrue(calls[-1].missing_balance)
         self.assertEqual(result["result"]["subscriptions_missing_balance"],4)
         self.assertTrue(result["result"]["subscriptions"][0]["canceled"])
+
+    async def test_owned_gifts_identity_pagination_and_authority(self):
+        state,calls,writes=self.fixture()
+        r=await self.call("account_star_gifts_inventory")
+        self.assertTrue(r["ok"],r)
+        row=r["result"]
+        self.assertEqual(row["next_offset"],"next-gifts")
+        self.assertEqual([gift["receipt_ref"] for gift in row["gifts"]],["message:81","message:82"])
+        self.assertEqual(row["gifts"][0]["gift_id"],row["gifts"][1]["gift_id"])
+        self.assertTrue(row["gifts"][0]["hidden_from_profile"])
+        self.assertNotIn("private-gift-message",json.dumps(r))
+        last=await self.call("account_star_gifts_inventory",offset=row["next_offset"])
+        self.assertTrue(last["result"]["complete"])
+        self.assertEqual(last["result"]["gifts"],[])
+        self.grant("custom_access",methods=["account_star_gifts_inventory"],peer_ids=[HUMAN])
+        filtered=await self.call("account_star_gifts_inventory")
+        self.assertTrue(filtered["ok"],filtered)
+        self.assertTrue(filtered["result"]["peer_selection_partial"])
+        self.assertEqual(len(filtered["result"]["gifts"]),1)
+        self.assertEqual(filtered["result"]["next_offset"],"next-gifts")
+        self.assertEqual(writes,[])
 
     async def test_native_identity_page_completeness_and_provider_filtering(self):
         state,calls,writes=self.fixture()

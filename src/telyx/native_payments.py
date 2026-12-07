@@ -4,12 +4,13 @@
 # Additional attribution terms: see NOTICE.
 
 """Read native invoice payment forms without exposing credentials or buying anything."""
-from telethon import functions, types
+from telethon import functions, types, utils
 
 from .config import TelyxError
 from .bot_api import redact_json
 from .message_content import redact_projected_links
-from .native_routing import message_route
+from .native_routing import message_route, monoforum_route
+from .peers import describe_peer
 
 
 def safe_form_result(value):
@@ -83,3 +84,32 @@ async def read_invoice_form(client,entity,actor,req,check,authorize):
     return safe_form_result({**base,"merchant_bot_id":form.bot_id,"form_invoice":projected,
                       "form_available":True,"message_form_matches":matching,
                       "receipt_available":False,"basis":"native_payment_form"})
+
+async def read_paid_message_revenue(client,entity,actor,req,check,authorize):
+    peer=describe_peer(entity,actor_id=actor)
+    authorize(peer.marked_id)
+    affected={peer.marked_id}
+    parent=None
+    if peer.kind=="monoforum":
+        route=await monoforum_route(client,entity,actor,req.thread_peer_id,check,authorize)
+        if route.subject is None:
+            raise TelyxError("paid_message_revenue_requires_seller_thread")
+        user=utils.get_input_user(route.subject)
+        parent=route.input_peer
+        affected.add(route.thread_peer_id)
+        buyer=route.thread_peer_id
+    else:
+        if req.thread_peer_id is not None or peer.kind not in ("user","bot"):
+            raise TelyxError("paid_message_revenue_user_required")
+        user=utils.get_input_user(entity)
+        buyer=peer.marked_id
+    value=await client(functions.account.GetPaidMessagesRevenueRequest(user,parent_peer=parent))
+    check()
+    for mid in affected:
+        authorize(mid)
+    if (not isinstance(value,types.account.PaidMessagesRevenue) or
+            type(value.stars_amount) is not int or value.stars_amount<0):
+        raise TelyxError("paid_message_revenue_unconfirmed")
+    return {"marked_id":peer.marked_id,"sender_id":buyer,
+            "total_nonrefunded_spent_stars":value.stars_amount,"settlement_verified":False,
+            "affected_peer_ids":sorted(affected),"basis":"native_paid_messages_revenue"}
