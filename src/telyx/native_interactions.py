@@ -808,12 +808,19 @@ async def prepare_moderate_delete(client,entity,actor,req,check,authorize,progre
                        or not route.belongs(m) for m,mid in zip(rows,ids))):
             raise TelyxError("moderation_message_scope_mismatch",effect_dispatched=False)
         return rows
-    await permission()
+    if route.peer.kind=="monoforum":
+        # message_route already verified the native linked-broadcast role.
+        if route.parent_id is None:
+            raise TelyxError("native_moderation_right_unavailable",effect_dispatched=False)
+    else:
+        await permission()
     await selected(req.message_ids)
 
     async def invoke():
-        await permission()
-        await selected(req.message_ids)
+        # Check the full selection before a multi-batch effect. For a
+        # single batch the immediately following check is the same check.
+        if len(req.message_ids)>100:
+            await selected(req.message_ids)
         removed=[]
         # The native deletion window is a transport batch, not a quota.
         for start in range(0,len(req.message_ids),100):
@@ -821,6 +828,7 @@ async def prepare_moderate_delete(client,entity,actor,req,check,authorize,progre
             try:
                 await permission()
                 await selected(ids)
+                route.authorize(authorize)
                 response=await client.delete_messages(entity,ids,revoke=True)
             except Exception as exc:
                 if removed:
