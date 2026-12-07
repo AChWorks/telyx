@@ -34,7 +34,13 @@ class ForumManagementTests(ContextFixture, unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(req.q,"Fixture")
                 keys=list(rows)
                 start=keys.index(req.offset_topic)+1 if req.offset_topic else 0
-                page=[rows[k] for k in keys[start:start+req.limit]]
+                size=req.limit+1 if mode in ("overreturned", "overreturned_wrong_peer", "overreturned_duplicate") else req.limit
+                page=[rows[k] for k in keys[start:start+size]]
+                if len(page)>req.limit:
+                    if mode=="overreturned_wrong_peer":
+                        page[-1].peer=types.PeerChannel(OTHER_CHANNEL.id)
+                    if mode=="overreturned_duplicate":
+                        page[-1]=page[0]
                 messages=[types.Message(t.top_message,peer,date=STAMP) for t in page]
                 if mode=="missing_cursor":
                     messages=[]
@@ -142,6 +148,53 @@ class ForumManagementTests(ContextFixture, unittest.IsolatedAsyncioTestCase):
         self.assertTrue(r["ok"],r)
         self.assertFalse(r["result"]["complete"])
         self.assertEqual(r["result"]["reason"],"forum_topic_cursor_unavailable")
+
+    async def test_provider_overreturned_topics_keep_logical_page_boundary(self):
+        # Dedicated Main/Test forums exceeded a native window of one;
+        # full reads showed two topics. Keep the logical page and offset.
+        _,calls=self.fixture("overreturned",count=2)
+        first=await self.call("supergroup","topic_list",query="Fixture",limit=1)
+        self.assertTrue(first["ok"],first)
+        self.assertEqual([t["topic_id"] for t in first["result"]["topics"]],[2])
+        self.assertFalse(first["result"]["complete"])
+        self.assertEqual(first["result"]["next_offset"],1)
+        second=await self.call("supergroup","topic_list",query="Fixture",limit=1,
+                               offset=first["result"]["next_offset"])
+        self.assertTrue(second["ok"],second)
+        self.assertEqual([t["topic_id"] for t in second["result"]["topics"]],[3])
+        self.assertTrue(second["result"]["complete"])
+        self.assertIsNone(second["result"]["next_offset"])
+        full=await self.call("supergroup","topic_list",query="Fixture",limit=2)
+        self.assertEqual(full["result"]["topics"],first["result"]["topics"]+second["result"]["topics"])
+        self.assertEqual([c.limit for c in calls],[1,2,2])
+
+    async def test_overreturned_native_windows_preserve_cursor_and_skip(self):
+        _,calls=self.fixture("overreturned",count=205)
+        result=await self.call("supergroup","topic_list",query="Fixture",offset=99,limit=3)
+        self.assertTrue(result["ok"],result)
+        self.assertEqual([t["topic_id"] for t in result["result"]["topics"]],[101,102,103])
+        self.assertFalse(result["result"]["complete"])
+        self.assertEqual(result["result"]["next_offset"],102)
+        self.assertEqual([(c.offset_topic,c.limit) for c in calls],[(0,100),(102,1)])
+        tail=await self.call("supergroup","topic_list",query="Fixture",offset=203,limit=5)
+        self.assertTrue(tail["ok"],tail)
+        self.assertEqual([t["topic_id"] for t in tail["result"]["topics"]],[205,206])
+        self.assertTrue(tail["result"]["complete"])
+
+    async def test_overreturned_topics_do_not_hide_unverified_native_rows(self):
+        for mode in ("overreturned_wrong_peer","overreturned_duplicate"):
+            with self.subTest(mode=mode):
+                _,calls=self.fixture(mode,count=2)
+                r=await self.call("supergroup","topic_list",query="Fixture",limit=1)
+                if mode=="overreturned_wrong_peer":
+                    self.assertFalse(r["ok"],r)
+                    self.assertEqual(r["error"]["kind"],"forum_topic_identity_mismatch")
+                else:
+                    self.assertTrue(r["ok"],r)
+                    self.assertFalse(r["result"]["complete"])
+                    self.assertEqual(r["result"]["reason"],"forum_topic_snapshot_incomplete")
+                    self.assertIsNone(r["result"]["next_offset"])
+                self.assertEqual(len(calls),1)
 
     async def test_uncertain_creation_never_repeated(self):
         for mode in ("lost","readback","wrong_ack","wrong_peer"):
