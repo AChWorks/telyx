@@ -336,7 +336,10 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         with patch("telyx.mcp_adapter.request", new_callable=AsyncMock) as invoke:
             invoke.return_value = {"ok": True, "result": "synthetic"}
             state = Path("/unused-private-test")
-            async with Client(make_mcp(state)) as client:
+            server = make_mcp(state)
+            self.assertIn('telyx_capabilities {"method":"capabilities"}',
+                          server.create_initialization_options().instructions)
+            async with Client(server) as client:
                 tools = await client.list_tools()
                 self.assertEqual({tool.name for tool in tools.tools},
                                  {"telyx_status", "telyx_capabilities", "telyx_identity", "telyx_history",
@@ -412,6 +415,7 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                 for tool in tools.tools:
                     method = tool.name.removeprefix("telyx_")
                     self.assertEqual(tool.output_schema, {"type": "object", "additionalProperties": True})
+                    self.assertEqual(tool.description, PUBLIC_METHODS[method].description)
                     if method in models:
                         self.assertEqual(tool.input_schema, method_schema(PUBLIC_METHODS[method]))
                 scope = {"network": "main", "account": "a", "target": "b"}
@@ -654,7 +658,22 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                     list_result = await core.dispatch("scenario_list", list_args)
                     self.assertIn("typed-assertion", [row["run_id"] for row in list_result["result"]["runs"]])
                     self.assertEqual((await local.post("/v1/scenario_list", json=list_args)).json(), list_result)
+                    discovery_cases = []
+                    for payload, selected in (
+                        ({"query": "list uncertain operations"}, "operation_list"),
+                        ({"query": "send file to bot"}, "send_media"),
+                        ({"method": "capabilities"}, "capabilities"),
+                    ):
+                        direct = await core.dispatch("capabilities", payload)
+                        self.assertTrue(direct["ok"], direct)
+                        self.assertEqual(direct["result"]["actions"][0]["method"], selected)
+                        self.assertEqual(direct["result"]["replay"], full["replay"])
+                        self.assertNotIn("input_schema", direct["result"]["actions"][0])
+                        self.assertEqual((await local.post("/v1/capabilities", json=payload)).json(), direct)
+                        discovery_cases.append(("capabilities", payload, direct))
+                    self.assertEqual(len(discovery_cases[-1][2]["result"]["actions"]), 1)
                     reads = [("capabilities", search_args, search_result),
+                             *discovery_cases,
                              ("scenario_list", list_args, list_result),
                              ("capabilities", cap_args, capabilities),
                              ("scenario_run", typed_plan, typed_result)]
@@ -774,6 +793,7 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                         for method, payload, expected_result in (
                             ("capabilities", setting_args, setting_result),
                             ("capabilities", search_args, search_result),
+                            *discovery_cases,
                             ("scenario_list", list_args, await core.dispatch("scenario_list", list_args)),
                             ("capabilities", cap_args, capabilities),
                             ("scenario_run", typed_plan, typed_result),

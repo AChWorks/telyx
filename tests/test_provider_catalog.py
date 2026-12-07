@@ -196,6 +196,45 @@ class CatalogTests(unittest.TestCase):
         self.assertIn("webhook", inspect["bot_settings"])
         self.assertEqual(search_methods("set webhook")[0], "bot_configure")
 
+    def test_practical_bot_qa_and_recovery_discovery(self):
+        # Real task queries observed on hosted v0.4.0. The canonical
+        # descriptions must direct the Agent to the actual read/write role.
+        queries = (
+            ("poll bot updates", "bot_actor_updates_capture", "read"),
+            ("read webhook delivery errors", "bot_inspect", "read"),
+            ("list failed scenarios", "scenario_list", "read"),
+            ("list uncertain operations", "operation_list", "read"),
+            ("get operation status", "operation", "read"),
+            ("wait for a bot reply", "wait_event", "read"),
+            ("send file to bot", "send_media", "message_mutation"),
+            ("get account identity", "account_identity", "read"),
+            ("set localized bot commands", "bot_configure", "bot_mutation"),
+            ("get current replay prefix", "capabilities", "read"),
+            ("send file as bot", "bot_actor_send_media", "bot_mutation"),
+        )
+        for query, method, effect in queries:
+            with self.subTest(query=query):
+                result = describe_methods(Capabilities(query=query), {})
+                actions = result["actions"]
+                self.assertTrue(actions, result)
+                self.assertEqual(actions[0]["method"], method, actions)
+                self.assertEqual(actions[0]["effect"], effect)
+                self.assertNotIn("input_schema", actions[0])
+                exact = describe_methods(Capabilities(method=method, include_schema=True), {})
+                self.assertEqual(len(exact["actions"]), 1)
+                self.assertEqual(exact["actions"][0]["input_schema"], method_schema(PUBLIC_METHODS[method]))
+                if PUBLIC_METHODS[method].scenario:
+                    self.assertEqual(search_methods(query, scenario=True)[0], method)
+        # A list is not a single-operation read. Account and target scopes
+        # remain separately discoverable rather than guessing the user's scope.
+        self.assertTrue({"operation_list", "account_operation_list"} <=
+                        set(search_methods("list uncertain operations")))
+        self.assertTrue({"operation", "account_operation"} <=
+                        set(search_methods("get operation status")))
+        self.assertEqual(search_methods("account_operation_list")[0], "account_operation_list")
+        self.assertEqual(search_methods("bot_actor_updates_peek")[0], "bot_actor_updates_peek")
+        self.assertEqual(search_methods("bot_actor_updates_ack")[0], "bot_actor_updates_ack")
+
     def test_read_synonym_fallback_uses_effect_not_incidental_mutation_text(self):
         entries=[("reader","inventory_read","List devices",True),
                  ("writer","device_read_state","Mark device state as read",False)]

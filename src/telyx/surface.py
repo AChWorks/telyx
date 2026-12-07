@@ -30,7 +30,7 @@ PUBLIC_METHODS = {
     "scenario_matrix_run": MethodContract(ScenarioMatrixRequest, "Run explicit fixture/scope cases through the ordinary scenario journal; recover each original run ID.", "scenario"),
     "scenario_cancel": MethodContract(ScenarioStatus,"Cancel a running scenario cooperatively by exact run ID; drain in-flight effects and run explicitly declared cleanup.", "local_write"),
     "scenario_status": MethodContract(ScenarioStatusRequest, "Inspect failed test or current scenario status by run ID, with durable step results; no execution."),
-    "scenario_list": MethodContract(ScenarioList, "List recorded scenarios, including active runs, with status, scope and pagination; no Telegram call."),
+    "scenario_list": MethodContract(ScenarioList, "List recorded scenarios by status (including failed scenarios and active runs), scope and pagination; no Telegram call."),
 }
 
 

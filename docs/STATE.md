@@ -119,7 +119,8 @@ verified evidence exists.
 scope and intent continue to replay unchanged, even from an earlier
 generation. Once cleanup retires operation or scenario evidence, it
 atomically installs a new unpredictable ID prefix. Discover it with
-`capabilities` (result.replay.new_id_prefix). Prefix each **new intended**
+`capabilities` with `{"method":"capabilities"}` (result.replay.new_id_prefix;
+no full inventory is needed). Prefix each **new intended**
 operation ID or new scenario run ID with that exact string and append
 your own unique suffix; the prefix is empty before the first retirement.
 The interactive terminal automatically does this for newly generated
