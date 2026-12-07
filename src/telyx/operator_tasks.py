@@ -143,6 +143,15 @@ TOPICS = (
     ("Set / clear user-thread draft","monoforum_draft_set"),("Mark / unmark user thread unread","monoforum_unread_set"),
 )
 INTERACTIONS = (
+    ("Check native story publication eligibility","story_can_send"),
+    ("List active stories","story_active_list"),("List owned archived stories","story_archive_list"),
+    ("List profile-pinned stories","story_pinned_list"),("Read exact story","story_read"),
+    ("Read story views and reactions","story_views_read"),("List story viewers / channel reactions","story_interactions_list"),
+    ("Download story media to artifact","story_download_artifact"),
+    ("Publish photo / video story","story_send"),("Edit story caption / audience","story_edit"),
+    ("Replace story media","story_edit_media"),("Pin / unpin story","story_pin_set"),
+    ("Delete exact story","story_delete"),("Mark stories read through exact ID","story_mark_read"),
+    ("Record an explicitly viewed story","story_record_view"),
     ("Query inline bot for selected chat","inline_query_read"),
     ("Send retained inline result","inline_result_send"),
     ("Start bot with deep-link parameter","bot_start"),("Share selected peers with request button","bot_share_peers"),
@@ -258,6 +267,10 @@ BOT_ACTOR = (
 )
 
 CONSEQUENCES = {
+    "story_send":"Publish a real photo/video story as the selected owner, with the explicit audience and expiry.",
+    "story_delete":"Permanently delete the selected story from the selected owner.",
+    "story_mark_read":"Advance Telegram's story read pointer through the selected active story.",
+    "story_record_view":"Record a native view of the exact story after viewing; do not use as a passive read.",
     "bot_actor_updates_ack":"Acknowledge this exact captured queue prefix in Telegram. Captured Journal events remain. Use only when you own polling.",
     "bot_actor_delete":"Delete the selected native Bot API message in the specified chat.",
     "bot_actor_ephemeral_delete":"Delete the selected native ephemeral message for its exact chat and receiver.",

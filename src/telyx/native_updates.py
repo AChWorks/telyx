@@ -48,6 +48,7 @@ SUPPORTED_UPDATES=(
     types.UpdateSavedDialogPinned,types.UpdatePinnedSavedDialogs,types.UpdateSavedReactionTags,
     types.UpdatePeerSettings,types.UpdatePaidReactionPrivacy,types.UpdateContactsReset,
     types.UpdateNewEphemeralMessage,types.UpdateEditEphemeralMessage,types.UpdateDeleteEphemeralMessages,
+    types.UpdateStory,types.UpdateReadStories,
 )
 
 def native_stamp(value):
@@ -129,7 +130,17 @@ def normalize(update,actor):
         if marked is not None:
             value["marked_id"]=marked
         return marked,redact_json(value)
-    if isinstance(update,(types.UpdateNewEphemeralMessage,types.UpdateEditEphemeralMessage)):
+    if isinstance(update,types.UpdateStory):
+        item=update.story
+        if not isinstance(item,(types.StoryItem,types.StoryItemSkipped,types.StoryItemDeleted)) or type(item.id) is not int or item.id<=0:
+            raise ValueError("invalid native story observation")
+        yield row(peer_id(update.peer),"story_deleted" if isinstance(item,types.StoryItemDeleted) else "story_changed",
+                  story_id=item.id,representation=type(item).__name__,readback_required=True)
+    elif isinstance(update,types.UpdateReadStories):
+        if type(update.max_id) is not int or update.max_id<0:
+            raise ValueError("invalid native story read pointer")
+        yield row(peer_id(update.peer),"story_read_pointer_changed",max_story_id=update.max_id,readback_required=True)
+    elif isinstance(update,(types.UpdateNewEphemeralMessage,types.UpdateEditEphemeralMessage)):
         message=update.message
         if (not isinstance(message,types.EphemeralMessage) or type(message.id) is not int
                 or type(message.receiver_id) is not int or message.receiver_id<=0):

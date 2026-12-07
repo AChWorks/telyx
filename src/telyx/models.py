@@ -1722,6 +1722,85 @@ class FileContent(StrictModel):
         return result
 
 
+class StorySelection(Scope):
+    story_id: int = Field(gt=0, le=2**31-1)
+
+
+class StoryPage(Scope):
+    offset_id: int = Field(default=0, ge=0, le=2**31-1)
+    limit: int = Field(default=50, gt=0, le=2**31-1)
+
+
+class StoryInteractionsPage(StorySelection):
+    offset: str = ""
+    limit: int = Field(default=50, gt=0, le=2**31-1)
+
+
+class StoryVideoMetadata(StrictModel):
+    duration_seconds: float = Field(gt=0, allow_inf_nan=False)
+    width: int = Field(gt=0, le=2**31-1)
+    height: int = Field(gt=0, le=2**31-1)
+
+
+class StoryMedia(FileContent):
+    kind: Literal["photo", "video"]
+    mime_type: str | None = None
+    video_metadata: StoryVideoMetadata | None = Field(default=None,
+        description="Explicit native video duration/dimensions when the SDK cannot infer them.")
+
+    @model_validator(mode="after")
+    def video_fields(self):
+        if self.kind != "video" and self.video_metadata is not None:
+            raise ValueError("video metadata belongs to video content")
+        return self
+
+
+class StorySend(Operation, StoryMedia):
+    caption: str = ""
+    entities: list[FormattingEntity] | None = None
+    privacy_rules: list[PrivacyRule] = Field(description="Explicit ordered personal story audience; [] selects the channel's native audience for a channel/supergroup.")
+    period_seconds: int | None = Field(default=None, gt=0, le=2**31-1)
+    pinned: bool = False
+    protect_content: bool = False
+
+    @model_validator(mode="after")
+    def story_caption(self):
+        validate_text_spans(self.caption,self.entities)
+        return self
+
+
+class StoryOperation(StorySelection, Operation):
+    pass
+
+
+class StoryEdit(StoryOperation):
+    caption: str | None = None
+    entities: list[FormattingEntity] | None = None
+    privacy_rules: list[PrivacyRule] | None = None
+
+    @model_validator(mode="after")
+    def changed_story(self):
+        if self.entities is not None and self.caption is None:
+            raise ValueError("caption entities require the explicit caption")
+        if self.caption is not None:
+            validate_text_spans(self.caption,self.entities)
+        if self.caption is None and self.privacy_rules is None and not hasattr(self,"filename"):
+            raise ValueError("provide an explicit caption, privacy change or replacement media")
+        return self
+
+
+class StoryEditMedia(StoryEdit, StoryMedia):
+    pass
+
+
+class StoryPin(StoryOperation):
+    pinned: bool
+
+
+class StoryMarkRead(Operation):
+    max_story_id: int = Field(gt=0, le=2**31-1)
+
+
 class ChatPhotoUpload(Operation,FileContent):
     kind: Literal["photo","video"] = "photo"
     video_start_ts: float | None = Field(default=None,ge=0,allow_inf_nan=False)
@@ -4044,6 +4123,21 @@ class MethodContract:
 # An action is registered once here; Core, API/CLI/MCP discovery, operation
 # reconciliation and scenario eligibility consume the same explicit contract.
 CORE_METHODS = {
+    "story_can_send": MethodContract(Scope, "Check native eligibility and remaining active story slots for the selected own account or channel; no publication.", scenario=True, account_wide=True),
+    "story_active_list": MethodContract(Scope, "Read selected peer active Stories and native read pointer; does not mark stories read or increment views.", scenario=True, account_wide=True),
+    "story_archive_list": MethodContract(StoryPage, "Read selected owned account/channel archived Stories with native ID continuation.", scenario=True, account_wide=True),
+    "story_pinned_list": MethodContract(StoryPage, "Read selected peer profile-pinned Stories and top-pinned IDs with native continuation.", scenario=True, account_wide=True),
+    "story_read": MethodContract(StorySelection, "Read exact story ID and available metadata in the selected owner scope without recording a view.", scenario=True, account_wide=True),
+    "story_views_read": MethodContract(StorySelection, "Read exact native story view, forward and reaction counters; no view effect.", scenario=True, account_wide=True),
+    "story_interactions_list": MethodContract(StoryInteractionsPage, "Read owned story viewers or authorized channel story reactions with native opaque continuation and scoped related peers.", scenario=True, account_wide=True),
+    "story_download_artifact": MethodContract(StorySelection, "Download permitted exact story photo/video into the existing private peer artifact storage; no view or read effect.", "local_write", scenario=True, account_wide=True),
+    "story_send": MethodContract(StorySend, "Publish a native photo/video story as the selected own account or channel, with explicit audience, caption, expiry and protection; verify native acknowledgement and readback.", "message_mutation", scenario=True, account_wide=True),
+    "story_edit": MethodContract(StoryEdit, "Edit the exact owned or administered story caption and/or personal audience; preserve omitted fields.", "message_mutation", scenario=True, account_wide=True),
+    "story_edit_media": MethodContract(StoryEditMedia, "Replace exact owned or administered story photo/video, optionally editing caption and personal audience; verify native readback.", "message_mutation", scenario=True, account_wide=True),
+    "story_pin_set": MethodContract(StoryPin, "Pin or unpin exact owned or administered story on its profile, verifying native state.", "message_mutation", scenario=True, account_wide=True),
+    "story_delete": MethodContract(StoryOperation, "Delete exact owned or administered story; verify native acknowledgement and absence.", "message_mutation", scenario=True, account_wide=True),
+    "story_mark_read": MethodContract(StoryMarkRead, "Explicitly advance the selected peer story read pointer through an exact active story ID; separate from fetching and viewing.", "message_mutation", scenario=True, account_wide=True),
+    "story_record_view": MethodContract(StoryOperation, "Explicitly record a view of one selected native story after viewing; acknowledge provider response without claiming a counter delta.", "message_mutation", scenario=True, account_wide=True),
     "capabilities": MethodContract(Capabilities, "Read current replay prefix and discover local runtime and public method contracts. Search by task words or request an exact method schema; omit filters for the full inventory. No Telegram call."),
     "account_message_effects_list": MethodContract(AccountScope, "Read native animated message effects and their actual Premium requirements.", scenario=True, account_wide=True),
     "account_entitlements_read": MethodContract(AccountScope, "Read verified own Premium flag and native purchase eligibility, feature order and applicable free/Premium limits.", scenario=True, account_wide=True),
@@ -4435,11 +4529,15 @@ PARTICIPANT_ACTIONS = PARTICIPANT_MUTATIONS | {"participant_read","participant_l
 CHAT_MUTATIONS = frozenset(
     name for name in MEMBERSHIP_MUTATIONS if name.startswith(("chat_","community_","monoforum_","invite_admin_","topic_","dialog_")))
 CHAT_ACTIONS = CHAT_MUTATIONS | {"chat_admin_log_list","chat_statistics_read","message_statistics_read","dialog_peer_settings_read","dialog_appearance_read","chat_profile_appearance_read","chat_usernames_read","chat_username_check","chat_photo_read","chat_photo_history","chat_inspect","chat_links","chat_direct_messages_read","monoforum_list","monoforum_read","monoforum_history","community_inspect","community_link_requests","community_participant_chats","invite_admin_list","invite_admin_link","invite_admin_owners","invite_admin_importers","topic_list","topic_read","dialog_read"}
-INTERACTION_READS = frozenset({"invoice_form_read","message_translate","message_read_receipts","inline_query_read","message_search","message_interaction_read","scheduled_list","chat_send_as_read","suggested_post_read"})
-INTERACTION_MUTATIONS = frozenset({"message_transcribe","message_moderate_delete","live_location_edit","live_location_stop","bot_start","bot_share_peers","inline_result_send","suggested_post_propose_free","suggested_post_propose_media_free","suggested_post_propose_payload_free","suggested_post_decide_free","quick_reply_send","chat_send_as_set","message_reactions_set","message_pin_set","poll_create","poll_vote","poll_close",
+STORY_READS = frozenset({"story_can_send", "story_active_list", "story_archive_list", "story_pinned_list",
+                         "story_read", "story_views_read", "story_interactions_list"})
+STORY_MUTATIONS = frozenset({"story_send", "story_edit", "story_edit_media", "story_pin_set",
+                             "story_delete", "story_mark_read", "story_record_view"})
+INTERACTION_READS = STORY_READS | frozenset({"invoice_form_read","message_translate","message_read_receipts","inline_query_read","message_search","message_interaction_read","scheduled_list","chat_send_as_read","suggested_post_read"})
+INTERACTION_MUTATIONS = STORY_MUTATIONS | frozenset({"message_transcribe","message_moderate_delete","live_location_edit","live_location_stop","bot_start","bot_share_peers","inline_result_send","suggested_post_propose_free","suggested_post_propose_media_free","suggested_post_propose_payload_free","suggested_post_decide_free","quick_reply_send","chat_send_as_set","message_reactions_set","message_pin_set","poll_create","poll_vote","poll_close",
                                   "scheduled_create","scheduled_create_media","scheduled_create_payload","scheduled_edit","scheduled_edit_media","scheduled_edit_payload","scheduled_cancel","scheduled_send"})
 INTERACTION_ACTIONS = INTERACTION_READS | INTERACTION_MUTATIONS
-PEER_FILE_MUTATIONS = frozenset({"chat_photo_upload","send_media","send_album","scheduled_create_media",
+PEER_FILE_MUTATIONS = frozenset({"story_send","story_edit_media","chat_photo_upload","send_media","send_album","scheduled_create_media",
                                 "scheduled_edit_media","suggested_post_propose_media_free"})
 ACCOUNT_FILE_MUTATIONS = frozenset({"quick_reply_append_media","quick_reply_edit_media",
                                     "account_profile_photo_upload","account_ringtone_upload"})
