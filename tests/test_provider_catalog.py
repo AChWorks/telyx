@@ -235,6 +235,37 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(search_methods("bot_actor_updates_peek")[0], "bot_actor_updates_peek")
         self.assertEqual(search_methods("bot_actor_updates_ack")[0], "bot_actor_updates_ack")
 
+    def test_stories_and_commerce_practical_discovery(self):
+        # Distinguish a seller ledger from purchase reconciliation and
+        # account history; discover the existing Story media artifact path.
+        queries = (
+            ("list bot Stars transactions", "bot_actor_stars_transactions", "read"),
+            ("read bot Stars transactions", "bot_actor_stars_transactions", "read"),
+            ("get bot Stars transactions", "bot_actor_stars_transactions", "read"),
+            ("show bot Stars transactions", "bot_actor_stars_transactions", "read"),
+            ("list seller transactions", "bot_actor_stars_transactions", "read"),
+            ("list account Stars transactions", "account_stars_transactions", "read"),
+            ("list user Stars transactions", "account_stars_transactions", "read"),
+            ("read paid media purchase", "bot_actor_paid_media_purchase_read", "read"),
+            ("read bot Stars balance", "bot_actor_stars_balance", "read"),
+            ("send paid media as a bot", "bot_actor_paid_media_send", "bot_mutation"),
+            ("download story media", "story_download_artifact", "local_write"),
+            ("download a story photo", "story_download_artifact", "local_write"),
+            ("download story video", "story_download_artifact", "local_write"),
+            ("read story views", "story_views_read", "read"),
+            ("list story viewers", "story_interactions_list", "read"),
+        )
+        for query, method, effect in queries:
+            with self.subTest(query=query):
+                actions = describe_methods(Capabilities(query=query), {})["actions"]
+                self.assertTrue(actions)
+                self.assertEqual(actions[0]["method"], method)
+                self.assertEqual(actions[0]["effect"], effect)
+                self.assertEqual(search_methods(query, scenario=True)[0], method)
+        # Without an actor, both valid ledger types must remain discoverable.
+        self.assertTrue({"account_stars_transactions", "bot_actor_stars_transactions"} <=
+                        set(search_methods("read Stars transactions")))
+
     def test_read_synonym_fallback_uses_effect_not_incidental_mutation_text(self):
         entries=[("reader","inventory_read","List devices",True),
                  ("writer","device_read_state","Mark device state as read",False)]
