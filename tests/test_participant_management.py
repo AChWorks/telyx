@@ -156,6 +156,10 @@ class ParticipantManagementTests(ContextFixture, unittest.IsolatedAsyncioTestCas
                 result=await self.call(target,"participant_admin_set",**args)
                 self.assertFalse(result["ok"],result)
                 self.assertEqual(result["error"]["kind"],expected)
+                outcome={"rejected":"provider_rejected","lost":"outcome_unknown"}.get(mode,"not_submitted")
+                self.assertEqual(result["outcome"],outcome)
+                if outcome=="not_submitted":
+                    self.assertFalse(result["error"]["effect_dispatched"])
                 self.assertEqual(calls.count(functions.channels.EditAdminRequest),int(mode in ("rejected","lost")))
                 self.assertEqual(await self.call(target,"participant_admin_set",**args),result)
         self.grant("custom_access",methods=["participant_admin_set"],peer_ids=[peer_id(CHANNEL)])
@@ -194,7 +198,11 @@ class ParticipantManagementTests(ContextFixture, unittest.IsolatedAsyncioTestCas
                 args={"operation_id":mode,"participant_id":HUMAN.id,"is_admin":True,"rights":{"ban_users":True}}
                 result=await self.call("channel","participant_admin_set",**args)
                 self.assertFalse(result["ok"],result)
-                self.assertEqual(result["outcome"],"provider_rejected" if mode=="rejected" else "outcome_unknown",result)
+                outcome=("provider_rejected" if mode=="rejected" else "not_submitted" if mode in ("wrong","creator")
+                         else "outcome_unknown")
+                self.assertEqual(result["outcome"],outcome,result)
+                if outcome=="not_submitted":
+                    self.assertFalse(result["error"]["effect_dispatched"])
                 self.assertEqual(await self.call("channel","participant_admin_set",**args),result)
                 self.assertEqual(calls.count(functions.channels.EditAdminRequest),
                                  0 if mode in ("wrong","creator") else 1)

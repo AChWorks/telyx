@@ -37,6 +37,8 @@ FILTERS = {
     "pinned": types.InputMessagesFilterPinned,
 }
 MESSAGE_PAGES = (types.messages.Messages, types.messages.MessagesSlice, types.messages.ChannelMessages)
+MODERATION_SUBMISSION_STAGE = "moderation_delete_submission"
+MODERATION_BATCH_SIZE = 100  # Native deletion transport window; not a total quota.
 
 
 def update_vector(response):
@@ -817,18 +819,23 @@ async def prepare_moderate_delete(client,entity,actor,req,check,authorize,progre
     await selected(req.message_ids)
 
     async def invoke():
-        # Check the full selection before a multi-batch effect. For a
-        # single batch the immediately following check is the same check.
-        if len(req.message_ids)>100:
-            await selected(req.message_ids)
+        # Revalidate the entire selection under the resource lock before
+        # dispatch. The first batch is checked just below, after permission;
+        # only the later batches need this additional upfront scope check.
+        if len(req.message_ids)>MODERATION_BATCH_SIZE:
+            await selected(req.message_ids[MODERATION_BATCH_SIZE:])
         removed=[]
-        # The native deletion window is a transport batch, not a quota.
-        for start in range(0,len(req.message_ids),100):
-            ids=req.message_ids[start:start+100]
+        for start in range(0,len(req.message_ids),MODERATION_BATCH_SIZE):
+            ids=req.message_ids[start:start+MODERATION_BATCH_SIZE]
             try:
                 await permission()
                 await selected(ids)
                 route.authorize(authorize)
+                if not removed:
+                    # Mark only the first dispatch boundary. A later failure
+                    # must retain the exact already-verified batch evidence.
+                    progress({"stage":MODERATION_SUBMISSION_STAGE,
+                              "batch_message_ids":ids,**route.fields()})
                 response=await client.delete_messages(entity,ids,revoke=True)
             except Exception as exc:
                 if removed:
@@ -839,7 +846,8 @@ async def prepare_moderate_delete(client,entity,actor,req,check,authorize,progre
                 if (not isinstance(response,(list,tuple)) or len(response)!=1
                         or not isinstance(response[0],types.messages.AffectedMessages)):
                     raise TelyxError("moderation_delete_acknowledgement_unconfirmed")
-                progress({"stage":"moderation_delete_acknowledged","acknowledged_ids":removed+ids,**route.fields()})
+                progress({"stage":"moderation_delete_acknowledged","acknowledged_ids":removed+ids,
+                          "deleted_message_ids":list(removed),**route.fields()})
                 after=await client.get_messages(entity,ids=ids)
                 check()
                 if (not isinstance(after,(list,tuple)) or len(after)!=len(ids)

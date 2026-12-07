@@ -964,7 +964,10 @@ retained `update_key`, sender, currency, total amount and canonical
 message for rejection). Check all fields against the independently known
 order. Telegram requires a response within its native ten-second window;
 use an already prepared workflow rather than a delayed interactive
-approval. Queue acknowledgement is separate. A positive checkout answer
+approval. A definitive preparation failure after reservation is recorded
+as `not_submitted` for invoice sending and checkout answers; a lost native
+response is still uncertain. Replay the same ID to inspect its retained
+outcome. Queue acknowledgement is separate. A positive checkout answer
 can enable a payment, but never proves one. Only a matching native
 `successful_payment` service update is evidence that the provider
 reported payment; compare sender/order/amount/currency and retain the

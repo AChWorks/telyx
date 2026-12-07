@@ -1220,7 +1220,7 @@ class TelegramAccount:
                 return await decide_request(client,entity,actor,req,subject,check,check_authority)
             if method=="participant_admin_set":
                 return await change_admin(client,entity,actor,req.participant_id,subject,req,
-                                          check,check_authority)
+                                          check,check_authority,progress=progress)
             return await change_participant(client,entity,actor,req,subject,method,check,check_authority,progress)
         return invoke
 

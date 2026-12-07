@@ -23,19 +23,20 @@ from .config import (FileLease, TelyxError, load_accounts, load_backend_hooks,
                      load_config, state_directory, private_stat)
 from .models import INTERACTION_READS, INTERACTION_MUTATIONS, INTERACTION_ACTIONS, REQUESTS, LIFECYCLE_MUTATIONS, MESSAGE_MUTATIONS, MUTATIONS, ACCOUNT_MUTATIONS, MEMBERSHIP_MUTATIONS, PARTICIPANT_MUTATIONS, CHAT_MUTATIONS, Scope, AccountScope, AccountAccessChange, OperatorAccountAdd, OperatorAccountRemove, OperatorApplicationsReassign, OperatorApplicationRemove, OperatorSessionReplace, OperatorSessionLogout, InviteAdminReference, FolderInviteReference, FolderInviteJoin, normalize_folder_invite, normalize_invite, validation_issues
 from .bot_api import redact, redact_json
-from .bot_actor import BotActor, ACK_SUBMISSION_STAGE
+from .bot_actor import BotActor, ACK_SUBMISSION_STAGE, COMMERCE_MUTATIONS, COMMERCE_SUBMISSION_STAGE
 from .models import BOT_ACTOR_METHODS, BOT_ACTOR_MUTATIONS, PEER_FILE_MUTATIONS, ACCOUNT_FILE_MUTATIONS, ScopedArtifact
 from .models import AccountOperation, PRIVATE_PHONEBOOK_METHODS, PRIVATE_PHONEBOOK_MUTATIONS, PRIVATE_DURABLE_OPERATIONS
 from .native_phonebook import read_export
 from .native_folders import visible_folders, PEER_LISTS
 from .native_account_settings import SETTINGS_READS
 from .native_content_utilities import TRANSCRIPTION_SUBMISSION_STAGE
+from .native_interactions import MODERATION_SUBMISSION_STAGE
 from .native_appearance import APPEARANCE_MUTATIONS, DIALOG_APPEARANCE_MUTATIONS, APPEARANCE_SUBMISSION_STAGE
 from .native_authorizations import is_logout_acknowledgement, logout_acknowledgement_result
 from .diagnostic import exception_details, failure_log
 from .artifacts import ArtifactStore, ArtifactRef, disk_io
 from .native_payload import comparable_payload
-from .native_participants import InviteNotAccepted
+from .native_participants import InviteNotAccepted, ADMIN_SUBMISSION_STAGE
 from .peers import identity_peer
 from .store import Journal, binding_scope, digest, encode
 from .telegram import TelegramAccount, provider_error
@@ -1384,9 +1385,9 @@ class Core:
         source_method=method
         source_session=None
         refresh_botfather = None
-        # These single-write paths publish their native submission intent
-        # immediately before the effect. State-dependent preparation may
-        # fail after reservation, but before any native write was attempted.
+        # These paths publish their native submission intent immediately
+        # before the first effect. State-dependent preparation may fail
+        # after reservation, but before any native write was attempted.
         submission_stage, preparation_kind = None, None
         if method in APPEARANCE_MUTATIONS | DIALOG_APPEARANCE_MUTATIONS:
             submission_stage, preparation_kind = APPEARANCE_SUBMISSION_STAGE, "appearance_preparation"
@@ -1396,6 +1397,12 @@ class Core:
             submission_stage, preparation_kind = CONFIGURATION_SUBMISSION_STAGE, "bot_configuration_preparation"
         elif method == "message_transcribe":
             submission_stage, preparation_kind = TRANSCRIPTION_SUBMISSION_STAGE, "transcription_preparation"
+        elif method in COMMERCE_MUTATIONS:
+            submission_stage, preparation_kind = COMMERCE_SUBMISSION_STAGE, "bot_actor_commerce_preparation"
+        elif method == "message_moderate_delete":
+            submission_stage, preparation_kind = MODERATION_SUBMISSION_STAGE, "moderation_delete_preparation"
+        elif method == "participant_admin_set":
+            submission_stage, preparation_kind = ADMIN_SUBMISSION_STAGE, "participant_admin_preparation"
         submitted = False
 
         def operation_progress(value):
@@ -1623,7 +1630,7 @@ class Core:
                     self.authority.check(req,method)
                     self.authority.check(req,method,marked_id=req.participant_id)
                 invoke = await session.prepare_participant(method, req, check_subject_authority,
-                    progress=lambda value:self.journal.progress(req.operation_id,value))
+                    progress=operation_progress)
                 intent = operation_intent(method, req)
             elif method=="click":
                 authorize_click=self.route_authorizer(req,method)

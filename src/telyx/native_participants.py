@@ -17,6 +17,7 @@ from .peers import describe_peer, peer_id, peer_namespace
 
 # Native SDK's GetParticipants per-request window, not a total listing cap.
 _PARTICIPANTS_PAGE_SIZE = 200
+ADMIN_SUBMISSION_STAGE = "participant_admin_submission"
 
 
 def admin_fields():
@@ -157,7 +158,7 @@ async def list_participants(client, entity, actor, offset, limit, mode, query, c
                 "participant_snapshot_incomplete" if incomplete else None)
 
 
-async def change_admin(client, entity, actor, subject_id, subject, request, check_context, check_authority):
+async def change_admin(client, entity, actor, subject_id, subject, request, check_context, check_authority, *, progress):
     """Preserve actual native rights unless explicitly patched; verify readback."""
     check_context()
     check_authority()
@@ -215,6 +216,7 @@ async def change_admin(client, entity, actor, subject_id, subject, request, chec
                                                    rank=desired_rank)
     else:
         raise TelyxError("membership_semantics_unqualified")
+    progress({"stage":ADMIN_SUBMISSION_STAGE,"participant_id":subject_id})
     await client(native)
     try:
         check_context()
