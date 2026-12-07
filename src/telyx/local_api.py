@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 import json
 import os
 import signal
@@ -321,7 +321,65 @@ def verify_response(method, payload, status, value):
                 raise ResponseMismatch(exc.args[0]) from None
 
 
+def _http_client(state, socket_name, *, reuse=False):
+    transport_options = {"uds": str(state / socket_name), "retries": 0}
+    if reuse:
+        # Independent calls previously had no shared active-connection limit.
+        # Retain HTTPX's normal idle-cache size, not a request/concurrency quota.
+        transport_options["limits"] = httpx.Limits(
+            max_connections=None, max_keepalive_connections=20)
+    return httpx.AsyncClient(
+        transport=httpx.AsyncHTTPTransport(**transport_options),
+        base_url="http://localhost", timeout=httpx.Timeout(None, connect=5.0),
+        trust_env=False,
+    )
+
+
 async def request(state, method, payload=None, *, operator=False):
+    socket_name = OPERATOR_SOCKET if operator else API_SOCKET
+    if operator and not (state / OPERATOR_SOCKET).exists():
+        # Old, unconfigured installations can still serve the local operator.
+        # Never downgrade to the delegated surface after an opt-in grant.
+        try:
+            config = load_config(state / "config.json")
+            if all(account.ai_access is None for account in config.accounts.values()):
+                socket_name = API_SOCKET
+        except TelyxError:
+            pass
+
+    @asynccontextmanager
+    async def connection():
+        async with _http_client(state, socket_name) as client:
+            yield client
+
+    return await _request(method, payload, connection())
+
+
+@asynccontextmanager
+async def delegated_requests(state):
+    """Reuse only the delegated Core transport for a single adapter lifetime."""
+    client = None
+
+    @asynccontextmanager
+    async def connection():
+        nonlocal client
+        if client is None:
+            # Construction stays inside the common request error path. There
+            # is no await before assignment, so concurrent calls share one pool.
+            client = _http_client(state, API_SOCKET, reuse=True)
+        yield client
+
+    async def call(method, payload=None):
+        return await _request(method, payload, connection())
+
+    try:
+        yield call
+    finally:
+        if client is not None:
+            await client.aclose()
+
+
+async def _request(method, payload, connection):
     payload = payload if payload is not None else {}
     fields = payload if isinstance(payload, dict) else {}
     # No retries across transport uncertainty. Mutations must retain their operation ID.
@@ -333,22 +391,8 @@ async def request(state, method, payload=None, *, operator=False):
         local_write = spec is not None and spec.effect == "local_write"
     phase = "request"
     status = None
-    socket_name = OPERATOR_SOCKET if operator else API_SOCKET
-    if operator and not (state / OPERATOR_SOCKET).exists():
-        # Old, unconfigured installations can still serve the local operator.
-        # Never downgrade to the delegated surface after an opt-in grant.
-        try:
-            config = load_config(state / "config.json")
-            if all(account.ai_access is None for account in config.accounts.values()):
-                socket_name = API_SOCKET
-        except TelyxError:
-            pass
     try:
-        async with httpx.AsyncClient(
-            transport=httpx.AsyncHTTPTransport(uds=str(state / socket_name), retries=0),
-            base_url="http://localhost", timeout=httpx.Timeout(None, connect=5.0),
-            trust_env=False,
-        ) as client:
+        async with connection as client:
             response = (await client.get("/v1/status") if method == "status"
                         else await client.post("/v1/" + method, json=payload))
             status = response.status_code
