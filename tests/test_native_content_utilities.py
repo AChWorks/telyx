@@ -5,6 +5,7 @@
 
 """Native TL and Core acceptance for explicit translation, transcription and packs."""
 import copy
+import json
 import unittest
 from datetime import datetime, timezone
 from unittest.mock import Mock
@@ -13,6 +14,7 @@ from telethon import errors, functions, types
 from telyx.config import AccountAccess
 from telyx.peers import peer_id
 from telyx.models import CORE_METHODS
+from telyx.message_content import projected_entities
 from telyx.store import encode
 from fixture_peers import ContextFixture, HUMAN, OTHER_CHANNEL, SUPERGROUP, native_message
 from fixture_chats import ACCOUNT
@@ -70,6 +72,8 @@ class NativeContentUtilityTests(ContextFixture, unittest.IsolatedAsyncioTestCase
                 values = [types.TextWithEntities("🙂سلام", [types.MessageEntityBold(0,2)]) for _ in req.id]
                 if state.get("bad_span"):
                     values[0].entities = [types.MessageEntityBold(1,1)]
+                if "translation_entities" in state:
+                    values[0] = types.TextWithEntities(*state["translation_entities"])
                 if state.get("partial"):
                     values.pop()
                 if state.get("redact"):
@@ -106,7 +110,8 @@ class NativeContentUtilityTests(ContextFixture, unittest.IsolatedAsyncioTestCase
                     return [sticker(kind="stickers")]
                 if state.get("duplicate_doc"):
                     return [sticker(), sticker()]
-                return [sticker(BIG+1), sticker()] if state.get("complete_emoji") else [types.DocumentEmpty(BIG+1), sticker()]
+                rows = [sticker(BIG+1), sticker()] if state.get("complete_emoji") else [types.DocumentEmpty(BIG+1), sticker()]
+                return [row for row in rows if row.id in req.document_id]
             raise AssertionError(type(req))
         self.client.get_messages.side_effect = read
         self.client.side_effect = native
@@ -157,6 +162,41 @@ class NativeContentUtilityTests(ContextFixture, unittest.IsolatedAsyncioTestCase
         self.assertFalse(result["ok"],result)
         self.assertEqual(result["error"]["kind"],"authority_peer_denied")
         self.assertNotIn("result",result)
+
+    async def test_translation_custom_emoji_exact_json_id_and_valid_nested_spans(self):
+        _, calls, state = self.fixture()
+        text = "A🙂B"
+        entities = [types.MessageEntityBold(0,4),
+                    types.MessageEntityCustomEmoji(1,2,BIG),
+                    types.MessageEntityItalic(1,3),
+                    types.MessageEntityUnderline(3,1)]
+        state["translation_entities"] = (text, entities)
+        result = await self.call("human","message_translate",message_ids=[71],to_lang="fa")
+        self.assertTrue(result["ok"],result)
+        value = json.loads(json.dumps(result))["result"]["messages"][0]
+        self.assertEqual(value["text"],text)
+        self.assertEqual(value["entity_offsets"],"telegram_utf16")
+        self.assertEqual(value["entities"],[
+            {"kind":"MessageEntityBold","offset":0,"length":4},
+            {"kind":"MessageEntityCustomEmoji","offset":1,"length":2,"document_id":str(BIG)},
+            {"kind":"MessageEntityItalic","offset":1,"length":3},
+            {"kind":"MessageEntityUnderline","offset":3,"length":1}])
+        # Historical projection still exposes the native numeric field.
+        self.assertEqual(projected_entities(entities,text)[1]["document_id"],BIG)
+        resolved = await self.account("custom_emoji_read",document_ids=[value["entities"][1]["document_id"]])
+        self.assertTrue(resolved["ok"],resolved)
+        self.assertEqual(calls[-1].document_id,[BIG])
+        self.assertEqual(resolved["result"]["documents"][0]["custom_emoji_id"],str(BIG))
+
+    async def test_translation_rejects_intrinsically_invalid_native_spans(self):
+        _, _, state = self.fixture()
+        for offset,length in ((1,-1),(1,0),(-1,2),(2,1)):
+            with self.subTest(offset=offset,length=length):
+                state["translation_entities"] = ("AB",[types.MessageEntityBold(offset,length)])
+                result = await self.call("human","message_translate",message_ids=[71],to_lang="fa")
+                self.assertFalse(result["ok"],result)
+                self.assertEqual(result["error"]["kind"],"translation_entities_unconfirmed")
+                self.assertNotIn("result",result)
 
     async def test_transcription_pending_update_exact_replay_and_wait(self):
         _,calls,_=self.fixture()

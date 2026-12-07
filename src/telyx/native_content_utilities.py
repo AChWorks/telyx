@@ -65,7 +65,7 @@ async def translate_messages(client, entity, actor, req, check, authorize):
             raise TelyxError("translation_result_unconfirmed")
         try:
             validate_text_spans(item.text, item.entities)
-            entities = projected_entities(item.entities, item.text)
+            entities = projected_entities(item.entities, item.text, decimal_document_ids=True)
         except (ValueError, TypeError, AttributeError):
             raise TelyxError("translation_entities_unconfirmed") from None
         projected = safe_text({"message_id": mid, "text": item.text, "entities": entities,

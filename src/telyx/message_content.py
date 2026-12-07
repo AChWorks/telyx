@@ -96,8 +96,8 @@ def validate_text_spans(text, entities):
         for character in text:
             end += 2 if ord(character) > 0xffff else 1
             boundaries.add(end)
-        if any(entity.offset not in boundaries or entity.offset + entity.length not in boundaries
-               for entity in entities):
+        if any(entity.offset < 0 or entity.length <= 0 or entity.offset not in boundaries
+               or entity.offset + entity.length not in boundaries for entity in entities):
             raise ValueError("invalid UTF-16 entity span")
 
 
@@ -340,10 +340,14 @@ def entity_metadata(entity):
     return result
 
 
-def projected_entities(entities, text=None):
+def projected_entities(entities, text=None, *, decimal_document_ids=False):
     result = []
     for entity in entities or []:
         value = entity_metadata(entity)
+        if decimal_document_ids and isinstance(entity, types.MessageEntityCustomEmoji):
+            # Opt in for new result contracts without changing historical
+            # projections or native entity comparison semantics.
+            value["document_id"] = str(entity.document_id)
         if isinstance(entity, types.MessageEntityUrl) and isinstance(text, str):
             try:
                 raw = text.encode("utf-16-le")

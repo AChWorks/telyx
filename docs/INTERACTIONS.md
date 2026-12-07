@@ -62,6 +62,11 @@ code), and optional `topic_id` or `thread_peer_id`. It requests translation
 by native peer/message reference on the owned session, not an external
 translation service. Returned `messages` are positionally bound to the
 requested IDs with native UTF-16 entities and the entity-offset basis.
+Translation custom emoji entities expose an exact decimal-string
+`document_id` reusable with `custom_emoji_read`. Historical entity projections
+retain their existing numeric representation. Entity spans must have a
+nonnegative offset, positive length and valid UTF-16 endpoints; valid
+overlapping and nested spans are preserved.
 An incomplete positional result is not guessed or silently reassigned.
 Language support, translation availability, formatting and provider quota
 remain Telegram decisions.
