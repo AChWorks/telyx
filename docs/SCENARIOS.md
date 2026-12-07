@@ -210,6 +210,9 @@ scenario action list and argument schemas:
 | bot_start | Selected destination, native start_param, optional same-account source_target for group start; exact command message and digest. |
 | bot_actor_send_reply_markup | Bot actor and chat_id; text/entities and typed reply_markup (keyboard/remove/force_reply), optional topic_id/reply_to. Recipient history is independent evidence. |
 | account_message_effects_list | Read provider effect identifiers as decimal strings and native Premium eligibility. |
+| message_translate | Translate explicit ordered messages on their verified peer/topic/thread route; retain native positional evidence. |
+| message_transcribe | Initiate a journaled native transcription; may consume trial allowance. Observe pending completion through `wait_event` using exact acknowledgement identifiers. |
+| sticker_sets_list, sticker_set_read, custom_emoji_read | Account-scoped metadata reads; exact decimal document/set IDs and explicit missing/partial results. See [content utilities](INTERACTIONS.md#native-content-utilities). |
 | message_read_receipts | Read exact private outgoing or group message receipts; distinguish unavailable/partial observations. |
 | message_moderate_delete | Explicit exact message IDs and native admin rights; verify absence; never a broad history purge. |
 | bot_share_peers | Private bot scope, explicit existing peer_ids and current button reference; native request_id, shared_peer_ids and service message ID. |

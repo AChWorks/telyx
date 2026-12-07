@@ -3775,6 +3775,45 @@ class InlineResultSend(Operation,SendRouteFields):
     silent: bool | None = None
 
 
+class MessageTranslation(InteractionScope):
+    message_ids: list[Annotated[int, Field(gt=0, le=2**31-1)]] = Field(min_length=1)
+    to_lang: str = Field(min_length=1, description="Native target language code (Telegram ISO 639-1).")
+
+    @field_validator("message_ids")
+    @classmethod
+    def distinct_message_ids(cls, values):
+        if len(values) != len(set(values)):
+            raise ValueError("provide distinct native message IDs")
+        return values
+
+
+class StickerSetsList(AccountScope):
+    kind: Literal["stickers", "custom_emoji", "masks"] = "stickers"
+
+
+class StickerSetRead(AccountScope):
+    short_name: str = Field(min_length=1, description="Exact Telegram sticker set short name.")
+
+
+NativeDocumentID = (Annotated[int, Field(ge=-(2**63), le=2**63-1)] |
+                    Annotated[str, Field(pattern=r"^-?(0|[1-9][0-9]{0,18})$")])
+
+
+class CustomEmojiRead(AccountScope):
+    document_ids: list[NativeDocumentID] = Field(min_length=1,
+        description="Native custom emoji document IDs; decimal strings preserve Bot API IDs exactly.")
+
+    @field_validator("document_ids")
+    @classmethod
+    def normalize_ids(cls, values):
+        ids = [int(value) for value in values]
+        if any(not -(2**63) <= mid <= 2**63-1 for mid in ids):
+            raise ValueError("document ID is outside the native signed 64-bit range")
+        if len(ids) != len(set(ids)):
+            raise ValueError("provide distinct native document IDs")
+        return ids
+
+
 class InteractionMessage(InteractionScope):
     message_id: int = Field(gt=0)
 
@@ -4029,6 +4068,11 @@ CORE_METHODS = {
     "suggested_post_propose_media_free": MethodContract(SuggestedPostProposeMedia, "Propose a free native channel direct-message post or counterproposal with uploaded media; verify content, thread and proposal.", "message_mutation", scenario=True, account_wide=True),
     "suggested_post_propose_payload_free": MethodContract(SuggestedPostProposePayload, "Propose a free native channel direct-message post or counterproposal with a contact or location payload; verify content and proposal.", "message_mutation", scenario=True, account_wide=True),
     "suggested_post_decide_free": MethodContract(SuggestedPostDecide, "Approve or reject an exact free incoming native suggested post; verify proposal state. Paid effects remain outside this method.", "message_mutation", scenario=True, account_wide=True),
+    "message_translate": MethodContract(MessageTranslation, "Translate explicitly selected verified peer or thread messages through native Telegram; retain positional IDs and native entities.", scenario=True, account_wide=True),
+    "message_transcribe": MethodContract(InteractionOperation, "Initiate native transcription of one verified message, potentially consuming Telegram trial allowance. Reuse operation ID; pending text is not final; observe message_transcription updates.", "message_mutation", scenario=True, account_wide=True),
+    "sticker_sets_list": MethodContract(StickerSetsList, "List native installed regular, mask or custom emoji sticker sets; no install or publish.", scenario=True, account_wide=True),
+    "sticker_set_read": MethodContract(StickerSetRead, "Read an exact named Telegram sticker or custom emoji set and document metadata, without file references or pack changes.", scenario=True, account_wide=True),
+    "custom_emoji_read": MethodContract(CustomEmojiRead, "Resolve selected native custom emoji document IDs (including exact Bot API decimal strings) to safe metadata; report missing IDs.", scenario=True, account_wide=True),
     "message_read_receipts": MethodContract(InteractionMessage, "Read native private outgoing read date or selected group message read participants, distinguishing unavailable evidence.", scenario=True, account_wide=True),
     "message_moderate_delete": MethodContract(MessageModerateDelete, "Delete exact selected messages as an authorized chat administrator, verify native absence; no purge by sender or history.", "message_mutation", scenario=True, account_wide=True),
     "message_interaction_read": MethodContract(InteractionMessage, "Read actual exact message pin, reactions and poll state with native option references and partial-result evidence.", scenario=True, account_wide=True),
@@ -4347,8 +4391,8 @@ PARTICIPANT_ACTIONS = PARTICIPANT_MUTATIONS | {"participant_read","participant_l
 CHAT_MUTATIONS = frozenset(
     name for name in MEMBERSHIP_MUTATIONS if name.startswith(("chat_","community_","monoforum_","invite_admin_","topic_","dialog_")))
 CHAT_ACTIONS = CHAT_MUTATIONS | {"chat_admin_log_list","chat_statistics_read","message_statistics_read","dialog_peer_settings_read","dialog_appearance_read","chat_profile_appearance_read","chat_usernames_read","chat_username_check","chat_photo_read","chat_photo_history","chat_inspect","chat_links","chat_direct_messages_read","monoforum_list","monoforum_read","monoforum_history","community_inspect","community_link_requests","community_participant_chats","invite_admin_list","invite_admin_link","invite_admin_owners","invite_admin_importers","topic_list","topic_read","dialog_read"}
-INTERACTION_READS = frozenset({"message_read_receipts","inline_query_read","message_search","message_interaction_read","scheduled_list","chat_send_as_read","suggested_post_read"})
-INTERACTION_MUTATIONS = frozenset({"message_moderate_delete","live_location_edit","live_location_stop","bot_start","bot_share_peers","inline_result_send","suggested_post_propose_free","suggested_post_propose_media_free","suggested_post_propose_payload_free","suggested_post_decide_free","quick_reply_send","chat_send_as_set","message_reactions_set","message_pin_set","poll_create","poll_vote","poll_close",
+INTERACTION_READS = frozenset({"message_translate","message_read_receipts","inline_query_read","message_search","message_interaction_read","scheduled_list","chat_send_as_read","suggested_post_read"})
+INTERACTION_MUTATIONS = frozenset({"message_transcribe","message_moderate_delete","live_location_edit","live_location_stop","bot_start","bot_share_peers","inline_result_send","suggested_post_propose_free","suggested_post_propose_media_free","suggested_post_propose_payload_free","suggested_post_decide_free","quick_reply_send","chat_send_as_set","message_reactions_set","message_pin_set","poll_create","poll_vote","poll_close",
                                   "scheduled_create","scheduled_create_media","scheduled_create_payload","scheduled_edit","scheduled_edit_media","scheduled_edit_payload","scheduled_cancel","scheduled_send"})
 INTERACTION_ACTIONS = INTERACTION_READS | INTERACTION_MUTATIONS
 PEER_FILE_MUTATIONS = frozenset({"chat_photo_upload","send_media","send_album","scheduled_create_media",

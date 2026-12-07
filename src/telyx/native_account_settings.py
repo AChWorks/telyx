@@ -19,6 +19,7 @@ from .native_notifications import (notification_patch,notification_projection,no
 from .diagnostic import native_readback_error
 from .peers import peer_id
 from .native_entitlements import ENTITLEMENT_READS, read_entitlement
+from .native_content_utilities import CONTENT_READS, read_content
 from .native_business_links import LINK_READS, LINK_MUTATIONS, read_links, change_link
 from .native_account_media import MEDIA_READS, MEDIA_MUTATIONS, read_media_setting, change_media_setting
 from .native_account_preferences import (PREFERENCE_READS,PREFERENCE_MUTATIONS,
@@ -389,7 +390,7 @@ async def change_close_friends(client,actor,req,check,authorize,progress):
 
 SETTINGS_READS={"account_authorizations_list","account_security_read","account_privacy_read","account_global_privacy_read","account_notification_read",
                 "account_preference_read","account_usernames_read","account_username_check","close_friends_read",
-                "account_notification_exceptions","account_status_read"} | BUSINESS_READS | ENTITLEMENT_READS | LINK_READS | MEDIA_READS | PREFERENCE_READS | SAVED_READS | PROFILE_READS | PRIVACY_READS | APPEARANCE_READS
+                "account_notification_exceptions","account_status_read"} | BUSINESS_READS | ENTITLEMENT_READS | LINK_READS | MEDIA_READS | PREFERENCE_READS | SAVED_READS | PROFILE_READS | PRIVACY_READS | APPEARANCE_READS | CONTENT_READS
 SETTINGS_MUTATIONS={"account_authorization_set","account_authorization_revoke","account_privacy_set","account_global_privacy_set","account_notification_set",
                     "account_preference_set","account_username_set","account_username_toggle",
                     "account_username_order","close_friends_set","account_status_set"} | BUSINESS_MUTATIONS | LINK_MUTATIONS | MEDIA_MUTATIONS | PREFERENCE_MUTATIONS | SAVED_MUTATIONS | PROFILE_MUTATIONS | APPEARANCE_MUTATIONS
@@ -415,6 +416,8 @@ def setting_peer_ids(method,req):
 
 
 async def read_account_setting(client,actor,req,method,check,*,current_key=None):
+    if method in CONTENT_READS:
+        return await read_content(client,req,method,check)
     if method in APPEARANCE_READS:
         return await read_appearance(client,req,method,check)
     if method in PRIVACY_READS:

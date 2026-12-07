@@ -31,3 +31,12 @@ def validate_native_request(client, request, *, serialization_error, capacity_er
     if size > maximum:
         raise TelyxError(capacity_error, serialized_bytes=size, max_serialized_bytes=maximum)
     return request
+
+
+async def uncached(client,request,not_modified,check):
+    result=await client(request(0))
+    check()
+    if isinstance(result,not_modified):
+        result=await client(request(1))
+        check()
+    return result

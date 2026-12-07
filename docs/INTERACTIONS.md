@@ -54,6 +54,63 @@ prove removal for every other participant. Uncertain outcomes use the same
 journal and reconciliation as sends.
 
 
+## Native content utilities
+
+`message_translate` accepts a nonempty ordered selection of distinct
+`message_ids` in a verified target, an explicit `to_lang` (Telegram language
+code), and optional `topic_id` or `thread_peer_id`. It requests translation
+by native peer/message reference on the owned session, not an external
+translation service. Returned `messages` are positionally bound to the
+requested IDs with native UTF-16 entities and the entity-offset basis.
+An incomplete positional result is not guessed or silently reassigned.
+Language support, translation availability, formatting and provider quota
+remain Telegram decisions.
+
+`message_transcribe` takes the exact `message_id`, optional topic or user
+thread, and `operation_id`. It initiates native transcription; Telegram can
+consume a trial allowance. It uses the existing mutation authority and
+operation journal, never purchases anything, and does not automatically
+retry submission. `outcome: confirmed` means the provider acknowledged the
+operation; `pending: true`, `complete: false` means transcription is not
+finished. The initial response may include `trial_remains_num` and
+`trial_remains_until_date`. Replaying the same operation ID returns that
+recorded response, not a fresh transcription request.
+
+Take a `checkpoint` before submission if observing completion. For a
+pending result use `wait_event` or `event_search` on the same target with
+an exact match such as
+`{"kind":"message_transcription","message_id":71,"transcription_id":"5123456789012345678","complete":true}`,
+plus the selected topic or user-thread field when applicable. These are
+illustrative IDs; use the actual acknowledgement. Provider updates may
+arrive before the acknowledgement and remain discoverable after that
+checkpoint. Forum and monoforum observations resolve their actual message
+route when needed; missing or unconfirmed route evidence is not relabeled.
+A timeout, disconnect or lost acknowledgement does not prove that no
+transcription occurred or no allowance was consumed. Inspect `operation`
+and existing event evidence rather than creating an automatic replacement
+operation. All text uses existing credential redaction.
+
+Account-scoped `sticker_sets_list` reads installed sets with `kind` set to
+`stickers`, `masks` or `custom_emoji`. `sticker_set_read` accepts an exact
+`short_name` and returns the native set, document metadata, emoji
+associations and keywords. `custom_emoji_read` takes explicit `document_ids`
+and returns selected native custom emoji documents in requested order.
+Use decimal strings for 64-bit document IDs, especially in JavaScript;
+exact signed 64-bit integers are also accepted. Set IDs, document IDs,
+references, missing IDs and transcription IDs in these methods are decimal
+strings, not lossy JSON numbers. Custom emoji rows expose `custom_emoji_id`
+for Bot API compatibility. Provider-empty or omitted documents are reported
+as incomplete, with unresolved or missing IDs. These are metadata-only
+reads: no access hashes, file references, asset downloads, pack installation
+or publication. Short names and custom emoji IDs can be passed to the
+separate [ach-telegram-emoji](https://github.com/AChWorks/ach-telegram-emoji)
+project without introducing a dependency on its pack tooling.
+
+Native contracts: [translation](https://core.telegram.org/api/translation),
+[transcription](https://core.telegram.org/api/transcribe),
+[stickers](https://core.telegram.org/api/stickers), and
+[custom emoji](https://core.telegram.org/api/custom-emoji).
+
 ## Deep links and reply keyboards
 
 Native bot deep links use Telegram's StartBot operation rather than

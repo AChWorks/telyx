@@ -16,6 +16,7 @@ from telethon import types
 from .bot_api import redact_json
 from .config import TelyxError
 from .native_notifications import notification_projection
+from .native_content_utilities import transcription_event_fields
 from .native_participants import rights_projection
 from .native_membership import _basic_state,_channel_state
 from .native_suggested import price_metadata,utc_date
@@ -33,7 +34,7 @@ SUPPORTED_UPDATES=(
     types.UpdateNewScheduledMessage,types.UpdateDeleteScheduledMessages,
     types.UpdateQuickReplies,types.UpdateNewQuickReply,types.UpdateDeleteQuickReply,
     types.UpdateQuickReplyMessage,types.UpdateDeleteQuickReplyMessages,
-    types.UpdateFolderPeers,types.UpdateMessagePoll,types.UpdateMessageReactions,
+    types.UpdateFolderPeers,types.UpdateMessagePoll,types.UpdateMessageReactions,types.UpdateTranscribedAudio,
     types.UpdateNewAuthorization,types.UpdateNewChannelMessage,types.UpdateNewMessage,
     types.UpdateNotifySettings,types.UpdatePeerBlocked,types.UpdatePeerHistoryTTL,
     types.UpdatePendingJoinRequests,types.UpdatePinnedChannelMessages,types.UpdatePinnedDialogs,
@@ -299,6 +300,8 @@ def normalize(update,actor):
             # scoped draft for text/media/reply details when needed.
             yield row(peer_id(update.peer),"draft_changed",has_draft=isinstance(draft,types.DraftMessage),
                       **thread_fields(update),readback_required=True)
+    elif isinstance(update,types.UpdateTranscribedAudio):
+        yield row(peer_id(update.peer),"message_transcription",**transcription_event_fields(update))
     elif isinstance(update,types.UpdateMessageReactions):
         native=update.reactions
         if isinstance(native,types.MessageReactions):

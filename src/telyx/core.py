@@ -29,6 +29,7 @@ from .models import AccountOperation, PRIVATE_PHONEBOOK_METHODS, PRIVATE_PHONEBO
 from .native_phonebook import read_export
 from .native_folders import visible_folders, PEER_LISTS
 from .native_account_settings import SETTINGS_READS
+from .native_content_utilities import TRANSCRIPTION_SUBMISSION_STAGE
 from .native_appearance import APPEARANCE_MUTATIONS, DIALOG_APPEARANCE_MUTATIONS, APPEARANCE_SUBMISSION_STAGE
 from .native_authorizations import is_logout_acknowledgement, logout_acknowledgement_result
 from .diagnostic import exception_details, failure_log
@@ -1039,7 +1040,7 @@ class Core:
                 return {"ok":True,"result":redact_json(result)}
             if method in INTERACTION_READS:
                 result=await (session.interaction_read(method,req,authorize=self.route_authorizer(req,method))
-                              if method in ("suggested_post_read","message_read_receipts") else session.interaction_read(method,req))
+                              if method in ("suggested_post_read","message_read_receipts","message_translate") else session.interaction_read(method,req))
                 self.guard_evidence(req)
                 self.authority.check(req,method)
                 if method=="message_read_receipts" and "participants" in result:
@@ -1393,6 +1394,8 @@ class Core:
             submission_stage, preparation_kind = ACK_SUBMISSION_STAGE, "bot_actor_queue_preparation"
         elif method == "bot_configure":
             submission_stage, preparation_kind = CONFIGURATION_SUBMISSION_STAGE, "bot_configuration_preparation"
+        elif method == "message_transcribe":
+            submission_stage, preparation_kind = TRANSCRIPTION_SUBMISSION_STAGE, "transcription_preparation"
         submitted = False
 
         def operation_progress(value):
@@ -1556,7 +1559,7 @@ class Core:
                         if mid is not None:
                             self.authority.check(req,method,marked_id=mid)
                 intent=operation_intent(method,req)
-                progress=lambda value:self.journal.progress(req.operation_id,value)
+                progress=operation_progress
                 if method=="bot_start":
                     self.authority.check(source_scope,method)
                     def authorize_start(mid=None):
