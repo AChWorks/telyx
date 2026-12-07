@@ -1882,7 +1882,144 @@ class BotActorTests(LifecycleFixture):
                            callback_query_id="callback-inline",inline_message_id="inline-1",update_key=page["update_keys"][1])
         self.assertTrue(cb["callback_answered"])
 
+    async def test_interactive_read_and_effect_rejections_are_distinct(self):
+        from unittest.mock import patch
+        original=self.core.lifecycle.existing
+        chat={"chat_id":101}
+        rich={"rich_message":{"markdown":"**Fixture**"}}
+        ephemeral={**chat,"receiver_user_id":101,"ephemeral_message_id":7}
+        self.updates=[
+            {"update_id":1,"inline_query":{"id":"query","from":{"id":101},"query":"fixture","offset":""}},
+            {"update_id":2,"callback_query":{"id":"callback","from":{"id":101},"inline_message_id":"fixture","data":"fixture"}},
+            {"update_id":3,"guest_message":{"message_id":7,"chat":{"id":101,"type":"private"},
+                 "from":{"id":101},"guest_query_id":"guest","text":"fixture"}},
+            {"update_id":4,"chosen_inline_result":{"result_id":"fixture","from":{"id":101},
+                 "inline_message_id":"fixture","query":"fixture"}},
+            {"update_id":5,"callback_query":{"id":"ephemeral-callback","from":{"id":101},
+                 "message":{"message_id":0,"ephemeral_message_id":7,"receiver_user":{"id":101},
+                            "chat":{"id":101,"type":"private"},"from":{"id":self.mid}},"data":"fixture"}},
+            {"update_id":6,"widget_query":{"id":"widget-query","from":{"id":101},"chat":{"id":101,"type":"private"},
+                 "message_id":7,"type":{"type":"data"},"data":"fixture"}},
+        ]
+        keys=(await self.good("bot_actor_updates_capture"))["update_keys"]
+        source={"sender_id":101,"inline_message_id":"fixture","update_key":keys[3]}
+        cases=[
+            ("inline_answer","answerInlineQuery",{"sender_id":101,"query_id":"query","update_key":keys[0],"articles":[
+                {"id":"fixture","title":"Fixture","text":"Fixture"}]}),
+            ("inline_callback","answerCallbackQuery",{**source,"callback_query_id":"callback","update_key":keys[1]}),
+            ("guest_answer","answerGuestQuery",{**chat,"guest_query_id":"guest","update_key":keys[2],
+                "result":{"kind":"article","id":"fixture","title":"Fixture","text":"Fixture"}}),
+            ("inline_edit","editMessageText",{**source,**rich}),
+            ("inline_widget_edit","editMessageWidgetData",{**source,"chat_data":"fixture"}),
+            ("ephemeral_send","sendMessage",{**chat,"receiver_user_id":101,"text":"Fixture"}),
+            ("ephemeral_edit","editEphemeralMessageText",{**ephemeral,**rich}),
+            ("ephemeral_delete","deleteEphemeralMessage",ephemeral),
+            ("ephemeral_callback","answerCallbackQuery",{**ephemeral,"callback_query_id":"ephemeral-callback","update_key":keys[4]}),
+            ("rich_send","sendRichMessage",{**chat,**rich}),
+            ("rich_edit","editMessageText",{**chat,"message_id":7,**rich}),
+            ("draft_send","sendMessageDraft",{**chat,"draft_id":7,"text":"Fixture"}),
+            ("widget_send","sendWidget",{**chat,"html":"<p>Fixture</p>"}),
+            ("shared_widget_send","sendSharedWidget",{**chat,"widget_id":"fixture"}),
+            ("widget_answer","answerWidgetQuery",{"sender_id":101,"widget_query_id":"widget-query","update_key":keys[5]}),
+            ("widget_edit","editMessageWidgetData",{**chat,"message_id":7,"chat_data":"fixture"}),
+            ("shared_widget_edit","editSharedWidgetData",{"widget_id":"fixture","public_data":"fixture"}),
+            ("topic_create","createForumTopic",{**chat,"name":"Fixture"}),
+            ("topic_edit","editForumTopic",{**chat,"topic_id":7,"name":"Fixture"}),
+            ("topic_action","closeForumTopic",{**chat,"topic_id":7,"action":"close"}),
+            ("live_photo_send","sendLivePhoto",{**chat,"photo":{"file_id":"photo"},"video":{"file_id":"video"}}),
+            ("live_photo_edit","editMessageMedia",{**chat,"message_id":7,"photo":{"file_id":"photo"},"video":{"file_id":"video"}}),
+        ]
+        for suffix,native,args in cases:
+            with self.subTest(method=suffix):
+                calls=0
+                async def existing(*params):
+                    nonlocal calls
+                    calls+=1
+                    if calls==2:
+                        raise TelyxError("provider_rejected",provider_code=400)
+                    return await original(*params)
+                method="bot_actor_"+suffix
+                op="interactive-recheck-"+suffix
+                before=self.count(native)
+                with patch.object(self.core.lifecycle,"existing",side_effect=existing):
+                    result=await self.call(method,op,**args)
+                    self.assertEqual(calls,2,result)
+                    self.assertEqual(result.get("outcome"),"not_submitted",result)
+                    self.assertEqual(result["error"]["kind"],"provider_read_rejected")
+                    self.assertFalse(result["error"]["effect_dispatched"])
+                    self.assertEqual(self.count(native),before)
+                    self.assertEqual(await self.call(method,op,**args),result)
+                    self.assertEqual(calls,2)
+                # The same valid contract reaches the effect only under a new
+                # explicit intent; a native 4xx at that boundary is different.
+                op="interactive-effect-rejected-"+suffix
+                self.reject=native
+                try:
+                    result=await self.call(method,op,**args)
+                    self.assertEqual(result["outcome"],"provider_rejected",result)
+                    self.assertEqual(result["error"]["kind"],"provider_rejected")
+                    self.assertEqual(result["progress"]["stage"],"bot_actor_interactive_submission")
+                    self.assertEqual(self.count(native),before+1)
+                    self.assertEqual(await self.call(method,op,**args),result)
+                    self.assertEqual(self.count(native),before+1)
+                finally:
+                    self.reject=None
+
+    async def test_interactive_multipart_integrity_failure_is_not_submitted(self):
+        from telyx.models import ArtifactRef,Scope
+        files=[b"first-fixture-upload",b"second-fixture-upload"]
+        refs=[{"sha256":hashlib.sha256(raw).hexdigest(),"size":len(raw)} for raw in files]
+        for ref,raw in zip(refs,files):
+            await self.good("artifact_put",artifact=ref,offset=0,content_base64=base64.b64encode(raw).decode())
+        scope=Scope.model_validate(SCOPE)
+        store=self.core.artifacts(scope,encode([scope.network,scope.account,scope.target]))
+        path,_=store.paths(ArtifactRef.model_validate(refs[1]))
+        path.write_bytes(b"X"*len(files[1]))  # Second file complete by size, not by content.
+        rich={"blocks":[{"type":"document","media":{"upload":{"filename":f"fixture-{i}.bin","artifact":ref}}}
+                        for i,ref in enumerate(refs)]}
+        args={"chat_id":101,"rich_message":rich}
+        result=await self.call("bot_actor_rich_send","corrupt-rich-upload",**args)
+        self.assertEqual(result.get("outcome"),"not_submitted",result)
+        self.assertEqual(result["error"]["kind"],"artifact_integrity_mismatch")
+        self.assertFalse(result["error"]["effect_dispatched"])
+        self.assertEqual(self.count("sendRichMessage"),0)
+        self.assertEqual(len(self.uploads),0)
+        path.write_bytes(files[1])
+        self.assertEqual(await self.call("bot_actor_rich_send","corrupt-rich-upload",**args),result)
+        self.assertEqual(self.count("sendRichMessage"),0)
+        await self.good("bot_actor_rich_send","repaired-rich-upload",**args)
+        self.assertEqual(self.count("sendRichMessage"),1)
+        self.assertEqual([item[3] for item in self.uploads],files)
+
+    async def test_interactive_effect_failures_preserve_submission_distinction(self):
+        from unittest.mock import patch
+        args={"chat_id":101,"rich_message":{"markdown":"Fixture"}}
+        original=self.core.lifecycle.existing
+        async def existing(*params):
+            token,api,actor=await original(*params)
+            call=api.call
+            async def lost(method,**fields):
+                value=await call(method,**fields)
+                if method=="sendRichMessage":
+                    if fault=="lost":
+                        raise TelyxError("outcome_unknown",transport_phase="response_body")
+                    value.pop("rich_message")
+
+                return value
+            api.call=lost
+            return token,api,actor
+        for count,fault,stage in ((1,"lost","bot_actor_interactive_submission"),(2,"malformed","native_bot_media_ack")):
+            with self.subTest(fault=fault),patch.object(self.core.lifecycle,"existing",side_effect=existing):
+                op="interactive-"+fault
+                unknown=await self.call("bot_actor_rich_send",op,**args)
+                self.assertEqual(unknown["outcome"],"outcome_unknown",unknown)
+                self.assertEqual(unknown["progress"]["stage"],stage)
+                self.assertEqual(await self.call("bot_actor_rich_send",op,**args),unknown)
+                self.assertEqual(self.count("sendRichMessage"),count)
+
     async def test_rich_inline_guest_edit_draft_and_private_topics(self):
+        from unittest.mock import patch
+        from telyx.bot_actor import inline_result
         self.updates=[
             {"update_id":1,"inline_query":{"id":"query-1","from":{"id":101},"query":"fixture","offset":""}},
             {"update_id":2,"guest_message":{"message_id":7,"chat":{"id":101,"type":"private"},
@@ -1901,9 +2038,12 @@ class BotActorTests(LifecycleFixture):
                  {"kind":"payload","id":"location","title":"Location","payload":{"kind":"location","latitude":1.0,"longitude":2.0}},
                  {"kind":"cached","id":"cached","media_kind":"mpeg4_gif","file_id":"fixture-file"}]
         args={"sender_id":101,"query_id":"query-1","update_key":page["update_keys"][0],"results":results}
-        done=await self.call("bot_actor_inline_answer","p1-inline",**args)
-        self.assertTrue(done["ok"],done)
-        self.assertEqual(await self.call("bot_actor_inline_answer","p1-inline",**args),done)
+        with patch("telyx.bot_actor.inline_result",wraps=inline_result) as convert:
+            done=await self.call("bot_actor_inline_answer","p1-inline",**args)
+            self.assertTrue(done["ok"],done)
+            self.assertEqual(convert.call_count,len(results))
+            self.assertEqual(await self.call("bot_actor_inline_answer","p1-inline",**args),done)
+            self.assertEqual(convert.call_count,len(results))
         self.assertEqual(self.count("answerInlineQuery"),1)
         sent=next(p["results"] for m,p in self.calls if m=="answerInlineQuery")
         self.assertEqual(sent[0]["input_message_content"]["rich_message"],rich)
@@ -1914,8 +2054,10 @@ class BotActorTests(LifecycleFixture):
             guest_query_id="guest-q",update_key=page["update_keys"][1],result=results[0])
         self.assertFalse(wrong["ok"])
         self.assertEqual(self.count("answerGuestQuery"),0)
-        guest=await self.good("bot_actor_guest_answer","p1-guest",chat_id=101,
-            guest_query_id="guest-q",update_key=page["update_keys"][1],result=results[0])
+        with patch("telyx.bot_actor.inline_result",wraps=inline_result) as convert:
+            guest=await self.good("bot_actor_guest_answer","p1-guest",chat_id=101,
+                guest_query_id="guest-q",update_key=page["update_keys"][1],result=results[0])
+            self.assertEqual(convert.call_count,1)
         self.assertEqual(guest["inline_message_id"],"guest-result")
         source={"source_operation_id":"p1-guest","inline_message_id":"guest-result"}
         edit_guest=await self.call("bot_actor_inline_edit","guest-edit",**source,text="Changed")

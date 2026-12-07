@@ -23,7 +23,7 @@ from .config import (FileLease, TelyxError, load_accounts, load_backend_hooks,
                      load_config, state_directory, private_stat)
 from .models import INTERACTION_READS, INTERACTION_MUTATIONS, INTERACTION_ACTIONS, REQUESTS, LIFECYCLE_MUTATIONS, MESSAGE_MUTATIONS, MUTATIONS, ACCOUNT_MUTATIONS, MEMBERSHIP_MUTATIONS, PARTICIPANT_MUTATIONS, CHAT_MUTATIONS, Scope, AccountScope, AccountAccessChange, OperatorAccountAdd, OperatorAccountRemove, OperatorApplicationsReassign, OperatorApplicationRemove, OperatorSessionReplace, OperatorSessionLogout, InviteAdminReference, FolderInviteReference, FolderInviteJoin, normalize_folder_invite, normalize_invite, validation_issues
 from .bot_api import redact, redact_json
-from .bot_actor import BotActor, ACK_SUBMISSION_STAGE, COMMERCE_MUTATIONS, COMMERCE_SUBMISSION_STAGE
+from .bot_actor import BotActor, ACK_SUBMISSION_STAGE, COMMERCE_MUTATIONS, COMMERCE_SUBMISSION_STAGE, INTERACTIVE_MUTATIONS, INTERACTIVE_SUBMISSION_STAGE
 from .models import BOT_ACTOR_METHODS, BOT_ACTOR_MUTATIONS, PEER_FILE_MUTATIONS, ACCOUNT_FILE_MUTATIONS, ScopedArtifact
 from .models import AccountOperation, PRIVATE_PHONEBOOK_METHODS, PRIVATE_PHONEBOOK_MUTATIONS, PRIVATE_DURABLE_OPERATIONS
 from .native_phonebook import read_export
@@ -1399,6 +1399,8 @@ class Core:
             submission_stage, preparation_kind = TRANSCRIPTION_SUBMISSION_STAGE, "transcription_preparation"
         elif method in COMMERCE_MUTATIONS:
             submission_stage, preparation_kind = COMMERCE_SUBMISSION_STAGE, "bot_actor_commerce_preparation"
+        elif method in INTERACTIVE_MUTATIONS:
+            submission_stage, preparation_kind = INTERACTIVE_SUBMISSION_STAGE, "bot_actor_interactive_preparation"
         elif method == "message_moderate_delete":
             submission_stage, preparation_kind = MODERATION_SUBMISSION_STAGE, "moderation_delete_preparation"
         elif method == "participant_admin_set":
