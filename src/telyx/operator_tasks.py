@@ -45,6 +45,7 @@ PROFILE = (
     ("Read Stars balance","account_stars_balance"),("Read Stars transactions","account_stars_transactions"),
     ("Read Stars subscriptions","account_stars_subscriptions"),("Read Stars top-up options","account_stars_topup_options"),
     ("Read Premium gift options","account_premium_gift_options"),("Read Star gifts catalog","account_star_gifts_catalog"),
+    ("List owned / received Star gifts","account_star_gifts_inventory"),
     ("List native message effects","account_message_effects_list"),
 )
 CONTACTS = (
@@ -178,6 +179,7 @@ INTERACTIONS = (
     ("Send album with native delivery options","send_album"),
     ("Send payload with native delivery options","send_payload"),
     ("Read message receipts","message_read_receipts"),
+    ("Read paid-message Stars revenue","paid_message_revenue_read"),
     ("Delete exact messages as administrator","message_moderate_delete"),
 )
 DIALOG = (
@@ -205,6 +207,9 @@ THREAD_DIALOG = (
 # mutations have one submit step, not a new delegated-API approval boundary.
 BOT_ACTOR = (
     ("Verify acting bot","bot_actor_identity"),
+    ("Read bot Stars balance","bot_actor_stars_balance"),
+    ("List bot Stars transactions","bot_actor_stars_transactions"),
+    ("Inspect captured paid-media purchase","bot_actor_paid_media_purchase_read"),
     ("Read destination chat","bot_actor_chat_read"),
     ("Read chat member rights","bot_actor_member_read"),
     ("Read pending updates (no acknowledgement)","bot_actor_updates_peek"),
@@ -217,6 +222,7 @@ BOT_ACTOR = (
     ("Stop bot live location","bot_actor_live_location_stop"),
     ("Send media as bot","bot_actor_send_media"),
     ("Send media album as bot","bot_actor_send_album"),
+    ("Send priced photo / video","bot_actor_paid_media_send"),
     ("Replace exact message media","bot_actor_edit_media"),
     ("Edit exact bot message","bot_actor_edit"),
     ("Delete exact bot message","bot_actor_delete"),
@@ -273,6 +279,7 @@ CONSEQUENCES = {
     "story_record_view":"Record a native view of the exact story after viewing; do not use as a passive read.",
     "bot_actor_updates_ack":"Acknowledge this exact captured queue prefix in Telegram. Captured Journal events remain. Use only when you own polling.",
     "bot_actor_delete":"Delete the selected native Bot API message in the specified chat.",
+    "bot_actor_paid_media_send":"Send real paid media to the selected chat at the explicit Stars price. Acknowledgement does not confirm purchase or settlement.",
     "bot_actor_ephemeral_delete":"Delete the selected native ephemeral message for its exact chat and receiver.",
     "bot_actor_topic_action":"Apply the selected native topic action; Delete removes the selected topic and its messages.",
     "bot_actor_business_message_delete":"Delete the exact Business message, bound to the selected chat by retained native evidence.",
@@ -432,8 +439,10 @@ class TaskMenu:
         # Account-owned templates can use a previously staged artifact from
         # an explicitly selected source. Do not silently stage against a
         # different active account/peer while editing an account-level task.
-        editor=GuidedValues(t,schema,artifact=None if method in ACCOUNT_FILE_MUTATIONS
-                           else lambda path:op.stage_local_file(Path(path),context=context))
+        artifact_context={key:seed[key] for key in ("topic_id","thread_peer_id")
+                          if key in names and key in seed and method not in BOT_ACTOR_METHODS}
+        editor=GuidedValues(t,schema,artifact=None if method in ACCOUNT_FILE_MUTATIONS or "target" not in scope
+                           else lambda path:op.stage_local_file(Path(path),scope=scope,context=artifact_context))
         args=editor.fields(names,set(schema.get("required",[])),initial=seed,title="Optional fields")
         # Validate the same request before execution without allocating an
         # operation ID or performing a provider call on invalid input.
@@ -446,6 +455,14 @@ class TaskMenu:
             consequence=CONSEQUENCES.get(method)
             if consequence:
                 t.line(consequence,"warning")
+            if method=="bot_actor_paid_media_send":
+                # The actor scope is not the destination. Show the actual
+                # selected price and route before the existing confirmation.
+                t.line(f"Destination chat ID: {args['chat_id']} | Price: {args['star_count']} Stars | Media items: {len(args['media'])}", "warning")
+                if args.get("direct_messages_topic_id") is not None:
+                    t.line(f"Direct messages topic ID: {args['direct_messages_topic_id']}", "muted")
+                if args.get("business_connection_id") is not None:
+                    t.line("Using the selected Business connection.", "muted")
             context=(f" | Topic #{args['topic_id']}" if args.get("topic_id") is not None else
                      f" | User thread #{args['thread_peer_id']}" if args.get("thread_peer_id") is not None else "")
             if t.choice(["Apply","Cancel"],prompt=f"{label or method} | {self.scope_label(scope)}{context}")!=0:

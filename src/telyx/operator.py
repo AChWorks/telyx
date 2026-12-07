@@ -1089,8 +1089,9 @@ class Operator:
             except TelyxError as exc:
                 self.report({"ok":False,"error":exc.details})
 
-    def stage_local_file(self, path, *, validator=None, context=None):
+    def stage_local_file(self, path, *, validator=None, context=None, scope=None):
         """Stage an explicitly selected regular file using the scoped artifact API."""
+        selected = dict(self.scope if scope is None else scope)
         try:
             fd = os.open(Path(path).expanduser(), os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
             with os.fdopen(fd, "rb") as stream:
@@ -1105,7 +1106,7 @@ class Operator:
                     if not chunk and offset:
                         break
                     result = self.call("artifact_put", {
-                        **self.scope, **(context or {}), "artifact": ref, "offset": offset,
+                        **selected, **(context or {}), "artifact": ref, "offset": offset,
                         "content_base64": base64.b64encode(chunk).decode("ascii"),
                     })
                     if not result.get("ok"):

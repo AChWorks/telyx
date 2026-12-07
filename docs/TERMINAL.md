@@ -522,7 +522,8 @@ service, Select active target, MCP Tunnel Management and Peers & membership.
   photo/video inventory and lifecycle, saved notification sound inventory and
   upload/removal, notification category/peer/topic sound choice and native
   exception inventory, entitlement and Stars
-  inspection using the same typed Core contracts. Account-owned file operations
+  inspection, including owned/received Star Gifts, using the same typed
+  Core contracts. Account-owned file operations
   accept inline content or an existing staged artifact and its explicit source
   scope. Paid operations are not
   triggered by inspection. Dialog, topic and user-thread read/notification
@@ -704,7 +705,15 @@ acknowledge a captured queue prefix, send text/contact/location/media,
 edit/delete exact messages, forward/copy, edit captions/keyboards, send
 and close polls, pin/react, send chat actions, answer observed inline
 queries/callbacks, manage verified Business messages or inspect/modify
-managed-bot access. Queue acknowledgement is a native effect: use it only
+managed-bot access. The same group includes bot Stars balance, seller
+transactions, captured paid-media purchase inspection and priced photo/video
+sending. Use the existing typed media source (file ID, URL or scoped upload);
+review the explicit price and destination before Apply. Acknowledgement is
+not proof of purchase or settlement. The **Interactive chat > Native
+interactions** group exposes paid-message Stars revenue for the selected
+private peer or seller thread. See the [seller-side workflow](SCENARIOS.md#seller-side-stars-and-paid-media)
+for transaction, purchase and provider continuation semantics.
+Queue acknowledgement is a native effect: use it only
 for a polling workflow you own, after inspecting the captured projections.
 It does not take over or change existing webhooks or subscriptions. The acting bot appears in the
 existing scope header; destination chat/message IDs are separate native

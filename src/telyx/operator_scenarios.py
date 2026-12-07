@@ -334,13 +334,8 @@ class ScenarioMenu:
         required, optional = ARGUMENTS[action]
         names = [name for name in schema["properties"] if name in required or name in optional]
         def stage(path):
-            old = op.scope
-            try:
-                op.ready()
-                op.scope = scope
-                return op.stage_local_file(Path(path))
-            finally:
-                op.scope = old
+            op.ready()
+            return op.stage_local_file(Path(path),scope=scope)
         editor = GuidedValues(t,schema,references=[s["id"] for s in prior] if action != "fixture" else (),
                               artifact=stage if scope and "target" in scope else None)
         args = editor.fields(names, required, title=f"{action} optional fields")

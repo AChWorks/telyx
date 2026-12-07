@@ -50,6 +50,134 @@ class WorkflowTests(unittest.TestCase):
         t, output = scripted(inputs)
         return Operator(self.state,t,**kwargs),output
 
+    def test_commerce_actions_are_discoverable_in_the_existing_guided_groups(self):
+        from telyx.operator_tasks import TaskMenu, PROFILE, INTERACTIONS, BOT_ACTOR
+        cases = (
+            (PROFILE, "list owned received star gifts", "account_star_gifts_inventory"),
+            (INTERACTIONS, "read paid message stars revenue", "paid_message_revenue_read"),
+            (BOT_ACTOR, "read bot stars balance", "bot_actor_stars_balance"),
+            (BOT_ACTOR, "list bot stars transactions", "bot_actor_stars_transactions"),
+            (BOT_ACTOR, "inspect captured paid media purchase", "bot_actor_paid_media_purchase_read"),
+            (BOT_ACTOR, "send priced photo video", "bot_actor_paid_media_send"),
+        )
+        for group, query, method in cases:
+            with self.subTest(method=method):
+                matches = [label for label, action in group if action == method]
+                self.assertEqual(len(matches), 1)
+                scope = {k: SCOPE[k] for k in ("network", "account")} if group is PROFILE else SCOPE
+                op, out = self.operator("s\n" + query + "\n1\n0\n")
+                menu = TaskMenu(op)
+                menu.execute = Mock()
+                menu.group("Existing guided group", scope, group)
+                menu.execute.assert_called_once_with(method, scope, label=matches[0], select_created=False)
+
+    def test_commerce_guided_reads_use_exact_scope_and_no_mutation(self):
+        from telyx.operator_tasks import TaskMenu
+        from telyx.models import CORE_METHODS
+        account = {k: SCOPE[k] for k in ("network", "account")}
+        cases = (
+            ("account_star_gifts_inventory", account, {}, []),
+            ("paid_message_revenue_read", SCOPE, {"thread_peer_id":77}, []),
+            ("bot_actor_stars_balance", SCOPE, {}, []),
+            ("bot_actor_stars_transactions", SCOPE, {}, []),
+            ("bot_actor_paid_media_purchase_read", SCOPE,
+             {"update_key":"a"*64, "transaction_ref":"b"*64}, ["a"*64,"b"*64]),
+        )
+        for method,scope,expected,inputs in cases:
+            with self.subTest(method=method):
+                schema = CORE_METHODS[method].model.model_json_schema()
+                optional = [k for k in schema["properties"] if k not in schema["required"]]
+                if method=="paid_message_revenue_read":
+                    optional.remove("thread_peer_id")  # active thread is preselected
+                op,out = self.operator("\n".join([*inputs,str(len(optional)+1),""])+"\n")
+                op.scope = dict(SCOPE)
+                op.topic_context = (dict(SCOPE), {"thread_peer_id":77})
+                op.call = Mock(return_value={"ok":True,"result":{"basis":"synthetic_read"}})
+                op.perform = Mock()
+                TaskMenu(op).execute(method,scope)
+                op.call.assert_called_once_with(method,{**scope,**expected})
+                op.perform.assert_not_called()
+                self.assertIn("synthetic_read",out.getvalue())
+
+    def test_paid_media_guided_nested_sources_cancel_validate_and_apply(self):
+        from telyx.operator_tasks import TaskMenu
+        from telyx.models import CORE_METHODS
+        file = self.state / "fixture.mp4"
+        file.write_bytes(CONTENT)
+        ref = {"sha256":hashlib.sha256(CONTENT).hexdigest(),"size":len(CONTENT)}
+        schema = CORE_METHODS["bot_actor_paid_media_send"].model.model_json_schema()
+        optional = [k for k in schema["properties"] if k not in schema["required"]]
+        # Photo by existing file ID; video via upload -> artifact -> local
+        # file. Each nested choice uses the current schema-backed editor.
+        media = ["1","1","1","native-file-id","3","1",
+                 "2","3","1","fixture.mp4","2","1","1",str(file),"2","3","2"]
+        expected = {"chat_id":101,"star_count":3,"media":[
+            {"type":"photo","source":{"file_id":"native-file-id"}},
+            {"type":"video","source":{"upload":{"filename":"fixture.mp4","artifact":ref}}}
+        ]}
+        for price,confirmation in ((3,"2"),(0,None),(3,"1")):
+            with self.subTest(price=price,confirmation=confirmation):
+                values = ["101",str(price),*media,str(len(optional)+1)]
+                if confirmation is not None:
+                    values.append(confirmation)
+                op,out = self.operator("\n".join(values)+"\n")
+                op.scope = {**SCOPE,"target":"unrelated"}
+                op.topic_context = (dict(SCOPE), {"topic_id":73})
+                def stage(method,payload):
+                    self.assertEqual(method,"artifact_put")
+                    self.assertEqual(payload,{**SCOPE,"artifact":ref,"offset":0,
+                                              "content_base64":base64.b64encode(CONTENT).decode()})
+                    return {"ok":True,"result":{"status":"complete","artifact":ref}}
+                op.call = Mock(side_effect=stage)
+                op.perform = Mock(return_value={"ok":True})
+                if confirmation is None:
+                    with self.assertRaises(TelyxError) as exc:
+                        TaskMenu(op).execute("bot_actor_paid_media_send",SCOPE)
+                    self.assertEqual(exc.exception.details["kind"],"invalid_request")
+                    self.assertIn("star_count",[item.get("field") for item in exc.exception.details["issues"]])
+                else:
+                    TaskMenu(op).execute("bot_actor_paid_media_send",SCOPE)
+                    self.assertIn("explicit Stars price",out.getvalue())
+                    self.assertIn("does not confirm purchase or settlement",out.getvalue())
+                    self.assertIn("Destination chat ID: 101 | Price: 3 Stars | Media items: 2",out.getvalue())
+                op.call.assert_called_once()
+                if confirmation=="1":
+                    op.perform.assert_called_once_with("bot_actor_paid_media_send",expected,scope=SCOPE)
+                else:
+                    op.perform.assert_not_called()
+                self.assertEqual(op.scope["target"],"unrelated")
+
+    def test_story_artifact_staging_uses_selected_peer_not_active_topic(self):
+        from telyx.operator_tasks import TaskMenu
+        from telyx.models import CORE_METHODS
+        file = self.state / "fixture.jpg"
+        file.write_bytes(CONTENT)
+        ref = {"sha256": hashlib.sha256(CONTENT).hexdigest(), "size": len(CONTENT)}
+        scope = {**SCOPE, "target": "forum"}
+        schema = CORE_METHODS["story_send"].model.model_json_schema()
+        names = [k for k in schema["properties"] if k not in {"network","account","target","operation_id"}]
+        optional = [k for k in names if k not in schema["required"]]
+        # Required filename, photo, explicit channel audience []; select
+        # artifact -> ArtifactRef -> Stage local file; finish and apply.
+        inputs = ["fixture.jpg","1","2", str(optional.index("artifact")+1),"1","1",str(file),
+                  str(len(optional)), "1"]
+        op, out = self.operator("\n".join(inputs)+"\n")
+        op.scope = {**SCOPE, "target":"other-active-peer"}
+        op.topic_context = (scope, {"topic_id":73})
+        def stage(method, payload):
+            self.assertEqual(method, "artifact_put")
+            self.assertEqual(payload, {**scope,"artifact":ref,"offset":0,
+                                       "content_base64":base64.b64encode(CONTENT).decode()})
+            return {"ok":True,"result":{"status":"complete","artifact":ref}}
+        op.call = Mock(side_effect=stage)
+        op.perform = Mock(return_value={"ok":True})
+        TaskMenu(op).execute("story_send",scope)
+        op.call.assert_called_once()
+        op.perform.assert_called_once_with("story_send",
+            {"filename":"fixture.jpg","kind":"photo","privacy_rules":[],"artifact":ref},scope=scope)
+        self.assertEqual(op.scope["target"],"other-active-peer")
+        self.assertIn("entire selected peer",out.getvalue())
+
     def test_grouped_task_account_form_and_cancel(self):
         from telyx.operator_tasks import TaskMenu
         account={"network":"main","account":"alice"}
