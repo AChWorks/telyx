@@ -160,34 +160,39 @@ async def list_topics(client,entity,actor,req,check):
     seen=set()
     rows=[]
     consumed=0
+    end=req.offset+req.limit
     cursor=(None,0,0)
     def result(complete,next_offset=None,reason=None):
         return redact_json({"peer":asdict(peer),"topics":rows,"complete":complete,
                             "next_offset":next_offset,"reason":reason,
                             "basis":"native_forum_topics"})
     while True:
-        size=min(_PAGE_SIZE,req.offset+req.limit-consumed)
+        size=min(_PAGE_SIZE,end-consumed)
         response=await client(functions.messages.GetForumTopicsRequest(
             input_peer,*cursor,size,q=req.query))
         check()
         if not isinstance(response,types.messages.ForumTopics):
             return result(False,reason="forum_topic_snapshot_unavailable")
-        if len(response.topics)>size:
-            raise TelyxError("forum_topic_page_unconfirmed")
+        # Native forums can return more topics than the requested window.
+        # Verify every returned identity, but expose only the logical page.
+        # The next call scans from the beginning, so resume at the end of
+        # the logical page, not after the extra unreturned rows.
         for item in response.topics:
             if item.id in seen:
                 return result(False,reason="forum_topic_snapshot_incomplete")
             seen.add(item.id)
             value=project_topic(item,peer)
-            if consumed>=req.offset:
+            if req.offset<=consumed<end:
                 rows.append(value)
             consumed+=1
+        if consumed>end:
+            return result(False,end)
         if consumed>=response.count:
             return result(True)
         if not response.topics:
             return result(False,reason="forum_topic_snapshot_incomplete")
-        if consumed>=req.offset+req.limit:
-            return result(False,consumed)
+        if consumed==end:
+            return result(False,end)
         last=response.topics[-1]
         if not isinstance(last,types.ForumTopic):
             return result(False,reason="forum_topic_cursor_unavailable")

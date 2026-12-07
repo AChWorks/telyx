@@ -713,7 +713,10 @@ provider/client, paid-effect and rich-content gaps, see the
 
 Forum topic operations work with native group forums and supported private
 bot forums. Use topic_list and topic_read, then topic_create, topic_edit,
-topic_pin or topic_delete. The provider's random ID mapping correlates
+topic_pin or topic_delete. Topic lists return at most the requested logical
+limit even when a native page returns extra topics; follow next_offset for
+the next page. Each offset read scans the current native ordering, not a
+frozen snapshot. The provider's random ID mapping correlates
 creation to the exact topic; readback verifies the requested peer and fields.
 The provider's documented standalone close/reopen request is handled
 automatically inside a single durable topic_edit with per-phase evidence.
