@@ -20,7 +20,7 @@ from .native_payload import (comparable_contact,comparable_payload,bot_payload_a
                              evidence as payload_evidence,compare_payload,bot_live_fields)
 
 ACK_SUBMISSION_STAGE = "bot_actor_queue_ack_intent"
-COMMERCE_MUTATIONS = frozenset({"bot_actor_stars_invoice_send","bot_actor_pre_checkout_answer"})
+COMMERCE_MUTATIONS = frozenset({"bot_actor_stars_invoice_send","bot_actor_pre_checkout_answer","bot_actor_paid_media_send"})
 COMMERCE_SUBMISSION_STAGE = "bot_actor_commerce_submission"
 # These operations have one native write after scope/identity/content preparation.
 INTERACTIVE_MUTATIONS = frozenset({
@@ -273,7 +273,7 @@ def message_projection(value):
             if type(force) is bool:
                 row["inline_force_reply"]=force
     row["media_kinds"]=[kind for kind in ("animation","audio","document","photo","sticker","video",
-                                           "video_note","voice","contact","location","poll","venue","live_photo","dice","invoice")
+                                           "video_note","voice","contact","location","poll","venue","live_photo","dice","invoice","paid_media")
                         if kind in value]
     native_payload=bot_observed_payload(value)
     if native_payload is not None:
@@ -300,6 +300,11 @@ def message_projection(value):
         row["forward_origin"]=origin_projection(value["forward_origin"])
     if isinstance(value.get("poll"),dict):
         row["poll"]=poll_projection(value["poll"])
+    if "paid_media" in value:
+        from .bot_commerce import paid_media_info
+        row["paid_media"]=paid_media_info(value["paid_media"])
+        if type(value.get("show_caption_above_media")) is bool:
+            row["show_caption_above_media"]=value["show_caption_above_media"]
     if "invoice" in value:
         row["invoice"]={**native_fields(value["invoice"],{"title":str,"description":str,
             "currency":str,"total_amount":int},kind="bot_actor_invoice_unconfirmed"),
@@ -752,6 +757,8 @@ def update_projection(update):
         related.add(row["sender_id"])
         row.update(native_fields(value,{"id":str,"currency":str,"total_amount":int,"inline_message_id":str,
                                         "chat_type":str,"widget_id":str}))
+        if kind=="purchased_paid_media" and (not isinstance(value.get("paid_media_payload"),str) or not value["paid_media_payload"]):
+            raise TelyxError("bot_actor_paid_media_purchase_unconfirmed")
         row.update(private_refs(value,("invoice_payload","shipping_address","order_info",
                                       "shipping_option_id","paid_media_payload","data","chat_instance")))
         if value.get("chat") is not None:
@@ -1024,13 +1031,16 @@ class BotActor:
                 result={"chat_id":req.chat_id,**member_state(value)}
             elif method=="bot_actor_business_read":
                 result=await self.business(req,method,api,req.business_connection_id)
+            elif method in ("bot_actor_stars_balance","bot_actor_stars_transactions","bot_actor_paid_media_purchase_read"):
+                from .bot_commerce import read_commerce
+                result=await read_commerce(self,method,req,api)
             elif method=="managed_bot_access_read":
                 result=access_projection(await api.call("getManagedBotAccessSettings",user_id=req.managed_bot_id))
                 self.authorize(req,method,*result["added_user_ids"])
                 result["managed_bot_id"]=req.managed_bot_id
             else:
                 raise TelyxError("unknown_bot_actor_method")
-            related=set(self.input_ids(req))
+            related=set(self.input_ids(req))|set(result.get("affected_peer_ids",[]))
             if method=="bot_actor_business_read":
                 related.update((result["owner_id"],result["user_chat_id"]))
             elif method=="managed_bot_access_read":
@@ -1063,7 +1073,7 @@ class BotActor:
             if (record is None or record.get("outcome")!="confirmed"
                     or record.get("identity")!=self.core.journal.recorded_identity(scope,verified=True)
                     or intent.get("action") not in ("bot_actor_send","bot_actor_send_media","bot_actor_send_payload",
-                        "bot_actor_send_album","bot_actor_edit_media","bot_actor_rich_send","bot_actor_rich_edit",
+                        "bot_actor_send_album","bot_actor_edit_media","bot_actor_paid_media_send","bot_actor_rich_send","bot_actor_rich_edit",
                         "bot_actor_live_photo_send","bot_actor_live_photo_edit",
                         "bot_actor_poll_send","bot_actor_edit","bot_actor_caption_set","bot_actor_keyboard_set")):
                 raise TelyxError("bot_actor_business_message_unconfirmed",effect_dispatched=False)
@@ -1102,6 +1112,8 @@ class BotActor:
         content=ContentFiles(uploads=method not in ("bot_actor_inline_edit","bot_actor_draft_send"),
                              urls=method!="bot_actor_draft_send")
         prepared={}
+        if method=="bot_actor_paid_media_send":
+            prepared["paid_media"]=[content.media(item.type,item.source) for item in req.media]
         rich=getattr(req,"rich_message",None)
         if rich is not None:
             if method=="bot_actor_inline_edit":
@@ -1925,6 +1937,34 @@ class BotActor:
             record_media_ack([row])
             return {**verify_media(row,req.media,req.media_kind,entities,keyboard),
                     "basis":"native_bot_api_message_acknowledgement"}
+        if method=="bot_actor_paid_media_send":
+            params={**self.send_arguments(req,business,keyboard),"star_count":req.star_count,
+                    "media":prepared["paid_media"],"caption":req.caption}
+            if req.payload is not None:
+                params["payload"]=req.payload
+            if req.show_caption_above_media is not None:
+                params["show_caption_above_media"]=req.show_caption_above_media
+            if entities is not None:
+                params["caption_entities"]=entities
+            value=await content.call(api,"sendPaidMedia",
+                before_submit=lambda:record_submission(COMMERCE_SUBMISSION_STAGE),**params)
+            row=verify_route(value,req,actor["bot_id"],business)
+            record_media_ack([row])
+            paid=row.get("paid_media",{})
+            expected=[item.type for item in req.media]
+            actual=[item["type"] for item in paid.get("items",[])]
+            if (paid.get("star_count")!=req.star_count or len(actual)!=len(expected) or
+                    any(a not in (e,"preview") for a,e in zip(actual,expected)) or row.get("caption","")!=req.caption):
+                raise TelyxError("bot_actor_paid_media_unconfirmed")
+            verify_format(row,entities,keyboard,field="caption_entities")
+            if req.show_caption_above_media is not None:
+                row.setdefault("delivery_verification",{})["show_caption_above_media"]=(
+                    "not_observed" if "show_caption_above_media" not in row else
+                    "matched" if row["show_caption_above_media"]==req.show_caption_above_media else "provider_fields_differ")
+            return {**row,"paid_media_payload_sha256":digest(req.payload) if req.payload is not None else None,
+                    "media_types_verified":actual==expected,"payload_readback_verified":False,
+                    "purchase_verified":False,"settlement_verified":False,
+                    "basis":"native_bot_api_paid_media_acknowledgement"}
         if method=="bot_actor_stars_invoice_send":
             params={**self.send_arguments(req,None,None),"title":req.title,
                     "description":req.description,"payload":req.invoice_payload,"currency":"XTR",

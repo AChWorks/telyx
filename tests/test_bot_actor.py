@@ -39,6 +39,8 @@ class BotActorTests(LifecycleFixture):
         self.reject=None
         self.bad_reply=False
         self.invoice_fault=None
+        self.paid_media_fault=None
+        self.star_transactions={}
         self.checkout_fault=False
         self.readback_failure=False
         self.business_owner=405
@@ -184,6 +186,31 @@ class BotActorTests(LifecycleFixture):
                     if "reply_markup" in params:
                         value["reply_markup"]=params["reply_markup"]
                     return value
+                if method=="getMyStarBalance":
+                    return {"amount":17,"nanostar_amount":250000001}
+                if method=="getStarTransactions":
+                    return copy.deepcopy(self.star_transactions)
+                if method=="sendPaidMedia":
+                    self.native_id+=1
+                    row={"message_id":self.native_id,"chat":{"id":params["chat_id"],"type":"private"},
+                         "from":{"id":self.mid},"caption":params.get("caption",""),
+                         "paid_media":{"star_count":params["star_count"],"paid_media":[
+                             {"type":"preview","width":100,"height":100} for item in params["media"]]}}
+                    for k in ("caption_entities","reply_markup","show_caption_above_media"):
+                        if k in params:
+                            row[k]=params[k]
+                    if "business_connection_id" in params:
+                        row.update(business_connection_id=params["business_connection_id"],
+                                   sender_business_bot={"id":self.mid},**{"from":{"id":self.business_owner}})
+                    if "message_thread_id" in params:
+                        row["message_thread_id"]=params["message_thread_id"]
+                    if "reply_parameters" in params:
+                        row["reply_to_message"]={"message_id":params["reply_parameters"]["message_id"],"chat":row["chat"]}
+                    if self.paid_media_fault=="amount":
+                        row["paid_media"]["star_count"]+=1
+                    if self.paid_media_fault=="lost":
+                        raise TelyxError("outcome_unknown")
+                    return row
                 if method=="sendInvoice":
                     self.native_id+=1
                     invoice={key:params[key] for key in ("title","description","currency")}
@@ -360,7 +387,7 @@ class BotActorTests(LifecycleFixture):
                     row["chat"]["id"]=999
                 return row
             async def call_files(method,files,**params):
-                if method in ("sendRichMessage","editMessageText","sendLivePhoto") or method.startswith("editEphemeralMessage") or (
+                if method in ("sendRichMessage","editMessageText","sendLivePhoto","sendPaidMedia") or method.startswith("editEphemeralMessage") or (
                         method=="editMessageMedia" and params.get("media",{}).get("type")=="live_photo"):
                     for field,filename,stream,size in files:
                         raw=stream.read()
@@ -434,6 +461,173 @@ class BotActorTests(LifecycleFixture):
         return {"chat_id":101,"title":"Fixture","description":"Synthetic invoice",
                 "invoice_payload":"fixture-order-private-ref","price_label":"Fixture",
                 "amount":3,"start_parameter":"fixture_start",**patch}
+
+    def test_commerce_signed_affiliate_and_balance(self):
+        from telyx.bot_commerce import star_amount, transaction_projection
+        self.assertEqual(star_amount({"amount":0,"nanostar_amount":-1}),{"stars":0,"nanos":-1})
+        native={"id":"private-tx","amount":3,"date":1,"receiver":{
+            "type":"user","transaction_type":"paid_media_payment","user":{"id":101},
+            "affiliate":{"affiliate_chat":{"id":-1000000000202},"amount":0,
+                         "nanostar_amount":-1,"commission_per_mille":100}}}
+        row,peers=transaction_projection(native)
+        self.assertEqual(row["partner"]["affiliate"]["nanos"],-1)
+        self.assertEqual(peers,{101,-1000000000202})
+        with self.assertRaises(TelyxError):
+            transaction_projection({**native,"nanostar_amount":-1})
+
+    async def test_commerce_paid_media_price_artifact_and_replay(self):
+        from telyx.store import digest
+        raw=b"synthetic media"
+        ref={"sha256":hashlib.sha256(raw).hexdigest(),"size":len(raw)}
+        await self.good("artifact_put",artifact=ref,offset=0,content_base64=base64.b64encode(raw).decode())
+        args={"chat_id":101,"star_count":3,"payload":"private-order","caption":"Fixture",
+              "topic_id":7,"media":[{"type":"photo","source":{"upload":{"filename":"fixture.jpg","artifact":ref}}},
+                                   {"type":"video","source":{"file_id":"private-file-id"}}]}
+        result=await self.call("bot_actor_paid_media_send","paid-send",**args)
+        self.assertTrue(result["ok"],result)
+        row=result["result"]
+        self.assertEqual(row["paid_media"]["star_count"],3)
+        self.assertEqual(row["paid_media_payload_sha256"],digest("private-order"))
+        self.assertFalse(row["media_types_verified"])
+        self.assertFalse(row["purchase_verified"])
+        self.assertFalse(row["settlement_verified"])
+        self.assertNotIn("private-order",json.dumps(result))
+        self.assertNotIn("private-file-id",json.dumps(result))
+        self.assertEqual(self.uploads[-1][3],raw)
+        self.assertEqual(await self.call("bot_actor_paid_media_send","paid-send",**args),result)
+        self.assertEqual(self.count("sendPaidMedia"),1)
+        for fault in ("amount","lost"):
+            self.paid_media_fault=fault
+            bad=await self.call("bot_actor_paid_media_send","paid-"+fault,**args)
+            self.assertEqual(bad["outcome"],"outcome_unknown",bad)
+            self.assertEqual(await self.call("bot_actor_paid_media_send","paid-"+fault,**args),bad)
+        self.assertEqual(self.count("sendPaidMedia"),3)
+        self.paid_media_fault=None
+        for i,patch in enumerate(({"star_count":True},{"star_count":0},{"star_count":25001},
+                                  {"payload":"آ"*65},{"media":[]})):
+            r=await self.call("bot_actor_paid_media_send","invalid-paid-"+str(i),**{**args,**patch})
+            self.assertEqual(r["error"]["kind"],"invalid_request",r)
+        self.assertEqual(self.count("sendPaidMedia"),3)
+        self.account.ai_access=AccountAccess(mode="read_only")
+        denied=await self.call("bot_actor_paid_media_send","denied-paid",**args)
+        self.assertFalse(denied["ok"],denied)
+        self.assertEqual(self.count("sendPaidMedia"),3)
+
+    async def test_commerce_stars_and_purchase_exact_scope(self):
+        from telyx.store import digest
+        self.assertEqual((await self.good("bot_actor_stars_balance"))["balance"],{"stars":17,"nanos":250000001})
+        absent=await self.good("bot_actor_stars_transactions")
+        self.assertFalse(absent["complete"])
+        self.assertEqual(absent["reason"],"native_vector_absent")
+        buyer={"type":"user","transaction_type":"paid_media_payment","user":{"id":101},
+               "paid_media_payload":"private-order"}
+        tx={"id":"native-private-transaction","amount":3,"nanostar_amount":123,"date":1730000000,"source":buyer}
+        refund={**tx,"receiver":{**buyer,"affiliate":{"affiliate_user":{"id":555},"amount":0,"nanostar_amount":-1,"commission_per_mille":100}}}; refund.pop("source")
+        self.star_transactions={"transactions":[tx,refund,{"id":"other","amount":2,"date":1,
+            "source":{**buyer,"user":{"id":999}}}]}
+        row=await self.good("bot_actor_stars_transactions",offset=10,limit=3)
+        self.assertEqual(row["next_offset"],13)
+        self.assertEqual([r["direction"] for r in row["transactions"]],["inbound","outbound","inbound"])
+        self.assertEqual(row["transactions"][0]["amount"],{"stars":3,"nanos":123})
+        self.assertNotIn("native-private-transaction",json.dumps(row))
+        self.assertNotIn("private-order",json.dumps(row))
+        self.updates=[{"update_id":10,"purchased_paid_media":{"from":{"id":101},"paid_media_payload":"private-order"}}]
+        event=(await self.good("bot_actor_updates_capture"))["updates"][0]
+        args={"update_key":event["update_key"],"transaction_ref":digest(tx["id"]),"limit":3}
+        purchase=await self.good("bot_actor_paid_media_purchase_read",**args)
+        self.assertTrue(purchase["purchase_observed"])
+        self.assertTrue(purchase["transaction_match"])
+        self.assertTrue(purchase["same_reference_outbound_observed"])
+        self.assertIn(555,purchase["affected_peer_ids"])
+        self.assertFalse(purchase["purchase_transaction_link_verified"])
+        self.assertFalse(purchase["settlement_verified"])
+        self.assertFalse(purchase["message_identity_verified"])
+        self.star_transactions={"transactions":[refund]}
+        self.assertFalse((await self.good("bot_actor_paid_media_purchase_read",**args))["transaction_match"])
+        self.star_transactions={"transactions":[tx]}
+        wrong=copy.deepcopy(tx); wrong["source"]["paid_media_payload"]="different"
+        self.star_transactions={"transactions":[wrong]}
+        self.assertEqual((await self.good("bot_actor_paid_media_purchase_read",**args))["reason"],"selected_transaction_mismatch")
+        self.account.ai_access=AccountAccess(mode="custom_access",
+            methods=["bot_actor_stars_transactions","bot_actor_paid_media_purchase_read"],peer_ids=[self.mid,101,555])
+        self.star_transactions={"transactions":[tx,refund,{"id":"other","amount":2,"date":1,
+            "source":{**buyer,"user":{"id":999}}}]}
+        filtered=await self.good("bot_actor_stars_transactions",offset=10,limit=3)
+        self.assertEqual(filtered["next_offset"],13)
+        self.assertTrue(filtered["peer_selection_partial"])
+        self.assertEqual(len(filtered["transactions"]),2)
+        self.star_transactions={"transactions":[]}
+        empty=await self.good("bot_actor_stars_transactions",offset=13,limit=3)
+        self.assertTrue(empty["complete"])
+        self.assertIsNone(empty["next_offset"])
+        self.account.ai_access=AccountAccess(mode="custom_access",
+            methods=["bot_actor_paid_media_purchase_read"],peer_ids=[self.mid])
+        before=self.count("getStarTransactions")
+        denied=await self.call("bot_actor_paid_media_purchase_read",**args)
+        self.assertFalse(denied["ok"],denied)
+        self.assertEqual(self.count("getStarTransactions"),before)
+
+    async def test_commerce_retained_unknown_counterparty_authority(self):
+        from telyx.store import digest
+        await self.good("bot_actor_identity")
+        unknown={"id":"unknown-counterparty","amount":7,"date":1}
+        known={"id":"known-counterparty","amount":3,"date":2,"source":{
+            "type":"user","user":{"id":101},"transaction_type":"paid_media_payment",
+            "affiliate":{"affiliate_user":{"id":555},"amount":1,"commission_per_mille":100}}}
+        chat={"id":"known-chat","amount":2,"date":3,"source":{
+            "type":"chat","chat":{"id":-1000000000202}}}
+        platform={"id":"platform-counterparty","amount":1,"date":4,
+                  "receiver":{"type":"telegram_api","request_count":10}}
+        def plan(run_id):
+            return {"run_id":run_id,"steps":[{"id":"ledger","action":"bot_actor_stars_transactions",
+                    "scope":SCOPE,"args":{"offset":10,"limit":4}}]}
+        all_plan=plan("commerce-all-counterparties")
+        known_plan=plan("commerce-known-counterparties")
+        self.star_transactions={"transactions":[unknown,known,chat,platform]}
+        all_result=await self.core.dispatch("scenario_run",all_plan)
+        self.assertTrue(all_result["ok"],all_result)
+        self.assertEqual(len(all_result["steps"][0]["response"]["result"]["transactions"]),4)
+        self.star_transactions={"transactions":[known,chat,platform]}
+        known_result=await self.core.dispatch("scenario_run",known_plan)
+        self.assertTrue(known_result["ok"],known_result)
+
+        methods=["bot_actor_stars_transactions","scenario_run","scenario_status","scenario_list"]
+        allowed=[self.mid,101,555,-1000000000202]
+        self.account.ai_access=AccountAccess(mode="custom_access",methods=methods,peer_ids=allowed)
+        self.star_transactions={"transactions":[unknown,known,chat,platform]}
+        direct=await self.good("bot_actor_stars_transactions",offset=10,limit=4)
+        self.assertEqual([r["transaction_ref"] for r in direct["transactions"]],
+                         [digest(x["id"]) for x in (known,chat,platform)])
+        self.assertTrue(direct["peer_selection_partial"])
+        self.assertEqual(direct["next_offset"],14)
+
+        before=self.count("getStarTransactions")
+        for method,args in (("scenario_status",{"run_id":all_plan["run_id"]}),
+                            ("scenario_run",all_plan)):
+            denied=await self.core.dispatch(method,args)
+            self.assertFalse(denied["ok"],denied)
+            self.assertEqual(denied["error"]["kind"],"authority_peer_unverified")
+            self.assertNotIn(digest(unknown["id"]),json.dumps(denied))
+        self.assertEqual(await self.core.dispatch("scenario_run",known_plan),known_result)
+        visible=await self.core.dispatch("scenario_status",{"run_id":known_plan["run_id"]})
+        self.assertTrue(visible["ok"],visible)
+        listed=await self.core.dispatch("scenario_list",{})
+        self.assertTrue(listed["ok"],listed)
+        self.assertEqual([r["run_id"] for r in listed["result"]["runs"]],[known_plan["run_id"]])
+        self.assertEqual(self.count("getStarTransactions"),before)
+
+        # The existing checks for each known participant still apply.
+        for excluded in (101,555,-1000000000202):
+            self.account.ai_access=AccountAccess(mode="custom_access",methods=methods,
+                                                 peer_ids=[mid for mid in allowed if mid!=excluded])
+            direct=await self.good("bot_actor_stars_transactions",offset=10,limit=4)
+            self.assertEqual(direct["next_offset"],14)
+            self.assertEqual(len(direct["transactions"]),2)
+            self.assertIn(digest(platform["id"]),[r["transaction_ref"] for r in direct["transactions"]])
+            denied=await self.core.dispatch("scenario_status",{"run_id":known_plan["run_id"]})
+            self.assertEqual(denied["error"]["kind"],"authority_peer_denied")
+        self.account.ai_access=AccountAccess(mode="full_management")
+        self.assertEqual(await self.core.dispatch("scenario_run",all_plan),all_result)
 
     async def test_stars_invoice_native_ack_and_replay(self):
         from telyx.store import digest

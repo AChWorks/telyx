@@ -755,7 +755,7 @@ class Core:
                         if len(visible)!=len(result["authorizations"]):
                             result["peer_selection_partial"]=True
                         result["authorizations"]=visible
-                    if method in ("account_stars_transactions","account_stars_subscriptions","account_autosave_read","account_notification_exceptions"):
+                    if method in ("account_stars_transactions","account_stars_subscriptions","account_star_gifts_inventory","account_autosave_read","account_notification_exceptions"):
                         result=self.authority.project_account_rows(req,method,result)
                     if method=="account_privacy_read":
                         for rule in result["rules"]:
@@ -1064,7 +1064,7 @@ class Core:
                 return {"ok":True,"result":{**result,"artifact":ref.model_dump()}}
             if method in INTERACTION_READS:
                 result=await (session.interaction_read(method,req,authorize=self.route_authorizer(req,method))
-                              if method in STORY_READS or method in ("suggested_post_read","message_read_receipts","message_translate","invoice_form_read") else session.interaction_read(method,req))
+                              if method in STORY_READS or method in ("suggested_post_read","message_read_receipts","message_translate","invoice_form_read","paid_message_revenue_read") else session.interaction_read(method,req))
                 self.guard_evidence(req)
                 self.authority.check(req,method)
                 if method=="message_read_receipts" and "participants" in result:

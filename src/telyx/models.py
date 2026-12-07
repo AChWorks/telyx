@@ -29,7 +29,7 @@ from .native_statistics import CHAT_GRAPHS, MESSAGE_GRAPHS
 from .native_bot_membership import ADMIN_FIELDS, PERMISSION_FIELDS, complete_rights
 from .predicates import Predicate, evaluate, matches_fields
 from .message_content import (TextContent, FormattingEntity, validate_text_spans, LinkPreviewOptions,
-                              SingleDeliveryOptions, PreviewControl, omit_absent_delivery)
+                              SingleDeliveryOptions, ReplyDeliveryOptions, PreviewControl, omit_absent_delivery)
 from .rich_content import (RichText, RichActionButton, RichBlockCaption, RichWebApp,
                            RichSwitchChat, RichCopyText, RichDisabled)
 from .bot_settings import (BotCommand, SETTINGS, SettingSelectors, known_setting, normalize_value)
@@ -671,6 +671,11 @@ class StarsTransactions(AccountScope):
     limit: int = Field(default=50, gt=0)
     direction: Literal["all","inbound","outbound"] = "all"
     ascending: bool = False
+
+
+class StarGiftsInventory(AccountScope):
+    offset: str = ""
+    limit: int = Field(default=50, gt=0, lt=2**31)
 
 
 class StarsSubscriptions(AccountScope):
@@ -2020,6 +2025,16 @@ class BotActorRead(Scope):
     timeout_seconds: float = Field(default=30.0, gt=0, allow_inf_nan=False)
 
 
+class BotActorStarsTransactions(BotActorRead):
+    offset: int = Field(default=0, ge=0)
+    limit: int = Field(default=100, ge=1, le=100)
+
+
+class BotActorPaidMediaPurchaseRead(BotActorStarsTransactions):
+    update_key: str = Field(pattern=r"^[0-9a-f]{64}$", description="Captured purchased_paid_media update key.")
+    transaction_ref: str = Field(pattern=r"^[0-9a-f]{64}$", description="Exact transaction reference from seller history.")
+
+
 class BotActorChat(BotActorRead):
     chat_id: int
 
@@ -2682,6 +2697,29 @@ class BotMediaSource(StrictModel):
                 raise ValueError("provider media URL must be HTTP(S)")
         if self.upload is not None and any(ord(c)<32 or ord(c)==127 for c in self.upload.filename):
             raise ValueError("invalid control character in multipart filename")
+        return self
+
+
+class BotActorPaidMediaItem(StrictModel):
+    type: Literal["photo","video"]
+    source: BotMediaSource
+
+
+class BotActorPaidMedia(BotOperation,BotActorRoute,BotDirectTopic,ReplyDeliveryOptions):
+    star_count: int = Field(strict=True, ge=1, le=25000)
+    media: list[BotActorPaidMediaItem] = Field(min_length=1,max_length=10)
+    payload: str | None = Field(default=None,description="Non-secret purchase correlation; native 0–128 UTF-8 bytes.")
+    caption: str = ""
+    entities: list[FormattingEntity] | None = None
+    show_caption_above_media: bool | None = None
+    reply_to: int | None = Field(default=None,gt=0)
+    inline_keyboard: list[list[BotInlineButton]] | None = None
+
+    @model_validator(mode="after")
+    def paid_media_fields(self):
+        if self.payload is not None and len(self.payload.encode("utf-8"))>128:
+            raise ValueError("native paid media payload must be 0–128 UTF-8 bytes")
+        validate_text_spans(self.caption,self.entities)
         return self
 
 
@@ -3699,6 +3737,10 @@ MessageFilter = Literal["all","photos","videos","photo_video","documents","links
                         "voice","gif","round_video","polls","pinned"]
 
 
+class PaidMessageRevenue(Scope):
+    thread_peer_id: int | None = Field(default=None,gt=0)
+
+
 class MessageSearch(InteractionScope):
     query: str = ""
     filter: MessageFilter = "all"
@@ -4147,6 +4189,7 @@ CORE_METHODS = {
     "account_stars_subscriptions": MethodContract(StarsSubscriptions, "Read active/expired/cancelled Stars subscription inventory and native missing-balance indication with continuation.", scenario=True, account_wide=True),
     "account_stars_topup_options": MethodContract(AccountScope, "Read native Stars top-up options and currency minor-unit amounts, without purchasing.", scenario=True, account_wide=True),
     "account_premium_gift_options": MethodContract(AccountScope, "Read native Premium gift-code options, without purchasing or redeeming.", scenario=True, account_wide=True),
+    "account_star_gifts_inventory": MethodContract(StarGiftsInventory, "List owned and received native Star Gifts, including hidden gifts, with provider continuation; no financial effect.", scenario=True, account_wide=True),
     "account_star_gifts_catalog": MethodContract(AccountScope, "Read native Star gift catalog, price, availability and entitlement metadata without buying.", scenario=True, account_wide=True),
     "account_autosave_read": MethodContract(AccountScope, "Read native media autosave defaults and permitted peer exceptions.", scenario=True, account_wide=True),
     "account_autosave_set": MethodContract(AccountAutoSaveSet, "Patch native autosave settings for one category or exact peer, preserving omitted settings; verify readback.", "account_mutation", scenario=True, account_wide=True),
@@ -4203,6 +4246,7 @@ CORE_METHODS = {
     "suggested_post_propose_media_free": MethodContract(SuggestedPostProposeMedia, "Propose a free native channel direct-message post or counterproposal with uploaded media; verify content, thread and proposal.", "message_mutation", scenario=True, account_wide=True),
     "suggested_post_propose_payload_free": MethodContract(SuggestedPostProposePayload, "Propose a free native channel direct-message post or counterproposal with a contact or location payload; verify content and proposal.", "message_mutation", scenario=True, account_wide=True),
     "suggested_post_decide_free": MethodContract(SuggestedPostDecide, "Approve or reject an exact free incoming native suggested post; verify proposal state. Paid effects remain outside this method.", "message_mutation", scenario=True, account_wide=True),
+    "paid_message_revenue_read": MethodContract(PaidMessageRevenue, "Read native non-refunded Stars spent by a selected user on paid messages to the account or its direct-message channel; not net settlement.", scenario=True, account_wide=True),
     "invoice_form_read": MethodContract(InteractionMessage, "Read the native payment form for one exact invoice message; correlate merchant, price, currency and test flag without exposing payment credentials or submitting payment.", scenario=True, account_wide=True),
     "message_translate": MethodContract(MessageTranslation, "Translate explicitly selected verified peer or thread messages through native Telegram; retain positional IDs and native entities.", scenario=True, account_wide=True),
     "message_transcribe": MethodContract(InteractionOperation, "Initiate native transcription of one verified message, potentially consuming Telegram trial allowance. Reuse operation ID; pending text is not final; observe message_transcription updates.", "message_mutation", scenario=True, account_wide=True),
@@ -4355,6 +4399,10 @@ CORE_METHODS = {
     "bot_actor_send_media": MethodContract(BotActorMedia, "Send a photo, video, audio or file as a bot or Business actor; optional reply, scoped artifact or inline bytes.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
     "bot_actor_send_album": MethodContract(BotActorAlbum, "Send one native media group as a bot or Business actor from explicit scoped files, preserving per-item captions and group identity.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
     "bot_actor_edit_media": MethodContract(BotActorEditMedia, "Replace media and caption on an exact bot or Business message using an explicit scoped file and native acknowledgement.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
+    "bot_actor_stars_balance": MethodContract(BotActorRead, "Read configured bot Stars balance, including native fractional units.", scenario=True, token_reference=True, account_wide=True),
+    "bot_actor_stars_transactions": MethodContract(BotActorStarsTransactions, "Page configured bot Stars transactions with direction, scoped partners and private reference digests.", scenario=True, token_reference=True, account_wide=True),
+    "bot_actor_paid_media_purchase_read": MethodContract(BotActorPaidMediaPurchaseRead, "Correlate an exact captured paid-media purchase and selected incoming Stars transaction by buyer and payload; no payment or settlement effect.", scenario=True, token_reference=True, account_wide=True),
+    "bot_actor_paid_media_send": MethodContract(BotActorPaidMedia, "Send explicitly priced native photo/video media as the configured bot; acknowledgement is not purchase confirmation.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
     "bot_actor_stars_invoice_send": MethodContract(BotActorStarsInvoice, "Send a native one-time Telegram Stars (XTR) invoice as the configured bot; verify native invoice acknowledgement, not payment.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
     "bot_actor_pre_checkout_answer": MethodContract(BotActorPreCheckoutAnswer, "Approve or reject an exact captured pre-checkout query after matching sender, currency, amount and payload digest. Approval can enable payment; acknowledgement is not payment confirmation.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
     "bot_actor_send_reply_markup": MethodContract(BotActorReplyMarkup, "Send text with typed native reply keyboard, removal or ForceReply as the configured bot; independent recipient markup readback is separate.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
@@ -4533,7 +4581,7 @@ STORY_READS = frozenset({"story_can_send", "story_active_list", "story_archive_l
                          "story_read", "story_views_read", "story_interactions_list"})
 STORY_MUTATIONS = frozenset({"story_send", "story_edit", "story_edit_media", "story_pin_set",
                              "story_delete", "story_mark_read", "story_record_view"})
-INTERACTION_READS = STORY_READS | frozenset({"invoice_form_read","message_translate","message_read_receipts","inline_query_read","message_search","message_interaction_read","scheduled_list","chat_send_as_read","suggested_post_read"})
+INTERACTION_READS = STORY_READS | frozenset({"paid_message_revenue_read","invoice_form_read","message_translate","message_read_receipts","inline_query_read","message_search","message_interaction_read","scheduled_list","chat_send_as_read","suggested_post_read"})
 INTERACTION_MUTATIONS = STORY_MUTATIONS | frozenset({"message_transcribe","message_moderate_delete","live_location_edit","live_location_stop","bot_start","bot_share_peers","inline_result_send","suggested_post_propose_free","suggested_post_propose_media_free","suggested_post_propose_payload_free","suggested_post_decide_free","quick_reply_send","chat_send_as_set","message_reactions_set","message_pin_set","poll_create","poll_vote","poll_close",
                                   "scheduled_create","scheduled_create_media","scheduled_create_payload","scheduled_edit","scheduled_edit_media","scheduled_edit_payload","scheduled_cancel","scheduled_send"})
 INTERACTION_ACTIONS = INTERACTION_READS | INTERACTION_MUTATIONS

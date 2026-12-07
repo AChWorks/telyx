@@ -18,6 +18,7 @@ from mcp.client.session import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
 from mcp.client.streamable_http import streamable_http_client
 
+import telyx
 from telyx.local_api import PrivateSocket, api_app, request
 from telyx.mcp_adapter import make_mcp
 from telyx.config import TelyxError
@@ -352,7 +353,7 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                                   "telyx_account_identity", "telyx_folder_list", "telyx_folder_set", "telyx_folder_delete", "telyx_folder_order", "telyx_folder_tags_set", "telyx_folder_invites_list", "telyx_folder_invite_link", "telyx_folder_invite_inspect", "telyx_folder_invite_export", "telyx_folder_invite_edit", "telyx_folder_invite_delete", "telyx_folder_invite_join", "telyx_folder_invite_join_reference", "telyx_folder_updates_read", "telyx_folder_updates_join", "telyx_folder_updates_hide", "telyx_folder_leave_suggestions", "telyx_folder_leave", "telyx_block_list", "telyx_block_read", "telyx_block_set", "telyx_chat_create", "telyx_account_authorizations_list", "telyx_account_authorization_set", "telyx_account_authorization_revoke", "telyx_account_content_policy_read", "telyx_account_content_policy_set", "telyx_account_themes_list", "telyx_account_theme_set", "telyx_account_wallpapers_list", "telyx_account_wallpaper_set", "telyx_chat_themes_list", "telyx_dialog_appearance_read", "telyx_dialog_theme_set", "telyx_dialog_wallpaper_set", "telyx_account_terms_read", "telyx_account_paid_reaction_privacy_read", "telyx_contacts_ids_read", "telyx_contacts_statuses_read", "telyx_contact_requirements_read", "telyx_account_security_read", "telyx_account_privacy_read", "telyx_account_privacy_set", "telyx_account_global_privacy_read", "telyx_account_global_privacy_set", "telyx_account_notification_read", "telyx_account_notification_set", "telyx_account_notification_exceptions", "telyx_profile_color_catalog", "telyx_profile_background_emojis", "telyx_account_profile_appearance_read", "telyx_account_profile_color_set", "telyx_account_profile_tab_set", "telyx_account_profile_music_list", "telyx_account_profile_music_source", "telyx_account_profile_music_set", "telyx_saved_dialogs_list", "telyx_saved_dialog_read", "telyx_saved_history", "telyx_saved_search", "telyx_saved_dialog_pin", "telyx_saved_dialog_order", "telyx_saved_dialog_clear", "telyx_saved_tags_read", "telyx_saved_tag_recommendations", "telyx_saved_tag_title_set", "telyx_saved_message_tags_set", "telyx_account_default_reaction_read", "telyx_account_default_reaction_set", "telyx_account_reaction_notifications_read", "telyx_account_reaction_notifications_set", "telyx_top_peers_read", "telyx_top_peers_set", "telyx_top_peer_reset", "telyx_contact_note_read", "telyx_contact_note_set", "telyx_account_autodownload_read", "telyx_account_autodownload_set", "telyx_account_status_read", "telyx_account_status_set", "telyx_account_preference_read", "telyx_account_preference_set", "telyx_account_usernames_read", "telyx_account_username_check", "telyx_account_username_set", "telyx_account_username_toggle", "telyx_account_username_order", "telyx_close_friends_read", "telyx_close_friends_set", "telyx_account_profile", "telyx_account_profile_update", "telyx_contacts_list", "telyx_contact_add", "telyx_contact_remove", "telyx_invite_inspect", "telyx_invite_join", "telyx_invite_join_reference", "telyx_account_operation", "telyx_account_operation_list", "telyx_peer_history", "telyx_peer_discover", "telyx_peer_resolve", "telyx_peer_associate", "telyx_target_list", "telyx_target_prepare", "telyx_target_update", "telyx_target_remove", "telyx_target_reconcile", "telyx_bot_inspect", "telyx_bot_create",
                                   "telyx_bot_configure", "telyx_bot_rotate", "telyx_bot_delete",
                                   "telyx_message_search", "telyx_message_interaction_read", "telyx_message_read_receipts", "telyx_message_moderate_delete",
-                                  "telyx_invoice_form_read",
+                                  "telyx_invoice_form_read", "telyx_paid_message_revenue_read",
                                   "telyx_story_can_send", "telyx_story_active_list", "telyx_story_archive_list",
                                   "telyx_story_pinned_list", "telyx_story_read", "telyx_story_views_read",
                                   "telyx_story_interactions_list", "telyx_story_download_artifact",
@@ -379,6 +380,8 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                                   "telyx_bot_actor_send_payload", "telyx_bot_actor_live_location_edit", "telyx_bot_actor_live_location_stop", "telyx_bot_actor_send_media",
                                   "telyx_bot_actor_send_album", "telyx_bot_actor_edit_media",
                                   "telyx_bot_actor_stars_invoice_send", "telyx_bot_actor_pre_checkout_answer",
+                                  "telyx_bot_actor_stars_balance", "telyx_bot_actor_stars_transactions",
+                                  "telyx_bot_actor_paid_media_send", "telyx_bot_actor_paid_media_purchase_read",
                                   "telyx_bot_actor_transfer", "telyx_bot_actor_caption_set", "telyx_bot_actor_keyboard_set",
                                   "telyx_bot_actor_poll_send", "telyx_bot_actor_poll_stop", "telyx_bot_actor_pin_set",
                                   "telyx_bot_actor_reaction_set", "telyx_bot_actor_chat_action", "telyx_bot_actor_business_message_read",
@@ -410,6 +413,7 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                                   "telyx_account_stars_balance", "telyx_account_stars_transactions",
                                   "telyx_account_stars_subscriptions", "telyx_account_stars_topup_options",
                                   "telyx_account_premium_gift_options", "telyx_account_star_gifts_catalog",
+                                  "telyx_account_star_gifts_inventory",
                                   "telyx_account_autosave_read", "telyx_account_autosave_set", "telyx_account_ringtones_list",
                                   "telyx_account_profile_photos_list", "telyx_account_profile_photo_upload",
                                   "telyx_account_profile_photo_select", "telyx_account_profile_photo_delete",
@@ -440,6 +444,13 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                     ("story_edit", {**scope,"operation_id":"story-edit","story_id":71,"caption":""}),
                     ("story_mark_read", {**scope,"operation_id":"story-mark-read","max_story_id":71}),
                     ("invoice_form_read", {**scope,"message_id":71}),
+                    ("paid_message_revenue_read", {**scope,"thread_peer_id":101}),
+                    ("account_star_gifts_inventory", {"network":"main","account":"a","offset":"next","limit":25}),
+                    ("bot_actor_stars_balance", scope),
+                    ("bot_actor_stars_transactions", {**scope,"offset":10,"limit":3}),
+                    ("bot_actor_paid_media_purchase_read", {**scope,"update_key":"a"*64,"transaction_ref":"b"*64}),
+                    ("bot_actor_paid_media_send", {**scope,"operation_id":"paid","chat_id":101,
+                        "star_count":3,"media":[{"type":"photo","source":{"file_id":"fixture"}}]}),
                     ("bot_actor_stars_invoice_send", {**scope,"operation_id":"invoice","chat_id":101,
                      "title":"Fixture","description":"Synthetic order","invoice_payload":"order",
                      "price_label":"Fixture","amount":3}),
@@ -876,8 +887,12 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                         result = await session.call_tool("telyx_status", {})
                         self.assertTrue(result.structured_content["ok"])
 
+                    # The SDK intentionally sanitizes the child environment.
+                    # Test the same imported candidate in source-checkout and
+                    # installed runs, not another distribution in this venv.
                     params = StdioServerParameters(command=sys.executable, args=[
-                        "-m", "telyx.cli", "--state", directory, "mcp"])
+                        "-m", "telyx.cli", "--state", directory, "mcp"],
+                        env={"PYTHONPATH":str(Path(telyx.__file__).resolve().parent.parent)})
                     async with stdio_client(params, errlog=logs) as (reader, writer):
                         async with ClientSession(reader, writer, read_timeout_seconds=10) as session:
                             await session.initialize()

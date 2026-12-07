@@ -156,7 +156,7 @@ class EffectiveAuthority:
 
     def project_account_rows(self,req,method,result):
         key={"account_stars_transactions":"transactions","account_stars_subscriptions":"subscriptions",
-             "account_autosave_read":"exceptions","account_notification_exceptions":"exceptions"}[method]
+             "account_star_gifts_inventory":"gifts","account_autosave_read":"exceptions","account_notification_exceptions":"exceptions"}[method]
         rows=result[key]
         visible=[]
         for row in rows:
@@ -277,6 +277,11 @@ class EffectiveAuthority:
             self.check_peer_result(req,method,None)
         if action and action.startswith("bot_actor_") and intent.get("direct_messages_topic_id") is not None:
             self.check_peer_result(req,method,intent.get("direct_topic_thread_peer_id"))
+        if action=="bot_actor_stars_transactions":
+            from .bot_commerce import transaction_peer_unverified
+            for row in result.get("transactions",[]):
+                if transaction_peer_unverified(row):
+                    self.check_peer_result(req,method,None)
         if action and action.startswith(("bot_actor_","managed_bot_access_")):
             for mid in set(intent.get("affected_peer_ids",[]))|set(result.get("affected_peer_ids",[]))|set((progress or {}).get("affected_peer_ids",[])):
                 self.check(req,method,marked_id=mid)
@@ -289,13 +294,16 @@ class EffectiveAuthority:
         if action=="account_authorizations_list" and result.get("kind")=="web":
             for row in result.get("authorizations",[]):
                 self.check(req,method,marked_id=row["marked_id"])
-        if action in ("account_stars_transactions","account_stars_subscriptions","account_autosave_read","account_notification_exceptions"):
+        if action in ("account_stars_transactions","account_stars_subscriptions","account_star_gifts_inventory","account_autosave_read","account_notification_exceptions"):
             key={"account_stars_transactions":"transactions","account_stars_subscriptions":"subscriptions",
-                 "account_autosave_read":"exceptions","account_notification_exceptions":"exceptions"}[action]
+                 "account_star_gifts_inventory":"gifts","account_autosave_read":"exceptions","account_notification_exceptions":"exceptions"}[action]
             for row in result.get(key,[]):
                 for field in ("marked_id","affiliate_marked_id"):
                     if field in row:
                         self.check(req,method,marked_id=row[field])
+        if action=="paid_message_revenue_read":
+            for mid in result.get("affected_peer_ids",[]):
+                self.check(req,method,marked_id=mid)
         if action=="account_autosave_set":
             for mid in intent.get("affected_peer_ids",[]):
                 self.check(req,method,marked_id=mid)

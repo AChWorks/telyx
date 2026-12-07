@@ -63,6 +63,10 @@ class MonoforumManagementTests(ContextFixture, unittest.IsolatedAsyncioTestCase)
                         for item in full.chats:
                             if item.id==mono.id:item.linked_monoforum_id=channel.id+1
                 return full
+            if isinstance(req,functions.account.GetPaidMessagesRevenueRequest):
+                self.assertEqual(peer_id(req.parent_peer),mmid)
+                self.assertIn(peer_id(req.user_id),dialogs)
+                return types.account.PaidMessagesRevenue(17)
             if isinstance(req,functions.channels.UpdatePaidMessagesPriceRequest):
                 self.assertEqual(peer_id(req.channel),peer_id(channel))
                 writes.append(req)
@@ -120,6 +124,22 @@ class MonoforumManagementTests(ContextFixture, unittest.IsolatedAsyncioTestCase)
         assoc=await self.core.dispatch("peer_associate",{**ACCOUNT,"marked_id":mmid})
         self.assertTrue(assoc["ok"],assoc)
         return assoc["result"]["target"],mmid,channel,mono,users,dialogs,writes,calls,enable
+
+    async def test_paid_message_revenue_thread_and_authority(self):
+        alias,mid,channel,mono,users,_,writes,calls,enable=await self.fixture(count=2)
+        enable()
+        result=await self.call(alias,"paid_message_revenue_read",thread_peer_id=users[0].id)
+        self.assertTrue(result["ok"],result)
+        self.assertEqual(result["result"]["total_nonrefunded_spent_stars"],17)
+        self.assertEqual(result["result"]["sender_id"],users[0].id)
+        self.assertFalse(result["result"]["settlement_verified"])
+        self.assertEqual(len([r for r in calls if isinstance(r,functions.account.GetPaidMessagesRevenueRequest)]),1)
+        self.core.accounts["alice"].ai_access=AccountAccess(mode="custom_access",
+            methods=["paid_message_revenue_read"],peer_ids=[mid])
+        denied=await self.call(alias,"paid_message_revenue_read",thread_peer_id=users[0].id)
+        self.assertFalse(denied["ok"],denied)
+        self.assertEqual(len([r for r in calls if isinstance(r,functions.account.GetPaidMessagesRevenueRequest)]),1)
+        self.assertEqual(writes,[])
 
     async def test_exact_thread_moderation_and_replay(self):
         alias,mid,channel,mono,users,_,_,_,enable=await self.fixture(count=2)

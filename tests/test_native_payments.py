@@ -112,3 +112,27 @@ class NativePaymentTests(ContextFixture, unittest.IsolatedAsyncioTestCase):
             methods=["invoice_form_read","scenario_status"],peer_ids=[HUMAN.id,202])
         retained=await self.core.dispatch("scenario_status",{"run_id":"invoice-form-merchant"})
         self.assertTrue(retained["ok"],retained)
+
+
+    async def test_paid_message_revenue_preserves_gross_and_scope(self):
+        self.core.accounts["alice"].ai_access=AccountAccess(mode="full_management")
+        calls=[]
+        async def native(request):
+            self.assertIsInstance(request,functions.account.GetPaidMessagesRevenueRequest)
+            self.assertEqual(request.user_id.user_id,HUMAN.id)
+            self.assertIsNone(request.parent_peer)
+            bytes(request)
+            calls.append(request)
+            return types.account.PaidMessagesRevenue(37)
+        self.client.side_effect=native
+        result=await self.call("human","paid_message_revenue_read")
+        self.assertTrue(result["ok"],result)
+        self.assertEqual(result["result"]["total_nonrefunded_spent_stars"],37)
+        self.assertFalse(result["result"]["settlement_verified"])
+        self.assertEqual(result["result"]["sender_id"],HUMAN.id)
+        self.assertEqual(len(calls),1)
+        self.core.accounts["alice"].ai_access=AccountAccess(mode="custom_access",
+            methods=["paid_message_revenue_read"],peer_ids=[202])
+        denied=await self.call("human","paid_message_revenue_read")
+        self.assertFalse(denied["ok"],denied)
+        self.assertEqual(len(calls),1)

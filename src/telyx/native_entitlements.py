@@ -18,6 +18,7 @@ ENTITLEMENT_READS = {
     "account_entitlements_read", "account_premium_options", "account_stars_balance",
     "account_stars_transactions", "account_stars_subscriptions",
     "account_stars_topup_options", "account_premium_gift_options", "account_star_gifts_catalog",
+    "account_star_gifts_inventory",
 }
 
 
@@ -123,12 +124,62 @@ def page(rows, cursor, prior, key, *, identity):
     # empty page. Never certify completeness for an absent response field.
     if rows is None:
         return {key: [], "next_offset": cursor, "complete": False, "reason": "native_vector_absent"}
-    ids = [identity(row) for row in rows]
+    ids = [identifier for row in rows if (identifier := identity(row)) is not None]
     if len(set(ids)) != len(ids):
         raise TelyxError("financial_page_identity_unconfirmed")
     if cursor and cursor == prior:
         return {key: rows, "next_offset": cursor, "complete": False, "reason": "native_cursor_unchanged"}
     return {key: rows, "next_offset": cursor or None, "complete": not bool(cursor)}
+
+
+def saved_gift_projection(saved):
+    if not isinstance(saved,types.SavedStarGift):
+        raise TelyxError("native_saved_gift_unconfirmed")
+    gift=saved.gift
+    if not isinstance(gift,(types.StarGift,types.StarGiftUnique)):
+        raise TelyxError("native_saved_gift_unconfirmed")
+    unique=isinstance(gift,types.StarGiftUnique)
+    row={"gift_id":str(gift.gift_id if unique else gift.id),"kind":"collectible" if unique else "regular",
+         "date":date(saved.date),"hidden_from_profile":bool(saved.unsaved),
+         "sender_name_hidden":bool(saved.name_hidden),"refunded":bool(saved.refunded),
+         "can_upgrade":bool(saved.can_upgrade),"pinned_to_top":bool(saved.pinned_to_top)}
+    if unique:
+        row.update(collectible_id=str(gift.id),collectible_number=gift.num)
+    else:
+        row["catalog_stars"]=gift.stars
+    # A catalog ID alone cannot identify an individual receipt.
+    if saved.msg_id is not None:
+        row["message_id"]=saved.msg_id
+        row["receipt_ref"]="message:"+str(saved.msg_id)
+    elif saved.saved_id is not None:
+        row["receipt_ref"]="saved:"+str(saved.saved_id)
+    elif unique:
+        row["receipt_ref"]="collectible:"+str(gift.id)
+    else:
+        row["receipt_ref"]=None
+    if saved.from_id is not None:
+        row["marked_id"]=peer_id(saved.from_id)
+    for key in ("convert_stars","upgrade_stars","transfer_stars","can_export_at","can_transfer_at","can_resell_at"):
+        value=getattr(saved,key,None)
+        if value is not None:
+            row[key]=value
+    # Do not project arbitrary gift message text, access hashes, blockchain
+    # addresses, purchase/upgrade references or related users/chats vectors.
+    return row
+
+
+async def saved_gifts_inventory(client,req,check):
+    response=await client(functions.payments.GetSavedStarGiftsRequest(
+        types.InputPeerSelf(),req.offset,req.limit,exclude_hosted=True))
+    check()
+    if not isinstance(response,types.payments.SavedStarGifts) or type(response.count) is not int:
+        raise TelyxError("native_saved_gifts_unconfirmed")
+    rows=None if response.gifts is None else [saved_gift_projection(item) for item in response.gifts]
+    # Missing receipt references are not fabricated or treated as duplicates.
+    result=page(rows,response.next_offset,req.offset,"gifts",identity=lambda row:row["receipt_ref"])
+    if rows is not None and any(row["receipt_ref"] is None for row in rows):
+        result["receipt_identity_complete"]=False
+    return {**result,"provider_count":response.count,"basis":"native_owned_received_star_gifts"}
 
 
 async def read_entitlement(client, actor, req, method, check):
@@ -211,6 +262,8 @@ async def read_entitlement(client, actor, req, method, check):
         fields = ("stars", "currency", "amount", "extended") if stars else ("users", "months", "currency", "amount")
         return {"options": [money_option(v, cls, fields) for v in response],
                 "complete": True, "basis": "native_stars_topup_options" if stars else "native_premium_gift_options"}
+    if method == "account_star_gifts_inventory":
+        return await saved_gifts_inventory(client,req,check)
     if method == "account_star_gifts_catalog":
         response = await client(functions.payments.GetStarGiftsRequest(0))
         check()

@@ -1111,6 +1111,9 @@ class TelegramAccount:
             return await read_proposal(client,entity,actor,req,check,authorize)
         if method=="message_translate":
             return await translate_messages(client,entity,actor,req,check,authorize)
+        if method=="paid_message_revenue_read":
+            from .native_payments import read_paid_message_revenue
+            return await read_paid_message_revenue(client,entity,actor,req,check,authorize)
         if method=="invoice_form_read":
             from .native_payments import read_invoice_form
             return await read_invoice_form(client,entity,actor,req,check,authorize)

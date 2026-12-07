@@ -166,6 +166,8 @@ scenario action list and argument schemas:
 | history | Optional limit, before_id, topic_id; same as direct Core method. |
 | account_entitlements_read, account_premium_options, account_stars_balance, account_stars_transactions, account_stars_subscriptions | Account scope; native flags, options, exact balance and scoped paged metadata, no purchase. |
 | account_stars_topup_options, account_premium_gift_options, account_star_gifts_catalog | Account scope; native option and gift catalogs, no financial effect. |
+| account_star_gifts_inventory | Account scope; received/owned gifts, native offset/limit and next_offset, exact receipt references where supplied. |
+| paid_message_revenue_read | Exact user target or monoforum plus selected thread_peer_id; non-refunded Stars spent, not net revenue. |
 | account_autosave_read, account_autosave_set, account_ringtones_list | Account scope; defaults and peer exceptions, exact category/peer patch, native sound inventory. |
 | account_profile_photos_list, account_profile_photo_upload, account_profile_photo_select, account_profile_photo_delete | Account scope; native pagination, current/fallback photo or video, upload from inline bytes or explicit same-account artifact source, select/delete exact photo_id. |
 | account_ringtone_upload, account_ringtone_remove | Account scope; upload and save with mime_type and native document_id readback (including provider conversion), remove exact saved document_id. |
@@ -974,6 +976,71 @@ reported payment; compare sender/order/amount/currency and retain the
 charge identity digest. Do not assume successful settlement from an
 invoice or checkout acknowledgement. This contract does not automate
 buyer charges, refunds, subscriptions or external-provider credentials.
+
+### Seller-side Stars and paid media
+
+Use `bot_actor_stars_balance` and `bot_actor_stars_transactions` on the
+configured bot actor. Stars and nanostar components are integers. Native
+incoming/outgoing direction is independent of the amount; the original
+transaction and a refund can share the same digest reference. An explicit
+empty offset page ends the observed traversal; a missing vector does not.
+Advance by `next_offset` (including rows hidden by the existing peer grant),
+not by the visible count. Pagination is not a frozen ledger snapshot.
+
+`bot_actor_paid_media_send` uses the ordinary durable operation ID, exact
+chat/topic/Business route, explicit native `star_count`, and a typed
+`media` list of photo/video items with `source` (file_id, URL, or scoped
+upload). For example, the following is a synthetic argument illustration,
+not authorization to send anything:
+
+```json
+{"operation_id":"seller-order-42","chat_id":101,"star_count":3,
+ "payload":"order-42","media":[{"type":"photo","source":{"file_id":"fixture"}}]}
+```
+
+Use a non-secret, preferably order-distinct payload when purchase
+correlation matters. A zero-length or omitted payload is valid, but
+Telegram does not emit the private purchase update for an empty payload.
+The acknowledgement verifies observed price, route, item count, caption
+and available media types; previews cannot establish the original type or
+media bytes. A lost response is uncertain, not permission to send again.
+No paid-broadcast option or purchase/checkout/refund action is implied.
+
+Capture `purchased_paid_media` through the existing bot update journal,
+then select the incoming transaction reference from seller history.
+`bot_actor_paid_media_purchase_read` compares that exact `update_key`,
+`transaction_ref`, buyer and payload digest against a selected offset
+page. `purchase_observed` and `transaction_match` are separate.
+The native purchase update lacks a message/transaction ID and price:
+even a correlation match does not prove an exact original message,
+payload uniqueness, final settlement or the absence of a subsequent refund.
+The same-reference outbound flag only reports visible evidence on this page;
+there is no direct native purchase-update-to-transaction identity link.
+For channel posts, proceeds accrue to the channel; do not infer bot
+balance or a private purchase event from a channel send.
+
+`paid_message_revenue_read` returns the provider's total non-refunded
+Stars spent by the selected sender in the private conversation or the
+verified seller's monoforum thread; it is not the net credited amount
+after commission. Reuse `contact_requirements_read` and existing dialog
+or direct-message price/eligibility reads. `account_star_gifts_inventory`
+uses the native received/owned gift inventory (saved and unsaved;
+not externally hosted collectibles). Continue with the native offset;
+catalog IDs alone are not individual receipt identities. A native
+`message:` or `saved:` reference identifies a receipt in this account;
+a fallback `collectible:` reference identifies the unique collectible
+instance, not a particular receipt or historical financial event. The
+native `refunded` flag denotes a refunded collectible upgrade and
+reversion to a regular gift; it does not establish a refund of the
+original gift purchase.
+
+These methods share existing authority, artifacts, journal and scenario
+contracts. Funded native checkout/purchase/withdrawal is not implied by
+synthetic boundary verification. See [Bot API](https://core.telegram.org/bots/api#sendpaidmedia),
+[paid media](https://core.telegram.org/api/paid-media),
+[paid messages](https://core.telegram.org/api/paid-messages) and
+[gifts](https://core.telegram.org/api/gifts).
+
 Use only an explicitly authorized dedicated test environment for payment
 qualification; see [qualification guidance](../qualification/README.md#invoice-and-payment-qualification).
 
