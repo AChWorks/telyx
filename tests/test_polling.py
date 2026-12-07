@@ -100,10 +100,11 @@ class PollingTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(api,"_request",side_effect=receive):
             task=asyncio.create_task(api.call("getUpdates",timeout=7))
             try:
-                await asyncio.wait_for(asyncio.to_thread(entered.wait),2)
-                task.cancel()
-                await asyncio.sleep(.01)
-                self.assertFalse(task.done())
+                self.assertTrue(await asyncio.wait_for(asyncio.to_thread(entered.wait,2),3))
+                for _ in range(3):
+                    task.cancel()
+                    await asyncio.sleep(0)
+                    self.assertFalse(task.done())
             finally:
                 release.set()
             with self.assertRaises(asyncio.CancelledError):
