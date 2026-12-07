@@ -37,7 +37,14 @@ async def disk_io(func, *args):
     try:
         return await asyncio.shield(task)
     except asyncio.CancelledError:
-        await asyncio.gather(task, return_exceptions=True)
+        # A second cancellation must not cancel the thread's asyncio wrapper:
+        # that would release the caller's lock/stream while the thread runs.
+        settled = asyncio.gather(task, return_exceptions=True)
+        while not settled.done():
+            try:
+                await asyncio.shield(settled)
+            except asyncio.CancelledError:
+                continue
         raise
 
 
@@ -161,7 +168,9 @@ class ArtifactStore:
             raise TelyxError("artifact_chunk_outside_size")
         with opened(self.paths(ref)[0]) as stream:
             stream.seek(offset)
-            chunk = stream.read(length)
+            # The sealed reference is the actual end of this read. Do not
+            # allocate for a requested length beyond the remaining bytes.
+            chunk = stream.read(min(length, ref.size - offset))
         return chunk
 
     def list(self, after, limit, modified_before=None):

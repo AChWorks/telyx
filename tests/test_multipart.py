@@ -3,7 +3,9 @@
 # Original project: https://github.com/AChWorks/telyx
 # Additional attribution terms: see NOTICE.
 
+import asyncio
 import json
+import threading
 import unittest
 from io import BytesIO
 from email import policy
@@ -39,6 +41,48 @@ class MultipartTests(unittest.IsolatedAsyncioTestCase):
                     url="https://example.invalid/test",allowed_updates=["message"])
                 self.assertIs(result,True)
                 conn.close.assert_called_once()
+
+    async def test_repeated_cancellation_keeps_multipart_stream_open(self):
+        payload = b"synthetic multipart fixture"
+        stream = BytesIO(payload)
+        loop = asyncio.get_running_loop()
+        entered = asyncio.Event()
+        release = threading.Event()
+        consumed = []
+        api = BotAPI("1:synthetic", "test", 10)
+
+        def request(method, params, body):
+            loop.call_soon_threadsafe(entered.set)
+            if not release.wait(10):
+                raise AssertionError("test did not release the worker")
+            consumed.append(b"".join(body))
+            # Even a worker-side failure must finish before caller cleanup.
+            raise OSError("synthetic lost response")
+
+        async def invoke():
+            with stream:
+                await api.call_file("sendDocument", "document", "fixture.txt",
+                                    stream, len(payload), chat_id=101)
+
+        with patch.object(api, "_request", side_effect=request) as native:
+            task = asyncio.create_task(invoke())
+            try:
+                await asyncio.wait_for(entered.wait(), 5)
+                for _ in range(3):
+                    task.cancel()
+                    await asyncio.sleep(0)
+                    self.assertFalse(task.done())
+                    self.assertFalse(stream.closed)
+                release.set()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+                self.assertTrue(stream.closed)
+                self.assertEqual(len(consumed), 1)
+                self.assertIn(payload, consumed[0])
+                native.assert_called_once()
+            finally:
+                release.set()
+                await asyncio.gather(task, return_exceptions=True)
 
     async def test_unicode_filename_and_header_control_validation(self):
         from telyx.bot_api import MultipartFiles

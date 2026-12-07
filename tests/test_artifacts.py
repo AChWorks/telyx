@@ -3,13 +3,15 @@
 # Original project: https://github.com/AChWorks/telyx
 # Additional attribution terms: see NOTICE.
 
+import asyncio
 import base64
 import hashlib
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 from telethon import types
 
@@ -100,6 +102,80 @@ class ArtifactTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(new["error"]["kind"],"artifact_incomplete")
         listed = await self.call("operation_list",action="send_media",outcome="confirmed")
         self.assertEqual([r["operation_id"] for r in listed["result"]["operations"]],["file-send"])
+
+    async def test_read_length_beyond_eof_uses_only_remaining_bytes(self):
+        self.assertTrue((await self.put(0, DATA))["ok"])
+        # The API accepts a caller-selected positive integer. A length
+        # larger than Py_ssize_t must not fail when only a few bytes remain.
+        for offset in (0, 5, len(DATA)):
+            for length in (len(DATA) + 1, 2**63):
+                with self.subTest(offset=offset, length=length):
+                    result = await self.call("artifact_read", artifact=REFERENCE,
+                                             offset=offset, length=length)
+                    self.assertTrue(result["ok"], result)
+                    chunk = result["result"]
+                    self.assertEqual(base64.b64decode(chunk["content_base64"]), DATA[offset:])
+                    self.assertEqual(chunk["chunk_sha256"],
+                                     hashlib.sha256(DATA[offset:]).hexdigest())
+                    self.assertEqual(chunk["next_offset"], len(DATA))
+                    self.assertTrue(chunk["eof"])
+        result = await self.call("artifact_read", artifact=REFERENCE,
+                                 offset=len(DATA) + 1, length=2**63)
+        self.assertEqual(result["error"]["kind"], "artifact_chunk_outside_size")
+        empty = {"sha256": hashlib.sha256(b"").hexdigest(), "size": 0}
+        self.assertTrue((await self.put(0, b"", reference=empty))["ok"])
+        result = await self.call("artifact_read", artifact=empty, length=2**63)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["result"]["content_base64"], "")
+        self.assertEqual(result["result"]["next_offset"], 0)
+        self.assertTrue(result["result"]["eof"])
+
+    async def test_repeated_cancel_retains_artifact_lock_until_worker_finishes(self):
+        loop = asyncio.get_running_loop()
+        entered = asyncio.Event()
+        release = threading.Event()
+        finished = threading.Event()
+        original = ArtifactStore.put
+
+        def delayed_put(store, ref, offset, content):
+            loop.call_soon_threadsafe(entered.set)
+            try:
+                if not release.wait(10):
+                    raise AssertionError("test did not release the worker")
+                return original(store, ref, offset, content)
+            finally:
+                finished.set()
+
+        other = None
+        with patch.object(ArtifactStore, "put", delayed_put):
+            task = asyncio.create_task(self.put(0, DATA))
+            try:
+                await asyncio.wait_for(entered.wait(), 5)
+                for _ in range(3):
+                    task.cancel()
+                    await asyncio.sleep(0)
+                    self.assertFalse(task.done())
+                    self.assertFalse(finished.is_set())
+                    self.assertTrue(self.core._artifact_lock.locked())
+                other = asyncio.create_task(self.call("artifact_info", artifact=REFERENCE))
+                await asyncio.sleep(0)
+                self.assertFalse(other.done())
+                release.set()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+                self.assertTrue(finished.is_set())
+                result = await asyncio.wait_for(other, 5)
+                self.assertTrue(result["ok"], result)
+                self.assertEqual(result["result"]["status"], "complete")
+                self.assertEqual(result["result"]["received"], len(DATA))
+                # Caller cancellation did not corrupt or duplicate the
+                # completed local write; exact replay is still safe.
+                self.assertTrue((await self.put(0, DATA))["ok"])
+            finally:
+                release.set()
+                await asyncio.gather(task, *([other] if other is not None else []),
+                                     return_exceptions=True)
+                await asyncio.to_thread(finished.wait, 5)
 
     async def test_integrity_conflict_and_explicit_cleanup(self):
         wrong = await self.put(0,b"x"*len(DATA))

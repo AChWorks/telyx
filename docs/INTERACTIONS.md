@@ -254,8 +254,10 @@ no caller-supplied filesystem path, arbitrary URL or new remote listener is
 introduced. download_artifact downloads directly to a private local file
 and returns the verified reference; download_media remains available.
 artifact_read permits a caller-selected positive chunk length (default
-131072) and returns a chunk digest and next_offset. Verify the complete
-reassembled size and digest against the reference. artifact_info is a
+131072) and returns a chunk digest and next_offset. At or near the
+end of a sealed artifact, a larger requested length reads only the remaining
+bytes (including an empty chunk at EOF). Verify the complete reassembled
+size and digest against the reference. artifact_info is a
 status/size check, not a fresh full-file hash. The chunk default and internal
 I/O buffer are not file-size quotas.
 
