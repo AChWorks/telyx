@@ -194,7 +194,7 @@ recovery. Its raw data and operations are not delegated methods.
 | participant_restrictions_set | operation_id, marked participant_id, rights patch, optional until_date (timezone-aware timestamp or forever); verified individual restrictions |
 | participant_read | participant_id (exact marked identity); native membership, role and rights |
 | participant_list | optional mode (recent/admins/search/restricted/kicked), query, offset and limit; provider pagination and explicit partial evidence |
-| participant_admin_set | operation_id, positive participant_id, is_admin; optional native rights patch and rank for channels/supergroups; readback compares effective MTProto rights (implied `other`), all concrete rights and exact rank |
+| participant_admin_set | operation_id, positive participant_id, is_admin; optional native rights patch and rank for channels/supergroups; readback compares effective MTProto rights (implied `other`), all concrete rights and exact rank. An explicitly selected, verified bot absent from a broadcast can be admitted directly as an administrator with explicit rights; Telegram does not permit ordinary bot membership there. |
 
 ## Observations and diagnostics
 

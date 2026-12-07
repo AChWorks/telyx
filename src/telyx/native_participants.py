@@ -170,8 +170,21 @@ async def change_admin(client, entity, actor, subject_id, subject, request, chec
     # without ordinary group membership. Native EditAdmin determines eligibility.
     if peer.kind=="community" and not request.is_admin and before["is_member"] is False:
         return redact_json({**before,"transition":"already_in_requested_state"})
-    if before["is_member"] is not True and not (peer.kind=="community" and
-            request.is_admin and before["is_member"] is False):
+    # Telegram broadcast channels only admit bots as administrators
+    # (InviteToChannel rejects USER_BOT). Verify the exact native bot
+    # and definite absence; EditAdmin is the supported admission path.
+    admit_broadcast_bot=False
+    if (peer.kind=="broadcast" and request.is_admin and before["state"]=="not_member"
+            and before["is_member"] is False and before["banned_rights"] is None):
+        native_user=await client.get_entity(subject_id)
+        check_context()
+        check_authority()
+        if peer_id(native_user)!=subject_id:
+            raise TelyxError("participant_identity_mismatch")
+        admit_broadcast_bot=(isinstance(native_user,types.User) and native_user.bot is True
+                             and not native_user.min and not native_user.deleted)
+    if before["is_member"] is not True and not (admit_broadcast_bot or
+            (peer.kind=="community" and request.is_admin and before["is_member"] is False)):
         raise TelyxError("participant_membership_unconfirmed")
     input_user=types.InputUserSelf() if subject_id==actor else utils.get_input_user(subject)
     if peer.namespace=="chat":

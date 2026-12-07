@@ -84,6 +84,87 @@ class ParticipantManagementTests(ContextFixture, unittest.IsolatedAsyncioTestCas
         self.assertEqual(result["result"]["state"],"member")
         self.assertFalse(any(state["rights"].values()))
 
+    def broadcast_bot_fixture(self, *, mode="normal", bot=True, channel=CHANNEL):
+        subject=types.User(id=404,bot=bot,access_hash=99)
+        original=self.client.get_entity.side_effect
+        def resolve(selector):
+            return subject if selector==subject.id else original(selector)
+        self.client.get_entity.side_effect=resolve
+        state={"member":False,"rights":None}
+        calls=[]
+        async def native(req):
+            calls.append(type(req))
+            if isinstance(req,functions.channels.GetParticipantRequest):
+                self.assertEqual(peer_id(req.channel),peer_id(channel))
+                self.assertEqual(peer_id(req.participant),subject.id)
+                if mode=="unknown":
+                    raise errors.ChatAdminRequiredError(req)
+                if mode=="banned":
+                    native=types.ChannelParticipantBanned(types.PeerUser(subject.id),101,None,
+                        types.ChatBannedRights(None,view_messages=True),left=True)
+                elif not state["member"]:
+                    raise errors.UserNotParticipantError(req)
+                else:
+                    native=types.ChannelParticipantAdmin(subject.id,101,None,state["rights"],can_edit=True,rank="")
+                return types.channels.ChannelParticipant(native,[],[])
+            if isinstance(req,functions.channels.EditAdminRequest):
+                self.assertEqual(peer_id(req.channel),peer_id(channel))
+                self.assertEqual(peer_id(req.user_id),subject.id)
+                self.assertTrue(req.admin_rights.manage_direct_messages)
+                self.assertFalse(req.admin_rights.post_messages)
+                self.assertFalse(req.admin_rights.add_admins)
+                if mode=="rejected":
+                    raise errors.ChatAdminRequiredError(req)
+                state.update(member=True,rights=types.ChatAdminRights(manage_direct_messages=True,other=True))
+                if mode=="lost":
+                    raise ConnectionError()
+                return types.Updates([],[],[],None,1)
+            raise AssertionError(type(req))
+        self.client.side_effect=native
+        return subject,state,calls
+
+    async def test_absent_broadcast_bot_direct_admin_admission_and_replay(self):
+        self.grant()
+        bot,state,calls=self.broadcast_bot_fixture()
+        args={"operation_id":"admit-bot","participant_id":bot.id,"is_admin":True,
+              "rights":{"manage_direct_messages":True}}
+        result=await self.call("channel","participant_admin_set",**args)
+        self.assertTrue(result["ok"],result)
+        self.assertEqual(result["result"]["state"],"admin")
+        self.assertTrue(result["result"]["is_member"])
+        self.assertTrue(result["result"]["admin_rights"]["manage_direct_messages"])
+        self.assertFalse(result["result"]["admin_rights"]["post_messages"])
+        self.assertEqual(await self.call("channel","participant_admin_set",**args),result)
+        self.assertEqual(calls.count(functions.channels.EditAdminRequest),1)
+        self.assertNotIn(functions.channels.InviteToChannelRequest,calls)
+
+    async def test_broadcast_bot_admission_eligibility_and_uncertainty(self):
+        self.grant()
+        from fixture_peers import SUPERGROUP
+        for n,(mode,is_bot,target,channel,rights,expected) in enumerate((
+                ("normal",False,"channel",CHANNEL,{"manage_direct_messages":True},"participant_membership_unconfirmed"),
+                ("unknown",True,"channel",CHANNEL,{"manage_direct_messages":True},"participant_membership_unconfirmed"),
+                ("banned",True,"channel",CHANNEL,{"manage_direct_messages":True},"participant_membership_unconfirmed"),
+                ("normal",True,"supergroup",SUPERGROUP,{"manage_direct_messages":True},"participant_membership_unconfirmed"),
+                ("normal",True,"channel",CHANNEL,None,"admin_rights_required"),
+                ("rejected",True,"channel",CHANNEL,{"manage_direct_messages":True},"provider_rejected"),
+                ("lost",True,"channel",CHANNEL,{"manage_direct_messages":True},"outcome_unknown"),
+        )):
+            with self.subTest(mode=mode,target=target,expected=expected):
+                bot,state,calls=self.broadcast_bot_fixture(mode=mode,bot=is_bot,channel=channel)
+                args={"operation_id":"admit-"+str(n),"participant_id":bot.id,"is_admin":True,"rights":rights}
+                result=await self.call(target,"participant_admin_set",**args)
+                self.assertFalse(result["ok"],result)
+                self.assertEqual(result["error"]["kind"],expected)
+                self.assertEqual(calls.count(functions.channels.EditAdminRequest),int(mode in ("rejected","lost")))
+                self.assertEqual(await self.call(target,"participant_admin_set",**args),result)
+        self.grant("custom_access",methods=["participant_admin_set"],peer_ids=[peer_id(CHANNEL)])
+        bot,state,calls=self.broadcast_bot_fixture()
+        result=await self.call("channel","participant_admin_set",operation_id="denied-bot",
+                              participant_id=bot.id,is_admin=True,rights={"manage_direct_messages":True})
+        self.assertEqual(result["error"]["kind"],"authority_peer_denied")
+        self.assertFalse(calls)
+
     async def test_implied_other_is_semantically_equal_but_extra_right_is_not(self):
         from telyx.native_participants import equivalent_admin_rights
         self.grant()

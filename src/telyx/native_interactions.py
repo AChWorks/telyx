@@ -778,14 +778,23 @@ async def read_receipts(client,entity,actor,req,check,authorize):
 
 async def prepare_moderate_delete(client,entity,actor,req,check,authorize,progress):
     """Separate explicit administrative deletion from ordinary outgoing delete."""
-    from .native_routing import message_route
+    from .native_routing import message_route,monoforum_role
     from .native_participants import read_participant
     from .diagnostic import native_readback_error
     route=await message_route(client,entity,actor,req,check,authorize,for_read=True)
-    if route.peer.kind not in ("basic_group","supergroup","gigagroup","broadcast"):
+    if route.peer.kind not in ("basic_group","supergroup","gigagroup","broadcast","monoforum"):
         raise TelyxError("chat_moderation_required")
     async def permission():
         route.authorize(authorize)
+        if route.peer.kind=="monoforum":
+            # The native moderation role belongs to the linked broadcast.
+            # Require the same verified reciprocal link and DM admin right
+            # on every permission check, not merely an accessible self-thread.
+            peer,_,admin,parent=await monoforum_role(client,entity,actor,check)
+            if not admin or peer.marked_id!=route.peer.marked_id or parent!=route.parent_id:
+                raise TelyxError("native_moderation_right_unavailable",effect_dispatched=False)
+            route.authorize(authorize)
+            return
         own=await read_participant(client,entity,actor,actor,check,project=False)
         if not (own["state"]=="creator" or own["state"]=="admin" and
                 (route.peer.namespace=="chat" or (own.get("admin_rights") or {}).get("delete_messages"))):
@@ -799,12 +808,19 @@ async def prepare_moderate_delete(client,entity,actor,req,check,authorize,progre
                        or not route.belongs(m) for m,mid in zip(rows,ids))):
             raise TelyxError("moderation_message_scope_mismatch",effect_dispatched=False)
         return rows
-    await permission()
+    if route.peer.kind=="monoforum":
+        # message_route already verified the native linked-broadcast role.
+        if route.parent_id is None:
+            raise TelyxError("native_moderation_right_unavailable",effect_dispatched=False)
+    else:
+        await permission()
     await selected(req.message_ids)
 
     async def invoke():
-        await permission()
-        await selected(req.message_ids)
+        # Check the full selection before a multi-batch effect. For a
+        # single batch the immediately following check is the same check.
+        if len(req.message_ids)>100:
+            await selected(req.message_ids)
         removed=[]
         # The native deletion window is a transport batch, not a quota.
         for start in range(0,len(req.message_ids),100):
@@ -812,6 +828,7 @@ async def prepare_moderate_delete(client,entity,actor,req,check,authorize,progre
             try:
                 await permission()
                 await selected(ids)
+                route.authorize(authorize)
                 response=await client.delete_messages(entity,ids,revoke=True)
             except Exception as exc:
                 if removed:

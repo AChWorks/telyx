@@ -71,6 +71,8 @@ class ParticipantActionTests(ContextFixture, unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(peer_id(req.channel),peer_id(CHANNEL))
                 if mode=="rejected":
                     raise errors.UserPrivacyRestrictedError(None)
+                if mode=="user_bot":
+                    raise errors.UserBotError(req)
                 if mode=="missing":
                     return types.messages.InvitedUsers(types.Updates([],[],[],None,1),
                                                        [types.MissingInvitee(HUMAN.id)])
@@ -114,13 +116,13 @@ class ParticipantActionTests(ContextFixture, unittest.IsolatedAsyncioTestCase):
 
     async def test_channel_invite_missing_rejection_uncertainty_and_exact_replay(self):
         self.grant()
-        for mode in ("normal","missing","rejected","lost","readback"):
+        for mode in ("normal","missing","rejected","user_bot","lost","readback"):
             with self.subTest(mode=mode):
                 state,calls=self.channel_fixture(mode)
                 args={"operation_id":mode,"participant_id":HUMAN.id}
                 result=await self.call("channel","participant_invite",**args)
                 self.assertEqual(result["outcome"],"confirmed" if mode=="normal" else
-                                 "provider_rejected" if mode in ("missing","rejected") else "outcome_unknown",result)
+                                 "provider_rejected" if mode in ("missing","rejected","user_bot") else "outcome_unknown",result)
                 self.assertEqual(await self.call("channel","participant_invite",**args),result)
                 self.assertEqual(sum(isinstance(x,functions.channels.InviteToChannelRequest) for x in calls),1)
 

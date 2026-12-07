@@ -121,6 +121,56 @@ class MonoforumManagementTests(ContextFixture, unittest.IsolatedAsyncioTestCase)
         self.assertTrue(assoc["ok"],assoc)
         return assoc["result"]["target"],mmid,channel,mono,users,dialogs,writes,calls,enable
 
+    async def test_exact_thread_moderation_and_replay(self):
+        alias,mid,channel,mono,users,_,_,_,enable=await self.fixture(count=2)
+        enable()
+        messages={}
+        for ident,thread in ((11,users[0].id),(12,users[0].id),(13,users[1].id)):
+            msg=native_message(mono,mid=ident,outgoing=False)
+            msg.saved_peer_id=types.PeerUser(thread)
+            messages[ident]=msg
+        self.client.get_messages.side_effect=lambda entity,ids:[messages.get(i) for i in ids]
+        async def remove(entity,ids,revoke):
+            self.assertEqual(peer_id(entity),mid)
+            self.assertTrue(revoke)
+            for i in ids: del messages[i]
+            return [types.messages.AffectedMessages(1,len(ids))]
+        self.client.delete_messages.side_effect=remove
+        base=dict(thread_peer_id=users[0].id)
+        wrong=await self.call(alias,"message_moderate_delete",operation_id="wrong-thread",
+                              message_ids=[11,13],**base)
+        self.assertEqual(wrong["error"]["kind"],"moderation_message_scope_mismatch")
+        channel.creator=False
+        channel.admin_rights=types.ChatAdminRights(manage_direct_messages=True)
+        args=dict(operation_id="dm-moderate",message_ids=[11,12],**base)
+        done=await self.call(alias,"message_moderate_delete",**args)
+        self.assertTrue(done["ok"],done)
+        self.assertTrue(done["result"]["absence_confirmed"])
+        self.assertEqual(done["result"]["thread_peer_id"],users[0].id)
+        self.assertEqual(await self.call(alias,"message_moderate_delete",**args),done)
+        self.assertEqual(list(messages),[13])
+        channel.admin_rights=types.ChatAdminRights(delete_messages=True)
+        denied=await self.call(alias,"message_moderate_delete",operation_id="lost-role",
+                              message_ids=[13],thread_peer_id=users[1].id)
+        self.assertFalse(denied["ok"],denied)
+        self.assertEqual(self.client.delete_messages.await_count,1)
+
+    async def test_thread_moderation_denies_non_admin_own_thread_and_wrong_grant(self):
+        alias,mid,channel,mono,users,_,_,_,enable=await self.fixture(count=1)
+        enable()
+        channel.creator=False
+        channel.admin_rights=None
+        denied=await self.call(alias,"message_moderate_delete",operation_id="own-thread",
+                              message_ids=[11],thread_peer_id=101)
+        self.assertEqual(denied["error"]["kind"],"native_moderation_right_unavailable")
+        channel.creator=True
+        self.core.accounts["alice"].ai_access=AccountAccess(mode="custom_access",
+            methods=["message_moderate_delete"],peer_ids=[mid])
+        denied=await self.call(alias,"message_moderate_delete",operation_id="denied-thread",
+                              message_ids=[11],thread_peer_id=users[0].id)
+        self.assertEqual(denied["error"]["kind"],"authority_peer_denied")
+        self.assertEqual(self.client.delete_messages.await_count,0)
+
     async def test_direct_messages_configuration_and_noop(self):
         alias,mid,channel,mono,_,_,writes,_,_=await self.fixture()
         r=await self.call("channel","chat_direct_messages_read")
