@@ -27,7 +27,7 @@ from telyx.operator_scenarios import ScenarioFiles, ScenarioMenu, quick_bot_plan
 from telyx.operator_values import GuidedValues
 from telyx.terminal import Back
 from fixture_core import config, SCOPE, private_write
-from fixture_terminal import scripted
+from fixture_terminal import scripted, interactive_script
 from fixture_media import CONTENT, document, message
 from telethon import types, errors
 from telyx.core import Core
@@ -214,17 +214,162 @@ class WorkflowTests(unittest.TestCase):
         from telyx.models import FileContent, BotMediaSource
         ref={"sha256":"a"*64,"size":5}
         stage=Mock(side_effect=[Back(),ref])
-        t,out=scripted("1\n/missing.jpg\n\n1\n1\n/found.jpg\nrenamed.jpg\n")
+        t,out=scripted("1\n/missing.jpg\n\n1\n2\n1\n/found.jpg\nrenamed.jpg\n1\n")
         editor=GuidedValues(t,FileContent.model_json_schema(),artifact=stage)
         props=editor.root["properties"]
-        self.assertEqual(editor.file_source(props),{"filename":"renamed.jpg","artifact":ref})
-        self.assertEqual(stage.call_count,2)
-        self.assertIn("File staging did not complete",out.getvalue())
+        self.assertEqual(editor.fields(list(props),{"filename"}),{"filename":"renamed.jpg","artifact":ref})
+        self.assertEqual([call.args[0] for call in stage.call_args_list],
+                         [Path("/missing.jpg"),Path("/found.jpg")])
+        self.assertIn("staging did not complete",out.getvalue())
         t,out=scripted("2\nftp://invalid\nhttps://example.invalid/photo.jpg\n")
         schema=BotMediaSource.model_json_schema()
         value=GuidedValues(t,schema).value(schema,"Media")
         self.assertEqual(value,{"url":"https://example.invalid/photo.jpg"})
         self.assertIn("Enter an HTTP(S) URL",out.getvalue())
+
+    def test_invalid_home_path_correction_reselection_and_cancel(self):
+        from telyx.models import FileContent
+        ref={"sha256":"b"*64,"size":4}
+        stage=Mock(return_value=ref)
+        invalid="~telyx_fixture_no_such_user_8792/file.jpg"
+        schema=FileContent.model_json_schema()
+        # Invalid path, return to source picker, enter a corrected local file.
+        t,out=scripted(f"1\n{invalid}\n\n1\n/found.jpg\n\n1\n")
+        editor=GuidedValues(t,schema,artifact=stage)
+        self.assertEqual(editor.fields(list(schema["properties"]),{"filename"}),
+                         {"filename":"found.jpg","artifact":ref})
+        self.assertIn("Could not resolve the local file path",out.getvalue())
+        self.assertEqual(stage.call_count,1)
+        self.assertEqual(stage.call_args.args[0],Path("/found.jpg"))
+        stage.reset_mock()
+        t,out=scripted(f"1\n{invalid}\n\n0\n")
+        with self.assertRaises(Back):
+            GuidedValues(t,schema,artifact=stage).fields(list(schema["properties"]),{"filename"})
+        stage.assert_not_called()
+        op,out=self.operator("\n")
+        op.call=Mock()
+        with self.assertRaises(Back):
+            op.stage_local_file(Path(invalid),scope=SCOPE)
+        self.assertIn("Could not stage the selected regular file",out.getvalue())
+        op.call.assert_not_called()
+
+    def test_guided_staging_reference_routes_and_draft_recovery(self):
+        from telyx.models import CORE_METHODS
+        ref={"sha256":"c"*64,"size":9}
+        op,_=self.operator()
+        op.target_kind=Mock(return_value="group")
+        op.stage_local_file=Mock(return_value=ref)
+        reference={"$ref":"first","path":["result","topic_id"]}
+        path=Path("/fixture.bin")
+        self.assertEqual(op.stage_guided_artifact(path,{"topic_id":reference},
+                                                   method="send_media",scope=SCOPE),ref)
+        op.stage_local_file.assert_called_once_with(path,scope=SCOPE,context={})
+        op.stage_local_file.reset_mock()
+        with self.assertRaisesRegex(TelyxError,"guided_artifact_route_unresolved"):
+            op.stage_guided_artifact(path,{"thread_peer_id":reference},
+                                      method="send_media",scope=SCOPE)
+        op.stage_local_file.assert_not_called()
+
+        schema=CORE_METHODS["send_media"].model.model_json_schema()
+        names=[name for name in schema["properties"] if name not in {"network","account","target","operation_id"}]
+        seed={"caption":"Retained draft","thread_peer_id":77}
+        remaining=[name for name in names if name not in {*seed,"filename","artifact","content_base64"}]
+        finish=str(len(remaining)+1)
+        invalid="~telyx_fixture_no_such_user_8792/file.jpg"
+        t,out=scripted("\n".join(["1","/missing.bin","",finish,"2","1",invalid,
+                                   "/corrected.bin","",finish])+"\n")
+        stage=Mock(side_effect=[Back(),ref])
+        editor=GuidedValues(t,schema,artifact=stage)
+        result=editor.fields(names,{"filename"},initial=seed)
+        self.assertEqual(result,{**seed,"filename":"corrected.bin","artifact":ref})
+        self.assertEqual([call.args[0] for call in stage.call_args_list],
+                         [Path("/missing.bin"),Path("/corrected.bin")])
+        for call in stage.call_args_list:
+            self.assertEqual(call.args[1]["thread_peer_id"],77)
+            self.assertEqual(call.args[1]["caption"],seed["caption"])
+        self.assertIn("Could not resolve the local file path",out.getvalue())
+
+    def test_compact_profile_validation_frames_and_scoped_topic_navigation(self):
+        from telyx.operator_tasks import TaskMenu, INTERACTIONS
+        account={"network":"main","account":"alice"}
+        for cols,rows in ((42,12),(26,8)):
+            for decision in ("1","2"):
+                with self.subTest(cols=cols,rows=rows,decision=decision):
+                    t,out,frames=interactive_script(["4","1","1","Corrected","3",decision],
+                                                    columns=cols,rows=rows)
+                    op=Operator(self.state,t)
+                    op.perform=Mock(return_value={"ok":True})
+                    TaskMenu(op).execute("account_profile_update",account)
+                    diagnostic=[f for f in frames if "Correct the draft" in f]
+                    self.assertTrue(diagnostic,frames)
+                    self.assertIn("Code: invalid_request","\n".join(diagnostic))
+                    self.assertIn("type: value_error","\n".join(diagnostic))
+                    self.assertIn("nothing was submitted"," ".join(" ".join(f.split()) for f in diagnostic))
+                    self.assertTrue(any("Optional fields" in f for f in frames[frames.index(diagnostic[-1])+1:]))
+                    for frame in out.getvalue().split("\x1b[2J\x1b[H"):
+                        self.assertLessEqual(len(frame.splitlines()),rows,repr(frame))
+                    if decision=="1":
+                        op.perform.assert_called_once_with("account_profile_update",{"first_name":"Corrected"},scope=account)
+                    else:
+                        op.perform.assert_not_called()
+            scope={**SCOPE,"target":"fixture-forum"}
+            t,out,frames=interactive_script(["n","p","0"],columns=cols,rows=rows)
+            op=Operator(self.state,t)
+            op.topic_context=(scope,{"topic_id":73})
+            menu=TaskMenu(op)
+            menu.execute=Mock()
+            menu.group("Native interactions",scope,INTERACTIONS)
+            menu.execute.assert_not_called()
+            for frame in frames:
+                self.assertLessEqual(len(frame.splitlines()),rows,repr(frame))
+                self.assertEqual(" ".join(frame.split()).count("main / alice / fixture-forum | Topic #73"),1,repr(frame))
+
+    def test_paid_media_confirmation_redraw_retains_reviewed_intent(self):
+        from telyx.models import CORE_METHODS
+        from telyx.operator_tasks import TaskMenu
+        schema=CORE_METHODS["bot_actor_paid_media_send"].model.model_json_schema()
+        optional=[k for k in schema["properties"] if k not in schema["required"]]
+        for cols,rows in ((80,24),(42,12),(26,8)):
+            for decision in ("1","2"):
+                with self.subTest(cols=cols,rows=rows,decision=decision):
+                    # Two provider file IDs, no local or remote effect. The
+                    # Business route is an applicable optional destination field.
+                    inputs=["101","3","1","1","fixture-photo","1","2","1","fixture-video","2",
+                            str(optional.index("business_connection_id")+1),"1","fixture-business",
+                            str(len(optional)),"wrong",decision]
+                    t,out,frames=interactive_script(inputs,columns=cols,rows=rows)
+                    op=Operator(self.state,t)
+                    op.perform=Mock(return_value={"ok":True})
+                    TaskMenu(op).execute("bot_actor_paid_media_send",SCOPE,label="Send priced media")
+                    apply_frames=[i for i,f in enumerate(frames) if "1. Apply" in f]
+                    self.assertEqual(len(apply_frames),2,frames)
+                    first,second=apply_frames
+                    review_sets=[frames[:first+1],frames[first+1:second+1]]
+                    for review in review_sets:
+                        # Ignore pagination furniture, retaining the actual
+                        # wrapped warning and route text across page boundaries.
+                        content=[]
+                        for frame in review:
+                            if frame.startswith("Telyx | Review action"):
+                                lines=frame.splitlines()[1:]
+                                content.extend(line for line in lines if not line.startswith(
+                                    ("More (","Enter: continue","cancel","> ")))
+                            elif "1. Apply" in frame:
+                                content.extend(frame.splitlines())
+                        text=" ".join(" ".join(content).split())
+                        for fragment in ("Destination chat ID: 101","Price: 3 Stars","Media items: 2",
+                                         "purchase or settlement","Business connection ID: fixture-business"):
+                            self.assertIn(fragment,text)
+                    self.assertIn("Invalid choice"," ".join(frames[first+1:second+1]))
+                    for frame in frames[first:second+1]:
+                        self.assertLessEqual(len(frame.splitlines()),rows,repr(frame))
+                    if decision=="1":
+                        op.perform.assert_called_once()
+                        self.assertEqual(op.perform.call_args.args[1]["chat_id"],101)
+                        self.assertEqual(op.perform.call_args.args[1]["star_count"],3)
+                        self.assertEqual(op.perform.call_args.args[1]["business_connection_id"],"fixture-business")
+                    else:
+                        op.perform.assert_not_called()
 
     def test_current_session_logout_exact_preview_confirm_and_cancel(self):
         from telyx.operator_tasks import TaskMenu

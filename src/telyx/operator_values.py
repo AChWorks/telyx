@@ -10,6 +10,7 @@ entry path, not a prerequisite for predicates, scenario steps or native content.
 """
 import json
 import math
+from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -17,6 +18,12 @@ from .bot_api import redact_json
 from .config import TelyxError
 from .terminal import Back
 from .presentation import describe, scalar
+
+
+@dataclass(frozen=True)
+class LocalArtifact:
+    """Private draft value; never serialized to Core or a saved scenario."""
+    path: Path
 
 
 class GuidedValues:
@@ -114,42 +121,66 @@ class GuidedValues:
         return raw
 
     def hint(self, schema):
+        lines = []
         if schema.get("description"):
-            self.t.line(schema["description"], "muted")
+            lines.append((schema["description"], "muted"))
         if "default" in schema and not schema.get("writeOnly"):
             default = schema["default"]
             if default is None or type(default) in (bool, int, float):
-                self.t.line("Default if omitted: " + scalar(default), "muted")
+                lines.append(("Default if omitted: " + scalar(default), "muted"))
             elif isinstance(default, str) and default == "":
-                self.t.line("Default if omitted: empty text", "muted")
+                lines.append(("Default if omitted: empty text", "muted"))
             elif isinstance(default, str):
-                self.t.line("Default if omitted: " + scalar(redact_json(default)), "muted")
+                lines.append(("Default if omitted: " + scalar(redact_json(default)), "muted"))
+        self.t.guidance("Field guidance", lines)
+
+    @staticmethod
+    def local_path(raw):
+        try:
+            return Path(raw).expanduser()
+        except (RuntimeError, OSError, ValueError):
+            raise ValueError("Could not resolve the local file path. Check the home directory or enter an explicit path.") from None
+
+    def local_artifact(self):
+        return LocalArtifact(self.t.ask("Local file path", self.local_path))
+
+    def resolve_artifacts(self, draft):
+        """Resolve local sources only after all enclosing route fields are final."""
+        def resolve(value):
+            if isinstance(value, LocalArtifact):
+                return self.artifact(value.path, draft)
+            if isinstance(value, dict):
+                return {key: resolve(item) for key, item in value.items()}
+            if isinstance(value, list):
+                return [resolve(item) for item in value]
+            return value
+        return resolve(draft)
+
+    def diagnostic(self, exc=None):
+        lines = [(line, "error") for line in describe({"ok": False, "error": exc.details})] if exc else [
+            ("Local file staging did not complete. Check the selected path, source and route.", "error")]
+        lines.append(("Review or edit the entered fields; nothing was submitted to Telegram.", "warning"))
+        self.t.diagnostic("Correct the draft", lines)
 
     def file_source(self, props, *, choice=None):
-        """Select one existing upload source; local staging uses the caller's exact scope."""
+        """Select one source; keep local paths in the private editable draft."""
         choices = (["local"] if self.artifact else []) + ["artifact", "inline"]
-        labels = {"local": "Local file (stage and infer filename)",
+        labels = {"local": "Local file (infer name; stage on Finish)",
                   "artifact": "Existing artifact reference", "inline": "Inline base64 (advanced)"}
         while True:
             if choice is None:
                 choice = choices[self.t.choice([labels[key] for key in choices], prompt="Media source")]
             if choice != "local":
                 break
-            path = self.t.ask("Local file path")
-            inferred = Path(path).expanduser().name
-            filename = self.t.ask(f"Filename [{inferred}]", lambda raw: self.text_value(raw or inferred, props["filename"]),
-                                  allow_empty=True, empty_label="inferred filename")
             try:
-                reference = self.artifact(path)
-            except (Back, TelyxError) as exc:
-                if isinstance(exc, TelyxError):
-                    for line in describe({"ok": False, "error": exc.details}):
-                        self.t.line(line, "error")
-                if self.t.choice(["Choose another media source", "Cancel form"], prompt="File staging did not complete") != 0:
-                    raise Back() from None
+                source = self.local_artifact()
+                inferred = source.path.name
+                filename = self.t.ask(f"Filename [{inferred}]", lambda raw: self.text_value(raw or inferred, props["filename"]),
+                                      allow_empty=True, empty_label="inferred filename")
+            except Back:
                 choice = None
                 continue
-            return {"filename": filename, "artifact": reference}
+            return {"filename": filename, "artifact": source}
         field = "artifact" if choice == "artifact" else "content_base64"
         # The source is explicit, not an optional null/alternative submenu.
         alternatives = self.resolve(props[field]).get("anyOf", ())
@@ -162,7 +193,7 @@ class GuidedValues:
         props = schema["properties"]
         options = [("file_id", "Provider file ID"), ("url", "HTTP(S) URL")]
         if self.artifact:
-            options.append(("local", "Local file (stage and infer filename)"))
+            options.append(("local", "Local file (infer name; stage on Finish)"))
         options.extend((("artifact", "Existing artifact reference"), ("inline", "Inline base64 (advanced)")))
         choice = options[self.t.choice([label for _, label in options], prompt="Media source")][0]
         if choice == "file_id":
@@ -200,8 +231,11 @@ class GuidedValues:
         if schema.get("title") == "BotMediaSource":
             return self.bot_media_source(schema)
         if allow_stage and self.artifact and schema.get("title") == "ArtifactRef":
-            if t.choice(["Stage local file", "Enter existing artifact reference"], prompt=title) == 0:
-                return self.artifact(t.ask("Local file path"))
+            while t.choice(["Local file (stage when form is finished)", "Enter existing artifact reference"], prompt=title) == 0:
+                try:
+                    return self.local_artifact()
+                except Back:
+                    continue
         if "enum" in schema:
             values = schema["enum"]
             return values[t.choice([scalar(v) if not isinstance(v, (dict, list)) else json.dumps(v, ensure_ascii=False) for v in values], prompt=title)]
@@ -275,6 +309,8 @@ class GuidedValues:
         if (schema.get("writeOnly") or any(part in key.lower() for part in
                 ("password", "secret", "token", "api_hash", "content_base64", "invite_hash", "invite_slug"))):
             return "entered (hidden)"
+        if isinstance(value, LocalArtifact):
+            return "Local file selected (not yet staged)"
         if isinstance(value, (dict, list)):
             return f"{len(value)} {'fields' if isinstance(value, dict) else 'items'} entered"
         text = scalar(redact_json(value))
@@ -292,7 +328,7 @@ class GuidedValues:
         try:
             action = self.t.choice(labels, back="Return to form", prompt="Review / edit entered fields")
             if action == len(editable):
-                # Commit the new local source only after successful staging.
+                # Commit the selection only after its source fields are entered.
                 selected = self.file_source(props)
                 for key in ("artifact", "content_base64"):
                     result.pop(key, None)
@@ -308,8 +344,7 @@ class GuidedValues:
         except Back:
             pass
         except TelyxError as exc:
-            for line in describe({"ok": False, "error": exc.details}):
-                self.t.line(line, "error")
+            self.diagnostic(exc)
 
     def fields(self, names, required, initial=None, *, title="Fields", props=None,
                nested=False, validate=None):
@@ -320,13 +355,7 @@ class GuidedValues:
         locked = set(result)
         media = self.media_fields(props) and {"filename", "content_base64", "artifact"} <= set(names)
         if media and not {"artifact", "content_base64"} & result.keys():
-            while True:
-                try:
-                    result.update(self.file_source(props))
-                    break
-                except TelyxError as exc:
-                    for line in describe({"ok": False, "error": exc.details}):
-                        self.t.line(line, "error")
+            result.update(self.file_source(props))
         for name in names:
             if name in required and name not in result:
                 result[name] = self.value(props[name], self.field_label(name))
@@ -342,19 +371,19 @@ class GuidedValues:
                     labels.append("Review / edit entered fields")
                 selected = self.t.choice(labels, back="Cancel form", prompt=title)
             if selected == len(remaining):
-                if validate is None:
+                if nested:
                     return result
                 try:
-                    validate(result)
-                    return result
-                except TelyxError as exc:
-                    for line in describe({"ok": False, "error": exc.details}):
-                        self.t.line(line, "error")
-                    self.t.line("Review or edit the entered fields; nothing was submitted.", "warning")
+                    resolved = self.resolve_artifacts(result) if self.artifact else result
+                    if validate is not None:
+                        validate(resolved)
+                    return resolved
+                except (TelyxError, Back) as exc:
+                    self.diagnostic(exc if isinstance(exc, TelyxError) else None)
                     if editable:
                         self.review(result, props, required, locked, media=media)
                     elif not remaining:
-                        raise Back()
+                        raise Back() from None
                     continue
             if selected == len(remaining) + 1:
                 self.review(result, props, required, locked, media=media)
@@ -365,5 +394,4 @@ class GuidedValues:
             except Back:
                 continue
             except TelyxError as exc:
-                for line in describe({"ok": False, "error": exc.details}):
-                    self.t.line(line, "error")
+                self.diagnostic(exc)

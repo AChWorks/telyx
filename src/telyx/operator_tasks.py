@@ -4,7 +4,6 @@
 # Additional attribution terms: see NOTICE.
 
 """Task-oriented native management over the existing typed Core contracts."""
-from pathlib import Path
 from pydantic import ValidationError
 
 from .config import TelyxError
@@ -382,14 +381,20 @@ class TaskMenu:
     def heading(self,title,scope,*,include_topic=True):
         scope=scope() if callable(scope) else scope
         self.t.clear()
-        self.t.line("Telyx | "+title,"title")
         self.t.context = self.scope_label(scope) if scope else ""
         if scope:
             context=self.op.topic_arguments(scope) if include_topic else {}
             if context:
                 key=next(iter(context))
                 self.t.context += " | " + ("Topic #" if key=="topic_id" else "User thread #")+str(context[key])
-            self.t.line(self.t.context,"muted")
+        compact = self.t.fullscreen and (self.t.size().lines <= 14 or self.t.width <= 42)
+        heading = title if compact else "Telyx | " + title
+        header = [(heading, "title")] + ([(self.t.context, "muted")] if self.t.context else [])
+        # A long scope is handled by the same paged menu/guide, not
+        # written beyond the viewport before the menu can budget it.
+        if not self.t.fullscreen or sum(self.t.height(line) for line, _ in header) + 1 <= self.t.size().lines:
+            for line, role in header:
+                self.t.line(line, role)
 
     def group(self,title,scope,entries):
         def find(query):
@@ -404,7 +409,7 @@ class TaskMenu:
         while True:
             self.heading(title,scope)
             current=scope() if callable(scope) else scope
-            prompt=f"{title} | {self.scope_label(current)}" if current else title
+            prompt=title
             try:
                 if sections:
                     choice = self.t.choice(
@@ -483,10 +488,11 @@ class TaskMenu:
         schema=model.model_json_schema()
         names=[key for key in schema["properties"] if key not in ("network","account","target","operation_id")]
         context=op.topic_arguments(scope) if "target" in scope and method not in BOT_ACTOR_METHODS else {}
+        guidance=[]
         if method in BOT_ACTOR_METHODS:
-            t.line("The selected target is the acting bot. Chat and message IDs belong to the Bot API actor.", "muted")
+            guidance.append(("The selected target is the acting bot. Chat and message IDs belong to the Bot API actor.", "muted"))
         if context and not set(context)&set(names):
-            t.line("This operation applies to the entire selected peer, not just the active conversation.","muted")
+            guidance.append(("This operation applies to the entire selected peer, not just the active conversation.","muted"))
         seed=dict(initial or {})
         for key,value in context.items():
             if key in names:
@@ -505,14 +511,16 @@ class TaskMenu:
             if "source_target" in names:
                 targets=list(op.registry["accounts"][source_account]["targets"])
                 seed["source_target"]=targets[t.choice(targets,prompt="Select source peer")]
-        t.line(spec.description,"muted")
+        guidance.append((spec.description, "muted"))
+        if t.fullscreen and not t.lines_written:
+            t.diagnostic("Task guidance", [(label or method, "title"), *guidance])
+        else:
+            t.guidance("Task guidance", guidance)
         # Account-owned templates can use a previously staged artifact from
         # an explicitly selected source. Do not silently stage against a
         # different active account/peer while editing an account-level task.
-        artifact_context={key:seed[key] for key in ("topic_id","thread_peer_id")
-                          if key in names and key in seed and method not in BOT_ACTOR_METHODS}
         editor=GuidedValues(t,schema,artifact=None if method in ACCOUNT_FILE_MUTATIONS or "target" not in scope
-                           else lambda path:op.stage_local_file(Path(path),scope=scope,context=artifact_context))
+                           else lambda path, draft:op.stage_guided_artifact(path,draft,method=method,scope=scope))
         # Keep the exact model validator and scope. Validation failure returns
         # to the same draft; a real operation ID is allocated only on Apply.
         mutating=method in DURABLE_OPERATIONS
@@ -535,10 +543,11 @@ class TaskMenu:
                 if args.get("direct_messages_topic_id") is not None:
                     preview.append((f"Direct messages topic ID: {args['direct_messages_topic_id']}", "muted"))
                 if args.get("business_connection_id") is not None:
-                    preview.append(("Using the selected Business connection.", "muted"))
+                    preview.append((f"Business connection ID: {args['business_connection_id']}", "muted"))
             context=(f" | Topic #{args['topic_id']}" if args.get("topic_id") is not None else
                      f" | User thread #{args['thread_peer_id']}" if args.get("thread_peer_id") is not None else "")
-            if not t.confirm(f"{label or method} | {self.scope_label(scope)}{context}",preview):
+            t.context = self.scope_label(scope) + context
+            if not t.confirm(f"{label or method} | {t.context}",preview):
                 return None
             result=op.perform(method,args,scope=scope)
         else:

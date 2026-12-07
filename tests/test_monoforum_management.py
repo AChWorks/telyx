@@ -125,6 +125,130 @@ class MonoforumManagementTests(ContextFixture, unittest.IsolatedAsyncioTestCase)
         self.assertTrue(assoc["ok"],assoc)
         return assoc["result"]["target"],mmid,channel,mono,users,dialogs,writes,calls,enable
 
+    async def test_guided_artifacts_stage_in_final_user_thread_and_scenario(self):
+        """Real scoped Core/Journal and native route, only provider I/O synthetic."""
+        import asyncio
+        import base64
+        import hashlib
+        from unittest.mock import Mock
+        from fixture_core import SCOPE
+        from fixture_media import CONTENT, document
+        from fixture_terminal import scripted
+        from telyx.models import CORE_METHODS
+        from telyx.operator import Operator
+        from telyx.operator_tasks import TaskMenu
+        from telyx.operator_scenarios import ScenarioMenu
+        from telyx.scenario import ARGUMENTS
+
+        alias,mid,channel,mono,users,_,_,_,enable=await self.fixture(count=3)
+        enable()
+        scope={**SCOPE,"target":alias}
+        first,final,third=(user.id for user in users)
+        path=self.state/"guided-fixture.bin"
+        path.write_bytes(CONTENT)
+        ref={"sha256":hashlib.sha256(CONTENT).hexdigest(),"size":len(CONTENT)}
+        sends,uploads,requests,messages=[],[],[],{}
+        original=self.client.side_effect
+
+        async def convert(stream,**options):
+            self.assertEqual(stream.read(),CONTENT)
+            uploads.append(stream.name)
+            return None,types.InputMediaUploadedDocument(types.InputFile(1,1,stream.name,""),
+                                                         "application/octet-stream",[]),False
+
+        async def native(req):
+            if isinstance(req,functions.messages.SendMediaRequest):
+                self.assertEqual(peer_id(req.peer),mid)
+                self.assertIsInstance(req.reply_to,types.InputReplyToMonoForum)
+                thread=peer_id(req.reply_to.monoforum_peer_id)
+                sends.append(thread)
+                message_id=7000+len(sends)
+                item=native_message(mono,mid=message_id,sender=types.PeerChannel(channel.id),
+                                    text=req.message,outgoing=True)
+                item.date=STAMP
+                item.saved_peer_id=types.PeerUser(thread)
+                item.media=document()
+                item.entities=req.entities
+                messages[message_id]=item
+                return types.Updates([types.UpdateMessageID(message_id,req.random_id)],[],[],STAMP,1)
+            return await original(req)
+
+        async def readback(entity,ids):
+            self.assertEqual(peer_id(entity),mid)
+            return [messages.get(value) for value in ids]
+
+        self.client.side_effect=native
+        self.client._file_to_media.side_effect=convert
+        self.client.get_messages.side_effect=readback
+        loop=asyncio.get_running_loop()
+        def invoke(method,payload):
+            requests.append((method,copy.deepcopy(payload)))
+            return asyncio.run_coroutine_threadsafe(
+                self.core.dispatch(method,payload,trusted_caller="operator"),loop).result(timeout=10)
+
+        optional=[name for name in CORE_METHODS["send_media"].model.model_json_schema()["properties"]
+                  if name in ARGUMENTS["send_media"][1] and name not in {"artifact","content_base64"}]
+
+        def operator(values):
+            t,out=scripted("\n".join(values)+"\n")
+            op=Operator(self.state,t,invoke=invoke)
+            op.scope=dict(SCOPE)
+            op.topic_context=(dict(SCOPE),{"topic_id":73})
+            return op,out
+
+        # Choose file, enter first thread then edit to the final thread
+        # before Finish. Neither earlier route nor unrelated active target
+        # may receive the bytes.
+        values=["1",str(path),"",str(optional.index("thread_peer_id")+1),"1",str(first),
+                str(len(optional)+1),"2","1","1",str(final),str(len(optional))]
+        op,out=operator([*values,"1",""])
+        result=await asyncio.to_thread(TaskMenu(op).execute,"send_media",scope)
+        self.assertTrue(result["ok"],result)
+        self.assertEqual(result["result"]["thread_peer_id"],final)
+        self.assertEqual(sends,[final])
+        self.assertEqual(op.scope,SCOPE)
+        self.assertEqual(op.topic_context,(SCOPE,{"topic_id":73}))
+        self.assertEqual([args for method,args in requests if method=="artifact_put"],
+                         [{**scope,"thread_peer_id":final,"artifact":ref,"offset":0,
+                           "content_base64":base64.b64encode(CONTENT).decode()}])
+        for thread,expected in ((first,"missing"),(final,"complete"),(third,"missing")):
+            result=await self.call(alias,"artifact_info",artifact=ref,thread_peer_id=thread)
+            self.assertTrue(result["ok"],result)
+            self.assertEqual(result["result"]["status"],expected)
+        unrelated=await self.core.dispatch("artifact_info",{**SCOPE,"artifact":ref})
+        self.assertEqual(unrelated["result"]["status"],"missing")
+
+        # Selected thread is also exact; Cancel must not send or allocate
+        # a durable operation. It may retain the explicitly staged file.
+        requests.clear()
+        op,out=operator(["1",str(path),"",str(len(optional)-1),"2"])
+        op.topic_context=(scope,{"thread_peer_id":third})
+        await asyncio.to_thread(TaskMenu(op).execute,"send_media",scope)
+        self.assertEqual(sends,[final])
+        self.assertIsNone(op.last_operation)
+        self.assertEqual([args["thread_peer_id"] for method,args in requests if method=="artifact_put"],[third])
+
+        # Author a literal Scenario route using the same deferred source.
+        # Run the actual typed plan and verify consumption/readback.
+        requests.clear()
+        op,out=operator(["thread-send","1","1",str(path),"",
+                         str(optional.index("thread_peer_id")+1),"1",str(first),str(len(optional))])
+        op.scope=scope
+        op.ready=Mock()
+        menu=ScenarioMenu(op)
+        menu.choose_action=Mock(return_value="send_media")
+        step=await asyncio.to_thread(menu.step,[])
+        self.assertEqual(step["scope"],scope)
+        self.assertEqual(step["args"],{"filename":path.name,"artifact":ref,"thread_peer_id":first})
+        self.assertEqual([args["thread_peer_id"] for method,args in requests if method=="artifact_put"],[first])
+        self.assertEqual(sends,[final])
+        plan={"run_id":"guided-thread-media","steps":[step]}
+        result=await self.core.dispatch("scenario_run",plan,trusted_caller="operator")
+        self.assertTrue(result["ok"],result)
+        self.assertEqual(await self.core.dispatch("scenario_run",plan,trusted_caller="operator"),result)
+        self.assertEqual(sends,[final,first])
+        self.assertEqual(uploads,[path.name,path.name])
+
     async def test_paid_message_revenue_thread_and_authority(self):
         alias,mid,channel,mono,users,_,writes,calls,enable=await self.fixture(count=2)
         enable()

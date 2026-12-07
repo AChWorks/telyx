@@ -28,7 +28,7 @@ from telyx.terminal import Back, Terminal, safe_text, wrap, cell_width
 from fixture_core import private_write
 
 
-from fixture_terminal import TTY, scripted, pty_run
+from fixture_terminal import TTY, scripted, pty_run, interactive_script
 
 
 class TerminalTests(unittest.TestCase):
@@ -106,6 +106,16 @@ class TerminalTests(unittest.TestCase):
         self.assertIn("Showing",render)
         self.assertIn("main / alice / bot",render)
         self.assertNotIn("\x1b[1;36m",render)
+
+    def test_oversized_context_and_choice_are_paged_without_alias_limits(self):
+        t,out,frames=interactive_script(["1"],columns=26,rows=8)
+        t.context="main / alice / " + "long-alias-" * 25
+        label="Choose the exact target " + "long-target-" * 20
+        self.assertEqual(t.choice([label,"Other"],prompt="A long menu title " * 7),0)
+        self.assertTrue(any("Menu context" in frame for frame in frames))
+        self.assertTrue(any("Review option" in frame for frame in frames))
+        self.assertIn("Reviewed option",frames[-1])
+        self.assertNotIn("\x1b[1;36m",out.getvalue())
 
     def test_secret_entry_requires_a_tty(self):
         for echo in (False, True):

@@ -1100,11 +1100,39 @@ class Operator:
             except TelyxError as exc:
                 self.report({"ok":False,"error":exc.details})
 
+    def stage_guided_artifact(self, path, draft, *, method, scope):
+        """Use the final draft's native route, not an unrelated active selection."""
+        from .models import BOT_ACTOR_METHODS, PEER_FILE_MUTATIONS, MessageRouteFields
+        from pydantic import ValidationError
+        from .diagnostic import validation_issues
+        context = {}
+        if method not in BOT_ACTOR_METHODS:
+            context = {key: draft[key] for key in ("topic_id", "thread_peer_id")
+                       if draft.get(key) is not None}
+            # A future thread ID cannot be resolved during authoring. A
+            # whole-forum source, however, is an existing supported Core
+            # fallback for peer-file sends into a later resolved topic.
+            if isinstance(context.get("topic_id"), dict) and "$ref" in context["topic_id"]:
+                if (method in PEER_FILE_MUTATIONS and "thread_peer_id" not in context
+                        and self.target_kind(scope) == "group"):
+                    context.pop("topic_id")
+            if any(isinstance(value, dict) and "$ref" in value for value in context.values()):
+                raise TelyxError("guided_artifact_route_unresolved")
+            try:
+                MessageRouteFields.model_validate(context)
+            except ValidationError as exc:
+                raise TelyxError("invalid_request", issues=validation_issues(exc, MessageRouteFields)) from None
+        return self.stage_local_file(path, scope=scope, context=context)
+
     def stage_local_file(self, path, *, validator=None, context=None, scope=None):
         """Stage an explicitly selected regular file using the scoped artifact API."""
         selected = dict(self.scope if scope is None else scope)
         try:
-            fd = os.open(Path(path).expanduser(), os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+            try:
+                path = Path(path).expanduser()
+            except RuntimeError:
+                raise ValueError("Could not resolve the local file home directory.") from None
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
             with os.fdopen(fd, "rb") as stream:
                 if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
                     raise ValueError("regular file required")
@@ -1131,8 +1159,9 @@ class Operator:
                     raise TelyxError("artifact_incomplete")
                 return ref
         except (OSError, ValueError) as exc:
-            self.terminal.line(f"Could not stage the selected regular file ({type(exc).__name__}).", "error")
-            self.terminal.pause()
+            self.terminal.show("Artifact upload", [
+                (f"Could not stage the selected regular file ({type(exc).__name__}).", "error"),
+                "Check the path, home directory, readability and file type."])
             raise Back() from None
 
     def chat(self):

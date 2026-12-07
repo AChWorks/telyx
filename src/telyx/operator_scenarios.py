@@ -329,13 +329,17 @@ class ScenarioMenu:
                     scope = dict(op.scope)
                 else:
                     scope = dict(op.select_target())
+        # The authored step has its own exact scope, independent of
+        # the active peer or conversation selected in the main menu.
+        t.context = (" / ".join(scope[k] for k in ("network","account","target") if k in scope)
+                     + (f" / Target from step {scope['target_from']}" if "target_from" in scope else "")) if scope else ""
         model = step_model(action)
         schema = model.model_json_schema()
         required, optional = ARGUMENTS[action]
         names = [name for name in schema["properties"] if name in required or name in optional]
-        def stage(path):
+        def stage(path, draft):
             op.ready()
-            return op.stage_local_file(Path(path),scope=scope)
+            return op.stage_guided_artifact(path,draft,method=action,scope=scope)
         editor = GuidedValues(t,schema,references=[s["id"] for s in prior] if action != "fixture" else (),
                               artifact=stage if scope and "target" in scope else None)
         def draft(args):

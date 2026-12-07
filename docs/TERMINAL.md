@@ -623,16 +623,26 @@ text/file/contact/location suggested-post proposal/read/decision; the existing
   defaults. Follow the type and range hints. Use **Review / edit entered
   fields** to change an entered value or remove an optional field; **Finish**
   validates the draft before any action is submitted. Correct invalid values
-  in the same form. Entered empty text is distinct from an omitted field.
+  in the same form; compact terminals page validation details before returning
+  to the draft. Entered empty text is distinct from an omitted field.
 - Where the typed contract supports it, select a local file (with a proposed
   filename), an existing scoped artifact or advanced inline base64. Bot
   media also supports provider file IDs and HTTP(S) URLs. The chosen
-  source is exclusive; staging alone does not send a message. Account-only
-  operations retain their explicit source requirements.
+  source is exclusive. A local file selection is retained in the editable
+  draft and staged on Finish, using its final selected network/account/target
+  and applicable topic or user-thread route, including literal Scenario routes.
+  Invalid paths and staging failures can be corrected without discarding other
+  fields. A future Scenario thread cannot be staged before its identity is
+  known; use inline media or an artifact reference in the resolved route.
+  Whole-forum staging remains supported where the Core already supports it.
+  Bot API destination fields do not change the acting bot's artifact namespace.
+  Staging alone does not send a message; cancelling Apply may retain staged
+  local evidence. Account-only operations retain their explicit source requirements.
 - Compact terminals page menus, previews and evidence. The selected actor
   and applicable target remain explicit; Bot API destination IDs are
   distinct from the acting bot. For a consequential action review the
-  displayed intent before Apply. Partial results and provider acknowledgements
+  displayed intent before Apply; invalid confirmation input redisplays the
+  same intent or repeats its paged review. Partial results and provider acknowledgements
   are not automatically full effect confirmation. Use Diagnostics > Inspect
   operation with the original ID for an uncertain result.
 

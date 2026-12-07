@@ -84,6 +84,7 @@ ERRORS = {
     "story_eligibility_unconfirmed": "Story publication eligibility is not confirmed. Check the native eligibility result; do not assume permission.",
     "story_inventory_unavailable": "The selected story inventory could not be read. Check the peer, Telegram response and permissions.",
     "story_interactions_unavailable": "The selected story interactions could not be read. Check story visibility, permissions and provider availability.",
+    "guided_artifact_route_unresolved": "This local file needs a resolved route. For a future Scenario thread or route, use inline media or an artifact reference in the resolved route, or enter the exact route now.",
     "artifact_incomplete": "The selected artifact is incomplete. Check its exact reference and upload progress in Evidence & retention.",
     "artifact_integrity_mismatch": "The artifact does not match its expected digest. Verify the source file and exact reference before using it.",
     "artifact_size_mismatch": "The artifact size does not match the reference. Verify the source file and its recorded size.",
