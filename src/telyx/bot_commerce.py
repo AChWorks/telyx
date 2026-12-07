@@ -128,6 +128,15 @@ def transaction_projection(value):
     return {**row,"direction":"inbound" if direction=="source" else "outbound","partner":partner},peers
 
 
+def transaction_peer_unverified(row):
+    # The same peer-specific grant decision applies to a fresh native row
+    # and to its retained projection. Platform counterparties without an
+    # identified peer are not inherently unverified peer transactions.
+    partner=row.get("partner",{})
+    return (row["direction"]=="unknown" or
+            partner.get("type") in ("user","chat") and not partner_peer_ids(partner))
+
+
 async def transaction_page(service,method,req,api):
     value=await api.call("getStarTransactions",offset=req.offset,limit=req.limit)
     if not isinstance(value,dict):
@@ -147,8 +156,7 @@ async def transaction_page(service,method,req,api):
         seen.add(identity)
         try:
             service.authorize(req,method,*peers)
-            # An unknown counterparty cannot establish a peer-specific grant.
-            if row["direction"]=="unknown" or row.get("partner",{}).get("type") in ("user","chat") and not peers:
+            if transaction_peer_unverified(row):
                 service.core.authority.check_peer_result(req,method,None)
         except TelyxError as exc:
             if exc.details["kind"] not in ("authority_peer_denied","authority_peer_unverified"):

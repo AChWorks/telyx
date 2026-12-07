@@ -1026,7 +1026,13 @@ after commission. Reuse `contact_requirements_read` and existing dialog
 or direct-message price/eligibility reads. `account_star_gifts_inventory`
 uses the native received/owned gift inventory (saved and unsaved;
 not externally hosted collectibles). Continue with the native offset;
-catalog IDs alone are not individual receipt identities.
+catalog IDs alone are not individual receipt identities. A native
+`message:` or `saved:` reference identifies a receipt in this account;
+a fallback `collectible:` reference identifies the unique collectible
+instance, not a particular receipt or historical financial event. The
+native `refunded` flag denotes a refunded collectible upgrade and
+reversion to a regular gift; it does not establish a refund of the
+original gift purchase.
 
 These methods share existing authority, artifacts, journal and scenario
 contracts. Funded native checkout/purchase/withdrawal is not implied by

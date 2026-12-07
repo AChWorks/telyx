@@ -567,6 +567,68 @@ class BotActorTests(LifecycleFixture):
         self.assertFalse(denied["ok"],denied)
         self.assertEqual(self.count("getStarTransactions"),before)
 
+    async def test_commerce_retained_unknown_counterparty_authority(self):
+        from telyx.store import digest
+        await self.good("bot_actor_identity")
+        unknown={"id":"unknown-counterparty","amount":7,"date":1}
+        known={"id":"known-counterparty","amount":3,"date":2,"source":{
+            "type":"user","user":{"id":101},"transaction_type":"paid_media_payment",
+            "affiliate":{"affiliate_user":{"id":555},"amount":1,"commission_per_mille":100}}}
+        chat={"id":"known-chat","amount":2,"date":3,"source":{
+            "type":"chat","chat":{"id":-1000000000202}}}
+        platform={"id":"platform-counterparty","amount":1,"date":4,
+                  "receiver":{"type":"telegram_api","request_count":10}}
+        def plan(run_id):
+            return {"run_id":run_id,"steps":[{"id":"ledger","action":"bot_actor_stars_transactions",
+                    "scope":SCOPE,"args":{"offset":10,"limit":4}}]}
+        all_plan=plan("commerce-all-counterparties")
+        known_plan=plan("commerce-known-counterparties")
+        self.star_transactions={"transactions":[unknown,known,chat,platform]}
+        all_result=await self.core.dispatch("scenario_run",all_plan)
+        self.assertTrue(all_result["ok"],all_result)
+        self.assertEqual(len(all_result["steps"][0]["response"]["result"]["transactions"]),4)
+        self.star_transactions={"transactions":[known,chat,platform]}
+        known_result=await self.core.dispatch("scenario_run",known_plan)
+        self.assertTrue(known_result["ok"],known_result)
+
+        methods=["bot_actor_stars_transactions","scenario_run","scenario_status","scenario_list"]
+        allowed=[self.mid,101,555,-1000000000202]
+        self.account.ai_access=AccountAccess(mode="custom_access",methods=methods,peer_ids=allowed)
+        self.star_transactions={"transactions":[unknown,known,chat,platform]}
+        direct=await self.good("bot_actor_stars_transactions",offset=10,limit=4)
+        self.assertEqual([r["transaction_ref"] for r in direct["transactions"]],
+                         [digest(x["id"]) for x in (known,chat,platform)])
+        self.assertTrue(direct["peer_selection_partial"])
+        self.assertEqual(direct["next_offset"],14)
+
+        before=self.count("getStarTransactions")
+        for method,args in (("scenario_status",{"run_id":all_plan["run_id"]}),
+                            ("scenario_run",all_plan)):
+            denied=await self.core.dispatch(method,args)
+            self.assertFalse(denied["ok"],denied)
+            self.assertEqual(denied["error"]["kind"],"authority_peer_unverified")
+            self.assertNotIn(digest(unknown["id"]),json.dumps(denied))
+        self.assertEqual(await self.core.dispatch("scenario_run",known_plan),known_result)
+        visible=await self.core.dispatch("scenario_status",{"run_id":known_plan["run_id"]})
+        self.assertTrue(visible["ok"],visible)
+        listed=await self.core.dispatch("scenario_list",{})
+        self.assertTrue(listed["ok"],listed)
+        self.assertEqual([r["run_id"] for r in listed["result"]["runs"]],[known_plan["run_id"]])
+        self.assertEqual(self.count("getStarTransactions"),before)
+
+        # The existing checks for each known participant still apply.
+        for excluded in (101,555,-1000000000202):
+            self.account.ai_access=AccountAccess(mode="custom_access",methods=methods,
+                                                 peer_ids=[mid for mid in allowed if mid!=excluded])
+            direct=await self.good("bot_actor_stars_transactions",offset=10,limit=4)
+            self.assertEqual(direct["next_offset"],14)
+            self.assertEqual(len(direct["transactions"]),2)
+            self.assertIn(digest(platform["id"]),[r["transaction_ref"] for r in direct["transactions"]])
+            denied=await self.core.dispatch("scenario_status",{"run_id":known_plan["run_id"]})
+            self.assertEqual(denied["error"]["kind"],"authority_peer_denied")
+        self.account.ai_access=AccountAccess(mode="full_management")
+        self.assertEqual(await self.core.dispatch("scenario_run",all_plan),all_result)
+
     async def test_stars_invoice_native_ack_and_replay(self):
         from telyx.store import digest
         args=self.invoice_args(topic_id=3,reply_to=2,silent=True)

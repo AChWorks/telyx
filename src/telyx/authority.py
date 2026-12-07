@@ -277,6 +277,11 @@ class EffectiveAuthority:
             self.check_peer_result(req,method,None)
         if action and action.startswith("bot_actor_") and intent.get("direct_messages_topic_id") is not None:
             self.check_peer_result(req,method,intent.get("direct_topic_thread_peer_id"))
+        if action=="bot_actor_stars_transactions":
+            from .bot_commerce import transaction_peer_unverified
+            for row in result.get("transactions",[]):
+                if transaction_peer_unverified(row):
+                    self.check_peer_result(req,method,None)
         if action and action.startswith(("bot_actor_","managed_bot_access_")):
             for mid in set(intent.get("affected_peer_ids",[]))|set(result.get("affected_peer_ids",[]))|set((progress or {}).get("affected_peer_ids",[])):
                 self.check(req,method,marked_id=mid)
