@@ -282,6 +282,11 @@ class BotAPI:
                     if isinstance(secret, str) and secret:
                         for form in {secret, quote(secret, safe="")}:
                             description = description.replace(form, "[redacted webhook secret]")
+                    if method=="sendInvoice":
+                        payload=params.get("payload")
+                        if isinstance(payload,str) and payload:
+                            for form in sorted({payload,quote(payload,safe="")},key=len,reverse=True):
+                                description=description.replace(form,"[redacted invoice payload]")
                     # Invalid Unicode from a provider must not break the local journal.
                     details["provider_description"] = description.encode("utf-8", "replace").decode("utf-8")
                 retry = data.get("parameters")

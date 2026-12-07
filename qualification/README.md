@@ -439,3 +439,31 @@ after verifying the selected Test fixture scopes, call
 `ephemeral_plan(bot_scope, group_scope, run_id, 20)` or
 `draft_plan(private_scope, run_id, 20, rich=True)`. Each observation
 requires the existing runtime's relevant native projection.
+
+## Invoice and payment qualification
+
+Use Telegram's documented [Stars test environment](https://core.telegram.org/bots/payments-stars#testing-payments),
+with independently verified Test Network user and dedicated bot identities.
+Check the actual account entitlement, sandbox balance, active webhook and
+queue ownership before attempting a checkout. Never buy Premium, Stars or
+other products with real money merely to satisfy a test. If sandbox funding
+is unavailable, retain the confirmed invoice and form evidence and report
+checkout/payment as unqualified rather than claiming successful payment.
+
+1. Send a uniquely correlated synthetic XTR invoice with
+   `bot_actor_stars_invoice_send`; retain its native acknowledgement and
+   verify the separately observed recipient message with `invoice_form_read`.
+   The Bot API and user-session message IDs need not match.
+2. Compare the native merchant, title, description, price, currency and
+   form availability. Record the actual provider test flag; the verified
+   account/bot Test Network binding is the separate environment evidence.
+3. For an explicitly authorized funded sandbox checkout, prepare update
+   capture and the exact checkout decision before the buyer submits the
+   test payment. Check the order, sender, amount and currency against the
+   captured query within Telegram's deadline. Capture and correlate the
+   native successful-payment update separately. Never accept a mismatched
+   order or mistake a checkout acknowledgement for payment.
+4. Verify cleanup only for the known fixture invoice messages. Preserve
+   pending unrelated updates, exact operation/charge identity digests and
+   sanitized evidence. Synthetic tests for rejection, uncertain effects,
+   authority and replay are separate from real-provider qualification.

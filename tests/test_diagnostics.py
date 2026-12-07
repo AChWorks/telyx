@@ -319,6 +319,22 @@ class DiagnosticTests(unittest.IsolatedAsyncioTestCase):
         for value in (token, secret, endpoint, "private_suffix", "encoded_suffix"):
             self.assertNotIn(value, json.dumps(details))
 
+    async def test_invoice_provider_error_keeps_reason_not_order_payload(self):
+        from urllib.parse import quote
+        payload="private order/123"
+        conn=MagicMock()
+        conn.getresponse.return_value.status=400
+        conn.getresponse.return_value.read.return_value=json.dumps({"ok":False,"error_code":400,
+            "description":f"Bad Request: invoice rejected {payload} {quote(payload,safe='')}"}).encode()
+        with patch("telyx.bot_api.http.client.HTTPSConnection",return_value=conn):
+            with self.assertRaises(TelyxError) as caught:
+                await BotAPI("1:synthetic","test",4).call("sendInvoice",payload=payload)
+        error=caught.exception.details
+        self.assertEqual(error["provider_code"],400)
+        self.assertIn("invoice rejected",error["provider_description"])
+        self.assertNotIn(payload,json.dumps(error))
+        self.assertNotIn(quote(payload,safe=""),json.dumps(error))
+
     async def test_bot_api_invalid_response_preserves_http_phase_and_json_location(self):
         conn = MagicMock()
         conn.getresponse.return_value.status = 502
