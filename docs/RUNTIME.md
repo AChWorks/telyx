@@ -265,7 +265,14 @@ description, with exact names and practical task phrases ranked first; then
 request the schema of the selected method. Search accepts concise phrases
 such as `send file to bot`, `send file as bot`, `poll bot updates`,
 `list failed scenarios`, `list uncertain operations` and
-`read webhook delivery errors`. A list of operations is distinct from an
+`read webhook delivery errors`. For interactive bot QA, search
+`read latest message buttons` (history, with scoped button keys),
+`click message button` (user action), or `wait for message edit` (observation).
+`read forum topic messages` discovers history with a topic ID, while
+`mark topic history read` changes the native read pointer. Explicit read-task
+phrases do not recommend mutation contracts solely because their names or
+descriptions mention readback; exact method names and explicit mutation tasks
+remain available. A list of operations is distinct from an
 exact operation read; select the account-scoped or target-scoped contract as
 appropriate. It is lexical discovery, not a decision to execute a matching
 action: check the actor, effect, scope and exact method contract. When the

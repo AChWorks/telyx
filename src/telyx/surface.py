@@ -24,7 +24,7 @@ from .scenario import (ScenarioRunRequest, ScenarioStatusRequest, ScenarioStatus
 
 
 PUBLIC_METHODS = {
-    "status": MethodContract(None, "Discover configured account aliases, networks and bot targets."),
+    "status": MethodContract(None, "List configured accounts, networks and bot targets with local aliases; configuration only."),
     **CORE_METHODS,
     "scenario_run": MethodContract(ScenarioRunRequest, "Run reusable bot tests or execute and recover an interrupted declarative scenario using its stable run ID.", "scenario"),
     "scenario_matrix_run": MethodContract(ScenarioMatrixRequest, "Run explicit fixture/scope cases through the ordinary scenario journal; recover each original run ID.", "scenario"),
@@ -110,6 +110,12 @@ _READ_WORDS = frozenset({"read", "get", "show", "list", "inspect", "check"})
 def _search_rank(query_words, phrase, terms, forms, name, description, read_fallback):
     """Rank literal matches first; allow a read synonym only as fallback."""
     name_words = _words(name)
+    # An explicit read task must not recommend a mutation just because its
+    # name or readback description mentions "read", "check", etc. Exact
+    # method names and explicit mutation verbs (e.g. mark topic read) still
+    # discover the original contract. This is not an execution/access gate.
+    if phrase[0] in _READ_WORDS and not read_fallback and name_words != query_words:
+        return None
     description_words = [word for word in _words(description) if word not in _SEARCH_NOISE]
     name_terms = set(name_words)
     searchable = name_terms | set(description_words)

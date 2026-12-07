@@ -700,6 +700,10 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                     for payload, selected in (
                         ({"query": "list uncertain operations"}, "operation_list"),
                         ({"query": "send file to bot"}, "send_media"),
+                        ({"query": "read latest message buttons"}, "history"),
+                        ({"query": "click message button"}, "click"),
+                        ({"query": "read forum topic messages"}, "history"),
+                        ({"query": "mark topic history read"}, "topic_read_history"),
                         ({"method": "capabilities"}, "capabilities"),
                     ):
                         direct = await core.dispatch("capabilities", payload)
