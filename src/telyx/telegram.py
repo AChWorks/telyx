@@ -294,6 +294,11 @@ def provider_error(exc, *, membership_effect=False, profile_effect=False, contac
                        errors.PinnedDialogsTooMuchError, errors.FilterIdInvalidError,
                        errors.FilterTitleEmptyError, errors.FilterIncludeEmptyError,
                        errors.FilterNotSupportedError, errors.SettingsInvalidError)
+        # A bot cannot join a broadcast as an ordinary member. This is
+        # a documented rejection of the single InviteToChannel RPC,
+        # not an uncertain effect or evidence of administrator admission.
+        if isinstance(exc,errors.UserBotError) and isinstance(getattr(exc,"request",None),functions.channels.InviteToChannelRequest):
+            definitive += (errors.UserBotError,)
     if interaction_effect:
         definitive += (errors.ReactionInvalidError, errors.ReactionsTooManyError,
                        errors.MessagePollClosedError, errors.OptionInvalidError,

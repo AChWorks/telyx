@@ -946,8 +946,11 @@ can contain a scoped artifact reference or inline bytes, with the explicit
 
 `bot_actor_stars_invoice_send` sends one native one-time XTR invoice with
 an explicit integer Stars amount, price label and non-secret order
-correlation (`invoice_payload`). Use its durable operation ID and native
-bot-side message ID for replay and cleanup. The acknowledgement verifies
+correlation (`invoice_payload`). One-time means non-recurring, not necessarily
+single-use; forwarded invoice copies may allow additional payments. The
+application remains responsible for commercial order uniqueness. Use its
+durable operation ID and native bot-side message ID for replay and cleanup.
+The acknowledgement verifies
 invoice metadata, not buyer delivery, payload readback or payment.
 `invoice_form_read` independently reads the exact user-side invoice
 message ID and native form; it reports the merchant, currency, prices,
