@@ -235,6 +235,114 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(search_methods("bot_actor_updates_peek")[0], "bot_actor_updates_peek")
         self.assertEqual(search_methods("bot_actor_updates_ack")[0], "bot_actor_updates_ack")
 
+    def test_practical_menu_observation_and_recovery_discovery(self):
+        # Ordinary journeys from actual bot QA: discover without guessing an
+        # actor, exposing raw callback data, or marking a topic as read.
+        queries = (
+            ("read latest message buttons", "history", "read"),
+            ("click message button", "click", "message_mutation"),
+            ("read inline keyboard", "history", "read"),
+            ("click inline callback button", "click", "message_mutation"),
+            ("click reply keyboard button", "click", "message_mutation"),
+            ("read bot message buttons", "history", "read"),
+            ("read bot menu button", "bot_inspect", "read"),
+            ("read forum topic messages", "history", "read"),
+            ("read message history in thread", "history", "read"),
+            ("read monoforum user thread messages", "monoforum_history", "read"),
+            ("mark topic history read", "topic_read_history", "membership_mutation"),
+            ("wait for message edit", "wait_event", "read"),
+            ("wait for new message", "wait_event", "read"),
+            ("wait for bot callback query", "bot_actor_updates_capture", "read"),
+            ("observe bot updates without acknowledgement", "bot_actor_updates_capture", "read"),
+            ("peek bot updates", "bot_actor_updates_peek", "read"),
+            ("acknowledge captured bot updates", "bot_actor_updates_ack", "bot_mutation"),
+            ("read messages after event cursor", "events", "read"),
+            ("search historical events", "event_search", "read"),
+            ("capture event cursor before sending", "checkpoint", "read"),
+            ("verify peer identity", "identity", "read"),
+            ("get configured accounts", "status", "read"),
+            ("list configured targets", "target_list", "read"),
+            ("verify bot API actor", "bot_actor_identity", "read"),
+            ("read account identity", "account_identity", "read"),
+            ("download message attachment", "download_media", "read"),
+            ("read artifact bytes", "artifact_read", "read"),
+            ("download media digest", "download_media", "read"),
+            ("recover uncertain operation", "operation", "read"),
+            ("read account operation status", "account_operation", "read"),
+            ("read scenario step results", "scenario_status", "read"),
+            ("answer callback query as bot", "bot_actor_answer_callback", "bot_mutation"),
+        )
+        for query, method, effect in queries:
+            with self.subTest(query=query):
+                actions = describe_methods(Capabilities(query=query), {})["actions"]
+                self.assertTrue(actions)
+                self.assertEqual((actions[0]["method"], actions[0]["effect"]), (method, effect))
+                self.assertNotIn("input_schema", actions[0])
+                explicit_read = query.split()[0] in {"read", "get", "list", "verify"}
+                if explicit_read:
+                    self.assertTrue(all(a["effect"] == "read" for a in actions))
+                if PUBLIC_METHODS[method].scenario:
+                    matches = search_methods(query, scenario=True)
+                    self.assertEqual(matches[0], method)
+                    if explicit_read:
+                        self.assertTrue(all(PUBLIC_METHODS[n].effect == "read" for n in matches))
+
+        self.assertTrue({"history", "monoforum_history"} <=
+                        set(search_methods("read message history in thread")))
+        self.assertNotIn("topic_read_history", search_methods("read forum topic messages"))
+        self.assertEqual(search_methods("topic_read_history")[0], "topic_read_history")
+        self.assertEqual(search_methods("telyx_topic_read_history")[0], "topic_read_history")
+        self.assertEqual(search_methods("topic_read_history", scenario=True)[0], "topic_read_history")
+        self.assertEqual(search_methods("read nonexistent teleport button"), [])
+
+    def test_read_intent_preserves_explicit_effect_bearing_tasks(self):
+        # R1: a correct first result is not sufficient for identity reads.
+        for query, expected in (
+            ("verify peer identity", "identity"),
+            ("verify bot API actor", "bot_actor_identity"),
+            ("verify account identity", "account_identity"),
+            ("verify user account identity", "account_identity"),
+            ("verify bot identity", "bot_inspect"),
+            ("read forum topic messages", "history"),
+        ):
+            with self.subTest(query=query):
+                actions = describe_methods(Capabilities(query=query), {})["actions"]
+                self.assertEqual(actions[0]["method"], expected)
+                self.assertTrue(all(a["effect"] == "read" for a in actions))
+                matches = search_methods(query, scenario=True)
+                if PUBLIC_METHODS[expected].scenario:
+                    self.assertIn(expected, matches)
+                self.assertTrue(all(PUBLIC_METHODS[n].effect == "read" for n in matches))
+
+        # R2: a coordinated explicit action remains a candidate; a search
+        # result is never authority to execute it or compose a workflow.
+        for query, expected, effect in (
+            ("read and mark topic history read", "topic_read_history", "membership_mutation"),
+            ("read and mark topic history", "topic_read_history", "membership_mutation"),
+            ("read topic history and mark read", "topic_read_history", "membership_mutation"),
+            ("mark topic history read", "topic_read_history", "membership_mutation"),
+            ("read and advance monoforum read pointer", "monoforum_read_history", "membership_mutation"),
+            ("read and mark bot message read", "bot_actor_business_message_read", "bot_mutation"),
+            ("verify peer identity and export folder invite", "folder_invite_export", "account_mutation"),
+            ("verify and reconcile retained creation credentials", "target_reconcile", "local_write"),
+            ("verify retained creation credentials", "target_reconcile", "local_write"),
+            ("reconcile retained creation credentials", "target_reconcile", "local_write"),
+            ("verify and associate peer ID", "peer_associate", "local_write"),
+        ):
+            with self.subTest(query=query):
+                actions = describe_methods(Capabilities(query=query), {})["actions"]
+                self.assertIn((expected, effect), [(a["method"], a["effect"]) for a in actions])
+                if PUBLIC_METHODS[expected].scenario:
+                    self.assertIn(expected, search_methods(query, scenario=True))
+        for method in ("topic_read_history", "monoforum_read_history",
+                       "target_reconcile", "peer_associate"):
+            self.assertEqual(search_methods(method)[0], method)
+            self.assertEqual(search_methods("telyx_" + method)[0], method)
+        for query in ("verify nonexistent teleport identity",
+                      "read and mark nonexistent teleport history"):
+            self.assertEqual(search_methods(query), [])
+            self.assertEqual(search_methods(query, scenario=True), [])
+
     def test_stories_and_commerce_practical_discovery(self):
         # Distinguish a seller ledger from purchase reconciliation and
         # account history; discover the existing Story media artifact path.
@@ -267,9 +375,15 @@ class CatalogTests(unittest.TestCase):
                         set(search_methods("read Stars transactions")))
 
     def test_read_synonym_fallback_uses_effect_not_incidental_mutation_text(self):
-        entries=[("reader","inventory_read","List devices",True),
-                 ("writer","device_read_state","Mark device state as read",False)]
+        entries=[("reader","inventory_read","List devices",True,""),
+                 ("writer","device_read_state","Mark device state as read",False,"")]
         self.assertEqual(search_entries("show devices",entries),["reader"])
+        # Literal mentions of read/check are not evidence for a read task.
+        # Exact names and an explicit state-changing verb remain discoverable.
+        self.assertEqual(search_entries("read device state",entries),[])
+        self.assertEqual(search_entries("read and mark device state",entries),["writer"])
+        self.assertEqual(search_entries("read device state and inspect",entries),[])
+        self.assertEqual(search_entries("mark device state read",entries),["writer"])
         self.assertEqual(search_entries("device_read_state",entries),["writer"])
         self.assertEqual(search_entries("unrelated xyz",entries),[])
 

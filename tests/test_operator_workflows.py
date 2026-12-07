@@ -606,6 +606,17 @@ class WorkflowTests(unittest.TestCase):
         menu.group("Existing actions", SCOPE, (("Send", "send"), ("History", "history")))
         menu.execute.assert_called_once_with("history", SCOPE, label="History", select_created=False)
 
+    def test_group_search_preserves_canonical_action_with_display_label(self):
+        from telyx.operator_tasks import TaskMenu
+        op, _ = self.operator("s\nread and advance monoforum read pointer\n1\n0\n")
+        menu = TaskMenu(op)
+        menu.execute = Mock()
+        menu.group("Existing actions", SCOPE,
+                   (("Read history", "history"),
+                    ("Mark user thread history read", "monoforum_read_history")))
+        menu.execute.assert_called_once_with("monoforum_read_history", SCOPE,
+            label="Mark user thread history read", select_created=False)
+
     def test_scenario_action_search_and_complete_catalog(self):
         op, out = self.operator("9\nsend a message to a bot\n1\n")
         self.assertEqual(ScenarioMenu(op).choose_action(), "send")

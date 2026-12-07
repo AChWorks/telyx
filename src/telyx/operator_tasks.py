@@ -400,9 +400,9 @@ class TaskMenu:
         def find(query):
             return search_entries(query, (
                 (index, action if isinstance(action, str) else label,
-                 label + (" " + CORE_METHODS[action].description
-                          if isinstance(action, str) else ""),
-                 isinstance(action, str) and CORE_METHODS[action].effect == "read")
+                 CORE_METHODS[action].description if isinstance(action, str) else label,
+                 isinstance(action, str) and CORE_METHODS[action].effect == "read",
+                 label if isinstance(action, str) else "")
                 for index, (label, action) in enumerate(entries)))
         sections = task_sections(entries)
         searchable = any(isinstance(action, str) for _, action in entries)
