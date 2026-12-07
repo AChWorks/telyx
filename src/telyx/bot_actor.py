@@ -1013,10 +1013,10 @@ class BotActor:
             return await self.read_updates(method,req,session)
         account_lock,bot_lock=self.lifecycle.locks(req,session)
         async with account_lock,bot_lock:
-            token,api,bot=await self.lifecycle.existing(req,session)
+            token,api,value=await self.lifecycle.existing_info(req,session)
+            bot=self.lifecycle.bot_reference(value)
             self.authorize(req,method,*self.input_ids(req))
             if method=="bot_actor_identity":
-                value=await self.lifecycle.verified_bot_info(api,self.lifecycle.target(req),bot["bot_id"])
                 from .bot_settings import feature_values
                 result={**{k:v for k,v in value.items() if k in ("id","username","first_name","is_bot")},
                         **feature_values(value)}

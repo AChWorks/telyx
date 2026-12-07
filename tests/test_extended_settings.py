@@ -159,6 +159,58 @@ class ExtendedSettingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.write("menu", "menu_button", menu, audience="account_chat"), saved)
         self.assertEqual([method for method, _ in self.provider.requests], ["setMyCommands","setChatMenuButton"])
 
+    async def test_verified_identity_and_features_reuse_the_same_native_read(self):
+        # The first getMe already verified the exact token/actor. Use its
+        # observed fields for this read, but never cache across requests.
+        def count():
+            return sum(method == "getMe" for _, method in self.provider.calls)
+        # Full management is an existing explicit grant for Bot Actor reads.
+        from telyx.config import AccountAccess
+        self.core.accounts["alice"].ai_access = AccountAccess(mode="full_management")
+        start = count()
+        first = await self.core.dispatch("bot_actor_identity", SCOPE)
+        self.assertTrue(first["ok"], first)
+        self.assertTrue(first["result"]["supports_future_feature"])
+        self.assertEqual(first["result"]["id"], first["result"]["bot_id"])
+        self.assertNotIn("synthetic-hidden-data", encode(first))
+        self.assertEqual(count() - start, 1)
+
+        self.provider.flags["supports_future_feature"] = False
+        second = await self.read("features")
+        self.assertTrue(second["ok"], second)
+        self.assertFalse(second["result"]["settings"]["features"]["supports_future_feature"])
+        self.assertIn("supports_future_feature", second["result"]["adaptive_boolean_candidates"])
+        self.assertNotIn("synthetic-hidden-data", encode(second))
+        self.assertEqual(count() - start, 2)
+
+        self.provider.flags["supports_future_feature"] = True
+        third = await self.core.dispatch("bot_actor_identity", SCOPE)
+        self.assertTrue(third["ok"], third)
+        self.assertTrue(third["result"]["supports_future_feature"])
+        self.assertEqual(count() - start, 3)
+
+        # Each later read must still verify the actual token identity.
+        original = self.core.lifecycle.api
+        def wrong_identity(token, network, timeout):
+            api = original(token, network, timeout)
+            call = api.call
+            async def invoke(method, **params):
+                value = await call(method, **params)
+                if method == "getMe":
+                    value["id"] += 1
+                return value
+            api.call = invoke
+            return api
+        with patch.object(self.core.lifecycle, "api", side_effect=wrong_identity):
+            for method, params in (("bot_actor_identity", SCOPE),
+                                   ("bot_inspect", {**SCOPE, "setting":"features"})):
+                denied = await self.core.dispatch(method, params)
+                self.assertFalse(denied["ok"], denied)
+                self.assertEqual(denied["error"]["kind"], "bot_token_identity_mismatch")
+                self.assertNotIn("result", denied)
+        self.assertEqual(count() - start, 5)
+        self.assertEqual(self.provider.requests, [])
+
     async def test_adaptive_features_and_rights_preserve_other_native_flags(self):
         result = await self.read("features")
         self.assertTrue(result["ok"], result)
