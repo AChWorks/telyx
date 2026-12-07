@@ -180,22 +180,21 @@ async def read_commerce(service,method,req,api):
     from .bot_actor import update_related_peers
     service.authorize(req,method,buyer,*update_related_peers(event))
     page=await transaction_page(service,method,req,api)
-    matches=[row for row in page["transactions"] if row["transaction_ref"]==req.transaction_ref
-             and row["direction"]=="inbound"]
+    selected=[row for row in page["transactions"] if row["transaction_ref"]==req.transaction_ref]
+    matches=[row for row in selected if row["direction"]=="inbound"]
     matched=next((row for row in matches if row.get("partner",{}).get("type")=="user"
                   and row["partner"].get("transaction_type")=="paid_media_payment"
                   and row["partner"].get("user_id")==buyer
                   and row["partner"].get("paid_media_payload_sha256")==payload),None)
     related={buyer,*update_related_peers(event)}
-    if matched is not None:
-        # Include every related identity in the selected transaction so
-        # retained scenario evidence enforces the same grant.
-        related.update(partner_peer_ids(matched["partner"]))
+    # Even a mismatch or same-reference outbound observation is retained
+    # evidence about a selected transaction; preserve all its peer grants.
+    for row in selected:
+        related.update(partner_peer_ids(row.get("partner",{})))
     return {"update_key":req.update_key,"event_seq":record["seq"],"sender_id":buyer,"paid_media_payload_sha256":payload,
             "transaction_ref":req.transaction_ref,"purchase_observed":True,
             "transaction_match":matched is not None,
-            "same_reference_outbound_observed":any(row["transaction_ref"]==req.transaction_ref
-                and row["direction"]=="outbound" for row in page["transactions"]),
+            "same_reference_outbound_observed":any(row["direction"]=="outbound" for row in selected),
             "purchase_transaction_link_verified":False,"transaction":matched,"next_offset":page["next_offset"],
             "complete":page["complete"],"peer_selection_partial":page["peer_selection_partial"],
             "reason":None if matched is not None else ("selected_transaction_mismatch" if matches else

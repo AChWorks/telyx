@@ -522,7 +522,7 @@ class BotActorTests(LifecycleFixture):
         buyer={"type":"user","transaction_type":"paid_media_payment","user":{"id":101},
                "paid_media_payload":"private-order"}
         tx={"id":"native-private-transaction","amount":3,"nanostar_amount":123,"date":1730000000,"source":buyer}
-        refund={**tx,"receiver":buyer}; refund.pop("source")
+        refund={**tx,"receiver":{**buyer,"affiliate":{"affiliate_user":{"id":555},"amount":0,"nanostar_amount":-1,"commission_per_mille":100}}}; refund.pop("source")
         self.star_transactions={"transactions":[tx,refund,{"id":"other","amount":2,"date":1,
             "source":{**buyer,"user":{"id":999}}}]}
         row=await self.good("bot_actor_stars_transactions",offset=10,limit=3)
@@ -538,6 +538,7 @@ class BotActorTests(LifecycleFixture):
         self.assertTrue(purchase["purchase_observed"])
         self.assertTrue(purchase["transaction_match"])
         self.assertTrue(purchase["same_reference_outbound_observed"])
+        self.assertIn(555,purchase["affected_peer_ids"])
         self.assertFalse(purchase["purchase_transaction_link_verified"])
         self.assertFalse(purchase["settlement_verified"])
         self.assertFalse(purchase["message_identity_verified"])
@@ -548,7 +549,7 @@ class BotActorTests(LifecycleFixture):
         self.star_transactions={"transactions":[wrong]}
         self.assertEqual((await self.good("bot_actor_paid_media_purchase_read",**args))["reason"],"selected_transaction_mismatch")
         self.account.ai_access=AccountAccess(mode="custom_access",
-            methods=["bot_actor_stars_transactions","bot_actor_paid_media_purchase_read"],peer_ids=[self.mid,101])
+            methods=["bot_actor_stars_transactions","bot_actor_paid_media_purchase_read"],peer_ids=[self.mid,101,555])
         self.star_transactions={"transactions":[tx,refund,{"id":"other","amount":2,"date":1,
             "source":{**buyer,"user":{"id":999}}}]}
         filtered=await self.good("bot_actor_stars_transactions",offset=10,limit=3)
