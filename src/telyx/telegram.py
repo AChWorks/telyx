@@ -1078,6 +1078,9 @@ class TelegramAccount:
             return await read_proposal(client,entity,actor,req,check,authorize)
         if method=="message_translate":
             return await translate_messages(client,entity,actor,req,check,authorize)
+        if method=="invoice_form_read":
+            from .native_payments import read_invoice_form
+            return await read_invoice_form(client,entity,actor,req,check,authorize)
         if method=="message_read_receipts":
             from .native_interactions import read_receipts
             return await read_receipts(client,entity,actor,req,check,authorize)

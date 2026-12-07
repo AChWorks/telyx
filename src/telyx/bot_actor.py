@@ -259,7 +259,7 @@ def message_projection(value):
             if type(force) is bool:
                 row["inline_force_reply"]=force
     row["media_kinds"]=[kind for kind in ("animation","audio","document","photo","sticker","video",
-                                           "video_note","voice","contact","location","poll","venue","live_photo","dice")
+                                           "video_note","voice","contact","location","poll","venue","live_photo","dice","invoice")
                         if kind in value]
     native_payload=bot_observed_payload(value)
     if native_payload is not None:
@@ -286,6 +286,10 @@ def message_projection(value):
         row["forward_origin"]=origin_projection(value["forward_origin"])
     if isinstance(value.get("poll"),dict):
         row["poll"]=poll_projection(value["poll"])
+    if "invoice" in value:
+        row["invoice"]={**native_fields(value["invoice"],{"title":str,"description":str,
+            "currency":str,"total_amount":int},kind="bot_actor_invoice_unconfirmed"),
+            **private_refs(value["invoice"],("start_parameter",))}
     if isinstance(value.get("widget"),dict):
         widget=value["widget"]
         if not isinstance(widget.get("html"),str):
@@ -1285,6 +1289,18 @@ class BotActor:
                         affected.update(match["related_peer_ids"])
                     else:
                         ephemeral_route={"receiver_user_id":req.receiver_user_id,"chat_id":req.chat_id}
+                if method=="bot_actor_pre_checkout_answer":
+                    candidates=await self.observed(req,method,api,scope)
+                    matches=[row for row in candidates if row["kind"]=="pre_checkout_query"
+                             and row.get("sender_id")==req.sender_id
+                             and row.get("currency")==req.currency
+                             and row.get("total_amount")==req.total_amount
+                             and row.get("invoice_payload_sha256")==req.invoice_payload_sha256
+                             and isinstance(row.get("id"),str) and row["id"]]
+                    if len(matches)!=1:
+                        raise TelyxError("bot_actor_pre_checkout_not_observed",effect_dispatched=False)
+                    affected.update(matches[0]["related_peer_ids"])
+                    prepared["pre_checkout_query_id"]=matches[0]["id"]
                 if method=="bot_actor_widget_answer":
                     candidates=await self.observed(req,method,api,scope)
                     matches=[row for row in candidates if row["kind"] in ("widget_query","shared_widget_query")
@@ -1883,6 +1899,35 @@ class BotActor:
             record_media_ack([row])
             return {**verify_media(row,req.media,req.media_kind,entities,keyboard),
                     "basis":"native_bot_api_message_acknowledgement"}
+        if method=="bot_actor_stars_invoice_send":
+            params={**self.send_arguments(req,None,None),"title":req.title,
+                    "description":req.description,"payload":req.invoice_payload,"currency":"XTR",
+                    "prices":[{"label":req.price_label,"amount":req.amount}],"provider_token":""}
+            for key in ("start_parameter","photo_url","photo_size","photo_width","photo_height"):
+                if getattr(req,key) is not None:
+                    params[key]=getattr(req,key)
+            value=await api.call("sendInvoice",**params)
+            row=verify_route(value,req,actor["bot_id"],None)
+            record_media_ack([row])
+            invoice=row.get("invoice",{})
+            if any(invoice.get(k)!=v for k,v in (("title",req.title),("description",req.description),
+                                                  ("currency","XTR"),("total_amount",req.amount))):
+                raise TelyxError("bot_actor_invoice_unconfirmed")
+            if req.start_parameter is not None and invoice.get("start_parameter_sha256")!=digest(req.start_parameter):
+                raise TelyxError("bot_actor_invoice_start_parameter_unconfirmed")
+            return {**row,"invoice_payload_sha256":digest(req.invoice_payload),
+                    "payload_readback_verified":False,"payment_verified":False,
+                    "basis":"native_bot_api_invoice_acknowledgement"}
+        if method=="bot_actor_pre_checkout_answer":
+            params={"pre_checkout_query_id":prepared["pre_checkout_query_id"],"ok":req.ok}
+            if req.error_message is not None:
+                params["error_message"]=req.error_message
+            value=await api.call("answerPreCheckoutQuery",**params)
+            if value is not True:
+                raise TelyxError("bot_actor_pre_checkout_answer_unconfirmed")
+            return {"update_key":req.update_key,"sender_id":req.sender_id,"currency":req.currency,
+                    "total_amount":req.total_amount,"invoice_payload_sha256":req.invoice_payload_sha256,
+                    "checkout_approved":req.ok,"answered":True,"payment_verified":False,"basis":basis}
         if method=="bot_actor_send_reply_markup":
             params={**self.send_arguments(req,None,keyboard),"text":req.text}
             if entities is not None:

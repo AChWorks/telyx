@@ -2090,6 +2090,47 @@ class BotActorSend(BotOperation,BotSendRoute,TextContent):
                 ("destination_bot_username","inline_force_reply")}
 
 
+class BotActorStarsInvoice(BotOperation,BotActorChat,BotDirectTopic,SingleDeliveryOptions):
+    title: str = Field(min_length=1,max_length=32)
+    description: str = Field(min_length=1,max_length=255)
+    invoice_payload: str = Field(min_length=1,
+        description="Non-secret order correlation, native 1–128 UTF-8 bytes.")
+    price_label: str = Field(min_length=1)
+    amount: int = Field(gt=0,description="Integer Telegram Stars (XTR); native single price item.")
+    start_parameter: str | None = None
+    topic_id: int | None = Field(default=None,gt=0)
+    reply_to: int | None = Field(default=None,gt=0)
+    photo_url: str | None = Field(default=None,min_length=1)
+    photo_size: int | None = Field(default=None,gt=0)
+    photo_width: int | None = Field(default=None,gt=0)
+    photo_height: int | None = Field(default=None,gt=0)
+
+    @field_validator("invoice_payload")
+    @classmethod
+    def native_payload_size(cls,value):
+        if not 1<=len(value.encode("utf-8"))<=128:
+            raise ValueError("native invoice payload must be 1–128 UTF-8 bytes")
+        return value
+
+
+class BotActorPreCheckoutAnswer(BotOperation):
+    update_key: str = Field(pattern=r"^[0-9a-f]{64}$",
+        description="Exact retained native pre_checkout_query from this bot.")
+    sender_id: int = Field(gt=0)
+    currency: str = Field(min_length=1)
+    total_amount: int
+    invoice_payload_sha256: str = Field(pattern=r"^[0-9a-f]{64}$",
+        description="Canonical JSON digest of the observed invoice payload.")
+    ok: bool = Field(description="Explicitly approve or reject this checkout; approval can enable a payment.")
+    error_message: str | None = Field(default=None,min_length=1)
+
+    @model_validator(mode="after")
+    def answer_shape(self):
+        if self.ok == (self.error_message is not None):
+            raise ValueError("a rejected checkout requires an error message; an approved checkout omits it")
+        return self
+
+
 class ReplyRequestUsers(StrictModel):
     request_id: int = Field(ge=-(2**31),lt=2**31)
     user_is_bot: bool | None = None
@@ -4068,6 +4109,7 @@ CORE_METHODS = {
     "suggested_post_propose_media_free": MethodContract(SuggestedPostProposeMedia, "Propose a free native channel direct-message post or counterproposal with uploaded media; verify content, thread and proposal.", "message_mutation", scenario=True, account_wide=True),
     "suggested_post_propose_payload_free": MethodContract(SuggestedPostProposePayload, "Propose a free native channel direct-message post or counterproposal with a contact or location payload; verify content and proposal.", "message_mutation", scenario=True, account_wide=True),
     "suggested_post_decide_free": MethodContract(SuggestedPostDecide, "Approve or reject an exact free incoming native suggested post; verify proposal state. Paid effects remain outside this method.", "message_mutation", scenario=True, account_wide=True),
+    "invoice_form_read": MethodContract(InteractionMessage, "Read the native payment form for one exact invoice message; correlate merchant, price, currency and test flag without exposing payment credentials or submitting payment.", scenario=True, account_wide=True),
     "message_translate": MethodContract(MessageTranslation, "Translate explicitly selected verified peer or thread messages through native Telegram; retain positional IDs and native entities.", scenario=True, account_wide=True),
     "message_transcribe": MethodContract(InteractionOperation, "Initiate native transcription of one verified message, potentially consuming Telegram trial allowance. Reuse operation ID; pending text is not final; observe message_transcription updates.", "message_mutation", scenario=True, account_wide=True),
     "sticker_sets_list": MethodContract(StickerSetsList, "List native installed regular, mask or custom emoji sticker sets; no install or publish.", scenario=True, account_wide=True),
@@ -4219,6 +4261,8 @@ CORE_METHODS = {
     "bot_actor_send_media": MethodContract(BotActorMedia, "Send a photo, video, audio or file as a bot or Business actor; optional reply, scoped artifact or inline bytes.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
     "bot_actor_send_album": MethodContract(BotActorAlbum, "Send one native media group as a bot or Business actor from explicit scoped files, preserving per-item captions and group identity.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
     "bot_actor_edit_media": MethodContract(BotActorEditMedia, "Replace media and caption on an exact bot or Business message using an explicit scoped file and native acknowledgement.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
+    "bot_actor_stars_invoice_send": MethodContract(BotActorStarsInvoice, "Send a native one-time Telegram Stars (XTR) invoice as the configured bot; verify native invoice acknowledgement, not payment.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
+    "bot_actor_pre_checkout_answer": MethodContract(BotActorPreCheckoutAnswer, "Approve or reject an exact captured pre-checkout query after matching sender, currency, amount and payload digest. Approval can enable payment; acknowledgement is not payment confirmation.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
     "bot_actor_send_reply_markup": MethodContract(BotActorReplyMarkup, "Send text with typed native reply keyboard, removal or ForceReply as the configured bot; independent recipient markup readback is separate.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
     "bot_actor_send": MethodContract(BotActorSend, "Send as a bot: send a message with formatted text or inline keyboard from Bot API actor or explicit Business connection; verify native acknowledgement.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
     "bot_actor_edit": MethodContract(BotActorEdit, "Edit the exact bot/Business chat message; verify native acknowledgement.", "bot_mutation", scenario=True, token_reference=True, account_wide=True),
@@ -4391,7 +4435,7 @@ PARTICIPANT_ACTIONS = PARTICIPANT_MUTATIONS | {"participant_read","participant_l
 CHAT_MUTATIONS = frozenset(
     name for name in MEMBERSHIP_MUTATIONS if name.startswith(("chat_","community_","monoforum_","invite_admin_","topic_","dialog_")))
 CHAT_ACTIONS = CHAT_MUTATIONS | {"chat_admin_log_list","chat_statistics_read","message_statistics_read","dialog_peer_settings_read","dialog_appearance_read","chat_profile_appearance_read","chat_usernames_read","chat_username_check","chat_photo_read","chat_photo_history","chat_inspect","chat_links","chat_direct_messages_read","monoforum_list","monoforum_read","monoforum_history","community_inspect","community_link_requests","community_participant_chats","invite_admin_list","invite_admin_link","invite_admin_owners","invite_admin_importers","topic_list","topic_read","dialog_read"}
-INTERACTION_READS = frozenset({"message_translate","message_read_receipts","inline_query_read","message_search","message_interaction_read","scheduled_list","chat_send_as_read","suggested_post_read"})
+INTERACTION_READS = frozenset({"invoice_form_read","message_translate","message_read_receipts","inline_query_read","message_search","message_interaction_read","scheduled_list","chat_send_as_read","suggested_post_read"})
 INTERACTION_MUTATIONS = frozenset({"message_transcribe","message_moderate_delete","live_location_edit","live_location_stop","bot_start","bot_share_peers","inline_result_send","suggested_post_propose_free","suggested_post_propose_media_free","suggested_post_propose_payload_free","suggested_post_decide_free","quick_reply_send","chat_send_as_set","message_reactions_set","message_pin_set","poll_create","poll_vote","poll_close",
                                   "scheduled_create","scheduled_create_media","scheduled_create_payload","scheduled_edit","scheduled_edit_media","scheduled_edit_payload","scheduled_cancel","scheduled_send"})
 INTERACTION_ACTIONS = INTERACTION_READS | INTERACTION_MUTATIONS

@@ -1040,7 +1040,7 @@ class Core:
                 return {"ok":True,"result":redact_json(result)}
             if method in INTERACTION_READS:
                 result=await (session.interaction_read(method,req,authorize=self.route_authorizer(req,method))
-                              if method in ("suggested_post_read","message_read_receipts","message_translate") else session.interaction_read(method,req))
+                              if method in ("suggested_post_read","message_read_receipts","message_translate","invoice_form_read") else session.interaction_read(method,req))
                 self.guard_evidence(req)
                 self.authority.check(req,method)
                 if method=="message_read_receipts" and "participants" in result:

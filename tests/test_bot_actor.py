@@ -38,6 +38,8 @@ class BotActorTests(LifecycleFixture):
         self.added=[]
         self.reject=None
         self.bad_reply=False
+        self.invoice_fault=None
+        self.checkout_fault=False
         self.readback_failure=False
         self.business_owner=405
         self.business_enabled=True
@@ -182,6 +184,30 @@ class BotActorTests(LifecycleFixture):
                     if "reply_markup" in params:
                         value["reply_markup"]=params["reply_markup"]
                     return value
+                if method=="sendInvoice":
+                    self.native_id+=1
+                    invoice={key:params[key] for key in ("title","description","currency")}
+                    invoice["total_amount"]=sum(x["amount"] for x in params["prices"])
+                    invoice["start_parameter"]=params.get("start_parameter","")
+                    if self.invoice_fault=="amount":
+                        invoice["total_amount"]+=1
+                    if self.invoice_fault=="start":
+                        invoice["start_parameter"]="other"
+                    value={"message_id":self.native_id,"chat":{"id":params["chat_id"],"type":"private"},
+                           "from":{"id":self.mid},"invoice":invoice}
+                    if "message_thread_id" in params:
+                        value["message_thread_id"]=params["message_thread_id"]
+                    if "reply_parameters" in params:
+                        value["reply_to_message"]={"message_id":params["reply_parameters"]["message_id"],"chat":value["chat"]}
+                    if "direct_messages_topic_id" in params:
+                        value["chat"]["type"]="supergroup"
+                        value["direct_messages_topic"]={"topic_id":params["direct_messages_topic_id"],"user":{"id":707}}
+                    self.messages[(params["chat_id"],self.native_id)]=value
+                    return value
+                if method=="answerPreCheckoutQuery":
+                    if self.checkout_fault:
+                        raise TelyxError("outcome_unknown",method=method)
+                    return True
                 if method in ("sendMessage","editMessageText"):
                     if method=="sendMessage":
                         self.native_id+=1
@@ -403,6 +429,138 @@ class BotActorTests(LifecycleFixture):
 
     def count(self,method):
         return sum(m==method for m,_ in self.calls)
+
+    def invoice_args(self,**patch):
+        return {"chat_id":101,"title":"Fixture","description":"Synthetic invoice",
+                "invoice_payload":"fixture-order-private-ref","price_label":"Fixture",
+                "amount":3,"start_parameter":"fixture_start",**patch}
+
+    async def test_stars_invoice_native_ack_and_replay(self):
+        from telyx.store import digest
+        args=self.invoice_args(topic_id=3,reply_to=2,silent=True)
+        response=await self.call("bot_actor_stars_invoice_send","invoice",**args)
+        self.assertTrue(response["ok"],response)
+        row=response["result"]
+        self.assertEqual(row["invoice"]["currency"],"XTR")
+        self.assertEqual(row["invoice"]["total_amount"],3)
+        self.assertEqual(row["invoice"]["start_parameter_sha256"],digest("fixture_start"))
+        self.assertEqual(row["invoice_payload_sha256"],digest(args["invoice_payload"]))
+        self.assertFalse(row["payload_readback_verified"])
+        self.assertFalse(row["payment_verified"])
+        self.assertEqual(row["topic_id"],3)
+        self.assertNotIn(args["invoice_payload"],json.dumps(response))
+        self.assertNotIn("fixture_start",json.dumps(response))
+        params=next(p for method,p in self.calls if method=="sendInvoice")
+        self.assertEqual(params,{"chat_id":101,"message_thread_id":3,
+            "reply_parameters":{"message_id":2,"allow_sending_without_reply":False},
+            "disable_notification":True,"title":"Fixture","description":"Synthetic invoice",
+            "payload":args["invoice_payload"],"currency":"XTR",
+            "prices":[{"label":"Fixture","amount":3}],"provider_token":"","start_parameter":"fixture_start"})
+        self.assertEqual(await self.call("bot_actor_stars_invoice_send","invoice",**args),response)
+        self.assertEqual(self.count("sendInvoice"),1)
+
+    async def test_invoice_validation_and_unconfirmed_ack(self):
+        for i,patch in enumerate(({"amount":True},{"amount":0},{"title":"x"*33},
+                {"description":"x"*256},{"invoice_payload":"آ"*65},{"invoice_payload":""})):
+            invalid=await self.call("bot_actor_stars_invoice_send","invalid-"+str(i),**self.invoice_args(**patch))
+            self.assertFalse(invalid["ok"],invalid)
+            self.assertEqual(invalid["error"]["kind"],"invalid_request")
+        self.assertEqual(self.count("sendInvoice"),0)
+        self.account.ai_access=AccountAccess(mode="read_only")
+        denied=await self.call("bot_actor_stars_invoice_send","read-only",**self.invoice_args())
+        self.assertFalse(denied["ok"],denied)
+        self.assertEqual(self.count("sendInvoice"),0)
+        self.account.ai_access=AccountAccess(mode="full_management")
+        for fault in ("amount","start"):
+            self.invoice_fault=fault
+            args=self.invoice_args()
+            result=await self.call("bot_actor_stars_invoice_send","wrong-"+fault,**args)
+            self.assertFalse(result["ok"],result)
+            self.assertEqual(result["outcome"],"outcome_unknown")
+            self.assertEqual(result["progress"]["stage"],"native_bot_media_ack")
+            self.assertEqual(len(result["progress"]["messages"]),1)
+            self.assertEqual(await self.call("bot_actor_stars_invoice_send","wrong-"+fault,**args),result)
+        self.assertEqual(self.count("sendInvoice"),2)
+        self.invoice_fault=None
+        self.reject="sendInvoice"
+        rejected=await self.call("bot_actor_stars_invoice_send","native-reject",**self.invoice_args())
+        self.assertEqual(rejected["outcome"],"provider_rejected")
+
+    def checkout_update(self,uid=222,kind="pre_checkout_query",**patch):
+        return {"update_id":uid,kind:{"id":"fixture-query-"+str(uid),"from":{"id":101},
+                "currency":"XTR","total_amount":3,"invoice_payload":"fixture-order-private-ref",
+                "order_info":{"email":"synthetic-private@example.test"},**patch}}
+
+    async def test_checkout_answer_exact_retained_query_and_payment_evidence(self):
+        from telyx.store import digest
+        self.updates=[self.checkout_update()]
+        page=await self.good("bot_actor_updates_capture")
+        row=page["updates"][0]
+        args={"update_key":row["update_key"],"sender_id":101,"currency":"XTR","total_amount":3,
+              "invoice_payload_sha256":digest("fixture-order-private-ref")}
+        self.assertNotIn("synthetic-private",json.dumps(page))
+        self.assertNotIn("fixture-order-private-ref",json.dumps(page))
+        for i,patch in enumerate(({"sender_id":205},{"currency":"USD"},{"total_amount":4},
+                {"invoice_payload_sha256":"1"*64},{"update_key":"0"*64})):
+            denied=await self.call("bot_actor_pre_checkout_answer","wrong-checkout-"+str(i),**{**args,"ok":True,**patch})
+            self.assertFalse(denied["ok"],denied)
+            self.assertEqual(denied["error"]["kind"],"bot_actor_pre_checkout_not_observed")
+        self.assertEqual(self.count("answerPreCheckoutQuery"),0)
+        for i,patch in enumerate(({"ok":False},{"ok":True,"error_message":"unexpected"})):
+            invalid=await self.call("bot_actor_pre_checkout_answer","invalid-checkout-"+str(i),**{**args,**patch})
+            self.assertEqual(invalid["error"]["kind"],"invalid_request")
+        self.account.ai_access=AccountAccess(mode="custom_access",methods=["bot_actor_pre_checkout_answer"],
+            peer_ids=[self.mid])
+        denied=await self.call("bot_actor_pre_checkout_answer","denied-checkout",**args,ok=True)
+        self.assertEqual(denied["error"]["kind"],"authority_peer_denied")
+        self.assertEqual(self.count("answerPreCheckoutQuery"),0)
+        self.account.ai_access=AccountAccess(mode="full_management")
+        await self.good("bot_actor_updates_ack","ack-checkout",update_keys=[row["update_key"]])
+        response=await self.call("bot_actor_pre_checkout_answer","reject-checkout",**args,ok=False,error_message="Fixture unavailable")
+        self.assertTrue(response["ok"],response)
+        self.assertFalse(response["result"]["checkout_approved"])
+        self.assertTrue(response["result"]["answered"])
+        self.assertFalse(response["result"]["payment_verified"])
+        self.assertEqual(await self.call("bot_actor_pre_checkout_answer","reject-checkout",**args,ok=False,error_message="Fixture unavailable"),response)
+        self.assertEqual(self.count("answerPreCheckoutQuery"),1)
+        self.updates=[self.checkout_update(uid=223)]
+        next_page=await self.good("bot_actor_updates_capture")
+        args["update_key"]=next_page["updates"][0]["update_key"]
+        approved=await self.call("bot_actor_pre_checkout_answer","approve-checkout",**args,ok=True)
+        self.assertTrue(approved["ok"],approved)
+        self.assertTrue(approved["result"]["checkout_approved"])
+        self.assertFalse(approved["result"]["payment_verified"])
+        params=[p for m,p in self.calls if m=="answerPreCheckoutQuery"]
+        self.assertEqual(params,[{"pre_checkout_query_id":"fixture-query-222","ok":False,"error_message":"Fixture unavailable"},
+                                 {"pre_checkout_query_id":"fixture-query-223","ok":True}])
+        self.updates=[self.update_message(224)]
+        self.updates[0]["message"]["successful_payment"]={"currency":"XTR","total_amount":3,
+            "invoice_payload":"fixture-order-private-ref","telegram_payment_charge_id":"private-charge"}
+        paid=(await self.good("bot_actor_updates_capture"))["updates"][0]["message"]["service"]["successful_payment"]
+        self.assertEqual(paid["invoice_payload_sha256"],approved["result"]["invoice_payload_sha256"])
+        self.assertEqual(paid["total_amount"],3)
+        self.assertEqual(paid["telegram_payment_charge_id_sha256"],digest("private-charge"))
+        self.assertNotIn("private-charge",json.dumps(paid))
+
+    async def test_checkout_uncertain_answer_replays_and_expired_provider_rejection(self):
+        from telyx.store import digest
+        self.updates=[self.checkout_update(uid=225)]
+        page=await self.good("bot_actor_updates_capture")
+        args={"update_key":page["updates"][0]["update_key"],"sender_id":101,"currency":"XTR",
+            "total_amount":3,"invoice_payload_sha256":digest("fixture-order-private-ref"),"ok":True}
+        self.checkout_fault=True
+        failed=await self.call("bot_actor_pre_checkout_answer","lost-checkout",**args)
+        self.assertEqual(failed["outcome"],"outcome_unknown")
+        self.assertEqual(await self.call("bot_actor_pre_checkout_answer","lost-checkout",**args),failed)
+        self.assertEqual(self.count("answerPreCheckoutQuery"),1)
+        self.checkout_fault=False
+        self.updates=[self.checkout_update(uid=226)]
+        page=await self.good("bot_actor_updates_capture")
+        args["update_key"]=page["updates"][0]["update_key"]
+        self.reject="answerPreCheckoutQuery"
+        rejected=await self.call("bot_actor_pre_checkout_answer","expired-checkout",**args)
+        self.assertEqual(rejected["outcome"],"provider_rejected")
+        self.assertEqual(self.count("answerPreCheckoutQuery"),2)
 
     async def test_reply_markup_send_native_request_and_non_echo(self):
         keyboard={"kind":"keyboard","keyboard":[[

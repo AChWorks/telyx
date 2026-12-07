@@ -942,6 +942,35 @@ by blindly creating a new operation. For media, the nested `media` object
 can contain a scoped artifact reference or inline bytes, with the explicit
 `media_kind`. User-side history/download verifies actual delivery separately.
 
+### Native invoice and checkout actions
+
+`bot_actor_stars_invoice_send` sends one native one-time XTR invoice with
+an explicit integer Stars amount, price label and non-secret order
+correlation (`invoice_payload`). Use its durable operation ID and native
+bot-side message ID for replay and cleanup. The acknowledgement verifies
+invoice metadata, not buyer delivery, payload readback or payment.
+`invoice_form_read` independently reads the exact user-side invoice
+message ID and native form; it reports the merchant, currency, prices,
+test flag and metadata match, or an existing receipt reference. It does
+not submit payment and never returns saved credentials or form IDs.
+
+Use the existing bot update capture mechanism to observe the exact
+`pre_checkout_query`. `bot_actor_pre_checkout_answer` requires its
+retained `update_key`, sender, currency, total amount and canonical
+`invoice_payload_sha256`, plus an explicit `ok` decision (and an error
+message for rejection). Check all fields against the independently known
+order. Telegram requires a response within its native ten-second window;
+use an already prepared workflow rather than a delayed interactive
+approval. Queue acknowledgement is separate. A positive checkout answer
+can enable a payment, but never proves one. Only a matching native
+`successful_payment` service update is evidence that the provider
+reported payment; compare sender/order/amount/currency and retain the
+charge identity digest. Do not assume successful settlement from an
+invoice or checkout acknowledgement. This contract does not automate
+buyer charges, refunds, subscriptions or external-provider credentials.
+Use only an explicitly authorized dedicated test environment for payment
+qualification; see [qualification guidance](../qualification/README.md#invoice-and-payment-qualification).
+
 ### Restored snapshot recovery
 
 An offline state restore preserves exact plans, step records and settled
