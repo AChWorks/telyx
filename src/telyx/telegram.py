@@ -21,6 +21,7 @@ from .diagnostic import exception_details, failure_log
 from .bot_api import redact, redact_json
 from .store import encode, now, digest
 from .native_payload import native_media, verify_payload
+from .native_content_utilities import translate_messages, transcribe_message, transcription_route_fields
 from .native_file_content import media_metadata as _media_metadata, media_summary, verify_file_content, prepare_file, native_audio_attributes
 from .peers import (peer_id, peer_fields, peer_namespace, matches_context,
                     sent_by_actor, owned_outgoing, iter_dialog_identities, describe_peer, ResolvedNativePeer,
@@ -334,10 +335,13 @@ def provider_error(exc, *, membership_effect=False, profile_effect=False, contac
                       ("COLOR_INVALID","BOOSTS_REQUIRED","SENSITIVE_CHANGE_FORBIDDEN","THEME_INVALID",
                        "THEME_FORMAT_INVALID","THEME_SLUG_INVALID","WALLPAPER_INVALID","WALLPAPER_NOT_FOUND",
                        "EMOJI_INVALID","EMOJI_NOT_MODIFIED") else None)
-    error = {"kind": "provider_rejected" if isinstance(exc, definitive) or topic_error or appearance_error else "outcome_unknown",
+    transcription_error=(getattr(exc,"message",None) if interaction_effect and isinstance(exc,errors.RPCError)
+                         and getattr(exc,"code",None)==400 and getattr(exc,"message",None) in
+                         ("MSG_VOICE_MISSING","MSG_VOICE_TOO_LONG") else None)
+    error = {"kind": "provider_rejected" if isinstance(exc, definitive) or topic_error or appearance_error or transcription_error else "outcome_unknown",
              "provider_error": type(exc).__name__, **exception_details(exc)}
-    if topic_error or appearance_error:
-        error["provider_identifier"]=topic_error or appearance_error
+    if topic_error or appearance_error or transcription_error:
+        error["provider_identifier"]=topic_error or appearance_error or transcription_error
     if isinstance(exc, errors.RPCError):
         request = getattr(exc, "request", None)
         if request is not None:
@@ -531,11 +535,28 @@ class TelegramAccount:
         for marked,payload in rows:
             aliases=[None] if marked is None else [alias for alias,entity in self.targets.items()
                                                    if peer_id(entity)==marked]
+            if aliases and marked is not None and payload["kind"]=="message_transcription":
+                entity=self.targets[aliases[0]]
+                def check_transcription_context():
+                    if self.client is not client or self.user_id!=actor or self.targets.get(aliases[0]) is not entity:
+                        raise TelyxError("transcription_update_context_changed")
+                try:
+                    route_fields=await transcription_route_fields(client,entity,
+                        describe_peer(entity,actor_id=actor),payload["message_id"],check_transcription_context)
+                    check_transcription_context()
+                    payload={**payload,**route_fields}
+                except Exception as exc:
+                    self._observation_failed(aliases[0],payload["kind"],exc)
+                    continue
             for alias in aliases:
                 if self.client is not client or self.user_id!=actor:
                     return
                 try:
                     event=payload
+                    if alias is not None and payload["kind"]=="message_transcription":
+                        entity=self.targets.get(alias)
+                        if entity is None or peer_id(entity)!=marked:
+                            continue
                     if (alias is not None and payload["kind"] in ("scheduled_message_changed","scheduled_queue_changed")
                             and describe_peer(self.targets[alias],actor_id=actor).kind=="monoforum"
                             and payload.get("thread_peer_id") is None):
@@ -1055,6 +1076,8 @@ class TelegramAccount:
             return await read_send_as(client,entity,actor,check)
         if method=="suggested_post_read":
             return await read_proposal(client,entity,actor,req,check,authorize)
+        if method=="message_translate":
+            return await translate_messages(client,entity,actor,req,check,authorize)
         if method=="message_read_receipts":
             from .native_interactions import read_receipts
             return await read_receipts(client,entity,actor,req,check,authorize)
@@ -1096,6 +1119,10 @@ class TelegramAccount:
                 raise TelyxError("send_as_peer_not_eligible")
             async def invoke():
                 return await change_send_as(client,entity,actor,req,check,authorize)
+            return invoke
+        if method=="message_transcribe":
+            async def invoke():
+                return await transcribe_message(client,entity,actor,req,check,authorize,progress)
             return invoke
         if method=="message_moderate_delete":
             from .native_interactions import prepare_moderate_delete

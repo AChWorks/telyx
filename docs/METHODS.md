@@ -18,6 +18,9 @@ See [native management](MANAGEMENT.md), [interaction contracts](INTERACTIONS.md)
 | Method | Scope and selected argument / behavior notes |
 | --- | --- |
 | capabilities | optional scope object, exact method name, task-word query, include_schema (default false), provider_types category; installed runtime, typed contracts and SDK discovery without a Telegram request |
+| sticker_sets_list | account scope, kind: stickers/masks/custom_emoji; native installed set metadata |
+| sticker_set_read | account scope, short_name; native set/document metadata, associations and completeness |
+| custom_emoji_read | account scope, distinct document_ids (decimal strings preserve full precision); requested-order metadata and missing IDs |
 | account_profile | network/account; verified native own profile and Premium flag, without phone or credentials |
 | account_profile_update | network/account, operation_id and explicit first_name, last_name and/or about; omitted fields preserved |
 | profile_color_catalog, profile_background_emojis | network/account; catalog adds kind (message/profile); provider palette IDs, optional light/dark colors, hidden status, boost metadata and suggested custom emoji IDs |
@@ -219,6 +222,8 @@ recovery. Its raw data and operations are not delegated methods.
 | send_album | operation_id, files (ordered media items with filename and content_base64 or artifact and optional caption/entities/expected_kind), optional force_document, reply_to, supports_streaming, topic_id |
 | send_payload | operation_id, typed contact, location, venue, live_location or dice payload; optional reply_to and topic_id; exact request-button reference for contact/static location |
 | live_location_edit / live_location_stop | exact outgoing message and existing peer/topic/thread route, explicit coordinates for edit, verified native readback |
+| message_translate | ordered message_ids, to_lang, optional topic_id or thread_peer_id; native text and UTF-16 entities |
+| message_transcribe | operation_id, exact message_id, optional topic_id or thread_peer_id; native acknowledgement may consume trial allowance, pending completion via scoped events; see [content utilities](INTERACTIONS.md#native-content-utilities) |
 | download_media | message_id, optional include_content (default true), topic_id or thread_peer_id; actual bytes or digest-only evidence |
 | download_artifact | message_id, optional topic_id or thread_peer_id; exact native download to private scoped storage, metadata and artifact reference |
 | artifact_put | artifact reference, offset, content_base64 chunk, optional topic_id or thread_peer_id; resume or replay exact bytes |

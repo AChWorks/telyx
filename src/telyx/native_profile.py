@@ -10,6 +10,7 @@ from .bot_api import redact_json
 from .config import TelyxError
 from .diagnostic import native_readback_error
 from .native_account import self_snapshot
+from .native_request import uncached
 from .native_chats import full_chat,chat_context
 from .native_business import emoji_projection
 from .peers import peer_id,describe_peer
@@ -21,15 +22,6 @@ PROFILE_MUTATIONS={"account_profile_color_set","account_profile_tab_set","accoun
 CHAT_PROFILE_MUTATIONS={"chat_profile_color_set","chat_profile_tab_set"}
 TABS={name:getattr(types,"ProfileTab"+name.title()) for name in
       ("posts","gifts","media","files","music","voice","links","gifs")}
-
-
-async def uncached(client,request,not_modified,check):
-    result=await client(request(0))
-    check()
-    if isinstance(result,not_modified):
-        result=await client(request(1))
-        check()
-    return result
 
 
 def palette(native):
