@@ -194,6 +194,34 @@ class MonoforumManagementTests(ContextFixture, unittest.IsolatedAsyncioTestCase)
         self.assertEqual(await self.call(alias,"monoforum_read_history",**args),r)
         self.assertEqual(len(writes),1)
 
+    async def test_ordinary_history_continues_past_service_thread_rows(self):
+        alias,_,_,mono,_,dialogs,_,_,enable=await self.fixture()
+        enable()
+        top=dialogs[HUMAN.id].top_message
+        service=types.MessageService(id=top,peer_id=types.PeerChannel(mono.id),
+            date=STAMP,action=types.MessageActionPinMessage(),saved_peer_id=types.PeerUser(HUMAN.id))
+        ordinary=native_message(mono,mid=top-1,outgoing=False)
+        ordinary.saved_peer_id=types.PeerUser(HUMAN.id)
+        original=self.client.side_effect
+        async def native(req):
+            if isinstance(req,functions.messages.GetSavedHistoryRequest):
+                rows=[m for m in (service,ordinary) if not req.offset_id or m.id<req.offset_id]
+                selected=rows[:req.limit]
+                if len(selected)<len(rows):
+                    return types.messages.MessagesSlice(len(rows),selected,[],[],[])
+                return types.messages.Messages(selected,[],[],[])
+            return await original(req)
+        self.client.side_effect=native
+        # The existing explicit native page still counts native records and
+        # retains its cursor, even when the page has no ordinary messages.
+        r=await self.call(alias,"monoforum_history",thread_peer_id=HUMAN.id,limit=1)
+        self.assertTrue(r["ok"],r)
+        self.assertEqual(r["result"]["messages"],[])
+        self.assertEqual(r["result"]["next_before_id"],top)
+        r=await self.call(alias,"history",thread_peer_id=HUMAN.id,limit=1)
+        self.assertTrue(r["ok"],r)
+        self.assertEqual([m["message_id"] for m in r["result"]],[top-1])
+
     async def test_thread_reactions_use_exact_native_saved_peer_and_replay(self):
         alias,mid,_,_,users,dialogs,writes,_,enable=await self.fixture()
         enable()

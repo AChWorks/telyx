@@ -209,6 +209,22 @@ class NativeInteractionTests(fixture_peers.ContextFixture, unittest.IsolatedAsyn
         rejected=await self.invoke("message_search")
         self.assertEqual(rejected["error"]["kind"],"message_search_scope_mismatch")
 
+    async def test_search_empty_inexact_count_is_not_complete(self):
+        self.fixture()
+        for constructor in (lambda inexact: types.messages.MessagesSlice(0,[],[],[],[],inexact=inexact),
+                            lambda inexact: types.messages.ChannelMessages(1,0,[],[],[],[],inexact=inexact)):
+            with self.subTest(constructor=constructor):
+                self.client.side_effect=lambda req: constructor(True)
+                result=await self.successful("message_search",query="missing",limit=1)
+                self.assertEqual(result["messages"],[])
+                self.assertFalse(result["complete"])
+                self.assertEqual(result["reason"],"native_search_partial")
+                self.assertIsNone(result["next_before_id"])
+                self.client.side_effect=lambda req: constructor(False)
+                result=await self.successful("message_search",query="missing",limit=1)
+                self.assertTrue(result["complete"])
+                self.assertIsNone(result["reason"])
+
     async def test_owned_bots_discovery_and_filtered_authority(self):
         self.fixture()
         r=await self.core.dispatch("account_owned_bots_list",ACCOUNT)

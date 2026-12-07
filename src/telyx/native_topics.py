@@ -12,6 +12,7 @@ from telethon import errors, functions, types, utils
 from .bot_api import redact_json
 from .config import TelyxError
 from .native_chats import chat_context
+from .native_history import ordinary_history
 from .peers import peer_id, describe_peer
 from .native_dialogs import draft_projection,draft_matches
 from .native_notifications import notification_projection,notification_patch,notification_ack_evidence
@@ -485,18 +486,7 @@ async def history_topic(client,entity,actor,req,check,project):
     topic=await read_topic(client,entity,actor,req.topic_id,check)
     if topic["state"]!="active":
         raise TelyxError("forum_topic_deleted")
-    # Native thread pagination is delegated to the installed SDK; verify
-    # every message belongs to the exact selected thread.
-    result=await client.get_messages(entity,limit=req.limit,offset_id=req.before_id or 0,
-                                     reply_to=req.topic_id)
-    check()
-    rows=[]
-    for message in result:
-        if not isinstance(message,types.Message):
-            if isinstance(message,types.MessageService) and message_topic(message,peer.marked_id)!=req.topic_id:
-                raise TelyxError("forum_history_message_mismatch")
-            continue
-        if message.id<=0 or message_topic(message,peer.marked_id)!=req.topic_id:
-            raise TelyxError("forum_history_message_mismatch")
-        rows.append({**project(message),"topic_id":req.topic_id})
-    return rows
+    return await ordinary_history(client,entity,req.limit,req.before_id,check,
+        lambda m: message_topic(m,peer.marked_id)==req.topic_id,
+        lambda m: {**project(m),"topic_id":req.topic_id},
+        "forum_history_message_mismatch",reply_to=req.topic_id)

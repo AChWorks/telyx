@@ -161,6 +161,37 @@ class NativeMediaTests(unittest.IsolatedAsyncioTestCase):
         result = await self.session.history("probe", 5, None)
         self.assertEqual(result[0]["media"]["kind"], "photo")
 
+    async def test_history_limit_counts_ordinary_messages_across_service_rows(self):
+        service = lambda mid: types.MessageService(id=mid, peer_id=types.PeerUser(202),
+            date=None, action=types.MessageActionPinMessage())
+        inventory = [service(75), message(mid=74), service(73), message(mid=72), service(71)]
+        async def read(entity, *, limit, offset_id):
+            self.assertIs(entity, self.bot)
+            return [m for m in inventory if not offset_id or m.id < offset_id][:limit]
+        self.client.get_messages.side_effect = read
+        first = await self.session.history("probe", 1, None)
+        self.assertEqual([m["message_id"] for m in first], [74])
+        second = await self.session.history("probe", 1, 74)
+        self.assertEqual([m["message_id"] for m in second], [72])
+        self.assertEqual(await self.session.history("probe", 1, 72), [])
+        self.assertEqual([m["message_id"] for m in await self.session.history("probe", 2, None)], [74, 72])
+
+    async def test_history_rejects_unverified_service_cursor(self):
+        def service(mid, peer=202):
+            return types.MessageService(id=mid, peer_id=types.PeerUser(peer),
+                date=None, action=types.MessageActionPinMessage())
+        for pages in ([[service(75, peer=203)]], [[service(75)], [service(75)]]):
+            self.client.get_messages.side_effect = pages
+            with self.assertRaisesRegex(TelyxError, "history_message_mismatch"):
+                await self.session.history("probe", 1, None)
+
+        async def changed_context(*args, **kwargs):
+            self.session.targets.pop("probe")
+            return [service(75)]
+        self.client.get_messages.side_effect = changed_context
+        with self.assertRaisesRegex(TelyxError, "membership_context_changed"):
+            await self.session.history("probe", 1, None)
+
     async def test_download_native_document_and_photo_without_path_access(self):
         native = message(document(types.DocumentAttributeFilename(file_name="/not-a-local-path/fixture.bin")))
         self.client.get_messages.return_value = native

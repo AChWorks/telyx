@@ -195,7 +195,7 @@ async def list_threads(client,entity,actor,req,check):
         cursor=(matches[0].date,last.top_message,offset_peer)
 
 
-async def history_thread(client,entity,actor,req,check,project):
+async def history_thread(client,entity,actor,req,check,project,*,ordinary_limit=False):
     peer,parent,subject,_=await native_thread(client,entity,actor,req.thread_peer_id,check)
     rows=[]
     seen=set()
@@ -205,8 +205,12 @@ async def history_thread(client,entity,actor,req,check,project):
         return redact_json({"monoforum":asdict(peer),"thread_peer_id":req.thread_peer_id,
                             "messages":rows,"complete":complete,"reason":reason,
                             "next_before_id":next_before_id,"basis":"native_monoforum_history"})
+    def remaining():
+        # Keep explicit monoforum_history native-record pagination intact.
+        # Only the ordinary history facade needs a logical message limit.
+        return req.limit-(len(rows) if ordinary_limit else consumed)
     while True:
-        size=min(_PAGE_SIZE,req.limit-consumed)
+        size=min(_PAGE_SIZE,remaining())
         request=(functions.messages.GetSavedHistoryRequest(subject,cursor,None,0,size,0,0,0,parent_peer=parent)
                  if subject is not None else functions.messages.GetHistoryRequest(parent,cursor,None,0,size,0,0,0))
         response=await client(request)
@@ -227,7 +231,7 @@ async def history_thread(client,entity,actor,req,check,project):
         if not response.messages:
             return result(False,"monoforum_history_snapshot_incomplete")
         cursor=min(m.id for m in response.messages)
-        if consumed>=req.limit:
+        if remaining()==0:
             return result(False,next_before_id=cursor)
 
 

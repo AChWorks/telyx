@@ -225,7 +225,8 @@ async def search_messages(client, entity, peer, input_peer, subject, req, check,
         if partial:
             reason="native_search_partial"
             break
-        if isinstance(response,types.messages.Messages) or (not response.messages and getattr(response,"count",None)==0):
+        if isinstance(response,types.messages.Messages) or (
+                not response.messages and response.count==0 and not response.inexact):
             complete=True
             break
         if not observed:

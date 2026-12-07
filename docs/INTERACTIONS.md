@@ -38,6 +38,15 @@ share contact/location data. Ordinary inline callbacks use the scoped
 `callback_key`; a plain-text reply keyboard button uses its scoped
 `button_key`. Both require the exact current message, row and column.
 
+`history` and `peer_history` count ordinary messages in their requested
+limit, continuing across native service messages instead of treating a
+service-only page as an empty history. To continue, use the last returned
+message ID as the exclusive `before_id` within the same scope. The explicit
+`monoforum_history` method retains its native-record cursor and completeness
+metadata; an empty message list can still carry a continuation. These reads
+are subject to provider visibility and existing related-peer authorization;
+they are not a frozen or account-wide export.
+
 Edit and delete preflight the exact outgoing message in the verified peer.
 Deletion requires an explicit `revoke` boolean and checks provider acknowledgement
 and absence in the acting account's subsequent read. It does not independently
@@ -130,7 +139,26 @@ not equivalent to deleting attachment bytes. Export selected JSON evidence
 with event_search, operation_list, operation, scenario_list and
 scenario_status, using the existing CLI output or local API. Event searches
 return a continuation cursor and a scanned upper bound. Inspect each
-method's current schema via capabilities. A lost response to a local write
+method's current schema via capabilities. For a selected content report, keep
+the exact request scope and filters alongside each response and use a private
+local destination, for example:
+
+```sh
+umask 077
+telyx --state /private/telyx call message_search < selected-search.json > page.json
+```
+
+Use `next_before_id` with the same search filters to fetch subsequent pages;
+retain `complete` and `reason`, including `native_search_partial` when an
+empty provider page has an inexact count. For journal evidence, preserve
+`event_search`'s `next_after` and `upper_cursor`, and `operation_list`'s
+`next_offset`; do not represent changing offset pages as a frozen snapshot.
+For native administrative logs and statistics, retain their scope and
+completion/availability evidence (see [Management](MANAGEMENT.md)). Use the
+verified artifact workflow above for selected attachments. No account-wide
+Takeout is required for these scoped reports.
+
+A lost response to a local write
 is reported as local_effect_unknown; reconcile artifact_info/list and replay
 the exact chunk if appropriate. Do not repeat a Telegram mutation with a
 fresh operation ID merely because local attachment storage is missing.
