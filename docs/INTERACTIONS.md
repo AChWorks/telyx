@@ -5,6 +5,7 @@ All interactions reuse the [shared Core](RUNTIME.md), its [configured authority]
 **On this page**
 
 - [Native message content](#native-message-content)
+- [Native Stories](#native-stories)
 - [Deep links and reply keyboards](#deep-links-and-reply-keyboards)
 - [Native Forward and Copy](#native-forward-and-copy)
 - [Artifacts and evidence](#artifacts-and-evidence)
@@ -53,6 +54,83 @@ and absence in the acting account's subsequent read. It does not independently
 prove removal for every other participant. Uncertain outcomes use the same
 journal and reconciliation as sends.
 
+
+## Native Stories
+
+Stories use the same enrolled MTProto account, registered target, authority,
+journal, file sources, artifacts and scenario contracts as ordinary messages.
+Select the verified own-account target (Saved Messages) to publish a
+personal story, or the verified channel/supergroup target to publish as that
+peer. Other user targets support provider-visible story reads and explicit
+read/view operations, not publication as those users. Story IDs belong to
+the selected story owner, never the ordinary message-ID namespace.
+
+- `story_can_send` performs Telegram's native eligibility check and returns
+  the observed number of remaining active slots. It never purchases Premium
+  or boosts. Publishing rechecks eligibility; Telegram determines account
+  permissions, quota, dimensions, lifetime and other provider conditions.
+- `story_active_list`, `story_read`, `story_archive_list` and
+  `story_pinned_list` retrieve provider-visible items without marking them
+  read or incrementing views. The archive is for the owner/authorized
+  channel administrator. Use returned `next_offset_id` for pagination;
+  `complete` and `details_complete` distinguish collection coverage from
+  skipped/minimal item representations. Top-pinned IDs are reported where
+  available; profile pinning is not the separate top-of-profile order.
+- `story_views_read` returns available aggregate counts;
+  `story_interactions_list` returns personal-story viewers or channel
+  reactions, not a claim to a full channel-viewer inventory. Follow
+  `next_offset` unchanged. Here `complete` concerns the provider-fetchable
+  interaction rows, not all historical viewer identities: an empty complete
+  page may coexist with a nonzero view count. Use `story_views_read` for
+  aggregate counts and the native `has_viewers` indication when needed.
+  Explicit related peers and retained results remain subject to the
+  existing account/peer grant.
+- `story_send` accepts a photo or video from the existing inline-base64
+  or complete scoped artifact source. Supply ordered `privacy_rules`
+  explicitly for a personal story. For a channel/supergroup use
+  `privacy_rules: []` to select its native audience; personal rules do
+  not control a channel story's visibility. Use `caption`, UTF-16
+  `entities`, optional `period_seconds`, `pinned` and
+  `protect_content` as needed. Video metadata is inferred through the SDK
+  when available, or supplied with `video_metadata` (duration_seconds,
+  width, height); no fabricated dimensions or added media dependency.
+- `story_edit` changes caption and/or the personal audience;
+  `story_edit_media` replaces media and accepts the same optional
+  caption/audience changes. Omitted fields remain omitted in the native
+  request. A changed audience uses the existing complete privacy-snapshot
+  and related-peer verification; an unavailable omitted personal audience
+  is reported as unverified rather than asserted preserved.
+- `story_pin_set` and `story_delete` use the exact story ID and verify the
+  native acknowledgement and subsequent state. A successful delete
+  verifies absence from the acting account's exact native read, not
+  global erasure on every device.
+- `story_download_artifact` downloads the selected accessible,
+  unprotected native photo/video into the existing scoped private store.
+  The returned digest and size describe the downloaded bytes, not a
+  promise that Telegram retained the original uploaded bytes.
+- `story_mark_read` explicitly advances the selected peer's read pointer
+  through an active story. The selected story and observed newly affected
+  range must satisfy the existing related-peer grant; missing optional
+  details on skipped/minimal stories do not by themselves prevent an
+  authorized transition. `story_record_view` is a separate deliberate
+  native effect after viewing; its acknowledgement does not establish a
+  counter increment. Neither action is implicit in fetching content.
+
+As with other mutations, use an explicit stable `operation_id` and keep
+it on retry. Send correlates the native `random_id` to the returned
+story ID; edit, pin and delete verify the exact native acknowledgement
+and readback. Provider rejection and preparation failure are distinguished
+from uncertainty after dispatch. Inspect retained operation evidence before
+deciding what to do after an uncertain result. The native story-change,
+deletion and read-pointer observations can be used in event/scenario
+correlation; they are not ordinary message events.
+
+The [native Stories API](https://core.telegram.org/api/stories) is the
+provider reference. Business-bot story posting on behalf of another
+user, albums, reposting, interactive areas, live stories and top-of-profile
+ordering are distinct workflows, not implied by these contracts.
+Offline protocol fixtures verify the implementation, not eligibility of a
+particular real account or successful live publication.
 
 ## Native content utilities
 

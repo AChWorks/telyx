@@ -261,6 +261,9 @@ class EffectiveAuthority:
             for identifier in (set(intent.get("affected_peer_ids",[]))|set(result.get("affected_peer_ids",[]))|
                                set((progress or {}).get("affected_peer_ids",[]))):
                 self.check(req,method,marked_id=identifier)
+        if action and action.startswith("story_"):
+            for mid in set(intent.get("affected_peer_ids",[]))|set(result.get("affected_peer_ids",[]))|set(progress.get("affected_peer_ids",[])):
+                self.check(req,method,marked_id=mid)
         if action in ("bot_actor_updates_capture","bot_actor_updates_peek"):
             from .bot_actor import update_related_peers
             for row in result.get("updates",[]):

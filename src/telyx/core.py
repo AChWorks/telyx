@@ -24,13 +24,14 @@ from .config import (FileLease, TelyxError, load_accounts, load_backend_hooks,
 from .models import INTERACTION_READS, INTERACTION_MUTATIONS, INTERACTION_ACTIONS, REQUESTS, LIFECYCLE_MUTATIONS, MESSAGE_MUTATIONS, MUTATIONS, ACCOUNT_MUTATIONS, MEMBERSHIP_MUTATIONS, PARTICIPANT_MUTATIONS, CHAT_MUTATIONS, Scope, AccountScope, AccountAccessChange, OperatorAccountAdd, OperatorAccountRemove, OperatorApplicationsReassign, OperatorApplicationRemove, OperatorSessionReplace, OperatorSessionLogout, InviteAdminReference, FolderInviteReference, FolderInviteJoin, normalize_folder_invite, normalize_invite, validation_issues
 from .bot_api import redact, redact_json
 from .bot_actor import BotActor, ACK_SUBMISSION_STAGE, COMMERCE_MUTATIONS, COMMERCE_SUBMISSION_STAGE, INTERACTIVE_MUTATIONS, INTERACTIVE_SUBMISSION_STAGE
-from .models import BOT_ACTOR_METHODS, BOT_ACTOR_MUTATIONS, PEER_FILE_MUTATIONS, ACCOUNT_FILE_MUTATIONS, ScopedArtifact
+from .models import BOT_ACTOR_METHODS, BOT_ACTOR_MUTATIONS, PEER_FILE_MUTATIONS, ACCOUNT_FILE_MUTATIONS, ScopedArtifact, STORY_READS, STORY_MUTATIONS
 from .models import AccountOperation, PRIVATE_PHONEBOOK_METHODS, PRIVATE_PHONEBOOK_MUTATIONS, PRIVATE_DURABLE_OPERATIONS
 from .native_phonebook import read_export
 from .native_folders import visible_folders, PEER_LISTS
 from .native_account_settings import SETTINGS_READS
 from .native_content_utilities import TRANSCRIPTION_SUBMISSION_STAGE
 from .native_interactions import MODERATION_SUBMISSION_STAGE
+from .native_stories import STORY_SUBMISSION_STAGE
 from .native_appearance import APPEARANCE_MUTATIONS, DIALOG_APPEARANCE_MUTATIONS, APPEARANCE_SUBMISSION_STAGE
 from .native_authorizations import is_logout_acknowledgement, logout_acknowledgement_result
 from .diagnostic import exception_details, failure_log
@@ -75,7 +76,7 @@ def media_intent(item):
     ref = item.content_ref
     result = {"content_sha256": ref.sha256, "content_size": ref.size,
               "filename_sha256": hashlib.sha256(item.filename.encode()).hexdigest()}
-    if hasattr(item,"caption"):
+    if getattr(item,"caption",None) is not None:
         result["caption_sha256"] = hashlib.sha256(item.caption.encode()).hexdigest()
     if getattr(item,"entities",None) is not None:
         result["entities_sha256"] = digest([entity.model_dump() for entity in item.entities])
@@ -93,6 +94,12 @@ def delivery_intent(req):
 
 
 def operation_intent(method, req):
+    if method in STORY_MUTATIONS:
+        return {"action":method,
+                **{key:getattr(req,key) for key in ("story_id","max_story_id") if getattr(req,key,None) is not None},
+                **(media_intent(req) if method in PEER_FILE_MUTATIONS else {}),
+                "affected_peer_ids":sorted({mid for rule in (getattr(req,"privacy_rules",None) or []) for mid in (rule.peer_ids or [])}),
+                "parameters_sha256":digest(req.model_dump(mode="json",exclude={"operation_id"}))}
     if method in INTERACTION_MUTATIONS:
         return {"action":method,
                 **{key:getattr(req,key) for key in ("message_id","message_ids","scheduled_id","poll_id","topic_id","thread_peer_id","send_as_id","shortcut_id")
@@ -1039,9 +1046,25 @@ class Core:
                 self.authority.check_related_evidence(req,method,method,result)
                 self.journal.observe(scope,result)
                 return {"ok":True,"result":redact_json(result)}
+            if method == "story_download_artifact":
+                await session.identity(req.target)
+                authorize=self.route_authorizer(req,method)
+                authorize()
+                store=self.artifacts(req,scope)
+                with store.capture() as stream:
+                    result=await session.download_story_artifact(req,authorize,artifact_stream=stream)
+                    authorize()
+                    self.authority.check_related_evidence(req,method,method,result)
+                    ref=ArtifactRef(sha256=result["content_sha256"],size=result["content_size"])
+                    async with self._artifact_lock:
+                        authorize()
+                        self.authority.check_related_evidence(req,method,method,result)
+                        await disk_io(store.publish,stream,ref)
+                    authorize()
+                return {"ok":True,"result":{**result,"artifact":ref.model_dump()}}
             if method in INTERACTION_READS:
                 result=await (session.interaction_read(method,req,authorize=self.route_authorizer(req,method))
-                              if method in ("suggested_post_read","message_read_receipts","message_translate","invoice_form_read") else session.interaction_read(method,req))
+                              if method in STORY_READS or method in ("suggested_post_read","message_read_receipts","message_translate","invoice_form_read") else session.interaction_read(method,req))
                 self.guard_evidence(req)
                 self.authority.check(req,method)
                 if method=="message_read_receipts" and "participants" in result:
@@ -1184,7 +1207,7 @@ class Core:
             error={"kind":"journal_unavailable","stage":stage,**exception_details(exc)}
             log=True
         else:
-            error=provider_error(exc)
+            error=provider_error(exc,story_effect=method.startswith("story_"))
             error.update(kind="request_unavailable",stage=stage)
             log=True
         if log:
@@ -1401,6 +1424,8 @@ class Core:
             submission_stage, preparation_kind = COMMERCE_SUBMISSION_STAGE, "bot_actor_commerce_preparation"
         elif method in INTERACTIVE_MUTATIONS:
             submission_stage, preparation_kind = INTERACTIVE_SUBMISSION_STAGE, "bot_actor_interactive_preparation"
+        elif method in STORY_MUTATIONS:
+            submission_stage, preparation_kind = STORY_SUBMISSION_STAGE, "story_preparation"
         elif method == "message_moderate_delete":
             submission_stage, preparation_kind = MODERATION_SUBMISSION_STAGE, "moderation_delete_preparation"
         elif method == "participant_admin_set":
@@ -1568,6 +1593,9 @@ class Core:
                         if mid is not None:
                             self.authority.check(req,method,marked_id=mid)
                 intent=operation_intent(method,req)
+                if method in STORY_MUTATIONS:
+                    for mid in intent["affected_peer_ids"]:
+                        authorize_interaction(mid)
                 progress=operation_progress
                 if method=="bot_start":
                     self.authority.check(source_scope,method)
@@ -1723,6 +1751,9 @@ class Core:
                     check_account_authority(mid)
             elif method in INTERACTION_MUTATIONS:
                 authorize_interaction()
+                if method in STORY_MUTATIONS:
+                    for mid in intent["affected_peer_ids"]:
+                        authorize_interaction(mid)
             elif method in CHAT_MUTATIONS:
                 authorize_chat()
                 if method in PARTICIPANT_MUTATIONS:
@@ -1821,6 +1852,7 @@ class Core:
                 contact_effect=method in ("contact_add","contact_remove","block_set","contact_note_set"),
                 phonebook_effect=method in PRIVATE_PHONEBOOK_MUTATIONS,
                 authorization_effect=method in ("account_authorization_set","account_authorization_revoke"),
+                story_effect=method in STORY_MUTATIONS,
                 interaction_effect=method in INTERACTION_MUTATIONS or method.startswith("quick_reply_") or method in ("account_default_reaction_set","saved_message_tags_set","saved_tag_title_set"))}
             # A rejected later BotFather/album group says nothing conclusive
             # about earlier accepted effects in the same logical operation.

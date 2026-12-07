@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import re
 from contextlib import AsyncExitStack
 from functools import partial
 from types import SimpleNamespace
@@ -22,6 +23,9 @@ from .bot_api import redact, redact_json
 from .store import encode, now, digest
 from .native_payload import native_media, verify_payload
 from .native_content_utilities import translate_messages, transcribe_message, transcription_route_fields
+from .models import STORY_READS, STORY_MUTATIONS
+from .native_stories import (read_story, change_story, context as story_context, exact as exact_story,
+                             require_available as require_story_available, related_ids as story_related_ids)
 from .native_file_content import media_metadata as _media_metadata, media_summary, verify_file_content, prepare_file, native_audio_attributes
 from .peers import (peer_id, peer_fields, peer_namespace, matches_context,
                     sent_by_actor, owned_outgoing, iter_dialog_identities, describe_peer, ResolvedNativePeer,
@@ -261,7 +265,7 @@ def serialize_message(message, network, user_id, chat_id, *, peer_kind=None):
     return projected
 
 
-def provider_error(exc, *, membership_effect=False, profile_effect=False, contact_effect=False, authorization_effect=False, interaction_effect=False, appearance_effect=False, phonebook_effect=False):
+def provider_error(exc, *, membership_effect=False, profile_effect=False, contact_effect=False, authorization_effect=False, interaction_effect=False, appearance_effect=False, phonebook_effect=False, story_effect=False):
     # Explicit provider rejection is distinct from timeout/unknown delivery.
     # A callback timeout is NOT proof that the bot did nothing.
     definitive = (
@@ -330,6 +334,15 @@ def provider_error(exc, *, membership_effect=False, profile_effect=False, contac
     if phonebook_effect:
         definitive += (errors.PhoneNumberInvalidError, errors.ContactIdInvalidError,
                        errors.FirstNameInvalidError, errors.TakeoutInitDelayError)
+    if story_effect:
+        # Telethon's generated exceptions inherit generic BAD_REQUEST /
+        # FORBIDDEN messages. Recognize the SDK types for the documented
+        # story rejections, in addition to the identifier fallback below.
+        definitive += (errors.ChannelInvalidError, errors.ChatAdminRequiredError,
+                       errors.ImageProcessFailedError, errors.MediaCaptionTooLongError,
+                       errors.MediaEmptyError, errors.PhotoInvalidDimensionsError,
+                       errors.PremiumAccountRequiredError, errors.ReactionInvalidError,
+                       errors.MaxIdInvalidError)
     # New native error identifiers can precede generated SDK classes.
     # Keep exact documented rejection identifiers, not arbitrary provider text.
     topic_error=(getattr(exc,"message",None) if isinstance(exc,errors.RPCError)
@@ -343,10 +356,23 @@ def provider_error(exc, *, membership_effect=False, profile_effect=False, contac
     transcription_error=(getattr(exc,"message",None) if interaction_effect and isinstance(exc,errors.RPCError)
                          and getattr(exc,"code",None)==400 and getattr(exc,"message",None) in
                          ("MSG_VOICE_MISSING","MSG_VOICE_TOO_LONG") else None)
-    error = {"kind": "provider_rejected" if isinstance(exc, definitive) or topic_error or appearance_error or transcription_error else "outcome_unknown",
+    story_identifier=getattr(exc,"message",None)
+    story_error=(story_identifier if story_effect and isinstance(exc,errors.RPCError)
+                 and getattr(exc,"code",None) in (400,403,420)
+                 and isinstance(story_identifier,str) and
+                 (story_identifier in ("BOOSTS_REQUIRED","STORIES_TOO_MUCH","STORY_PERIOD_INVALID",
+                   "STORY_ID_INVALID","STORY_NOT_MODIFIED","PREMIUM_ACCOUNT_REQUIRED","CHAT_ADMIN_REQUIRED",
+                   "MEDIA_CAPTION_TOO_LONG","MEDIA_EMPTY","MEDIA_FILE_INVALID","MEDIA_TYPE_INVALID",
+                   "IMAGE_PROCESS_FAILED","PHOTO_INVALID_DIMENSIONS","VIDEO_DURATION_INVALID",
+                   "CHANNEL_INVALID","PEER_ID_INVALID","REACTION_INVALID","MAX_ID_INVALID",
+                   "STORIES_NEVER_CREATED","STORY_ID_EMPTY","MEDIA_VIDEO_STORY_MISSING","VENUE_ID_INVALID",
+                   "BOT_ACCESS_FORBIDDEN","BUSINESS_CONNECTION_INVALID")
+                  or re.fullmatch(r"STORY_SEND_FLOOD_(WEEKLY|MONTHLY)_[0-9]+",story_identifier))
+                 else None)
+    error = {"kind": "provider_rejected" if isinstance(exc, definitive) or topic_error or appearance_error or transcription_error or story_error else "outcome_unknown",
              "provider_error": type(exc).__name__, **exception_details(exc)}
-    if topic_error or appearance_error or transcription_error:
-        error["provider_identifier"]=topic_error or appearance_error or transcription_error
+    if topic_error or appearance_error or transcription_error or story_error:
+        error["provider_identifier"]=topic_error or appearance_error or transcription_error or story_error
     if isinstance(exc, errors.RPCError):
         request = getattr(exc, "request", None)
         if request is not None:
@@ -1077,6 +1103,8 @@ class TelegramAccount:
 
     async def interaction_read(self,method,req,*,authorize=None):
         client,entity,actor,check=await self.participant_context(req.target)
+        if method in STORY_READS:
+            return await read_story(client,entity,actor,req,method,check,authorize)
         if method=="chat_send_as_read":
             return await read_send_as(client,entity,actor,check)
         if method=="suggested_post_read":
@@ -1100,6 +1128,10 @@ class TelegramAccount:
 
     async def prepare_interaction(self,method,req,authorize,*,progress):
         client,entity,actor,check=await self.participant_context(req.target)
+        if method in STORY_MUTATIONS:
+            async def invoke_story():
+                return await change_story(client,entity,actor,req,method,check,authorize,progress)
+            return invoke_story
         if method=="suggested_post_decide_free":
             return await prepare_decision(client,entity,actor,req,check,authorize,progress)
         if method in ("suggested_post_propose_free","suggested_post_propose_media_free","suggested_post_propose_payload_free"):
@@ -1456,7 +1488,38 @@ class TelegramAccount:
         route.authorize(authorize)
         return {**result,**route.fields()}
 
-    async def _download_attachment(self,client,message,include_content,*,artifact_stream=None,live_photo_component=None):
+    async def download_story_artifact(self,req,authorize,*,artifact_stream):
+        client,entity,actor,check=await self.participant_context(req.target)
+        peer,native=story_context(entity,actor)
+        item,row=await exact_story(client,peer,native,req.story_id,check)
+        require_story_available(item,row)
+        ids=story_related_ids(row)
+        for mid in ids:
+            authorize(mid)
+        authorize()
+        check()
+        if item.noforwards:
+            raise TelyxError("provider_content_protected",basis="native_story_flag")
+        if peer.namespace=="channel":
+            current=await client.get_entity(peer.marked_id)
+            check()
+            actual=describe_peer(current,actor_id=actor)
+            if actual.marked_id!=peer.marked_id or actual.kind!=peer.kind or actual.representation!="full":
+                raise TelyxError("content_protection_identity_unconfirmed")
+            if current.noforwards:
+                raise TelyxError("provider_content_protected",basis="native_chat_flag")
+        result=await self._download_attachment(client,item,False,artifact_stream=artifact_stream,
+                                               download_source=item.media)
+        check()
+        for mid in ids:
+            authorize(mid)
+        authorize()
+        result.pop("message_id")
+        return {**result,"story_id":req.story_id,"marked_id":peer.marked_id,
+                "affected_peer_ids":sorted(ids),"basis":"native_story_attachment"}
+
+    async def _download_attachment(self,client,message,include_content,*,artifact_stream=None,live_photo_component=None,
+                                   download_source=None):
         if message.noforwards:
             raise TelyxError("provider_content_protected",basis="native_message_flag")
         media = message.media
@@ -1466,7 +1529,7 @@ class TelegramAccount:
         if live_photo_component is not None and not live:
             raise TelyxError("live_photo_required")
         component = (live_photo_component or "photo") if live else None
-        download_source = message
+        download_source = message if download_source is None else download_source
         if component == "video":
             if not isinstance(media.video, types.Document):
                 raise TelyxError("live_photo_video_unavailable")

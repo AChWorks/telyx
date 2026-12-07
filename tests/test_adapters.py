@@ -353,6 +353,12 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                                   "telyx_bot_configure", "telyx_bot_rotate", "telyx_bot_delete",
                                   "telyx_message_search", "telyx_message_interaction_read", "telyx_message_read_receipts", "telyx_message_moderate_delete",
                                   "telyx_invoice_form_read",
+                                  "telyx_story_can_send", "telyx_story_active_list", "telyx_story_archive_list",
+                                  "telyx_story_pinned_list", "telyx_story_read", "telyx_story_views_read",
+                                  "telyx_story_interactions_list", "telyx_story_download_artifact",
+                                  "telyx_story_send", "telyx_story_edit", "telyx_story_edit_media",
+                                  "telyx_story_pin_set", "telyx_story_delete", "telyx_story_mark_read",
+                                  "telyx_story_record_view",
                                   "telyx_message_translate", "telyx_message_transcribe", "telyx_sticker_sets_list",
                                   "telyx_sticker_set_read", "telyx_custom_emoji_read",
                                   "telyx_inline_query_read", "telyx_inline_result_send", "telyx_bot_start", "telyx_bot_share_peers",
@@ -428,6 +434,11 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                     self.assertFalse(result.is_error)
                     invoke.assert_awaited_with(state, method, scope)
                 for method, args in (
+                    ("story_read", {**scope,"story_id":71}),
+                    ("story_send", {**scope,"operation_id":"story","kind":"photo","filename":"fixture.jpg",
+                     "content_base64":"YQ==","privacy_rules":[{"kind":"allow_contacts"}]}),
+                    ("story_edit", {**scope,"operation_id":"story-edit","story_id":71,"caption":""}),
+                    ("story_mark_read", {**scope,"operation_id":"story-mark-read","max_story_id":71}),
                     ("invoice_form_read", {**scope,"message_id":71}),
                     ("bot_actor_stars_invoice_send", {**scope,"operation_id":"invoice","chat_id":101,
                      "title":"Fixture","description":"Synthetic order","invoice_payload":"order",
