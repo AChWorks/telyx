@@ -165,6 +165,21 @@ class TopicInteractions(ContextFixture, unittest.IsolatedAsyncioTestCase):
         r=await self.call("supergroup","history",topic_id=2)
         self.assertEqual(r["error"]["kind"],"forum_history_message_mismatch")
 
+    async def test_topic_history_continues_past_service_messages(self):
+        self.fixture()
+        service = types.MessageService(id=13, peer_id=types.PeerChannel(SUPERGROUP.id),
+            date=STAMP, action=types.MessageActionPinMessage(),
+            reply_to=types.MessageReplyHeader(forum_topic=True, reply_to_msg_id=2))
+        inventory = [service, message(SUPERGROUP,2,10,outgoing=False)]
+        async def read(entity, *, limit, offset_id, reply_to):
+            self.assertEqual(reply_to,2)
+            return [m for m in inventory if not offset_id or m.id<offset_id][:limit]
+        self.client.get_messages.side_effect=read
+        r=await self.call("supergroup","history",topic_id=2,limit=1)
+        self.assertTrue(r["ok"],r)
+        self.assertEqual([m["message_id"] for m in r["result"]],[10])
+        self.assertEqual(r["result"][0]["topic_id"],2)
+
     async def test_native_copy_between_topics_and_wrong_source_rejected(self):
         for mode in ("normal","wrong_topic"):
             _,calls=self.fixture(mode)

@@ -38,6 +38,7 @@ from .native_account_settings import (read_account_setting, change_account_setti
                                       SETTINGS_MUTATIONS, setting_peer_ids)
 from .native_participants import read_participant, list_participants, subject_reference, change_admin, change_participant
 from .native_admin_log import list_admin_log
+from .native_history import ordinary_history
 from .native_statistics import read_statistics
 from .native_chats import (read_chat, change_chat, prepare_creation, change_reactions,
                            convert_chat, read_chat_links, change_discussion)
@@ -743,7 +744,7 @@ class TelegramAccount:
         return invoke
 
     async def history_monoforum_thread(self,req):
-        return (await self.monoforum_read("monoforum_history",req))["messages"]
+        return (await self.monoforum_read("monoforum_history",req,ordinary_limit=True))["messages"]
 
     async def history_forum_topic(self,req):
         client,entity,actor,check=await self.participant_context(req.target)
@@ -1119,7 +1120,7 @@ class TelegramAccount:
             return await change_interaction(client,entity,peer,input_peer,req,method,check,authorize)
         return invoke
 
-    async def monoforum_read(self,method,req):
+    async def monoforum_read(self,method,req,*,ordinary_limit=False):
         client,entity,actor,check=await self.participant_context(req.target)
         if method=="monoforum_list":
             return await list_threads(client,entity,actor,req,check)
@@ -1127,7 +1128,8 @@ class TelegramAccount:
             return await read_thread(client,entity,actor,req.thread_peer_id,check)
         if method=="monoforum_history":
             return await history_thread(client,entity,actor,req,check,
-                lambda m:serialize_message(m,self.account.network,actor,peer_id(entity),peer_kind="monoforum"))
+                lambda m:serialize_message(m,self.account.network,actor,peer_id(entity),peer_kind="monoforum"),
+                ordinary_limit=ordinary_limit)
         raise TelyxError("unknown_monoforum_action")
 
     async def prepare_chat_management(self,method,req,authorize,*,progress):
@@ -1361,23 +1363,21 @@ class TelegramAccount:
         check()
         if peer_id(entity) != marked_id:
             raise TelyxError("peer_identity_mismatch")
-        result = await self._native_history(client, entity, actor, limit, before_id)
+        result = await self._native_history(client, entity, actor, limit, before_id, check)
         check()
         return {"marked_id":marked_id, "messages":result}
 
-    async def _native_history(self, client, entity, actor, limit, before_id):
+    async def _native_history(self, client, entity, actor, limit, before_id, check):
         marked = peer_id(entity)
         kind = describe_peer(entity, actor_id=actor).kind
-        messages = await client.get_messages(entity, limit=limit, offset_id=before_id or 0)
-        actual = [m for m in messages if isinstance(m, types.Message)]
-        if any(m.chat_id != marked or m.id <= 0 for m in actual):
-            raise TelyxError("history_message_mismatch")
-        return [serialize_message(m, self.account.network, actor, marked, peer_kind=kind)
-                for m in actual]
+        return await ordinary_history(client, entity, limit, before_id, check,
+            lambda m: m.chat_id == marked,
+            lambda m: serialize_message(m, self.account.network, actor, marked, peer_kind=kind),
+            "history_message_mismatch")
 
     async def history(self, target, limit, before_id):
-        client, bot = await self.resolve(target)
-        return await self._native_history(client, bot, self.user_id, limit, before_id)
+        client, entity, actor, check = await self.participant_context(target)
+        return await self._native_history(client, entity, actor, limit, before_id, check)
 
     async def scoped_message(self, client, bot, message_id, error_kind, *, outgoing=None, recorded_send=False):
         chat_id = peer_id(bot)
