@@ -159,22 +159,30 @@ class Operator:
     def header(self, section):
         self.terminal.clear()
         t = self.terminal
-        t.line(f"Telyx  {self.version}  |  {section}", "title")
+        t.context = (" / ".join(self.scope[k] for k in ("network", "account", "target"))
+                     if self.scope else "Setup: Add account" if not self.registry["accounts"]
+                     else "No target selected")
+        compact = t.fullscreen and (t.size().lines <= 14 or t.width <= 42)
+        t.line(section if compact else f"Telyx  {self.version}  |  {section}", "title")
         if t.size().lines >= 18:
             t.line("Telegram management, development & testing toolkit", "muted")
-        t.line("github.com/AChWorks/telyx", "muted")
+        if not compact:
+            t.line("github.com/AChWorks/telyx", "muted")
         core_label = ("Running (menu-owned)" if self.owned is not None and self.owned.poll() is None
                       else "Running (existing service)") if self.running else "Stopped / unavailable"
         t.line(f"Core: {core_label}", "success" if self.running else "warning")
-        if self.scope:
+        if compact and self.scope:
+            t.line(t.context, "muted")
+        elif self.scope:
             t.line(f"Network: {self.scope['network']}  |  Account: {self.scope['account']}")
             t.line(f"Target: {self.scope['target']}  |  {self.connection}",
                    "success" if self.connection == "Transport connected" else "warning")
         else:
             t.line(f"Accounts: {len(self.registry['accounts'])}  |  No target selected", "muted")
-            if not self.registry["accounts"] and t.size().lines >= 18:
-                t.line("First setup: Accounts & sessions > Add account", "warning")
-        t.line("-" * min(t.width, 72), "muted")
+            if not self.registry["accounts"]:
+                t.line("Setup: Add account" if compact else "First setup: Accounts & sessions > Add account", "warning")
+        if not compact:
+            t.line("-" * min(t.width, 72), "muted")
         if self.notice:
             t.line(*self.notice)
             self.notice = None
@@ -203,6 +211,7 @@ class Operator:
         aliases = list(accounts)
         alias = aliases[self.terminal.choice([f"{name} ({accounts[name]['network']})" for name in aliases],
                                              prompt="Select an account")]
+        self.terminal.context = f"{accounts[alias]['network']} / {alias}"
         return alias, accounts[alias]
 
     def select_target(self):
@@ -216,6 +225,7 @@ class Operator:
         if self.topic_context and self.topic_context[0]!=self.scope:
             self.topic_context=None
         self.active_account=alias
+        self.terminal.context = " / ".join(self.scope[k] for k in ("network","account","target"))
         return self.scope
 
     def scoped(self):
@@ -969,6 +979,7 @@ class Operator:
                                                "API applications", "Account profile & preferences",
                                                "Contacts & folders", "Sessions & security", "Business & Quick Replies",
                                                "Change active management account"],
+                                              prompt="Accounts & sessions | Choose an option",
                                               redraw=lambda: self.header("Accounts & sessions"))
             except Back:
                 return
@@ -1488,7 +1499,8 @@ class Operator:
                     action = t.choice(["Accounts & sessions", "Targets & bot lifecycle", "Interactive chat",
                                        "Scenarios", "Evidence & retention", "Diagnostics",
                                        "Core service", "Select active target", "MCP Tunnel Management", "Peers & membership"],
-                                      back="Exit", redraw=lambda: self.header("Main menu"))
+                                      back="Exit", prompt="Main menu | Choose an option",
+                                      redraw=lambda: self.header("Main menu"))
                 except Back:
                     return 0
                 try:

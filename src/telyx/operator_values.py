@@ -10,9 +10,13 @@ entry path, not a prerequisite for predicates, scenario steps or native content.
 """
 import json
 import math
+from pathlib import Path
+from urllib.parse import urlsplit
 
+from .bot_api import redact_json
+from .config import TelyxError
 from .terminal import Back
-from .presentation import scalar
+from .presentation import describe, scalar
 
 
 class GuidedValues:
@@ -39,7 +43,9 @@ class GuidedValues:
         for key in ("kind", "op", "type"):
             if "const" in props.get(key, {}):
                 return str(props[key]["const"])
-        return str(schema.get("title", schema.get("type", "Value")))
+        return str(schema.get("title", {"string":"Text", "integer":"Whole number", "number":"Number",
+                                       "boolean":"True / false", "null":"Explicit null", "array":"List",
+                                       "object":"Object"}.get(schema.get("type"), "Value")))
 
     @staticmethod
     def number(raw):
@@ -73,7 +79,112 @@ class GuidedValues:
                     return value
                 result.append(self.t.ask("Array index", index))
 
-    def value(self, schema, title, *, allow_ref=True):
+    @staticmethod
+    def field_label(name):
+        return name.replace("_", " ").capitalize() + f" ({name})"
+
+    @staticmethod
+    def media_fields(props):
+        return {"filename", "content_base64", "artifact"} <= props.keys()
+
+    @staticmethod
+    def bounded(raw, convert, schema):
+        try:
+            value = convert(raw)
+        except ValueError:
+            raise ValueError("Enter a whole number." if convert is int else "Enter a finite number.") from None
+        for key, valid, phrase in (
+            ("minimum", lambda bound: value >= bound, "at least"),
+            ("exclusiveMinimum", lambda bound: value > bound, "greater than"),
+            ("maximum", lambda bound: value <= bound, "at most"),
+            ("exclusiveMaximum", lambda bound: value < bound, "less than"),
+        ):
+            if key in schema and not valid(schema[key]):
+                raise ValueError(f"Enter a value {phrase} {schema[key]}.")
+        return value
+
+    @staticmethod
+    def text_value(raw, schema):
+        for key, valid, phrase in (
+            ("minLength", lambda bound: len(raw) >= bound, "at least"),
+            ("maxLength", lambda bound: len(raw) <= bound, "at most"),
+        ):
+            if key in schema and not valid(schema[key]):
+                raise ValueError(f"Enter {phrase} {schema[key]} characters.")
+        return raw
+
+    def hint(self, schema):
+        if schema.get("description"):
+            self.t.line(schema["description"], "muted")
+        if "default" in schema and not schema.get("writeOnly"):
+            default = schema["default"]
+            if default is None or type(default) in (bool, int, float):
+                self.t.line("Default if omitted: " + scalar(default), "muted")
+            elif isinstance(default, str) and default == "":
+                self.t.line("Default if omitted: empty text", "muted")
+            elif isinstance(default, str):
+                self.t.line("Default if omitted: " + scalar(redact_json(default)), "muted")
+
+    def file_source(self, props, *, choice=None):
+        """Select one existing upload source; local staging uses the caller's exact scope."""
+        choices = (["local"] if self.artifact else []) + ["artifact", "inline"]
+        labels = {"local": "Local file (stage and infer filename)",
+                  "artifact": "Existing artifact reference", "inline": "Inline base64 (advanced)"}
+        while True:
+            if choice is None:
+                choice = choices[self.t.choice([labels[key] for key in choices], prompt="Media source")]
+            if choice != "local":
+                break
+            path = self.t.ask("Local file path")
+            inferred = Path(path).expanduser().name
+            filename = self.t.ask(f"Filename [{inferred}]", lambda raw: self.text_value(raw or inferred, props["filename"]),
+                                  allow_empty=True, empty_label="inferred filename")
+            try:
+                reference = self.artifact(path)
+            except (Back, TelyxError) as exc:
+                if isinstance(exc, TelyxError):
+                    for line in describe({"ok": False, "error": exc.details}):
+                        self.t.line(line, "error")
+                if self.t.choice(["Choose another media source", "Cancel form"], prompt="File staging did not complete") != 0:
+                    raise Back() from None
+                choice = None
+                continue
+            return {"filename": filename, "artifact": reference}
+        field = "artifact" if choice == "artifact" else "content_base64"
+        # The source is explicit, not an optional null/alternative submenu.
+        alternatives = self.resolve(props[field]).get("anyOf", ())
+        schema = next((item for item in alternatives if item.get("type") != "null"), props[field])
+        value = self.value(schema, labels[choice], allow_stage=False)
+        filename = self.value(props["filename"], "Filename")
+        return {field: value, "filename": filename}
+
+    def bot_media_source(self, schema):
+        props = schema["properties"]
+        options = [("file_id", "Provider file ID"), ("url", "HTTP(S) URL")]
+        if self.artifact:
+            options.append(("local", "Local file (stage and infer filename)"))
+        options.extend((("artifact", "Existing artifact reference"), ("inline", "Inline base64 (advanced)")))
+        choice = options[self.t.choice([label for _, label in options], prompt="Media source")][0]
+        if choice == "file_id":
+            field = next(item for item in props["file_id"]["anyOf"] if item.get("type") != "null")
+            return {"file_id": self.value(field, "Provider file ID")}
+        if choice == "url":
+            def http_url(value):
+                try:
+                    parsed = urlsplit(value)
+                    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+                        raise ValueError()
+                except ValueError:
+                    raise ValueError("Enter an HTTP(S) URL.") from None
+                return value
+            if self.references:
+                field = next(item for item in props["url"]["anyOf"] if item.get("type") != "null")
+                return {"url": self.value(field, "HTTP(S) URL")}
+            return {"url": self.t.ask("HTTP(S) URL", http_url)}
+        upload = next(item for item in props["upload"]["anyOf"] if item.get("type") != "null")
+        return {"upload": self.file_source(self.resolve(upload)["properties"], choice=choice)}
+
+    def value(self, schema, title, *, allow_ref=True, allow_stage=True):
         t = self.t
         schema = self.resolve(schema)
         if "const" in schema:
@@ -83,9 +194,12 @@ class GuidedValues:
             if action == 1:
                 step = self.references[t.choice(self.references, prompt="Earlier step")]
                 return {"$ref":step,"path":self.path("Path in step response (empty selects whole response)")}
+        self.hint(schema)
         if schema.get("writeOnly") and schema.get("type") == "string":
             return t.secret(title + " (hidden)")
-        if self.artifact and schema.get("title") == "ArtifactRef":
+        if schema.get("title") == "BotMediaSource":
+            return self.bot_media_source(schema)
+        if allow_stage and self.artifact and schema.get("title") == "ArtifactRef":
             if t.choice(["Stage local file", "Enter existing artifact reference"], prompt=title) == 0:
                 return self.artifact(t.ask("Local file path"))
         if "enum" in schema:
@@ -95,18 +209,19 @@ class GuidedValues:
         if alternatives:
             choices = [self.resolve(item) for item in alternatives]
             selected = choices[t.choice([self.label(item) for item in choices], prompt=title)]
-            return self.value(selected, title, allow_ref=False)
+            return self.value(selected, title, allow_ref=False, allow_stage=allow_stage)
         kind = schema.get("type")
         if kind == "null":
             return None
         if kind == "boolean":
             return t.choice(["True", "False"], prompt=title) == 0
         if kind == "integer":
-            return t.ask(title, int)
+            return t.ask(title, lambda raw: self.bounded(raw, int, schema))
         if kind == "number":
-            return t.ask(title, self.number)
+            return t.ask(title, lambda raw: self.bounded(raw, self.number, schema))
         if kind == "string":
-            return t.ask(title, allow_empty=not schema.get("minLength"), cancel=False)
+            return t.ask(title, lambda raw: self.text_value(raw, schema),
+                         allow_empty=not schema.get("minLength"), cancel=False)
         if kind == "array":
             values = []
             while True:
@@ -114,25 +229,40 @@ class GuidedValues:
                 if len(values) >= minimum:
                     if t.choice(["Add item", "Finish list"], prompt=f"{title} ({len(values)} items)") == 1:
                         return values
-                values.append(self.value(schema.get("items", {}), f"{title} item {len(values) + 1}"))
+                try:
+                    values.append(self.value(schema.get("items", {}), f"{title} item {len(values) + 1}"))
+                except Back:
+                    if len(values) < minimum:
+                        raise
         if kind == "object":
             props = schema.get("properties", {})
+            if schema.get("additionalProperties") is False:
+                return self.fields(list(props), set(schema.get("required", [])), title=title,
+                                   props=props, nested=True)
             result = {}
             for name in schema.get("required", []):
-                result[name] = self.value(props[name], name)
-            remaining = [key for key in props if key not in result]
+                result[name] = self.value(props[name], self.field_label(name))
             additional = schema.get("additionalProperties", True)
             while True:
-                choices = remaining + (["Add custom field"] if additional is not False else []) + ["Finish object"]
-                action = t.choice(choices, prompt=title) if len(choices) > 1 else len(choices) - 1
-                if action == len(choices) - 1:
+                remaining = [key for key in props if key not in result]
+                choices = [self.field_label(key) for key in remaining] + ["Add custom field", "Finish object"]
+                if result:
+                    choices.append("Review / edit entered fields")
+                action = t.choice(choices, prompt=title)
+                if action == len(remaining) + 1:
                     return result
-                if action == len(remaining):
+                if action == len(remaining) + 2:
+                    self.review(result, props, set(schema.get("required", [])), set(),
+                                additional=additional)
+                elif action == len(remaining):
                     key = t.ask("Field name")
-                    result[key] = self.value(additional if isinstance(additional, dict) else {}, key)
+                    result[key] = self.value(props.get(key, additional if isinstance(additional, dict) else {}), key)
                 else:
-                    key = remaining.pop(action)
-                    result[key] = self.value(props[key], key)
+                    key = remaining[action]
+                    try:
+                        result[key] = self.value(props[key], self.field_label(key))
+                    except Back:
+                        pass
         choices = ["Text", "Integer", "Number", "Boolean", "Null", "Object", "List", "Advanced JSON value"]
         index = t.choice(choices, prompt=title)
         if index == 7:
@@ -140,19 +270,100 @@ class GuidedValues:
         return self.value({"type":("string","integer","number","boolean","null","object","array")[index]},
                           title, allow_ref=False)
 
-    def fields(self, names, required, initial=None, *, title="Fields"):
-        """Edit optional and required fields from a model schema."""
-        props = self.root["properties"]
+    def preview(self, key, value, schema):
+        schema = self.resolve(schema)
+        if (schema.get("writeOnly") or any(part in key.lower() for part in
+                ("password", "secret", "token", "api_hash", "content_base64", "invite_hash", "invite_slug"))):
+            return "entered (hidden)"
+        if isinstance(value, (dict, list)):
+            return f"{len(value)} {'fields' if isinstance(value, dict) else 'items'} entered"
+        text = scalar(redact_json(value))
+        return text if len(text) <= 64 else text[:61] + "..."
+
+    def review(self, result, props, required, locked, *, media=False, additional=None):
+        """Edit a copy of a field; Back preserves the previous value."""
+        editable = [key for key in result if key not in locked and
+                    (not media or key not in ("artifact", "content_base64"))]
+        labels = [f"{self.field_label(key)}: {self.preview(key, result[key], props.get(key, {}))}" for key in editable]
+        if media:
+            labels.append("Change media source")
+        if not labels:
+            return
+        try:
+            action = self.t.choice(labels, back="Return to form", prompt="Review / edit entered fields")
+            if action == len(editable):
+                # Commit the new local source only after successful staging.
+                selected = self.file_source(props)
+                for key in ("artifact", "content_base64"):
+                    result.pop(key, None)
+                result.update(selected)
+                return
+            key = editable[action]
+            choices = ["Edit value"] + (["Remove field (use default / omit)"] if key not in required else [])
+            if self.t.choice(choices, back="Keep value", prompt=self.field_label(key)) == 0:
+                result[key] = self.value(props.get(key, additional if isinstance(additional, dict) else {}),
+                                         self.field_label(key))
+            else:
+                result.pop(key)
+        except Back:
+            pass
+        except TelyxError as exc:
+            for line in describe({"ok": False, "error": exc.details}):
+                self.t.line(line, "error")
+
+    def fields(self, names, required, initial=None, *, title="Fields", props=None,
+               nested=False, validate=None):
+        """Collect, review, and validate values without discarding the draft on errors."""
+        props = self.root["properties"] if props is None else props
+        required = set(required)
         result = dict(initial or {})
+        locked = set(result)
+        media = self.media_fields(props) and {"filename", "content_base64", "artifact"} <= set(names)
+        if media and not {"artifact", "content_base64"} & result.keys():
+            while True:
+                try:
+                    result.update(self.file_source(props))
+                    break
+                except TelyxError as exc:
+                    for line in describe({"ok": False, "error": exc.details}):
+                        self.t.line(line, "error")
         for name in names:
             if name in required and name not in result:
-                result[name] = self.value(props[name], name)
+                result[name] = self.value(props[name], self.field_label(name))
         while True:
-            remaining = [name for name in names if name not in result]
-            if not remaining:
-                return result
-            selected = self.t.choice([*remaining, "Finish"], prompt=title)
+            remaining = [name for name in names if name not in result and
+                         (not media or name not in ("artifact", "content_base64"))]
+            editable = bool(set(result) - locked) or media
+            if not remaining and (not editable or (nested and not (set(result) - required - locked))):
+                selected = 0
+            else:
+                labels = [self.field_label(name) for name in remaining] + ["Finish"]
+                if editable:
+                    labels.append("Review / edit entered fields")
+                selected = self.t.choice(labels, back="Cancel form", prompt=title)
             if selected == len(remaining):
-                return result
+                if validate is None:
+                    return result
+                try:
+                    validate(result)
+                    return result
+                except TelyxError as exc:
+                    for line in describe({"ok": False, "error": exc.details}):
+                        self.t.line(line, "error")
+                    self.t.line("Review or edit the entered fields; nothing was submitted.", "warning")
+                    if editable:
+                        self.review(result, props, required, locked, media=media)
+                    elif not remaining:
+                        raise Back()
+                    continue
+            if selected == len(remaining) + 1:
+                self.review(result, props, required, locked, media=media)
+                continue
             name = remaining[selected]
-            result[name] = self.value(props[name], name)
+            try:
+                result[name] = self.value(props[name], self.field_label(name))
+            except Back:
+                continue
+            except TelyxError as exc:
+                for line in describe({"ok": False, "error": exc.details}):
+                    self.t.line(line, "error")

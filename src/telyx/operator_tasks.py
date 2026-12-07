@@ -315,6 +315,62 @@ CONSEQUENCES = {
 }
 
 
+# Boundaries refer to the existing ordered action catalog; no second list
+# of callable methods or contracts is maintained.
+TASK_SECTIONS = (
+    (PROFILE, (
+        ("account_profile_appearance_read", "Appearance & profile media"),
+        ("account_extended_profile_read", "Identity & public profile"),
+        ("account_default_reaction_read", "Reactions & notifications"),
+        ("account_preference_read", "Preferences & media"),
+        ("account_entitlements_read", "Premium, Stars & gifts"),
+    )),
+    (INTERACTIONS, (
+        ("story_can_send", "Stories"),
+        ("inline_query_read", "Bots & inline interactions"),
+        ("message_interaction_read", "Message actions & location"),
+        ("poll_create", "Polls & quizzes"),
+        ("scheduled_list", "Scheduled messages"),
+        ("chat_send_as_read", "Send As & Quick Replies"),
+        ("suggested_post_read", "Suggested channel posts"),
+        ("send", "Send, edit & receipts"),
+        ("paid_message_revenue_read", "Revenue & moderation"),
+    )),
+    (BOT_ACTOR, (
+        ("bot_actor_identity", "Identity & access"),
+        ("bot_actor_stars_balance", "Stars & commerce"),
+        ("bot_actor_chat_read", "Identity & access"),
+        ("bot_actor_updates_peek", "Updates & queue"),
+        ("bot_actor_send", "Send & edit messages"),
+        ("bot_actor_paid_media_send", "Stars & commerce"),
+        ("bot_actor_edit_media", "Send & edit messages"),
+        ("bot_actor_poll_send", "Polls & chat actions"),
+        ("bot_actor_business_message_read", "Business operations"),
+        ("bot_actor_inline_answer", "Queries & callbacks"),
+        ("bot_actor_rich_send", "Rich content, widgets & drafts"),
+        ("bot_actor_ephemeral_send", "Ephemeral messages & live photos"),
+        ("bot_actor_topic_action", "Forum topics & moderation"),
+        ("bot_actor_inline_callback", "Queries & callbacks"),
+        ("bot_actor_business_read", "Business operations"),
+        ("bot_actor_join_request_decide", "Forum topics & moderation"),
+        ("managed_bot_access_read", "Identity & access"),
+    )),
+)
+
+
+def task_sections(entries):
+    boundaries = next((starts for catalog, starts in TASK_SECTIONS if entries is catalog), ())
+    if not boundaries:
+        return ()
+    starts = dict(boundaries)
+    sections = {}
+    section = None
+    for entry in entries:
+        section = starts.get(entry[1], section)
+        sections.setdefault(section, []).append(entry)
+    return tuple((name, tuple(actions)) for name, actions in sections.items())
+
+
 class TaskMenu:
     def __init__(self, op):
         self.op,self.t=op,op.terminal
@@ -323,16 +379,17 @@ class TaskMenu:
     def scope_label(scope):
         return " / ".join(str(scope[key]) for key in ("network","account","target") if key in scope)
 
-    def heading(self,title,scope):
+    def heading(self,title,scope,*,include_topic=True):
         scope=scope() if callable(scope) else scope
         self.t.clear()
         self.t.line("Telyx | "+title,"title")
+        self.t.context = self.scope_label(scope) if scope else ""
         if scope:
-            self.t.line(self.scope_label(scope),"muted")
-            context=self.op.topic_arguments(scope)
+            context=self.op.topic_arguments(scope) if include_topic else {}
             if context:
                 key=next(iter(context))
-                self.t.line(("Topic #" if key=="topic_id" else "User thread #")+str(context[key]),"muted")
+                self.t.context += " | " + ("Topic #" if key=="topic_id" else "User thread #")+str(context[key])
+            self.t.line(self.t.context,"muted")
 
     def group(self,title,scope,entries):
         def find(query):
@@ -342,14 +399,27 @@ class TaskMenu:
                           if isinstance(action, str) else ""),
                  isinstance(action, str) and CORE_METHODS[action].effect == "read")
                 for index, (label, action) in enumerate(entries)))
+        sections = task_sections(entries)
+        searchable = any(isinstance(action, str) for _, action in entries)
         while True:
             self.heading(title,scope)
             current=scope() if callable(scope) else scope
             prompt=f"{title} | {self.scope_label(current)}" if current else title
             try:
-                choice=self.t.choice([label for label,_ in entries],
-                    prompt=prompt,redraw=lambda:self.heading(title,scope),
-                    search=find if any(isinstance(action, str) for _, action in entries) else None)
+                if sections:
+                    choice = self.t.choice(
+                        [name for name, _ in sections], prompt=prompt,
+                        redraw=lambda:self.heading(title,scope),
+                        search=find, search_labels=[label for label, _ in entries])
+                    if choice < len(sections):
+                        name, actions = sections[choice]
+                        self.group(name, scope, actions)
+                        continue
+                    choice -= len(sections)
+                else:
+                    choice=self.t.choice([label for label,_ in entries],
+                        prompt=prompt,redraw=lambda:self.heading(title,scope),
+                        search=find if searchable else None)
             except Back:
                 return
             label,action=entries[choice]
@@ -409,7 +479,7 @@ class TaskMenu:
         model=spec.model
         # Scope is supplied by the selected workflow, not an editable field.
         scope={key:scope[key] for key in ("network","account",*(("target",) if issubclass(model,Scope) else ()))}
-        self.heading(label or method.replace("_"," ").capitalize(),scope)
+        self.heading(label or method.replace("_"," ").capitalize(),scope,include_topic=method not in BOT_ACTOR_METHODS)
         schema=model.model_json_schema()
         names=[key for key in schema["properties"] if key not in ("network","account","target","operation_id")]
         context=op.topic_arguments(scope) if "target" in scope and method not in BOT_ACTOR_METHODS else {}
@@ -443,29 +513,32 @@ class TaskMenu:
                           if key in names and key in seed and method not in BOT_ACTOR_METHODS}
         editor=GuidedValues(t,schema,artifact=None if method in ACCOUNT_FILE_MUTATIONS or "target" not in scope
                            else lambda path:op.stage_local_file(Path(path),scope=scope,context=artifact_context))
-        args=editor.fields(names,set(schema.get("required",[])),initial=seed,title="Optional fields")
-        # Validate the same request before execution without allocating an
-        # operation ID or performing a provider call on invalid input.
+        # Keep the exact model validator and scope. Validation failure returns
+        # to the same draft; a real operation ID is allocated only on Apply.
         mutating=method in DURABLE_OPERATIONS
-        try:
-            model.model_validate({**scope,**args,**({"operation_id":"operator-preview"} if mutating else {})})
-        except ValidationError as exc:
-            raise TelyxError("invalid_request",issues=validation_issues(exc,model)) from None
+        def validate(args):
+            try:
+                model.model_validate({**scope,**args,**({"operation_id":"operator-preview"} if mutating else {})})
+            except ValidationError as exc:
+                raise TelyxError("invalid_request",issues=validation_issues(exc,model)) from None
+        args=editor.fields(names,set(schema.get("required",[])),initial=seed,
+                           title="Optional fields",validate=validate)
         if mutating:
+            preview=[]
             consequence=CONSEQUENCES.get(method)
             if consequence:
-                t.line(consequence,"warning")
+                preview.append((consequence,"warning"))
             if method=="bot_actor_paid_media_send":
                 # The actor scope is not the destination. Show the actual
                 # selected price and route before the existing confirmation.
-                t.line(f"Destination chat ID: {args['chat_id']} | Price: {args['star_count']} Stars | Media items: {len(args['media'])}", "warning")
+                preview.append((f"Destination chat ID: {args['chat_id']} | Price: {args['star_count']} Stars | Media items: {len(args['media'])}", "warning"))
                 if args.get("direct_messages_topic_id") is not None:
-                    t.line(f"Direct messages topic ID: {args['direct_messages_topic_id']}", "muted")
+                    preview.append((f"Direct messages topic ID: {args['direct_messages_topic_id']}", "muted"))
                 if args.get("business_connection_id") is not None:
-                    t.line("Using the selected Business connection.", "muted")
+                    preview.append(("Using the selected Business connection.", "muted"))
             context=(f" | Topic #{args['topic_id']}" if args.get("topic_id") is not None else
                      f" | User thread #{args['thread_peer_id']}" if args.get("thread_peer_id") is not None else "")
-            if t.choice(["Apply","Cancel"],prompt=f"{label or method} | {self.scope_label(scope)}{context}")!=0:
+            if not t.confirm(f"{label or method} | {self.scope_label(scope)}{context}",preview):
                 return None
             result=op.perform(method,args,scope=scope)
         else:

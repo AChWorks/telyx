@@ -107,19 +107,15 @@ class WorkflowTests(unittest.TestCase):
         ref = {"sha256":hashlib.sha256(CONTENT).hexdigest(),"size":len(CONTENT)}
         schema = CORE_METHODS["bot_actor_paid_media_send"].model.model_json_schema()
         optional = [k for k in schema["properties"] if k not in schema["required"]]
-        # Photo by existing file ID; video via upload -> artifact -> local
-        # file. Each nested choice uses the current schema-backed editor.
-        media = ["1","1","1","native-file-id","3","1",
-                 "2","3","1","fixture.mp4","2","1","1",str(file),"2","3","2"]
+        # Photo by provider file ID; video by a scoped local upload.
+        media = ["1","1","native-file-id","1","2","3",str(file),"","2"]
         expected = {"chat_id":101,"star_count":3,"media":[
             {"type":"photo","source":{"file_id":"native-file-id"}},
             {"type":"video","source":{"upload":{"filename":"fixture.mp4","artifact":ref}}}
         ]}
-        for price,confirmation in ((3,"2"),(0,None),(3,"1")):
+        for price,confirmation in ((3,"2"),(0,"2"),(3,"1")):
             with self.subTest(price=price,confirmation=confirmation):
-                values = ["101",str(price),*media,str(len(optional)+1)]
-                if confirmation is not None:
-                    values.append(confirmation)
+                values = ["101",str(price),*(["3"] if price==0 else []),*media,str(len(optional)+1),confirmation]
                 op,out = self.operator("\n".join(values)+"\n")
                 op.scope = {**SCOPE,"target":"unrelated"}
                 op.topic_context = (dict(SCOPE), {"topic_id":73})
@@ -130,16 +126,12 @@ class WorkflowTests(unittest.TestCase):
                     return {"ok":True,"result":{"status":"complete","artifact":ref}}
                 op.call = Mock(side_effect=stage)
                 op.perform = Mock(return_value={"ok":True})
-                if confirmation is None:
-                    with self.assertRaises(TelyxError) as exc:
-                        TaskMenu(op).execute("bot_actor_paid_media_send",SCOPE)
-                    self.assertEqual(exc.exception.details["kind"],"invalid_request")
-                    self.assertIn("star_count",[item.get("field") for item in exc.exception.details["issues"]])
-                else:
-                    TaskMenu(op).execute("bot_actor_paid_media_send",SCOPE)
-                    self.assertIn("explicit Stars price",out.getvalue())
-                    self.assertIn("does not confirm purchase or settlement",out.getvalue())
-                    self.assertIn("Destination chat ID: 101 | Price: 3 Stars | Media items: 2",out.getvalue())
+                TaskMenu(op).execute("bot_actor_paid_media_send",SCOPE)
+                if price==0:
+                    self.assertIn("Enter a value at least 1",out.getvalue())
+                self.assertIn("explicit Stars price",out.getvalue())
+                self.assertIn("does not confirm purchase or settlement",out.getvalue())
+                self.assertIn("Destination chat ID: 101 | Price: 3 Stars | Media items: 2",out.getvalue())
                 op.call.assert_called_once()
                 if confirmation=="1":
                     op.perform.assert_called_once_with("bot_actor_paid_media_send",expected,scope=SCOPE)
@@ -157,10 +149,9 @@ class WorkflowTests(unittest.TestCase):
         schema = CORE_METHODS["story_send"].model.model_json_schema()
         names = [k for k in schema["properties"] if k not in {"network","account","target","operation_id"}]
         optional = [k for k in names if k not in schema["required"]]
-        # Required filename, photo, explicit channel audience []; select
-        # artifact -> ArtifactRef -> Stage local file; finish and apply.
-        inputs = ["fixture.jpg","1","2", str(optional.index("artifact")+1),"1","1",str(file),
-                  str(len(optional)), "1"]
+        # Local file, inferred name, photo, explicit channel audience [].
+        optional = [k for k in optional if k not in {"artifact","content_base64"}]
+        inputs = ["1",str(file),"","1","2",str(len(optional)+1),"1"]
         op, out = self.operator("\n".join(inputs)+"\n")
         op.scope = {**SCOPE, "target":"other-active-peer"}
         op.topic_context = (scope, {"topic_id":73})
@@ -186,11 +177,54 @@ class WorkflowTests(unittest.TestCase):
         TaskMenu(op).execute("account_profile_update",account,label="Edit name / bio")
         op.perform.assert_called_once_with("account_profile_update",{"first_name":"Fixture"},scope=account)
         self.assertIn("main / alice",out.getvalue())
-        op,_=self.operator("1\n2\n")
+        op,_=self.operator("1\n1\n2\n")
         op.topic_context=(SCOPE,{"topic_id":73})
         op.perform=Mock()
         TaskMenu(op).execute("topic_pin",SCOPE,label="Pin topic")
         op.perform.assert_not_called()
+
+    def test_guided_invalid_draft_edit_remove_and_exact_apply(self):
+        from telyx.operator_tasks import TaskMenu
+        account = {"network":"main","account":"alice"}
+        # Finish an empty profile change (invalid), enter a name, review
+        # and edit it, add/remove an optional field, then apply once.
+        inputs = ["4","1","1","Draft","4","1","1","1","Final",
+                  "1","1","Temporary","3","2","2","3","1"]
+        op,out = self.operator("\n".join(inputs)+"\n")
+        op.perform = Mock(return_value={"ok":True})
+        TaskMenu(op).execute("account_profile_update", account)
+        op.perform.assert_called_once_with("account_profile_update",{"first_name":"Final"},scope=account)
+        self.assertIn("nothing was submitted",out.getvalue())
+        self.assertIn("Remove field",out.getvalue())
+
+    def test_task_sections_preserve_catalog_and_scope(self):
+        from telyx.operator_tasks import PROFILE, INTERACTIONS, BOT_ACTOR, task_sections
+        from collections import Counter
+        for group in (PROFILE,INTERACTIONS,BOT_ACTOR):
+            self.assertEqual(Counter(group), Counter(action for _,items in task_sections(group) for action in items))
+        from telyx.operator_tasks import TaskMenu
+        op,out = self.operator("2\n1\n0\n0\n")
+        menu = TaskMenu(op)
+        menu.execute = Mock()
+        menu.group("Bot Actor",SCOPE,BOT_ACTOR)
+        menu.execute.assert_called_once_with("bot_actor_stars_balance",SCOPE,label="Read bot Stars balance",select_created=False)
+        self.assertIn("Stars & commerce",out.getvalue())
+
+    def test_media_source_failure_recovery_keeps_explicit_source(self):
+        from telyx.models import FileContent, BotMediaSource
+        ref={"sha256":"a"*64,"size":5}
+        stage=Mock(side_effect=[Back(),ref])
+        t,out=scripted("1\n/missing.jpg\n\n1\n1\n/found.jpg\nrenamed.jpg\n")
+        editor=GuidedValues(t,FileContent.model_json_schema(),artifact=stage)
+        props=editor.root["properties"]
+        self.assertEqual(editor.file_source(props),{"filename":"renamed.jpg","artifact":ref})
+        self.assertEqual(stage.call_count,2)
+        self.assertIn("File staging did not complete",out.getvalue())
+        t,out=scripted("2\nftp://invalid\nhttps://example.invalid/photo.jpg\n")
+        schema=BotMediaSource.model_json_schema()
+        value=GuidedValues(t,schema).value(schema,"Media")
+        self.assertEqual(value,{"url":"https://example.invalid/photo.jpg"})
+        self.assertIn("Enter an HTTP(S) URL",out.getvalue())
 
     def test_current_session_logout_exact_preview_confirm_and_cancel(self):
         from telyx.operator_tasks import TaskMenu
@@ -249,7 +283,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(op.topic_arguments(SCOPE),{"topic_id":73})
         self.assertEqual(op.topic_arguments({**SCOPE,"target":"other"}),{})
         self.assertIn("Selected topic #73",out.getvalue())
-        op.terminal,_=scripted("1\n1\n")
+        op.terminal,_=scripted("1\n1\n1\n")
         op.perform=Mock(return_value={"ok":True})
         TaskMenu(op).execute("topic_pin",SCOPE)
         op.perform.assert_called_once_with("topic_pin",{"topic_id":73,"pinned":True},scope=SCOPE)
@@ -460,7 +494,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("not proof", out.getvalue())
 
     def test_guided_scenario_values_references_and_exact_recovery(self):
-        op,_ = self.operator("8\nfixture1\n2\n42\n")
+        op,_ = self.operator("8\nfixture1\n2\n42\n1\n")
         step = ScenarioMenu(op).step([])
         self.assertEqual(step,{"id":"fixture1","action":"fixture","args":{"value":42}})
         # Guided JSON scalar and prior-step reference (no manual JSON).

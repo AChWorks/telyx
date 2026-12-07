@@ -338,13 +338,15 @@ class ScenarioMenu:
             return op.stage_local_file(Path(path),scope=scope)
         editor = GuidedValues(t,schema,references=[s["id"] for s in prior] if action != "fixture" else (),
                               artifact=stage if scope and "target" in scope else None)
-        args = editor.fields(names, required, title=f"{action} optional fields")
-        step = {"id":step_id,"action":action,"args":args}
-        if scope is not None:
-            step["scope"] = scope
-        # Validate the whole prefix, including references, before adding it.
-        validate_plan({"run_id":"draft","steps":[*prior,step]})
-        return step
+        def draft(args):
+            step = {"id":step_id,"action":action,"args":args}
+            if scope is not None:
+                step["scope"] = scope
+            return step
+        def validate(args):
+            validate_plan({"run_id":"draft","steps":[*prior,draft(args)]})
+        args = editor.fields(names, required, title=f"{action} optional fields", validate=validate)
+        return draft(args)
 
     def author(self, record=None):
         t, op = self.t, self.op

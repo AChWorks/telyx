@@ -24,8 +24,12 @@ Use the [one-line release installer](../README.md#install-or-update-on-linux)
 for a new Linux installation or update. A release asset is pinned to its
 corresponding source commit. For reproducible source-based development,
 fetch bootstrap.sh from an explicitly selected complete upstream commit
-and pass that same commit as --revision. Git and curl are needed for the
-remote entry point; no global Python package install is performed. The remote
+and pass that same commit as --revision. Bash and curl are needed for the
+remote entry point. If Git is missing, the interactive bootstrap can offer to
+install only Git with APT after confirmation. If Git is installed but unavailable
+on PATH, repair that setup; on headless or unsupported systems install Git
+using the distribution tools and rerun. No package-index refresh or OS upgrade
+is automatic. No global Python package install is performed. The remote
 bootstrap downloads an exact Git commit into a temporary source directory,
 checks the fetched commit identity, calls the existing checkout installer,
 and removes only that temporary source on normal exit or handled interruption.
@@ -380,8 +384,9 @@ still be JSON when the new package is not yet available.
 
 ## Use the menu
 
-The header shows installed version, source project, core availability,
-selected network/account/target and local transport state. A connected
+The standard header shows installed version, source project, core availability,
+selected network/account/target and local transport state. Compact screens
+prioritize task and scope over repeated branding. A connected
 transport is not proof that an account or target was just verified.
 The main menu provides Accounts & sessions, Targets & bot lifecycle,
 Interactive chat, Scenarios, Evidence & retention, Diagnostics, Core
@@ -609,10 +614,27 @@ text/file/contact/location suggested-post proposal/read/decision; the existing
 - Token rotation/deletion retains the existing exact-target confirmation
   and lifecycle checks. All new settings and chat forms use the same
   mutation/recovery path, not a second network client.
-- In native task menus, use `s` (Find an action) to search the current
-  action group by its labels, method names and descriptions. Search returns
-  the original typed action in the same selected scope. Back returns to
-  the full group, and existing numeric choices and paging remain available.
+- Large native task menus (account profile, native interactions and Bot
+  Actor) group actions by task. Use `s` (Find an action) at the parent to
+  search all its actions, or inside a category to search that category.
+  Results use the original typed action and selected scope. Numeric
+  choices and `n` / `p` paging remain available; `0` returns or cancels.
+- Guided forms distinguish required values, optional fields and omitted
+  defaults. Follow the type and range hints. Use **Review / edit entered
+  fields** to change an entered value or remove an optional field; **Finish**
+  validates the draft before any action is submitted. Correct invalid values
+  in the same form. Entered empty text is distinct from an omitted field.
+- Where the typed contract supports it, select a local file (with a proposed
+  filename), an existing scoped artifact or advanced inline base64. Bot
+  media also supports provider file IDs and HTTP(S) URLs. The chosen
+  source is exclusive; staging alone does not send a message. Account-only
+  operations retain their explicit source requirements.
+- Compact terminals page menus, previews and evidence. The selected actor
+  and applicable target remain explicit; Bot API destination IDs are
+  distinct from the acting bot. For a consequential action review the
+  displayed intent before Apply. Partial results and provider acknowledgements
+  are not automatically full effect confirmation. Use Diagnostics > Inspect
+  operation with the original ID for an uncertain result.
 
 ### Scenarios
 

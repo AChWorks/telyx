@@ -495,8 +495,7 @@ class BotActorTests(LifecycleFixture):
 
         def operator(choice):
             # Exact video -> scoped local-file upload -> Finish -> Apply/Cancel.
-            values = ["101","3","2","3","1","fixture.mp4","2","1","1",str(file),
-                      "2","3","2",str(len(optional)+1),choice,""]
+            values = ["101","3","2","3",str(file),"","2",str(len(optional)+1),choice,""]
             t,out = scripted("\n".join(values)+"\n")
             op = Operator(self.state,t,invoke=invoke)
             op.scope = dict(SCOPE)

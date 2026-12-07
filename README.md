@@ -14,7 +14,7 @@ Telyx works with an existing AI Server Agent without requiring a second MCP conn
 
 ## Install or update on Linux
 
-With Bash, Git and curl installed, run as the intended installation owner:
+With Bash and curl installed, run as the intended installation owner (the interactive bootstrap can offer missing Git on APT systems):
 
 ```bash
 BOOTSTRAP=$(curl -fsSL https://github.com/AChWorks/telyx/releases/latest/download/telyx-install.sh) && bash -c "$BOOTSTRAP" telyx

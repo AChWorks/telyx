@@ -31,17 +31,19 @@ def scripted(text, *, tty=False, columns=80, rows=24, env=None):
     return terminal, output
 
 
-def pty_run(command, *, columns=80, env=None, timeout=15):
-    """Actual stdout PTY with noninteractive stdin; no real service needed."""
+def pty_run(command, *, columns=80, rows=24, env=None, timeout=15, input_text=None):
+    """Actual PTY; optionally supply scripted interactive input."""
     master, slave = pty.openpty()
     process = None
     data = bytearray()
     try:
-        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, columns, 0, 0))
-        process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=slave,
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
+        process = subprocess.Popen(command, stdin=subprocess.DEVNULL if input_text is None else slave, stdout=slave,
                                    stderr=slave, env=env, start_new_session=True)
         os.close(slave)
         slave = None
+        if input_text is not None:
+            os.write(master, input_text.encode())
         deadline = time.monotonic() + timeout
         while True:
             remaining = deadline - time.monotonic()

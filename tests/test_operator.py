@@ -28,7 +28,7 @@ from telyx.terminal import Back, Terminal, safe_text, wrap, cell_width
 from fixture_core import private_write
 
 
-from fixture_terminal import TTY, scripted
+from fixture_terminal import TTY, scripted, pty_run
 
 
 class TerminalTests(unittest.TestCase):
@@ -74,6 +74,38 @@ class TerminalTests(unittest.TestCase):
         rendered = output.getvalue()
         self.assertIn("Showing 1-", rendered)
         self.assertGreaterEqual(rendered.count("Telyx | Main menu"), 3)
+
+    def test_narrow_frames_keep_scope_and_consequential_preview(self):
+        # Inspect actual terminal rendering at three dimensions, not just
+        # menu data. The smallest screen uses the shared paged confirmation.
+        for cols,rows in ((80,24),(42,12),(26,8)):
+            t,out=scripted("0\n",tty=True,columns=cols,rows=rows,
+                           env={"TERM":"xterm","NO_COLOR":"1"})
+            t.context="main / alice / bot"
+            with self.assertRaises(Back):
+                t.choice(["Action "+str(n) for n in range(20)],prompt="Native tasks")
+            for frame in out.getvalue().split("\x1b[2J\x1b[H"):
+                if frame:
+                    self.assertLessEqual(len(frame.splitlines()),rows,repr(frame))
+                    self.assertIn(t.context,frame)
+                    self.assertIn("0 Back" if cols<=42 else "0. Back",frame)
+        t,out=scripted("0\n",tty=True,columns=26,rows=8)
+        t.context="main / alice / bot"
+        self.assertFalse(t.confirm("Send media | "+t.context,[
+            ("Destination chat ID: 101 | Price: 3 Stars | Media items: 2","warning"),
+            ("Acknowledgement does not confirm purchase or settlement.","warning")]))
+        self.assertIn("Review action",out.getvalue())
+        self.assertNotIn("1. Apply",out.getvalue())
+        # Real PTY for the compact, no-color navigation path.
+        script=("from telyx.terminal import Terminal,Back; "
+                "t=Terminal(); t.context='main / alice / bot'; "
+                "t.choice(['Action '+str(n) for n in range(20)],prompt='Native tasks')")
+        status,render=pty_run([sys.executable,"-c",script],columns=42,rows=12,
+                              env={**os.environ,"TERM":"xterm","NO_COLOR":"1"},input_text="n\n1\n")
+        self.assertEqual(status,0,render)
+        self.assertIn("Showing",render)
+        self.assertIn("main / alice / bot",render)
+        self.assertNotIn("\x1b[1;36m",render)
 
     def test_secret_entry_requires_a_tty(self):
         for echo in (False, True):

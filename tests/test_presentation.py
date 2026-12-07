@@ -46,6 +46,28 @@ def text(lines):
 
 
 class PresentationTests(unittest.TestCase):
+    def test_effect_semantics_and_uncertain_recovery_keep_evidence(self):
+        cases=[
+            ({"ok":True,"outcome":"confirmed","operation_id":"media-1",
+              "result":{"basis":"native_bot_api_paid_media_acknowledgement","message_id":42}},
+             "Purchase and settlement are not verified"),
+            ({"ok":True,"result":{"complete":False,"items":[1,2]}}, "Partial result"),
+            ({"ok":False,"outcome":"outcome_unknown","operation_id":"original-2",
+              "error":{"kind":"story_edit_unconfirmed","provider_code":503}},
+             "Diagnostics > Inspect operation"),
+        ]
+        for result,expected in cases:
+            with self.subTest(expected=expected):
+                original=deepcopy(result)
+                lines=report_lines(result)
+                rendered="\n".join(str(line) for line in lines)
+                self.assertIn(expected,rendered)
+                self.assertNotIn("Completed successfully.",rendered)
+                self.assertEqual(original,result)
+                self.assertEqual(lines[0][1],"warning")
+                if "operation_id" in result:
+                    self.assertIn(result["operation_id"],rendered)
+
     def test_tunnel_ready_is_not_hosted_mcp_proof_and_details_retained(self):
         value = healthy()
         value["extra_evidence"] = {"attempt": 0, "observed": False, "result": None}

@@ -75,6 +75,25 @@ ERRORS = {
     "private_token_file_required": "Use Private bot token reference in Targets & bot lifecycle to enter a token or prepare automatic token storage.",
     "private_token_unavailable": "The configured bot token file is unavailable. Check the private path.",
     "provider_rejected": "Telegram rejected this request. Review the provider error and any retry-after value.",
+    "story_owner_required": "Select your own account or a channel you are authorized to manage. Verify the selected story owner before continuing.",
+    "story_owner_mismatch": "The story owner does not match the selected peer. Select the exact owner and story ID.",
+    "story_channel_audience_not_personal": "Use a channel story audience for this channel rather than personal privacy rules.",
+    "story_personal_audience_required": "Select the personal story audience explicitly before publishing.",
+    "story_video_metadata_required": "Enter the native video metadata for the selected story media.",
+    "story_publication_unavailable": "Telegram did not establish that story publication is available. Inspect native story eligibility before publishing.",
+    "story_eligibility_unconfirmed": "Story publication eligibility is not confirmed. Check the native eligibility result; do not assume permission.",
+    "story_inventory_unavailable": "The selected story inventory could not be read. Check the peer, Telegram response and permissions.",
+    "story_interactions_unavailable": "The selected story interactions could not be read. Check story visibility, permissions and provider availability.",
+    "artifact_incomplete": "The selected artifact is incomplete. Check its exact reference and upload progress in Evidence & retention.",
+    "artifact_integrity_mismatch": "The artifact does not match its expected digest. Verify the source file and exact reference before using it.",
+    "artifact_size_mismatch": "The artifact size does not match the reference. Verify the source file and its recorded size.",
+    "artifact_offset_mismatch": "The artifact upload offset does not match retained progress. Inspect the original reference before continuing.",
+    "artifact_chunk_conflict": "The submitted artifact bytes differ from the retained chunk. Verify the exact file and reference.",
+    "bot_actor_paid_media_purchase_not_observed": "No matching purchase was observed in the selected evidence. Inspect captured updates and the selected transaction; this does not prove no purchase occurred.",
+    "paid_message_revenue_requires_seller_thread": "Select the seller's user thread in the channel direct-message workflow before reading its revenue.",
+    "paid_message_revenue_user_required": "Select the exact user for this revenue read.",
+    "native_invoice_message_required": "Select the exact native invoice message in the relevant chat.",
+    "native_payment_merchant_mismatch": "The payment form merchant does not match the expected identity. Inspect the original invoice and form; no payment should be repeated.",
     "core_stopping": "The core is shutting down. Reconnect after it is ready.",
     "invalid_recovery_locator": "The private recovery reference is invalid. Check the operation or run ID and local recovery files.",
     "enrollment_cancelled": "Login was interrupted. A private session was retained for inspection before another attempt.",
@@ -156,8 +175,17 @@ def describe(result):
     error = result.get("error") or {}
     kind = error.get("kind")
     if kind:
-        text = ERRORS.get(kind, kind.replace("_", " ").capitalize() + ". Review the details below.")
+        text = ERRORS.get(kind)
+        if text is None:
+            if kind.startswith(("story_", "bot_actor_stars_", "bot_actor_paid_media_", "paid_message_revenue_", "native_invoice_", "native_payment_")) and kind.endswith("_unconfirmed"):
+                text = "Telegram evidence did not confirm the requested result. Review the selected identity, provider details and original operation before any new attempt."
+            elif kind.startswith("authority_"):
+                text = "The current authority does not permit this request. Check the selected account, target and configured access in Accounts & sessions."
+            else:
+                text = kind.replace("_", " ").capitalize() + ". Review the details below."
         lines = [text, f"Code: {kind}"]
+        if error.get("provider_error") or error.get("provider_code") is not None:
+            lines.append("Check the selected actor's native rights, eligibility and provider details; a rejection is not confirmation of the requested effect.")
     else:
         # The result may be unfinished or unsuccessful without an error
         # envelope. Never invent a diagnostic code the producer did not emit.
@@ -171,7 +199,7 @@ def describe(result):
     if error.get("issues"):
         lines.extend(detail_lines(error["issues"], "Invalid fields"))
     if result.get("outcome") in ("pending", "outcome_unknown", "local_effect_unknown"):
-        lines.append("Result is not confirmed. Inspect this operation before any new attempt.")
+        lines.append("Result is not confirmed. Use Diagnostics > Inspect operation with the original ID before any new attempt.")
     if result.get("status") == "running":
         lines.append("Inspect the running scenario with its original run ID.")
     elif result.get("status") in ("interrupted", "outcome_unknown"):
@@ -257,7 +285,7 @@ def report_lines(result, *, command=None, action=None, verbose=False):
         if result.get("error"):
             summary.extend(describe(result))
     elif result.get("outcome") in UNCERTAIN:
-        summary = ["Result is not confirmed or is still in progress. Inspect the original record."]
+        summary = ["Result is not confirmed or is still in progress. Use Diagnostics > Inspect operation with the original ID."]
         if result.get("error"):
             summary.extend(describe(result))
         role = "warning"
@@ -286,7 +314,24 @@ def report_lines(result, *, command=None, action=None, verbose=False):
                 summary.append("Identity verification required.")
             if connection.get("transport_connected") is not True or state.get("association") == "verification_required":
                 role = "warning"
+        if isinstance(state, dict):
+            basis = state.get("basis", "")
+            if basis == "native_bot_api_paid_media_acknowledgement":
+                summary = ["Telegram acknowledged the priced media message.",
+                           "Purchase and settlement are not verified by this acknowledgement."]
+                role = "warning"
+            elif basis == "native_bot_api_invoice_acknowledgement":
+                summary = ["Telegram acknowledged the invoice message. Payment is not verified."]
+                role = "warning"
+            elif isinstance(basis, str) and basis.endswith("_acknowledgement"):
+                summary = ["Provider acknowledgement observed. Review the details for any separately verified effect."]
+                role = "warning"
+            if state.get("settlement_verified") is False and basis != "native_bot_api_paid_media_acknowledgement":
+                summary = [line for line in summary if line != "Completed successfully."]
+                summary.append("Settlement is not verified by this evidence.")
+                role = "warning"
         if isinstance(state, dict) and (state.get("status") == "partial" or state.get("complete") is False):
+            summary = [line for line in summary if line != "Completed successfully."]
             summary.append("Partial result. More records or unavailable evidence may remain.")
             role = "warning"
         if isinstance(state, dict) and state.get("state") == "pending_approval":
@@ -296,8 +341,7 @@ def report_lines(result, *, command=None, action=None, verbose=False):
                        "Local disconnect: " + ("confirmed" if state.get("local_disconnect_confirmed") else "unconfirmed"),
                        "Local identity invalidation: " + ("confirmed" if state.get("identity_invalidated") else "unconfirmed"),
                        "Local session file and registry retained. Verify enrollment or replacement with the same actor before reuse."]
-            if not (state.get("local_disconnect_confirmed") and state.get("identity_invalidated")):
-                role = "warning"
+            role = "success" if state.get("local_disconnect_confirmed") and state.get("identity_invalidated") else "warning"
     else:
         summary = describe(result)
     for key in ("outcome", "status", "operation_id", "run_id"):
