@@ -95,8 +95,8 @@ the failure. The apply result distinguishes whether journal changes were
 committed and reports actual removed counts.
 
 Confirmed, provider-rejected and known not-submitted operations expire from their last update;
-settled runs from their final recorded step completion. Retain all operations
-linked to a retained run; retain unfinished/unknown runs and pending or
+settled runs from their latest recorded step completion (including parallel steps).
+Retain all operations linked to a retained run; retain unfinished/unknown runs and pending or
 unknown operations irrespective of age. Unfinished/uncertain runs hold event,
 message-peer and artifact expiry because their caller-owned remaining
 plan can reference old cursors/files. Unresolved media intents protect

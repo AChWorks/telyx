@@ -18,6 +18,15 @@ from .bot_api import redact_json
 from .values import encode, digest
 
 
+# Confirmed native send families whose returned ordinary messages can
+# establish ownership. Retention uses the same families as live lookup.
+OUTGOING_SINGLE_ACTIONS = (
+    "send", "send_media", "send_payload", "poll_create", "scheduled_send",
+    "inline_result_send", "bot_start",
+)
+OUTGOING_MULTI_ACTIONS = ("send_album", "forward_messages", "quick_reply_send")
+
+
 def now():
     return datetime.now(timezone.utc).isoformat()
 
@@ -369,22 +378,25 @@ class Journal:
         if self.db.execute("SELECT 1 FROM owned_messages WHERE scope=? AND identity=? AND message_id=?",
                            (scope, encode(identity), message_id)).fetchone():
             return True
-        row = self.db.execute("""
+        single = ",".join("?" for _ in OUTGOING_SINGLE_ACTIONS)
+        multi = ",".join("?" for _ in OUTGOING_MULTI_ACTIONS)
+        row = self.db.execute(f"""
             SELECT 1 FROM operations
             WHERE scope=? AND outcome='confirmed' AND identity=?
               AND (
-                (json_extract(intent,'$.action') IN ('send','send_media','send_payload','poll_create','scheduled_send','inline_result_send','bot_start')
+                (json_extract(intent,'$.action') IN ({single})
                  OR (json_extract(intent,'$.action')='click'
                      AND json_extract(response,'$.result.button_action')='reply_text'))
                 AND json_extract(response,'$.result.message_id')=?
                 AND json_type(response,'$.result.outgoing')='true'
-                OR (json_extract(intent,'$.action') IN ('send_album','forward_messages','quick_reply_send')
+                OR (json_extract(intent,'$.action') IN ({multi})
                     AND EXISTS (SELECT 1 FROM json_each(response,'$.result.messages') m
                         WHERE json_extract(m.value,'$.message_id')=?
                           AND json_type(m.value,'$.outgoing')='true'))
               )
             LIMIT 1
-        """,(scope,encode(identity),message_id,message_id)).fetchone()
+        """,(scope,encode(identity),*OUTGOING_SINGLE_ACTIONS,message_id,
+              *OUTGOING_MULTI_ACTIONS,message_id)).fetchone()
         return row is not None
 
     def list_operations(self, scope, req, username, *, visible_intent=None, visible_record=None,

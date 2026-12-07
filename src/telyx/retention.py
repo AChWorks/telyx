@@ -14,7 +14,7 @@ from .config import FileLease, RetentionConfig, TelyxError, load_config, private
 from .models import DURABLE_OPERATIONS, FILE_MUTATIONS
 from .peers import identity_peer
 from .scenario import operation_id
-from .store import encode, digest
+from .store import encode, digest, OUTGOING_SINGLE_ACTIONS, OUTGOING_MULTI_ACTIONS
 from .recovery import Recovery
 
 
@@ -51,10 +51,14 @@ def plan_journal(db, policy, stamp):
                      or any(ops[op] not in ("confirmed", "provider_rejected", "not_submitted")
                             for op in linked if op in ops)
                      or any(record[4] in ("pending", "outcome_unknown", "local_effect_unknown") for record in records))
-        # created_at is not a completion time; an unknown completion is retained.
-        completion = records[-1][3] if records else None
-        if (not unsettled and run_cutoff is not None and completion is not None
-                and datetime.fromisoformat(completion) < datetime.fromisoformat(run_cutoff)):
+        # Parallel plan positions do not imply completion order. Retire
+        # from the latest known completion only when every record has one.
+        # created_at is not a completion time.
+        completion = None
+        if (not unsettled and run_cutoff is not None and records
+                and all(r[3] is not None for r in records)):
+            completion = max(datetime.fromisoformat(r[3]) for r in records)
+        if completion is not None and completion < datetime.fromisoformat(run_cutoff):
             expired_runs.append(run_id)
         else:
             protected_ops.update(linked)
@@ -195,7 +199,7 @@ def artifact_plan(state, policy, stamp, protected, hold):
     return result
 
 
-def preserve_ownership(db, row):
+def preserve_ownership(db, row, deleted_messages):
     """Minimal live authorization evidence, not historical content/replay."""
     _, scope, raw_identity, raw_intent, raw_response, outcome, _ = row
     if outcome != "confirmed" or raw_identity is None or raw_intent is None:
@@ -208,9 +212,9 @@ def preserve_ownership(db, row):
     result = response.get("result")
     if not isinstance(result, dict):
         return
-    if action in ("send_album", "forward_messages"):
+    if action in OUTGOING_MULTI_ACTIONS:
         messages = result.get("messages", [])
-    elif action in ("send", "send_media", "send_payload") or (
+    elif action in OUTGOING_SINGLE_ACTIONS or (
             action == "click" and result.get("button_action") == "reply_text"):
         messages = [result]
     else:
@@ -221,11 +225,7 @@ def preserve_ownership(db, row):
         message_id = message.get("message_id")
         if type(message_id) is not int or message_id <= 0:
             continue
-        if db.execute("""
-            SELECT 1 FROM operations WHERE scope=? AND identity=? AND outcome='confirmed'
-            AND json_extract(intent,'$.action')='delete_message'
-            AND json_extract(intent,'$.message_id')=?
-        """, (scope, raw_identity, message_id)).fetchone():
+        if (scope, raw_identity, message_id) in deleted_messages:
             continue
         db.execute("INSERT OR IGNORE INTO owned_messages VALUES (?,?,?)",
                    (scope, raw_identity, message_id))
@@ -303,11 +303,20 @@ def cleanup(state, *, apply=False, stamp=None, expected_preview=None):
                 prefix = "epoch:" + uuid4().hex + ":"
                 db.execute("INSERT OR REPLACE INTO retention_epoch VALUES (1,?)", (prefix,))
                 report["new_id_prefix"] = prefix
-            for op_id, _ in expired_ops:
-                row = db.execute(
-                    "SELECT id,scope,identity,intent,response,outcome,updated_at FROM operations WHERE id=?",
-                    (op_id,)).fetchone()
-                preserve_ownership(db, row)
+            if expired_ops:
+                # Evaluate confirmed deletions once against the same
+                # pre-retirement snapshot. Per-message queries repeatedly
+                # scanned retained operations in busy group/channel scopes.
+                deleted_messages = set(db.execute("""
+                    SELECT scope,identity,json_extract(intent,'$.message_id')
+                    FROM operations WHERE outcome='confirmed'
+                    AND json_extract(intent,'$.action')='delete_message'
+                """))
+                for op_id, _ in expired_ops:
+                    row = db.execute(
+                        "SELECT id,scope,identity,intent,response,outcome,updated_at FROM operations WHERE id=?",
+                        (op_id,)).fetchone()
+                    preserve_ownership(db, row, deleted_messages)
             db.executemany("DELETE FROM operations WHERE id=?", [(row[0],) for row in expired_ops])
             for run_id in runs:
                 db.execute("DELETE FROM scenario_steps WHERE run_id=?", (run_id,))

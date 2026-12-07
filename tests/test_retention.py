@@ -187,6 +187,37 @@ class RetentionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue((await self.core.dispatch("scenario_run", new_plan))["ok"])
         self.assertEqual(self.core.sessions["alice"].sent, [])
 
+    async def test_parallel_run_expires_from_latest_completion_not_plan_position(self):
+        plan = {"run_id": "parallel-retention", "steps": [
+            {"id": "slow", "action": "send", "scope": SCOPE, "args": {"text": "slow"},
+             "parallel_group": "both"},
+            {"id": "fast", "action": "send", "scope": {"network": "test", "account": "bob", "target": "probe"},
+             "args": {"text": "fast"}, "parallel_group": "both"}]}
+        result = await self.core.dispatch("scenario_run", plan)
+        self.assertTrue(result["ok"], result)
+        # A parallel step at a lower position can finish last. Model the
+        # retention boundary without waiting for the configured lifetime.
+        with self.core.journal.db as db:
+            db.execute("UPDATE operations SET updated_at=?", (OLD,))
+            db.execute("UPDATE scenario_steps SET record=json_set(record,'$.completed_at',?) WHERE step_id='slow'", (FRESH,))
+            db.execute("UPDATE scenario_steps SET record=json_set(record,'$.completed_at',?) WHERE step_id='fast'", (OLD,))
+        await self.stop()
+        preview = cleanup(self.state, stamp=STAMP)
+        self.assertEqual(preview["result"]["scenarios"], 0)
+        self.assertEqual(preview["result"]["operations"], 0)
+        retained = cleanup(self.state, stamp=STAMP, apply=True)
+        self.assertFalse(retained["result"]["replay_generation_will_change"])
+        await self.restart()
+        replay = await self.core.dispatch("scenario_run", plan)
+        self.assertTrue(replay["ok"], replay)
+        self.assertEqual([step["id"] for step in replay["steps"]], ["slow", "fast"])
+        self.assertEqual(self.core.sessions["alice"].sent, [])
+        self.assertEqual(self.core.sessions["bob"].sent, [])
+        await self.stop()
+        retired = cleanup(self.state, stamp=STAMP + timedelta(days=100), apply=True)
+        self.assertEqual(retired["result"]["scenarios"], 1)
+        self.assertEqual(retired["result"]["operations"], 2)
+
     async def test_locator_unlink_failure_does_not_strand_retired_evidence(self):
         original = await self.core.dispatch("send", send("old"))
         with self.core.journal.db:

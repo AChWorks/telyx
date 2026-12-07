@@ -150,6 +150,67 @@ class ContextTests(ContextFixture, unittest.IsolatedAsyncioTestCase):
         self.assertTrue(deleted["ok"],deleted)
         self.assertEqual(self.core.journal.db.execute("SELECT count(*) FROM owned_messages").fetchone()[0],0)
 
+    async def test_retirement_preserves_existing_native_outgoing_ownership_families(self):
+        from datetime import datetime, timezone, timedelta
+        from telyx.retention import cleanup
+
+        journal = self.core.journal
+        # Synthetic confirmed provider-boundary results, matching the
+        # existing native projection. No actual Telegram operation.
+        for alias, action, mid in (
+                ("channel", "poll_create", 81),
+                ("channel", "scheduled_send", 82),
+                ("channel", "inline_result_send", 83),
+                ("group", "bot_start", 84)):
+            self.assertTrue((await self.call(alias, "identity"))["ok"])
+            scope = encode(["main", "alice", alias])
+            op = "native-" + action
+            journal.begin(op, scope, op, {"action": action})
+            journal.finish(op, {"ok": True, "outcome": "confirmed",
+                                "result": {"message_id": mid, "outgoing": True}})
+            self.assertTrue(journal.has_confirmed_send(scope, mid), action)
+
+        scope = encode(["main", "alice", "channel"])
+        for op, action, mid, outgoing, outcome in (
+                ("incoming", "poll_create", 91, False, "confirmed"),
+                ("unknown", "poll_create", 92, True, "outcome_unknown"),
+                ("deleted-send", "scheduled_send", 93, True, "confirmed"),
+                ("delete", "delete_message", 93, True, "confirmed"),
+                ("retired-send", "poll_create", 94, True, "confirmed"),
+                ("retained-delete", "delete_message", 94, True, "confirmed")):
+            journal.begin(op, scope, op, {"action": action, "message_id": mid})
+            journal.finish(op, {"ok": outcome == "confirmed", "outcome": outcome,
+                                "result": {"message_id": mid, "outgoing": outgoing}})
+        # The same message number in another scope must not erase proof.
+        other = encode(["main", "alice", "group"])
+        journal.begin("other-delete", other, "other-delete", {"action": "delete_message", "message_id": 81})
+        journal.finish("other-delete", {"ok": True, "outcome": "confirmed", "result": {"message_id": 81}})
+        stamp = datetime.now(timezone.utc)
+        with journal.db:
+            journal.db.execute("UPDATE operations SET updated_at=? WHERE id!='retained-delete'",
+                               ((stamp-timedelta(days=100)).isoformat(),))
+        await self.core.close()
+        result = cleanup(self.state, apply=True, stamp=stamp)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["result"]["operations"], 9)
+        self.core = Core(self.state, adapter=NativeContextSession)
+        self.session = self.core.sessions["alice"]
+        self.client = self.session.fake
+        for alias, mid in (("channel", 81), ("channel", 82), ("channel", 83), ("group", 84)):
+            self.assertTrue(self.core.journal.has_confirmed_send(encode(["main", "alice", alias]), mid), mid)
+        for mid in (91, 92, 93, 94):
+            self.assertFalse(self.core.journal.has_confirmed_send(scope, mid), mid)
+        self.assertFalse(self.core.journal.has_confirmed_send(encode(["main", "alice", "group"]), 81))
+        # Retained proof enables the same exact native readback and edit
+        # after retirement as before retirement.
+        post = native_message(CHANNEL, mid=81, sender=types.PeerChannel(CHANNEL.id))
+        self.client.get_messages.return_value = post
+        self.client.edit_message.return_value = native_message(CHANNEL, mid=81,
+            sender=types.PeerChannel(CHANNEL.id), text="changed")
+        edited = await self.call("channel", "edit_message", operation_id=result["result"]["new_id_prefix"]+"edit",
+                                 message_id=81, text="changed")
+        self.assertTrue(edited["ok"], edited)
+
     async def test_distinct_deletion_namespaces_and_group_reply(self):
         for alias, entity in (("probe",BOT),("group",GROUP),("channel",CHANNEL),("supergroup",SUPERGROUP)):
             self.assertTrue((await self.call(alias,"identity"))["ok"])
