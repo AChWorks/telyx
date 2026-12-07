@@ -75,6 +75,8 @@ class Terminal:
         self.color = self.fullscreen and "NO_COLOR" not in self.env
         self.size = size or (lambda: shutil.get_terminal_size((80, 24)))
         self.lines_written = 0
+        self.context = ""
+        self.last_title = None
 
     @property
     def width(self):
@@ -85,6 +87,8 @@ class Terminal:
         self.stdout.flush()
 
     def line(self, value="", role=None):
+        if role == "title":
+            self.last_title = safe_text(value)
         for line in wrap(value, self.width):
             if self.color and role in self.colors:
                 line = "\x1b[" + self.colors[role] + "m" + line + "\x1b[0m"
@@ -107,9 +111,11 @@ class Terminal:
         else:
             self.line()
         self.lines_written = 0
+        self.last_title = None
 
     def read(self, prompt):
-        self.line(prompt, "title")
+        if prompt:
+            self.line(prompt, "title")
         self.raw("> ")
         try:
             value = self.stdin.readline()
@@ -121,74 +127,226 @@ class Terminal:
         self.lines_written += 1
         return value.removesuffix("\n").removesuffix("\r")
 
-    def ask(self, prompt, validate=lambda value: value, *, allow_empty=False, cancel=True):
+    def height(self, value):
+        return len(list(wrap(value, self.width)))
+
+    def ask(self, prompt, validate=lambda value: value, *, allow_empty=False, cancel=True, empty_label="empty text"):
+        suffix = (f" (Enter for {empty_label}; Ctrl+C to cancel)" if allow_empty else
+                  " (Enter to cancel)" if cancel else " (Ctrl+C to cancel)")
+        full_prompt = prompt + suffix
+        error = None
         while True:
+            current = full_prompt
+            if self.fullscreen:
+                rows = self.size().lines
+                needed = self.height(current) + 1 + (self.height(error) if error else 0)
+                if error or self.lines_written + needed > rows:
+                    self.clear()
+                if self.lines_written == 0:
+                    context_rows = self.height(self.context) if self.context else 0
+                    if needed + context_rows > rows:
+                        if error:
+                            self.diagnostic("Correct input", [(error, "error")])
+                            error = None
+                            needed = self.height(current) + 1
+                        if needed + context_rows > rows:
+                            # Long field descriptions or aliases remain
+                            # readable without imposing an input-length cap.
+                            if not self.show("Input field", ([self.context] if self.context else []) + [current], cancel=True):
+                                raise Back()
+                            self.clear()
+                            current = "Enter value" + suffix
+                            if self.height(current) + 1 > rows:
+                                current = "Enter value"
+                        elif self.context:
+                            self.line(self.context, "muted")
+                    elif self.context:
+                        self.line(self.context, "muted")
+            if error:
+                self.line(error, "error")
+                error = None
+            value = self.read(current)
+            if not value and cancel and not allow_empty:
+                raise Back()
             try:
-                value = self.read(prompt + (" (Enter to cancel)" if cancel else ""))
-                if not value and cancel and not allow_empty:
-                    raise Back()
                 if not value and not allow_empty:
                     raise ValueError("A value is required.")
                 return validate(value)
             except ValueError as exc:
-                self.line(str(exc), "error")
+                error = str(exc)
 
-    def choice(self, options, *, back="Back", prompt="Choose an option", redraw=None, search=None):
+    def guidance(self, title, lines):
+        """Present guidance without overflowing an active compact frame."""
+        lines = list(lines)
+        if not lines:
+            return
+        if self.fullscreen and self.lines_written + sum(self.height(line) for line, _ in lines) + 2 > self.size().lines:
+            self.diagnostic(title, lines)
+        else:
+            for line, role in lines:
+                self.line(line, role)
+
+    def diagnostic(self, title, lines):
+        """Keep actionable details readable before returning to a draft."""
+        if self.fullscreen:
+            self.show(title, ([(self.context, "muted")] if self.context else []) + list(lines))
+            self.clear()
+        else:
+            for item in lines:
+                line, role = item if isinstance(item, tuple) else (item, None)
+                self.line(line, role)
+
+    def confirm(self, prompt, preview=()):
+        """One decision, with the exact reviewed intent retained on every redraw."""
+        try:
+            return self.choice(["Apply", "Cancel"], prompt=prompt, preview=tuple(preview)) == 0
+        except Back:
+            return False
+
+    def choice(self, options, *, back="Back", prompt="Choose an option", redraw=None, search=None,
+               search_labels=None, preview=None):
+        """Return the original index; separate search labels follow visible choices."""
         if not options:
             self.line("There are no available choices.", "warning")
             raise Back()
         offset = 0
         previous = []
-        while True:
-            # Short terminals and long account/target lists need paging, not
-            # truncated aliases or hidden choices. Keep their global indices.
-            budget = self.size().lines - self.lines_written - 5 - int(search is not None)
-            if self.fullscreen and budget < 2:
+        notice = None
+        def menu_title():
+            suffix = " | " + self.context
+            return prompt[:-len(suffix)] if self.context and prompt.endswith(suffix) else prompt
+
+        def heading():
+            if preview is not None:
+                return  # The complete preview is rendered by the next iteration.
+            if redraw is not None:
+                redraw()
+            else:
                 self.clear()
-                self.line("Telyx | " + prompt, "title")
-                budget = max(1, self.size().lines - self.lines_written - 5 - int(search is not None))
-            end = len(options)
+
+        if preview is not None and not self.fullscreen:
+            for line, role in preview:
+                self.line(line, role)
+        while True:
+            labels = [f" {index+1:>2}. {label}" for index, label in enumerate(options)]
+            # On short screens preserve context, not duplicate branding, prompt
+            # and separators. Account/target names are never clipped.
+            compact = self.fullscreen and (self.size().lines <= 14 or self.width <= 42)
+            paging = self.fullscreen and len(labels) > 1
+            if compact:
+                footer = "0 " + back
+                if search is not None:
+                    footer += " | s Find"
+                if paging:
+                    footer += " | n/p"
+            else:
+                footer = f"  0. {back}"
+                if search is not None:
+                    footer = "  s: Find an action\n" + footer
+            height = self.height
+            indicator = (f"Showing {len(options)}-{len(options)}/{len(options)}" if compact else
+                         f"Showing {len(options)}-{len(options)} of {len(options)} | n: next  p: previous")
+            reserve = height(footer) + 1 + (height(indicator) if paging else 0)
+            title = menu_title()
+            context = self.context if self.context and self.context not in title else ""
+            notice_rows = height(notice[0]) if notice else 0
+            titled = self.last_title in (title, "Telyx | " + title, prompt)
             if self.fullscreen:
+                if preview is not None:
+                    reviewed = [(title, "title")] + ([(context, "muted")] if context else []) + list(preview)
+                    needed = sum(height(line) for line, _ in reviewed) + sum(height(label) for label in labels) + height(footer) + 1 + notice_rows
+                    self.clear()
+                    if needed > self.size().lines:
+                        # A compact review is paged anew after invalid input.
+                        # No decision is offered until the reviewed intent has
+                        # been displayed; there is still only one Apply.
+                        if not self.show("Review action", ([notice] if notice else []) + reviewed, cancel=True):
+                            raise Back()
+                        notice = None
+                        notice_rows = 0
+                        self.clear()
+                        self.line("Apply reviewed action?", "title")
+                        if context and self.lines_written + height(context) + sum(height(label) for label in labels) + height(footer) + 1 <= self.size().lines:
+                            self.line(context, "muted")
+                    else:
+                        for line, role in reviewed:
+                            self.line(line, role)
+                    reserve = height(footer) + 1
+                else:
+                    needed = reserve + notice_rows + (0 if titled else height(title)) + height(labels[offset])
+                    if not self.lines_written and context:
+                        needed += height(context)
+                    if self.lines_written + needed > self.size().lines:
+                        self.clear()
+                        minimal = [(title, "title")] + ([(context, "muted")] if context else [])
+                        if sum(height(line) for line, _ in minimal) + reserve + notice_rows + height(labels[offset]) > self.size().lines:
+                            # Preserve long scope/title or errors on a readable
+                            # page instead of silently clipping an identity.
+                            if not self.show("Menu context", ([notice] if notice else []) + minimal, cancel=True):
+                                raise Back()
+                            notice = None
+                            notice_rows = 0
+                            self.clear()
+                            if 1 + reserve + height(labels[offset]) <= self.size().lines:
+                                self.line("Select action", "title")
+                        else:
+                            for line, role in minimal:
+                                self.line(line, role)
+                    elif not titled:
+                        self.line(title, "title")
+                        if self.lines_written == height(title) and context:
+                            self.line(context, "muted")
+            if notice:
+                self.line(*notice)
+                notice = None
+            budget = max(1, self.size().lines - self.lines_written - reserve)
+            end = len(options)
+            if self.fullscreen and height(labels[offset]) > budget:
+                if not self.show("Review option", ([(context, "muted")] if context else []) +
+                                 [(labels[offset], None)], cancel=True):
+                    raise Back()
+                self.clear()
+                labels[offset] = f" {offset+1:>2}. Reviewed option"
+                end = offset + 1
+            elif self.fullscreen:
                 end, used = offset, 0
                 while end < len(options):
-                    height = len(list(wrap(f" {end+1:>2}. {options[end]}", self.width)))
-                    if used + height > max(1, budget) and end > offset:
+                    rows = height(labels[end])
+                    if used + rows > budget and end > offset:
                         break
-                    used += height
+                    used += rows
                     end += 1
-            for index in range(offset, end):
-                self.line(f" {index+1:>2}. {options[index]}")
+            for label in labels[offset:end]:
+                self.line(label)
             if offset or end < len(options):
-                self.line(f"Showing {offset+1}-{end} of {len(options)} | n: next  p: previous", "muted")
-            if search is not None:
-                self.line("  s: Find an action", "muted")
-            self.line(f"  0. {back}", "muted")
+                if compact:
+                    self.line(f"Showing {offset+1}-{end}/{len(options)}", "muted")
+                else:
+                    self.line(f"Showing {offset+1}-{end} of {len(options)} | n: next  p: previous", "muted")
+            self.line(footer, "muted")
             while True:
-                value = self.read(prompt).strip()
+                value = self.read("" if self.fullscreen else prompt).strip()
                 if value == "0":
                     raise Back()
                 if value.casefold() == "s" and search is not None:
-                    no_matches = False
                     try:
                         query = self.ask("Find an action (name or task words)")
                         indices = search(query)
                         if indices:
                             self.clear()
-                            self.line("Telyx | " + prompt, "title")
-                            selected = self.choice([options[i] for i in indices],
+                            if not self.fullscreen:
+                                self.line("Matching actions", "title")
+                                if self.context:
+                                    self.line(self.context, "muted")
+                            choices = options if search_labels is None else search_labels
+                            selected = self.choice([choices[i] for i in indices],
                                                    back="Back to all actions",
-                                                   prompt="Matching actions | " + prompt)
-                            return indices[selected]
-                        no_matches = True
+                                                   prompt="Matching actions | " + menu_title())
+                            return indices[selected] + (len(options) if search_labels is not None else 0)
+                        notice = ("No matching actions. Try shorter task words.", "warning")
                     except Back:
                         pass
-                    if redraw is not None:
-                        redraw()
-                    else:
-                        self.clear()
-                        self.line("Telyx | " + prompt, "title")
-                    if no_matches:
-                        self.line("No matching actions. Try shorter task words.", "warning")
+                    heading()
                     break
                 if value.casefold() in ("n", "p") and (offset or end < len(options)):
                     if value.casefold() == "n" and end < len(options):
@@ -197,13 +355,8 @@ class Terminal:
                     elif value.casefold() == "p" and previous:
                         offset = previous.pop()
                     else:
-                        self.line("No more choices in that direction.", "warning")
-                        continue
-                    if redraw is not None:
-                        redraw()
-                    else:
-                        self.clear()
-                        self.line("Telyx | " + prompt, "title")
+                        notice = ("No more choices in that direction.", "warning")
+                    heading()
                     break
                 try:
                     index = int(value)
@@ -211,7 +364,12 @@ class Terminal:
                         return index - 1
                 except ValueError:
                     pass
-                self.line(f"Invalid choice. Enter 1-{len(options)}, or 0 to {back.lower()}.", "error")
+                error = (f"Invalid choice. Use 1-{len(options)} or 0.", "error")
+                if self.fullscreen:
+                    notice = error
+                    heading()
+                    break
+                self.line(*error)
 
     def secret(self, prompt, *, echo=False):
         if not (self.stdin.isatty() and self.stdout.isatty()):
@@ -328,7 +486,7 @@ class Terminal:
     def pause(self):
         self.read("Press Enter to return")
 
-    def show(self, title, lines):
+    def show(self, title, lines, *, cancel=False):
         """Paginate only the display; preserve all returned evidence."""
         content = []
         for item in lines:
@@ -336,17 +494,29 @@ class Terminal:
             content.extend((part, role) for part in wrap(line, self.width))
         if not content:
             content = [("No records returned.", "muted")]
+        heading = "Telyx | " + title
+        if self.fullscreen and self.height(heading) + 4 > self.size().lines:
+            content = [(line, "title") for line in wrap(heading, self.width)] + content
+            heading = "Details"
         index = 0
         while index < len(content):
             self.clear()
-            self.line("Telyx | " + title, "title")
-            self.line("-" * min(self.width, 72), "muted")
-            capacity = max(1, self.size().lines - self.lines_written - 4) if self.fullscreen else len(content)
+            self.line(heading, "title")
+            compact = self.fullscreen and (self.size().lines <= 14 or self.width <= 42)
+            if not compact:
+                self.line("-" * min(self.width, 72), "muted")
+            more = f"More ({len(content)}/{len(content)}) Enter/0" if compact else f"More ({len(content)}/{len(content)} lines). Enter to continue; 0 to return"
+            last = "Enter: continue | 0: cancel" if cancel else "Press Enter to return"
+            reserve = max(len(list(wrap(more, self.width))), len(list(wrap(last, self.width)))) + 1
+            capacity = max(1, self.size().lines - self.lines_written - reserve) if self.fullscreen else len(content)
             for line, role in content[index:index+capacity]:
                 self.line(line, role)
             index += capacity
             if index < len(content):
-                if self.read(f"More ({index}/{len(content)} lines). Enter to continue; 0 to return") == "0":
+                if self.read(f"More ({index}/{len(content)}) Enter/0" if compact else f"More ({index}/{len(content)} lines). Enter to continue; 0 to return") == "0":
+                    return False
+            elif cancel:
+                if self.read("Enter: continue | 0: cancel") == "0":
                     return False
             else:
                 self.pause()

@@ -31,17 +31,48 @@ def scripted(text, *, tty=False, columns=80, rows=24, env=None):
     return terminal, output
 
 
-def pty_run(command, *, columns=80, env=None, timeout=15):
-    """Actual stdout PTY with noninteractive stdin; no real service needed."""
+
+def interactive_script(values, *, columns=80, rows=24):
+    """Drive real fullscreen rendering, advancing only explicit read-only pages.
+
+    Each input frame is captured before acknowledgement or the next scripted
+    choice. An unexpected choice consumes a value and exposes the mismatch.
+    """
+    output = TTY()
+    frames = []
+    terminal = None
+
+    class PagedInput(TTY):
+        def readline(self, *args):
+            frame = output.getvalue().split("\x1b[2J\x1b[H")[-1]
+            frames.append(frame)
+            if terminal.lines_written + 1 > rows:
+                raise AssertionError(f"Active frame exceeds {rows} rows: {frame!r}")
+            title = terminal.last_title or ""
+            if title.startswith("More (") or title in (
+                    "Press Enter to return", "Enter: continue | 0: cancel"):
+                return "\n"
+            return super().readline(*args)
+
+    terminal = Terminal(PagedInput("\n".join(values) + "\n"), output,
+                        env={"TERM": "xterm", "NO_COLOR": "1"},
+                        size=lambda: os.terminal_size((columns, rows)))
+    return terminal, output, frames
+
+
+def pty_run(command, *, columns=80, rows=24, env=None, timeout=15, input_text=None):
+    """Actual PTY; optionally supply scripted interactive input."""
     master, slave = pty.openpty()
     process = None
     data = bytearray()
     try:
-        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, columns, 0, 0))
-        process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=slave,
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
+        process = subprocess.Popen(command, stdin=subprocess.DEVNULL if input_text is None else slave, stdout=slave,
                                    stderr=slave, env=env, start_new_session=True)
         os.close(slave)
         slave = None
+        if input_text is not None:
+            os.write(master, input_text.encode())
         deadline = time.monotonic() + timeout
         while True:
             remaining = deadline - time.monotonic()

@@ -153,6 +153,7 @@ class ManagementMenu:
         op, t = self.op, self.t
         baseline = op.read_registry()
         alias, account = self.select_account(baseline)
+        t.context = f"{account['network']} / {alias}"
         t.line(f"Account: {alias} ({account['network']})", "title")
         grant = account.get("ai_access")
         t.line("AI access: " + (grant["mode"].replace("_", " ").title() if grant

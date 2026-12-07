@@ -320,16 +320,23 @@ class Lifecycle:
             raise TelyxError("bot_token_identity_mismatch")
         return bot
 
-    async def verified_bot(self, api, target, expected_id=None):
-        bot = await self.verified_bot_info(api, target, expected_id)
-        return {"bot_id": bot["id"], "username": bot["username"]}
+    @staticmethod
+    def bot_reference(info):
+        return {"bot_id": info["id"], "username": info["username"]}
 
-    async def existing(self, req, session):
+    async def verified_bot(self, api, target, expected_id=None):
+        return self.bot_reference(await self.verified_bot_info(api, target, expected_id))
+
+    async def existing_info(self, req, session):
         identity = await session.identity(req.target)
         token = read_token(self.token_path(req))
         api = self.client(token, req)
-        bot = await self.verified_bot(api, self.target(req), identity["bot_id"])
-        return token, api, bot
+        info = await self.verified_bot_info(api, self.target(req), identity["bot_id"])
+        return token, api, info
+
+    async def existing(self, req, session):
+        token, api, info = await self.existing_info(req, session)
+        return token, api, self.bot_reference(info)
 
     def account_lock(self, req, session):
         return self.account_locks.setdefault((req.network, session.user_id), asyncio.Lock())
@@ -372,14 +379,18 @@ class Lifecycle:
         authorize = self.core.route_authorizer(req, "bot_inspect")
         async with account_lock, bot_lock:
             authorize()
-            token, api, bot = await self.existing(req, session)
+            token, api, info = await self.existing_info(req, session)
+            bot = self.bot_reference(info)
             authorize()
             keys = (req.setting,) if req.setting is not None else LEGACY_SETTINGS
             settings = {}
             for key in keys:
                 authorize()
-                observed = await self.read_setting(api, key, setting_params(req, key, session.user_id),
-                                                   req=req, bot=bot)
+                # The verified getMe is itself the native features snapshot.
+                # Never reuse it for a later request or mutation readback.
+                observed = (read_value(key, info) if key == "features" else
+                            await self.read_setting(api, key, setting_params(req, key, session.user_id),
+                                                    req=req, bot=bot))
                 settings[key] = public_setting(key, observed)
             authorize()
             result = {**bot, "settings": settings, "language_code": req.language_code}

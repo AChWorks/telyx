@@ -42,7 +42,23 @@ if (( EUID == 0 )); then
     export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
     unset PYTHONPATH PYTHONHOME
 fi
-command -v git >/dev/null || fail "Install Git using your distribution, then rerun."
+if ! command -v git >/dev/null; then
+    if command -v apt-get >/dev/null && command -v dpkg-query >/dev/null && [[ -t 0 && -t 1 ]]; then
+        if [[ "$(dpkg-query -W -f='${Status}' git 2>/dev/null || true)" == "install ok installed" ]]; then
+            fail "Git is installed but unavailable on PATH. Repair its setup, then rerun."
+        fi
+        printf 'Missing system package: git\n'
+        printf 'Install this package with APT? [y/N] '
+        read -r answer || fail "Installation cancelled."
+        [[ "$answer" == [yY] || "$answer" == [yY][eE][sS] ]] || fail "Installation cancelled; no system packages changed."
+        if ((EUID == 0)); then elevate=(); else command -v sudo >/dev/null || fail "Install Git as an administrator, then rerun."; elevate=(sudo); fi
+        "${elevate[@]}" apt-get install --no-install-recommends --no-upgrade git ||
+            fail "APT could not install Git. Check the package manager output; no automatic index refresh or OS upgrade was attempted."
+        command -v git >/dev/null || fail "Git is still unavailable. Check PATH and the installation, then rerun."
+    else
+        fail "Install Git using your distribution, then rerun. No system changes were made."
+    fi
+fi
 # Git hooks and callers may export repository-local paths. The temporary
 # checkout must be independent of that repository, index and object store.
 # Keep normal user/system Git configuration, including proxies and mirrors.

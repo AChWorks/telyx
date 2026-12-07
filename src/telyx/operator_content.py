@@ -60,14 +60,16 @@ class ContentMenu:
         model=models[index]
         schema = model.model_json_schema()
         names = list(schema["properties"])
+        from .config import TelyxError
+        from .diagnostic import validation_issues
+        def validate(args):
+            try:
+                model.model_validate(args)
+            except ValidationError as exc:
+                raise TelyxError("invalid_request", issues=validation_issues(exc, model)) from None
         value = GuidedValues(t, schema).fields(names, set(schema.get("required",[])),
-                    initial={"kind":kinds[index]}, title="Optional test data fields")
-        try:
-            value = model.model_validate(value).model_dump(exclude_none=True)
-        except ValidationError:
-            t.line("Invalid native payload values. Check the supplied test data.", "error")
-            t.pause()
-            return
+                    initial={"kind":kinds[index]}, title="Optional test data fields", validate=validate)
+        value = model.model_validate(value).model_dump(exclude_none=True)
         payload = {"payload":value,**self.op.topic_arguments()}
         if button:
             payload["button"] = {k:button[k] for k in ("message_id","row","column","button_key")}

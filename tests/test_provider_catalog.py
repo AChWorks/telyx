@@ -273,6 +273,29 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(search_entries("device_read_state",entries),["writer"])
         self.assertEqual(search_entries("unrelated xyz",entries),[])
 
+    def test_method_schema_reuses_the_existing_model_cache_and_isolates_callers(self):
+        from unittest.mock import patch
+        from telyx.surface import _discovery_schema
+        # Pick multiple contracts with the same model, just as MCP's full
+        # tool registration does. Clear the cache only around this test.
+        first = PUBLIC_METHODS["story_read"]
+        second = PUBLIC_METHODS["story_views_read"]
+        self.assertIs(first.model, second.model)
+        _discovery_schema.cache_clear()
+        try:
+            with patch.object(first.model, "model_json_schema",
+                              wraps=first.model.model_json_schema) as generate:
+                a = method_schema(first)
+                expected = method_schema(second)
+                a["properties"].clear()
+                direct = describe_methods(Capabilities(method="story_read", include_schema=True), {})
+                self.assertEqual(direct["actions"][0]["input_schema"], expected)
+                self.assertEqual(generate.call_count, 1)
+                self.assertEqual(method_schema(first), expected)
+                self.assertTrue(expected["properties"])
+        finally:
+            _discovery_schema.cache_clear()
+
     def test_discovery_schema_cache_preserves_independent_results(self):
         request=Capabilities(method="send",include_schema=True)
         first=describe_methods(request,{})

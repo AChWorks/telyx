@@ -8,6 +8,8 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import shutil
+from fixture_terminal import pty_run
 import tempfile
 import unittest
 
@@ -74,6 +76,53 @@ class BootstrapTests(unittest.TestCase):
         self.assertEqual(list(self.scratch.iterdir()), [],
                          "bootstrap must remove its temporary checkout")
         return result
+
+    @unittest.skipIf(os.getuid() == 0, "Fake PATH fixture requires a non-root account")
+    def test_missing_git_consent_failure_success_and_reuse(self):
+        # Only isolated executable doubles are on PATH. No actual APT/sudo.
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        for name in ("bash", "python3", "mktemp", "rm", "ln", "git-upload-pack"):
+            (bin_dir / name).symlink_to(shutil.which(name))
+        apt_log = self.root / "apt.log"
+        env = {**self.env, "PATH": str(bin_dir), "APT_LOG": str(apt_log),
+               "REAL_GIT": shutil.which("git"), "FAKE_BIN": str(bin_dir)}
+        def executable(name, source):
+            path = bin_dir / name
+            path.write_text("#!/bin/bash\n" + source)
+            path.chmod(0o700)
+        executable("sudo", 'exec "$@"\n')
+        executable("dpkg-query", 'if [[ "${GIT_INSTALLED:-}" == 1 ]]; then printf "install ok installed"; else exit 1; fi\n')
+        executable("apt-get", 'printf "%s\\n" "$@" > "$APT_LOG"\n'
+                   '[[ "${APT_FAIL:-}" != 1 ]] || exit 7\n'
+                   'ln -s "$REAL_GIT" "$FAKE_BIN/git"\n')
+        cmd = ["/bin/bash", str(ROOT / "bootstrap.sh"), "--revision", self.first, "--no-menu"]
+        # Headless cannot elevate, installed-but-unusable must not reinstall.
+        headless = subprocess.run(cmd, env=env, capture_output=True, text=True)
+        self.assertNotEqual(headless.returncode, 0)
+        self.assertIn("No system changes", headless.stderr)
+        status, out = pty_run(cmd, env={**env, "GIT_INSTALLED": "1"}, input_text="y\n")
+        self.assertNotEqual(status, 0)
+        self.assertIn("installed but unavailable", out)
+        status, out = pty_run(cmd, env=env, input_text="n\n")
+        self.assertNotEqual(status, 0)
+        self.assertIn("no system packages changed", out)
+        self.assertFalse(apt_log.exists())
+        status, out = pty_run(cmd, env={**env, "APT_FAIL": "1"}, input_text="y\n")
+        self.assertNotEqual(status, 0)
+        self.assertIn("APT could not install Git", out)
+        self.assertEqual(apt_log.read_text().splitlines(), ["install", "--no-install-recommends", "--no-upgrade", "git"])
+        self.assertFalse(self.result.exists())
+        apt_log.unlink()
+        status, out = pty_run(cmd, env=env, input_text="y\n")
+        self.assertEqual(status, 0, out)
+        self.assertTrue(self.result.exists())
+        self.assertEqual(apt_log.read_text().splitlines(), ["install", "--no-install-recommends", "--no-upgrade", "git"])
+        apt_log.unlink()
+        status, out = pty_run(cmd, env=env, input_text="n\n")
+        self.assertEqual(status, 0, out)
+        self.assertFalse(apt_log.exists())
+        self.assertEqual(list(self.scratch.iterdir()), [])
 
     def test_exact_older_commit_and_default_environment(self):
         result = self.bootstrap("--revision", self.first, "--no-menu")

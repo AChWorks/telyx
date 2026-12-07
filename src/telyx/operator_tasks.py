@@ -4,7 +4,6 @@
 # Additional attribution terms: see NOTICE.
 
 """Task-oriented native management over the existing typed Core contracts."""
-from pathlib import Path
 from pydantic import ValidationError
 
 from .config import TelyxError
@@ -45,6 +44,7 @@ PROFILE = (
     ("Read Stars balance","account_stars_balance"),("Read Stars transactions","account_stars_transactions"),
     ("Read Stars subscriptions","account_stars_subscriptions"),("Read Stars top-up options","account_stars_topup_options"),
     ("Read Premium gift options","account_premium_gift_options"),("Read Star gifts catalog","account_star_gifts_catalog"),
+    ("List owned / received Star gifts","account_star_gifts_inventory"),
     ("List native message effects","account_message_effects_list"),
 )
 CONTACTS = (
@@ -178,6 +178,7 @@ INTERACTIONS = (
     ("Send album with native delivery options","send_album"),
     ("Send payload with native delivery options","send_payload"),
     ("Read message receipts","message_read_receipts"),
+    ("Read paid-message Stars revenue","paid_message_revenue_read"),
     ("Delete exact messages as administrator","message_moderate_delete"),
 )
 DIALOG = (
@@ -205,6 +206,9 @@ THREAD_DIALOG = (
 # mutations have one submit step, not a new delegated-API approval boundary.
 BOT_ACTOR = (
     ("Verify acting bot","bot_actor_identity"),
+    ("Read bot Stars balance","bot_actor_stars_balance"),
+    ("List bot Stars transactions","bot_actor_stars_transactions"),
+    ("Inspect captured paid-media purchase","bot_actor_paid_media_purchase_read"),
     ("Read destination chat","bot_actor_chat_read"),
     ("Read chat member rights","bot_actor_member_read"),
     ("Read pending updates (no acknowledgement)","bot_actor_updates_peek"),
@@ -217,6 +221,7 @@ BOT_ACTOR = (
     ("Stop bot live location","bot_actor_live_location_stop"),
     ("Send media as bot","bot_actor_send_media"),
     ("Send media album as bot","bot_actor_send_album"),
+    ("Send priced photo / video","bot_actor_paid_media_send"),
     ("Replace exact message media","bot_actor_edit_media"),
     ("Edit exact bot message","bot_actor_edit"),
     ("Delete exact bot message","bot_actor_delete"),
@@ -273,6 +278,7 @@ CONSEQUENCES = {
     "story_record_view":"Record a native view of the exact story after viewing; do not use as a passive read.",
     "bot_actor_updates_ack":"Acknowledge this exact captured queue prefix in Telegram. Captured Journal events remain. Use only when you own polling.",
     "bot_actor_delete":"Delete the selected native Bot API message in the specified chat.",
+    "bot_actor_paid_media_send":"Send real paid media to the selected chat at the explicit Stars price. Acknowledgement does not confirm purchase or settlement.",
     "bot_actor_ephemeral_delete":"Delete the selected native ephemeral message for its exact chat and receiver.",
     "bot_actor_topic_action":"Apply the selected native topic action; Delete removes the selected topic and its messages.",
     "bot_actor_business_message_delete":"Delete the exact Business message, bound to the selected chat by retained native evidence.",
@@ -308,6 +314,62 @@ CONSEQUENCES = {
 }
 
 
+# Boundaries refer to the existing ordered action catalog; no second list
+# of callable methods or contracts is maintained.
+TASK_SECTIONS = (
+    (PROFILE, (
+        ("account_profile_appearance_read", "Appearance & profile media"),
+        ("account_extended_profile_read", "Identity & public profile"),
+        ("account_default_reaction_read", "Reactions & notifications"),
+        ("account_preference_read", "Preferences & media"),
+        ("account_entitlements_read", "Premium, Stars & gifts"),
+    )),
+    (INTERACTIONS, (
+        ("story_can_send", "Stories"),
+        ("inline_query_read", "Bots & inline interactions"),
+        ("message_interaction_read", "Message actions & location"),
+        ("poll_create", "Polls & quizzes"),
+        ("scheduled_list", "Scheduled messages"),
+        ("chat_send_as_read", "Send As & Quick Replies"),
+        ("suggested_post_read", "Suggested channel posts"),
+        ("send", "Send, edit & receipts"),
+        ("paid_message_revenue_read", "Revenue & moderation"),
+    )),
+    (BOT_ACTOR, (
+        ("bot_actor_identity", "Identity & access"),
+        ("bot_actor_stars_balance", "Stars & commerce"),
+        ("bot_actor_chat_read", "Identity & access"),
+        ("bot_actor_updates_peek", "Updates & queue"),
+        ("bot_actor_send", "Send & edit messages"),
+        ("bot_actor_paid_media_send", "Stars & commerce"),
+        ("bot_actor_edit_media", "Send & edit messages"),
+        ("bot_actor_poll_send", "Polls & chat actions"),
+        ("bot_actor_business_message_read", "Business operations"),
+        ("bot_actor_inline_answer", "Queries & callbacks"),
+        ("bot_actor_rich_send", "Rich content, widgets & drafts"),
+        ("bot_actor_ephemeral_send", "Ephemeral messages & live photos"),
+        ("bot_actor_topic_action", "Forum topics & moderation"),
+        ("bot_actor_inline_callback", "Queries & callbacks"),
+        ("bot_actor_business_read", "Business operations"),
+        ("bot_actor_join_request_decide", "Forum topics & moderation"),
+        ("managed_bot_access_read", "Identity & access"),
+    )),
+)
+
+
+def task_sections(entries):
+    boundaries = next((starts for catalog, starts in TASK_SECTIONS if entries is catalog), ())
+    if not boundaries:
+        return ()
+    starts = dict(boundaries)
+    sections = {}
+    section = None
+    for entry in entries:
+        section = starts.get(entry[1], section)
+        sections.setdefault(section, []).append(entry)
+    return tuple((name, tuple(actions)) for name, actions in sections.items())
+
+
 class TaskMenu:
     def __init__(self, op):
         self.op,self.t=op,op.terminal
@@ -316,16 +378,23 @@ class TaskMenu:
     def scope_label(scope):
         return " / ".join(str(scope[key]) for key in ("network","account","target") if key in scope)
 
-    def heading(self,title,scope):
+    def heading(self,title,scope,*,include_topic=True):
         scope=scope() if callable(scope) else scope
         self.t.clear()
-        self.t.line("Telyx | "+title,"title")
+        self.t.context = self.scope_label(scope) if scope else ""
         if scope:
-            self.t.line(self.scope_label(scope),"muted")
-            context=self.op.topic_arguments(scope)
+            context=self.op.topic_arguments(scope) if include_topic else {}
             if context:
                 key=next(iter(context))
-                self.t.line(("Topic #" if key=="topic_id" else "User thread #")+str(context[key]),"muted")
+                self.t.context += " | " + ("Topic #" if key=="topic_id" else "User thread #")+str(context[key])
+        compact = self.t.fullscreen and (self.t.size().lines <= 14 or self.t.width <= 42)
+        heading = title if compact else "Telyx | " + title
+        header = [(heading, "title")] + ([(self.t.context, "muted")] if self.t.context else [])
+        # A long scope is handled by the same paged menu/guide, not
+        # written beyond the viewport before the menu can budget it.
+        if not self.t.fullscreen or sum(self.t.height(line) for line, _ in header) + 1 <= self.t.size().lines:
+            for line, role in header:
+                self.t.line(line, role)
 
     def group(self,title,scope,entries):
         def find(query):
@@ -335,14 +404,27 @@ class TaskMenu:
                           if isinstance(action, str) else ""),
                  isinstance(action, str) and CORE_METHODS[action].effect == "read")
                 for index, (label, action) in enumerate(entries)))
+        sections = task_sections(entries)
+        searchable = any(isinstance(action, str) for _, action in entries)
         while True:
             self.heading(title,scope)
             current=scope() if callable(scope) else scope
-            prompt=f"{title} | {self.scope_label(current)}" if current else title
+            prompt=title
             try:
-                choice=self.t.choice([label for label,_ in entries],
-                    prompt=prompt,redraw=lambda:self.heading(title,scope),
-                    search=find if any(isinstance(action, str) for _, action in entries) else None)
+                if sections:
+                    choice = self.t.choice(
+                        [name for name, _ in sections], prompt=prompt,
+                        redraw=lambda:self.heading(title,scope),
+                        search=find, search_labels=[label for label, _ in entries])
+                    if choice < len(sections):
+                        name, actions = sections[choice]
+                        self.group(name, scope, actions)
+                        continue
+                    choice -= len(sections)
+                else:
+                    choice=self.t.choice([label for label,_ in entries],
+                        prompt=prompt,redraw=lambda:self.heading(title,scope),
+                        search=find if searchable else None)
             except Back:
                 return
             label,action=entries[choice]
@@ -402,14 +484,15 @@ class TaskMenu:
         model=spec.model
         # Scope is supplied by the selected workflow, not an editable field.
         scope={key:scope[key] for key in ("network","account",*(("target",) if issubclass(model,Scope) else ()))}
-        self.heading(label or method.replace("_"," ").capitalize(),scope)
+        self.heading(label or method.replace("_"," ").capitalize(),scope,include_topic=method not in BOT_ACTOR_METHODS)
         schema=model.model_json_schema()
         names=[key for key in schema["properties"] if key not in ("network","account","target","operation_id")]
         context=op.topic_arguments(scope) if "target" in scope and method not in BOT_ACTOR_METHODS else {}
+        guidance=[]
         if method in BOT_ACTOR_METHODS:
-            t.line("The selected target is the acting bot. Chat and message IDs belong to the Bot API actor.", "muted")
+            guidance.append(("The selected target is the acting bot. Chat and message IDs belong to the Bot API actor.", "muted"))
         if context and not set(context)&set(names):
-            t.line("This operation applies to the entire selected peer, not just the active conversation.","muted")
+            guidance.append(("This operation applies to the entire selected peer, not just the active conversation.","muted"))
         seed=dict(initial or {})
         for key,value in context.items():
             if key in names:
@@ -428,27 +511,43 @@ class TaskMenu:
             if "source_target" in names:
                 targets=list(op.registry["accounts"][source_account]["targets"])
                 seed["source_target"]=targets[t.choice(targets,prompt="Select source peer")]
-        t.line(spec.description,"muted")
+        guidance.append((spec.description, "muted"))
+        if t.fullscreen and not t.lines_written:
+            t.diagnostic("Task guidance", [(label or method, "title"), *guidance])
+        else:
+            t.guidance("Task guidance", guidance)
         # Account-owned templates can use a previously staged artifact from
         # an explicitly selected source. Do not silently stage against a
         # different active account/peer while editing an account-level task.
-        editor=GuidedValues(t,schema,artifact=None if method in ACCOUNT_FILE_MUTATIONS
-                           else lambda path:op.stage_local_file(Path(path),context=context))
-        args=editor.fields(names,set(schema.get("required",[])),initial=seed,title="Optional fields")
-        # Validate the same request before execution without allocating an
-        # operation ID or performing a provider call on invalid input.
+        editor=GuidedValues(t,schema,artifact=None if method in ACCOUNT_FILE_MUTATIONS or "target" not in scope
+                           else lambda path, draft:op.stage_guided_artifact(path,draft,method=method,scope=scope))
+        # Keep the exact model validator and scope. Validation failure returns
+        # to the same draft; a real operation ID is allocated only on Apply.
         mutating=method in DURABLE_OPERATIONS
-        try:
-            model.model_validate({**scope,**args,**({"operation_id":"operator-preview"} if mutating else {})})
-        except ValidationError as exc:
-            raise TelyxError("invalid_request",issues=validation_issues(exc,model)) from None
+        def validate(args):
+            try:
+                model.model_validate({**scope,**args,**({"operation_id":"operator-preview"} if mutating else {})})
+            except ValidationError as exc:
+                raise TelyxError("invalid_request",issues=validation_issues(exc,model)) from None
+        args=editor.fields(names,set(schema.get("required",[])),initial=seed,
+                           title="Optional fields",validate=validate)
         if mutating:
+            preview=[]
             consequence=CONSEQUENCES.get(method)
             if consequence:
-                t.line(consequence,"warning")
+                preview.append((consequence,"warning"))
+            if method=="bot_actor_paid_media_send":
+                # The actor scope is not the destination. Show the actual
+                # selected price and route before the existing confirmation.
+                preview.append((f"Destination chat ID: {args['chat_id']} | Price: {args['star_count']} Stars | Media items: {len(args['media'])}", "warning"))
+                if args.get("direct_messages_topic_id") is not None:
+                    preview.append((f"Direct messages topic ID: {args['direct_messages_topic_id']}", "muted"))
+                if args.get("business_connection_id") is not None:
+                    preview.append((f"Business connection ID: {args['business_connection_id']}", "muted"))
             context=(f" | Topic #{args['topic_id']}" if args.get("topic_id") is not None else
                      f" | User thread #{args['thread_peer_id']}" if args.get("thread_peer_id") is not None else "")
-            if t.choice(["Apply","Cancel"],prompt=f"{label or method} | {self.scope_label(scope)}{context}")!=0:
+            t.context = self.scope_label(scope) + context
+            if not t.confirm(f"{label or method} | {t.context}",preview):
                 return None
             result=op.perform(method,args,scope=scope)
         else:

@@ -42,8 +42,9 @@ class CompactSchema(GenerateJsonSchema):
 
 
 def method_schema(spec):
-    return (spec.model.model_json_schema(schema_generator=CompactSchema)
-            if spec.model is not None else {"type": "object", "properties": {}})
+    # Keep one canonical generated schema per model. Callers (including
+    # each MCP tool registration) receive an independent mutable copy.
+    return deepcopy(_discovery_schema(spec.model))
 
 
 @cache
@@ -205,7 +206,7 @@ def describe_methods(req, runtime, *, token_reference=None, target_kind=None):
         if filtered:
             item["description"] = spec.description
         if req.include_schema:
-            item["input_schema"] = deepcopy(_discovery_schema(spec.model))
+            item["input_schema"] = method_schema(spec)
         actions.append(item)
     scenario_actions = SCENARIO_ACTIONS
     if filtered:

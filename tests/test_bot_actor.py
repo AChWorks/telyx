@@ -475,6 +475,49 @@ class BotActorTests(LifecycleFixture):
         with self.assertRaises(TelyxError):
             transaction_projection({**native,"nanostar_amount":-1})
 
+    async def test_guided_paid_media_uses_actual_core_artifact_and_operation_journal(self):
+        from fixture_terminal import scripted
+        from telyx.models import CORE_METHODS
+        from telyx.operator import Operator
+        from telyx.operator_tasks import TaskMenu
+        from telyx.recovery import Recovery
+
+        file = self.state / "fixture.mp4"
+        raw = b"synthetic terminal media"
+        file.write_bytes(raw)
+        schema = CORE_METHODS["bot_actor_paid_media_send"].model.model_json_schema()
+        optional = [k for k in schema["properties"] if k not in schema["required"]]
+        loop = asyncio.get_running_loop()
+
+        def invoke(method,payload):
+            return asyncio.run_coroutine_threadsafe(
+                self.core.dispatch(method,payload,trusted_caller="operator"), loop).result(timeout=10)
+
+        def operator(choice):
+            # Exact video -> scoped local-file upload -> Finish -> Apply/Cancel.
+            values = ["101","3","2","3",str(file),"","2",str(len(optional)+1),choice,""]
+            t,out = scripted("\n".join(values)+"\n")
+            op = Operator(self.state,t,invoke=invoke)
+            op.scope = dict(SCOPE)
+            return op,out
+
+        op,out = operator("2")
+        await asyncio.to_thread(TaskMenu(op).execute,"bot_actor_paid_media_send",SCOPE)
+        self.assertEqual(self.count("sendPaidMedia"),0)
+        self.assertEqual(Recovery(self.state).records("operation"),([],0))
+        op,out = operator("1")
+        result = await asyncio.to_thread(TaskMenu(op).execute,"bot_actor_paid_media_send",SCOPE)
+        self.assertTrue(result["ok"],result)
+        self.assertEqual(self.count("sendPaidMedia"),1)
+        self.assertEqual(self.uploads[-1][3],raw)
+        self.assertFalse(result["result"]["purchase_verified"])
+        self.assertFalse(result["result"]["settlement_verified"])
+        self.assertIn("Price: 3 Stars",out.getvalue())
+        retained = await self.core.dispatch("operation",op.last_operation)
+        self.assertEqual(retained["outcome"],"confirmed")
+        self.assertEqual(retained["result"],result["result"])
+        self.assertEqual(Recovery(self.state).records("operation"),([],0))
+
     async def test_commerce_paid_media_price_artifact_and_replay(self):
         from telyx.store import digest
         raw=b"synthetic media"

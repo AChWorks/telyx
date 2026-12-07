@@ -24,8 +24,12 @@ Use the [one-line release installer](../README.md#install-or-update-on-linux)
 for a new Linux installation or update. A release asset is pinned to its
 corresponding source commit. For reproducible source-based development,
 fetch bootstrap.sh from an explicitly selected complete upstream commit
-and pass that same commit as --revision. Git and curl are needed for the
-remote entry point; no global Python package install is performed. The remote
+and pass that same commit as --revision. Bash and curl are needed for the
+remote entry point. If Git is missing, the interactive bootstrap can offer to
+install only Git with APT after confirmation. If Git is installed but unavailable
+on PATH, repair that setup; on headless or unsupported systems install Git
+using the distribution tools and rerun. No package-index refresh or OS upgrade
+is automatic. No global Python package install is performed. The remote
 bootstrap downloads an exact Git commit into a temporary source directory,
 checks the fetched commit identity, calls the existing checkout installer,
 and removes only that temporary source on normal exit or handled interruption.
@@ -380,8 +384,9 @@ still be JSON when the new package is not yet available.
 
 ## Use the menu
 
-The header shows installed version, source project, core availability,
-selected network/account/target and local transport state. A connected
+The standard header shows installed version, source project, core availability,
+selected network/account/target and local transport state. Compact screens
+prioritize task and scope over repeated branding. A connected
 transport is not proof that an account or target was just verified.
 The main menu provides Accounts & sessions, Targets & bot lifecycle,
 Interactive chat, Scenarios, Evidence & retention, Diagnostics, Core
@@ -522,7 +527,8 @@ service, Select active target, MCP Tunnel Management and Peers & membership.
   photo/video inventory and lifecycle, saved notification sound inventory and
   upload/removal, notification category/peer/topic sound choice and native
   exception inventory, entitlement and Stars
-  inspection using the same typed Core contracts. Account-owned file operations
+  inspection, including owned/received Star Gifts, using the same typed
+  Core contracts. Account-owned file operations
   accept inline content or an existing staged artifact and its explicit source
   scope. Paid operations are not
   triggered by inspection. Dialog, topic and user-thread read/notification
@@ -608,10 +614,37 @@ text/file/contact/location suggested-post proposal/read/decision; the existing
 - Token rotation/deletion retains the existing exact-target confirmation
   and lifecycle checks. All new settings and chat forms use the same
   mutation/recovery path, not a second network client.
-- In native task menus, use `s` (Find an action) to search the current
-  action group by its labels, method names and descriptions. Search returns
-  the original typed action in the same selected scope. Back returns to
-  the full group, and existing numeric choices and paging remain available.
+- Large native task menus (account profile, native interactions and Bot
+  Actor) group actions by task. Use `s` (Find an action) at the parent to
+  search all its actions, or inside a category to search that category.
+  Results use the original typed action and selected scope. Numeric
+  choices and `n` / `p` paging remain available; `0` returns or cancels.
+- Guided forms distinguish required values, optional fields and omitted
+  defaults. Follow the type and range hints. Use **Review / edit entered
+  fields** to change an entered value or remove an optional field; **Finish**
+  validates the draft before any action is submitted. Correct invalid values
+  in the same form; compact terminals page validation details before returning
+  to the draft. Entered empty text is distinct from an omitted field.
+- Where the typed contract supports it, select a local file (with a proposed
+  filename), an existing scoped artifact or advanced inline base64. Bot
+  media also supports provider file IDs and HTTP(S) URLs. The chosen
+  source is exclusive. A local file selection is retained in the editable
+  draft and staged on Finish, using its final selected network/account/target
+  and applicable topic or user-thread route, including literal Scenario routes.
+  Invalid paths and staging failures can be corrected without discarding other
+  fields. A future Scenario thread cannot be staged before its identity is
+  known; use inline media or an artifact reference in the resolved route.
+  Whole-forum staging remains supported where the Core already supports it.
+  Bot API destination fields do not change the acting bot's artifact namespace.
+  Staging alone does not send a message; cancelling Apply may retain staged
+  local evidence. Account-only operations retain their explicit source requirements.
+- Compact terminals page menus, previews and evidence. The selected actor
+  and applicable target remain explicit; Bot API destination IDs are
+  distinct from the acting bot. For a consequential action review the
+  displayed intent before Apply; invalid confirmation input redisplays the
+  same intent or repeats its paged review. Partial results and provider acknowledgements
+  are not automatically full effect confirmation. Use Diagnostics > Inspect
+  operation with the original ID for an uncertain result.
 
 ### Scenarios
 
@@ -704,7 +737,15 @@ acknowledge a captured queue prefix, send text/contact/location/media,
 edit/delete exact messages, forward/copy, edit captions/keyboards, send
 and close polls, pin/react, send chat actions, answer observed inline
 queries/callbacks, manage verified Business messages or inspect/modify
-managed-bot access. Queue acknowledgement is a native effect: use it only
+managed-bot access. The same group includes bot Stars balance, seller
+transactions, captured paid-media purchase inspection and priced photo/video
+sending. Use the existing typed media source (file ID, URL or scoped upload);
+review the explicit price and destination before Apply. Acknowledgement is
+not proof of purchase or settlement. The **Interactive chat > Native
+interactions** group exposes paid-message Stars revenue for the selected
+private peer or seller thread. See the [seller-side workflow](SCENARIOS.md#seller-side-stars-and-paid-media)
+for transaction, purchase and provider continuation semantics.
+Queue acknowledgement is a native effect: use it only
 for a polling workflow you own, after inspecting the captured projections.
 It does not take over or change existing webhooks or subscriptions. The acting bot appears in the
 existing scope header; destination chat/message IDs are separate native
