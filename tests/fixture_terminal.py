@@ -12,6 +12,7 @@ import pty
 import select
 import struct
 import subprocess
+import sys
 import termios
 import time
 
@@ -98,3 +99,52 @@ def pty_run(command, *, columns=80, rows=24, env=None, timeout=15, input_text=No
         if slave is not None:
             os.close(slave)
         os.close(master)
+
+
+def cli_pty(self, command, interactions):
+    master, slave = pty.openpty()
+    proc = None
+    transcript = bytearray()
+    try:
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 110, 0, 0))
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "telyx.cli", "--state", str(self.state), command],
+            stdin=slave, stdout=slave, stderr=slave, start_new_session=True,
+            env={**os.environ, "TERM": "xterm-256color", "NO_COLOR": "1"})
+        os.close(slave)
+        slave = None
+        cursor = 0
+        for marker, reply in interactions:
+            deadline = time.monotonic() + 10
+            while transcript.find(marker, cursor) < 0:
+                remaining = deadline - time.monotonic()
+                self.assertGreater(remaining, 0, bytes(transcript))
+                readable, _, _ = select.select([master], [], [], remaining)
+                self.assertTrue(readable, bytes(transcript))
+                transcript.extend(os.read(master, 65536))
+            cursor = transcript.index(marker, cursor) + len(marker)
+            os.write(master, reply)
+        self.assertEqual(proc.wait(timeout=10), 0)
+        while True:
+            readable, _, _ = select.select([master], [], [], 0)
+            if not readable:
+                break
+            try:
+                chunk = os.read(master, 65536)
+                if not chunk:
+                    break
+                transcript.extend(chunk)
+            except OSError as exc:
+                if exc.errno != errno.EIO:
+                    raise
+                break
+        self.assertIn(b"\x1b[?1049h", transcript)
+        self.assertIn(b"\x1b[?1049l", transcript)
+        return transcript
+    finally:
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+        os.close(master)
+        if slave is not None:
+            os.close(slave)

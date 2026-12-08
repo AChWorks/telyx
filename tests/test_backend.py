@@ -19,25 +19,7 @@ from telyx.scenario import operation_id
 from qualification.probe_bot import publish_evidence
 from fixture_core import config, private_write, SCOPE
 from fixture_scenarios import JourneySession, journey, step, ref
-
-
-def configure_hook(state, path="evidence.json", scope=SCOPE):
-    file = state / "config.json"
-    data = json.loads(file.read_text())
-    data["backend_hooks"] = {"probe": {"kind": "json_file", **scope, "path": path}}
-    private_write(file, data)
-
-
-def assertion(correlation="challenge", *, hook="probe", path=None, equals="callback_accepted",
-              scope=SCOPE, step_id="backend"):
-    return step(step_id, "backend_assert", {
-        "hook": hook, "correlation": correlation, "path": ["state"] if path is None else path,
-        "equals": equals,
-    }, scope)
-
-
-def plan(run_id, *steps):
-    return {"run_id": run_id, "steps": list(steps)}
+from fixture_backend import configure_hook, assertion, plan
 
 
 class BackendTests(unittest.IsolatedAsyncioTestCase):

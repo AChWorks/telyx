@@ -12,7 +12,7 @@ from telethon import functions,types,errors
 from telyx.config import AccountAccess
 from telyx.peers import peer_id
 from fixture_chats import channel_full,basic_full
-from fixture_peers import ContextFixture,CHANNEL,GROUP,HUMAN,SUPERGROUP
+from fixture_peers import ContextFixture, CHANNEL, GROUP, SUPERGROUP
 from fixture_scenarios import step,ref
 from fixture_core import SCOPE
 

@@ -13,7 +13,7 @@ from telethon import errors,functions,types
 
 from telyx.config import AccountAccess
 from telyx.core import Core
-from fixture_peers import ContextFixture,NativeContextSession,HUMAN
+from fixture_peers import ContextFixture, NativeContextSession
 
 ACCOUNT={"network":"main","account":"alice"}
 NOW=datetime(2026,12,3,tzinfo=timezone.utc)

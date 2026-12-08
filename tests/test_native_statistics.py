@@ -19,7 +19,7 @@ from fixture_chats import channel_full
 from fixture_peers import CHANNEL, SUPERGROUP, OTHER_CHANNEL, HUMAN, SELF, ContextFixture, native_message
 from telyx.config import AccountAccess
 from telyx.models import CHAT_ACTIONS, CORE_METHODS, ChatStatisticsRead, MessageStatisticsRead
-from telyx.native_statistics import BROADCAST_GRAPHS, GROUP_GRAPHS, MESSAGE_GRAPHS, _stats_transport
+from telyx.native_statistics import BROADCAST_GRAPHS, GROUP_GRAPHS, _stats_transport
 from telyx.peers import peer_id
 
 CHAT = "chat_statistics_read"

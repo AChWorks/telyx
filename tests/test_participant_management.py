@@ -4,15 +4,14 @@
 # Additional attribution terms: see NOTICE.
 
 """Exact subject/peer administration and native participant pagination."""
-import asyncio
 import unittest
 
 from telethon import errors, functions, types
 from telyx.config import AccountAccess
 from telyx.peers import peer_id
 from telyx.native_participants import admin_fields
-from fixture_peers import ContextFixture,HUMAN,CHANNEL,GROUP,OTHER_CHANNEL
-from test_native_membership import full_chat
+from fixture_peers import ContextFixture, HUMAN, CHANNEL, GROUP
+from fixture_chats import full_chat
 
 
 class ParticipantManagementTests(ContextFixture, unittest.IsolatedAsyncioTestCase):

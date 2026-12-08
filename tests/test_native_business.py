@@ -13,9 +13,9 @@ from telethon import functions,types
 from telyx.config import AccountAccess
 from telyx.peers import peer_id
 import fixture_peers
-from fixture_peers import HUMAN,OTHER_CHANNEL,native_message
+from fixture_peers import HUMAN, OTHER_CHANNEL
 from fixture_chats import ACCOUNT
-from test_native_interactions import STAMP,page,updates
+from fixture_native_messages import STAMP,page,updates
 from fixture_scenarios import ref,step
 
 class NativeBusinessTests(fixture_peers.ContextFixture, unittest.IsolatedAsyncioTestCase):

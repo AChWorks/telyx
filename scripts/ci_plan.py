@@ -14,11 +14,20 @@ import re
 import subprocess
 import sys
 import tokenize
+import tomllib
 
 WORKFLOW = ".github/workflows/validation.yml"
 VERSIONS = ["3.11", "3.13"]
 INSTALLER = {"install.sh", "bootstrap.sh", "scripts/launcher.py", "scripts/build-release-installer.sh"}
 INSTALLER_TESTS = {"tests/test_bootstrap.py", "tests/test_installer.py", "tests/test_launcher.py"}
+# The version-only release path still installs the real distribution on both
+# supported validation interpreters. Check the metadata, its direct consumers
+# and the existing installer; changes to any other package input stay full.
+VERSION_TESTS = INSTALLER_TESTS | {
+    "tests/test_release_metadata.py", "tests/test_provider_catalog.py",
+    "tests/test_backup.py", "tests/test_presentation.py", "tests/test_operator.py",
+}
+RELEASE_VERSION = re.compile(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)")
 SHA = re.compile(r"[0-9a-f]{40}")
 RUN_NAME = "Telyx validation "
 PLAN_RECORD = "TELYX_VALIDATION_PLAN "
@@ -64,6 +73,29 @@ def header_comments(source):
     return shebang, lines
 
 
+def package_change(old, new):
+    """Recognize only equivalent TOML or an ordinary static release version."""
+    a, b = (tomllib.loads(git("cat-file", "blob", x).decode("utf-8")) for x in (old, new))
+    # JSON comparison distinguishes bool/int/float; Python equality alone
+    # would treat e.g. true and 1 as equal. Unknown TOML types fall back full.
+    def canonical(value):
+        return json.dumps(value, sort_keys=True, allow_nan=False)
+    if canonical(a) == canonical(b):
+        return "comment"
+    if any(x.get("build-system", {}).get("build-backend") != "setuptools.build_meta"
+           or x["build-system"].get("backend-path") or not isinstance(x.get("project"), dict)
+           or x["project"].get("dynamic")
+           or any(x.get("tool", {}).get("setuptools", {}).get(key) for key in ("dynamic", "cmdclass"))
+           for x in (a, b)):
+        return None
+    av, bv = (x["project"].pop("version", None) for x in (a, b))
+    if (isinstance(av, str) and isinstance(bv, str) and av != bv
+            and RELEASE_VERSION.fullmatch(av) and RELEASE_VERSION.fullmatch(bv)
+            and canonical(a) == canonical(b)):
+        return "version"
+    return None
+
+
 def tree(source, path):
     # ast.parse alone accepts some invalid constructs, e.g. a top-level return.
     compile(source, path, "exec")
@@ -71,7 +103,7 @@ def tree(source, path):
 
 
 def presentation_file(path):
-    return path == "src/telyx/terminal.py" or bool(re.fullmatch(r"src/telyx/operator(?:_[a-z_]+)?\.py", path))
+    return path in {"src/telyx/terminal.py", "src/telyx/presentation.py"} or bool(re.fullmatch(r"src/telyx/operator(?:_[a-z_]+)?\.py", path))
 
 
 def dotted_name(node):
@@ -98,14 +130,16 @@ class DisplayCopy(ast.NodeTransformer):
     """Only static text at audited Terminal rendering sites, not arbitrary strings."""
     def __init__(self, path):
         self.path = path
-        self.receivers = {"t", "self.t", "self.terminal"} if path != "src/telyx/terminal.py" else {"self"}
+        self.receivers = (set() if path == "src/telyx/presentation.py" else
+                          {"self"} if path == "src/telyx/terminal.py" else
+                          {"t", "self.t", "self.terminal"})
         self.choices = []
 
     def visit_Module(self, node):
         # These existing tables map literal operator labels to unchanged
         # action IDs/keys. Search, pagination and rendered copy still need
         # presentation tests. Never mask keys, method IDs or table structure.
-        maps = {"src/telyx/operator.py": {"ERRORS"},
+        maps = {"src/telyx/presentation.py": {"ERRORS"},
                 "src/telyx/operator_settings.py": {"LABELS", "AUDIENCES"},
                 "src/telyx/operator_tasks.py": {"CONSEQUENCES"}}
         groups = {"PROFILE", "CONTACTS", "FOLDERS", "SECURITY", "BUSINESS",
@@ -123,6 +157,13 @@ class DisplayCopy(ast.NodeTransformer):
                     if len(set(labels)) == len(labels):
                         self.choices.append(labels)
                         value.values = [ast.Constant(value="<display copy>") for _ in labels]
+            elif (self.path == "src/telyx/presentation.py" and name == "SCENARIO_SUMMARIES"
+                  and isinstance(value, ast.Dict) and all(map(literal, value.keys))):
+                # Preserve status keys, role/color and all tuple structure.
+                if all(isinstance(pair, ast.Tuple) and len(pair.elts) == 2
+                       and all(map(literal, pair.elts)) for pair in value.values):
+                    for pair in value.values:
+                        pair.elts[0] = ast.Constant(value="<display copy>")
             elif (self.path == "src/telyx/operator_tasks.py" and name in groups
                   and isinstance(value, ast.Tuple)):
                 if all(isinstance(pair, ast.Tuple) and len(pair.elts) == 2
@@ -173,7 +214,8 @@ def test_file(path):
 
 
 def support_file(path):
-    return bool(re.fullmatch(r"(?:qualification/probe_|tests/fixture_)[a-zA-Z0-9_]+\.py", path))
+    return bool(re.fullmatch(r"tests/fixture_[a-zA-Z0-9_]+\.py", path)
+                or re.fullmatch(r"qualification/(?:probe_[a-zA-Z0-9_]+|[a-zA-Z0-9_]+_plan)\.py", path))
 
 
 def selected_tests(head, seeds, presentation):
@@ -189,7 +231,7 @@ def selected_tests(head, seeds, presentation):
                 raise ValueError("ambiguous test module name")
             names[key] = path
     dependencies = {}
-    display_tests = set()
+    display_consumers = set()
     for path in modules:
         src = git("show", f"{head}:{path}")
         parsed = ast.parse(src, filename=path)
@@ -208,22 +250,33 @@ def selected_tests(head, seeds, presentation):
                     raise ValueError("dynamic test import needs full validation")
                 imported.add(node.args[0].value)
         dependencies[path] = {names[name] for name in imported if name in names}
-        if presentation and test_file(path) and (
-                any(name.startswith(("telyx.operator", "telyx.terminal")) or name == "fixture_terminal"
+        # The direct consumer may be a shared helper, not a collected
+        # test. Follow the same reverse dependency closure for presentation.
+        if presentation and (
+                any(name.startswith(("telyx.operator", "telyx.terminal"))
+                    or ("src/telyx/presentation.py" in presentation and name == "telyx.presentation")
                     for name in imported)
                 or b"pty.openpty" in src or (b"telyx.cli" in src and b"interactive" in src)):
-            display_tests.add(path)
+            display_consumers.add(path)
     if not seeds <= set(modules):
         raise ValueError("missing selected test or fixture")
-    affected = seeds | display_tests
+    affected = seeds | display_consumers
     while True:
         added = {p for p, deps in dependencies.items() if deps & affected} - affected
         if not added:
             break
         affected.update(added)
     result = sorted(p for p in affected if test_file(p))
-    if not result:
-        raise ValueError("no affected tests found")
+    # A mixed change must not hide an untested support seed merely because
+    # another seed selected a test. Prove each seed reaches a test.
+    covered = set(result)
+    while True:
+        added = {dep for path in covered for dep in dependencies[path]} - covered
+        if not added:
+            break
+        covered.update(added)
+    if not result or not seeds <= covered:
+        raise ValueError("missing affected tests for a changed input")
     return {"main": [p for p in result if p.startswith("tests/")],
             "qualification": [p for p in result if p.startswith("qualification/")]}
 
@@ -234,7 +287,7 @@ def plan(base, head):
     try:
         git("merge-base", "--is-ancestor", base, head)
         seeds = set()
-        presentation = False
+        presentation = set()
         for path, old_mode, new_mode, old, new, status in changes(base, head):
             if (old_mode, new_mode) not in {("100644", "100644"), ("000000", "100644"), ("100644", "000000"), ("100755", "100755")}:
                 return full("file type or mode changed")
@@ -244,8 +297,18 @@ def plan(base, head):
                     if "\x00" in data:
                         return full("non-text Markdown input")
                 continue
+            if status == "M" and path == "pyproject.toml":
+                kind = package_change(old, new)
+                if kind == "comment":
+                    continue
+                if kind == "version":
+                    if git("ls-tree", "--name-only", head, "setup.py", "setup.cfg"):
+                        return full("additional package build inputs")
+                    seeds.update(VERSION_TESTS)
+                    continue
+                return full("package dependency, build or other metadata changed")
             if status == "M" and (path in INSTALLER and path.endswith(".sh")
-                                  or path in {WORKFLOW, "achworks.yaml", "pyproject.toml", "MANIFEST.in"}):
+                                  or path in {WORKFLOW, "achworks.yaml", "MANIFEST.in"}):
                 if header_comments(git("cat-file", "blob", old)) == header_comments(git("cat-file", "blob", new)):
                     continue
             if status == "M" and path.endswith(".py") and path.startswith(("src/telyx/", "tests/", "qualification/", "scripts/")) and old_mode == new_mode == "100644":
@@ -253,7 +316,7 @@ def plan(base, head):
                 if copy == "comment":
                     continue
                 if copy == "display":
-                    presentation = True
+                    presentation.add(path)
                     continue
             if status in {"M", "A"} and (test_file(path) or support_file(path)):
                 seeds.add(path)
@@ -265,8 +328,8 @@ def plan(base, head):
             return none("only documentation or unchanged Python semantics")
         versions = ["3.13"] if presentation and not seeds else VERSIONS
         return {**selected_tests(head, seeds, presentation), "mode": "targeted",
-                "versions": versions, "reason": "affected tests, transitive fixture users and/or terminal presentation"}
-    except (OSError, subprocess.SubprocessError, ValueError, SyntaxError, UnicodeError, tokenize.TokenError):
+                "versions": versions, "reason": "affected tests, transitive support users, static version metadata and/or presentation"}
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, AttributeError, SyntaxError, UnicodeError, tokenize.TokenError):
         return full("comparison or dependency analysis unavailable")
 
 
@@ -409,10 +472,47 @@ def github_plan():
     return full("manual, merge queue or other explicit validation")
 
 
+def run_suite(directory, paths):
+    """Load and execute once, proving selected modules actually contain tests."""
+    import importlib
+    import unittest
+
+    root = Path.cwd()
+    directory = Path(directory)
+    sys.path.insert(0, str(root))
+    sys.path.insert(0, str(directory.resolve()))
+    loader = unittest.TestLoader()
+    if paths:
+        suite = unittest.TestSuite()
+        for path in paths:
+            path = Path(path)
+            if not test_file(path.as_posix()) or path.parent != directory or not path.is_file():
+                raise ValueError(f"invalid selected test path: {path}")
+            module = importlib.import_module(path.stem)
+            if Path(module.__file__).resolve() != path.resolve():
+                raise ValueError(f"selected test module resolved to another file: {path}")
+            selected = loader.loadTestsFromModule(module)
+            if not selected.countTestCases():
+                raise ValueError(f"selected test module collected zero tests: {path}")
+            suite.addTests(selected)
+    else:
+        suite = loader.discover(str(directory))
+    if loader.errors:
+        raise ValueError("test discovery failed: " + "\n".join(loader.errors))
+    if not suite.countTestCases():
+        raise ValueError(f"test suite collected zero tests: {directory}")
+    if not unittest.TextTestRunner(verbosity=0, buffer=True,
+                                   warnings="default" if not sys.warnoptions else None).run(suite).wasSuccessful():
+        raise SystemExit(1)
+
+
 def run_tests(value):
+    # Separate processes preserve unittest discovery isolation between the
+    # main and qualification trees (including their sys.path/module caches).
+    command = [sys.executable, str(Path(__file__).resolve()), "suite"]
     if value["mode"] == "full":
         for directory in ("tests", "qualification"):
-            subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", directory, "-q", "-b"], check=True)
+            subprocess.run([*command, directory], check=True)
     elif value["mode"] == "targeted":
         count = 0
         for field, directory in (("main", "tests"), ("qualification", "qualification")):
@@ -422,7 +522,7 @@ def run_tests(value):
             if paths:
                 env = dict(os.environ)
                 env["PYTHONPATH"] = os.pathsep.join((str(Path(directory).resolve()), env.get("PYTHONPATH", "")))
-                subprocess.run([sys.executable, "-m", "unittest", "-q", "-b", *(PurePosixPath(p).stem for p in paths)], env=env, check=True)
+                subprocess.run([*command, directory, *paths], env=env, check=True)
                 count += len(paths)
         if count == 0:
             raise ValueError("empty targeted plan")
@@ -439,7 +539,13 @@ def main():
     sub.add_parser("github")
     runner = sub.add_parser("run")
     runner.add_argument("plan")
+    suite = sub.add_parser("suite", help="Run one isolated unittest tree or selected modules")
+    suite.add_argument("directory", choices=("tests", "qualification"))
+    suite.add_argument("paths", nargs="*")
     args = parser.parse_args()
+    if args.command == "suite":
+        run_suite(args.directory, args.paths)
+        return
     if args.command == "run":
         run_tests(json.loads(args.plan))
         return

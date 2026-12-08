@@ -15,9 +15,9 @@ from telethon import errors, functions, types, utils
 from telyx.config import Config, TelyxError
 from telyx.core import Core
 from telyx.peers import peer_id
-from telyx.telegram import TelegramAccount, serialize_message
+from telyx.telegram import serialize_message
 from telyx.store import encode
-from fixture_core import config, private_write, SCOPE
+from fixture_core import config, SCOPE
 
 
 from fixture_peers import (BOT, HUMAN, SELF, GROUP, CHANNEL, SUPERGROUP, OTHER_CHANNEL,

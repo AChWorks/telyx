@@ -19,7 +19,7 @@ from telethon import errors, functions, types
 from telethon.sessions import MemorySession, SQLiteSession
 
 from fixture_peers import ContextFixture, NativeContextSession, HUMAN
-from telyx.config import AccountAccess, TelyxError
+from telyx.config import AccountAccess
 from telyx.core import Core
 from telyx.models import CORE_METHODS, PRIVATE_PHONEBOOK_METHODS, PRIVATE_PHONEBOOK_MUTATIONS
 from telyx.native_phonebook import IMPORT, REMOVE, EXPORT, ABORT, FORMAT, Takeout

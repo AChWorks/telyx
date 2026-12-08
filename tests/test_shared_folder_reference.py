@@ -12,7 +12,7 @@ import unittest
 from datetime import datetime,timezone
 from pathlib import Path
 
-from telethon import functions,types,utils,errors
+from telethon import functions, types, utils
 from telyx.config import AccountAccess
 from telyx.core import Core
 from telyx.peers import peer_id

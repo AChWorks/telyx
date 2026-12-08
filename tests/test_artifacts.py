@@ -16,12 +16,11 @@ from unittest.mock import AsyncMock, Mock, patch
 from telethon import types
 
 from telyx.artifacts import ArtifactRef, ArtifactStore
-from telyx.config import TelyxError
 from telyx.core import Core
 from telyx.models import SendMedia
 from telyx.store import encode, binding_scope
 from telyx.telegram import TelegramAccount
-from fixture_core import FakeSession, SCOPE, config, private_write
+from fixture_core import FakeSession, SCOPE, config
 from fixture_media import document, message
 from fixture_scenarios import step, ref
 

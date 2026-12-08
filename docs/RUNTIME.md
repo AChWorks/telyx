@@ -509,8 +509,10 @@ Runtime modules are under `src/telyx/`. Follow the existing owner instead of
 adding a second registry, adapter or executor. Reuse synthetic support
 modules `tests/fixture_*.py`; keep actual test cases in `tests/test_*.py`.
 Shared fixtures are not collected as tests. For new shared test helpers,
-use the same naming convention so the impact planner can follow their
-imports; uncertain new support/configuration inputs select full validation.
+use the same naming convention rather than importing another collected test
+module. The impact planner follows reverse transitive imports of these helpers
+and the qualification probe and plan modules. A changed helper with no
+identified test consumer requires full validation, including mixed changes.
 Keep real-provider qualification in `qualification/`, separate from the
 offline suite.
 
@@ -520,29 +522,33 @@ Reuse a compatible virtual environment. For a source-only change, import
 the current checkout directly rather than reinstalling for every edit:
 
 ```sh
-PYTHONPATH=src:tests .venv/bin/python -m unittest -q -b test_launcher
+PYTHONPATH=src:tests .venv/bin/python -m unittest -q -b test_predicates
 python3 scripts/ci_plan.py plan BASE_COMMIT HEAD_COMMIT
 ```
 
 Use actual commit SHAs for the planner; it does not analyze uncommitted
 edits. Reinstall in the development environment when dependencies, package
 metadata or entry points change; use installed-package tests for installer
-and distribution changes. For full offline validation, install the exact
-candidate in an isolated development environment: MCP stdio subprocesses
+and distribution changes. For installed-package metadata, subprocess, installer and full offline
+validation, install the exact candidate in an isolated development environment: MCP stdio subprocesses
 use a sanitized environment and may not inherit PYTHONPATH. A source-only
 parent can otherwise test a different installed runtime in its children.
 Do not update the live runtime just to test code.
 
 The single Offline validation workflow uses the same exact-tree planner.
-Markdown and verified Python comments (including launcher scripts) skip
-dependency/build/test jobs. Only unambiguous leading shell/configuration
-comments are skipped; other shell/configuration changes retain validation.
-Audited static terminal prompts and label tables use the related presentation tests on one
-Python version. Test/probe/fixture changes include reverse transitive fixture
-consumers; installer scripts select their dedicated tests. Shared runtime,
-dependency/configuration/CI behavior changes, removed or uncertain inputs
-use full validation on Python 3.11 and 3.13. Manual runs and merge-queue
-checks are full. Do not use skip-CI commit messages to bypass impact selection.
+Markdown, verified Python comments (including launcher scripts), and
+semantically unchanged package TOML skip dependency/build/test jobs. Only
+unambiguous leading shell/configuration comments are skipped; other
+shell/configuration changes retain validation.
+Audited static terminal prompts, label tables and presentation copy use
+related presentation tests, including indirect fixture consumers, on one Python
+version. Test/probe/plan/fixture changes include reverse transitive consumers; installer scripts select their
+dedicated tests. An ordinary static release-version-only change installs the
+actual package and runs metadata, installer and direct-consumer tests on both
+Python versions; any other metadata, dependency or build-input change uses
+full validation. Shared runtime behavior, configuration/CI behavior changes,
+removed or uncertain inputs use full validation on Python 3.11 and 3.13.
+Manual runs and merge-queue checks are full. Do not use skip-CI commit messages to bypass impact selection.
 
 The planner reports coverage explicitly. Only superseded cumulative PR runs
 cancel; main pushes remain independent. A merge push can reuse a successful
@@ -550,17 +556,21 @@ PR only when the tested tree, both parents, actual recorded coverage
 (mode, Python versions, selected modules), and relevant jobs/steps prove
 the required validation. Missing, incompatible or expired evidence triggers
 validation. Native unittest buffering keeps failed-test output and avoids
-printing successful synthetic diagnostics. The repository currently has no
+printing successful synthetic diagnostics. Each selected module must collect
+actual tests; a full suite must be nonempty. Discovery failures cannot be
+masked by successful tests in other modules. The repository currently has no
 required status checks; review the complete workflow result, not the plan job
 alone. Reassess skip/check semantics if protection changes. Source-bound
 reuse does not guarantee future dependency/runner identity; use full
 validation when those conditions materially change.
 
-Full local offline validation (from repository root):
+Full local offline validation (from an isolated development checkout with
+its own virtual environment, not the live runtime):
 
 ```sh
-PYTHONPATH=src .venv/bin/python -m unittest discover -s tests -q -b
-PYTHONPATH=src .venv/bin/python -m unittest discover -s qualification -q -b
+.venv/bin/python -m pip install .
+.venv/bin/python -m pip check
+.venv/bin/python scripts/ci_plan.py run '{"mode":"full"}'
 ```
 
 The [installed-runtime qualification](../qualification/probe_runtime.py)

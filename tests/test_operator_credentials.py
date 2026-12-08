@@ -5,18 +5,8 @@
 
 """Guided credential entry, storage, persistence and actual terminal concealment."""
 import json
-import errno
-import fcntl
-import os
 from pathlib import Path
-import pty
-import select
-import subprocess
-import struct
-import termios
-import sys
 import tempfile
-import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -26,10 +16,12 @@ from telyx.operator_credentials import CredentialFiles
 from telyx.operator_settings import BotSettingsMenu
 from telyx.terminal import Back
 from fixture_core import private_write
-from fixture_terminal import scripted
+from fixture_terminal import cli_pty, scripted
 
 
 class CredentialTests(unittest.TestCase):
+    cli_pty = cli_pty
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -234,54 +226,6 @@ class CredentialTests(unittest.TestCase):
         self.assertEqual((self.state / "config.json").read_bytes(), before)
         self.assertNotIn("12345:synthetic-retained", json.dumps(raised.exception.details))
         op.invoke.assert_not_called()
-
-    def cli_pty(self, command, interactions):
-        master, slave = pty.openpty()
-        proc = None
-        transcript = bytearray()
-        try:
-            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 110, 0, 0))
-            proc = subprocess.Popen(
-                [sys.executable, "-m", "telyx.cli", "--state", str(self.state), command],
-                stdin=slave, stdout=slave, stderr=slave, start_new_session=True,
-                env={**os.environ, "TERM": "xterm-256color", "NO_COLOR": "1"})
-            os.close(slave)
-            slave = None
-            cursor = 0
-            for marker, reply in interactions:
-                deadline = time.monotonic() + 10
-                while transcript.find(marker, cursor) < 0:
-                    remaining = deadline - time.monotonic()
-                    self.assertGreater(remaining, 0, bytes(transcript))
-                    readable, _, _ = select.select([master], [], [], remaining)
-                    self.assertTrue(readable, bytes(transcript))
-                    transcript.extend(os.read(master, 65536))
-                cursor = transcript.index(marker, cursor) + len(marker)
-                os.write(master, reply)
-            self.assertEqual(proc.wait(timeout=10), 0)
-            while True:
-                readable, _, _ = select.select([master], [], [], 0)
-                if not readable:
-                    break
-                try:
-                    chunk = os.read(master, 65536)
-                    if not chunk:
-                        break
-                    transcript.extend(chunk)
-                except OSError as exc:
-                    if exc.errno != errno.EIO:
-                        raise
-                    break
-            self.assertIn(b"\x1b[?1049h", transcript)
-            self.assertIn(b"\x1b[?1049l", transcript)
-            return transcript
-        finally:
-            if proc is not None and proc.poll() is None:
-                proc.kill()
-                proc.wait(timeout=5)
-            os.close(master)
-            if slave is not None:
-                os.close(slave)
 
     def test_actual_cli_pty_api_hash_hidden_and_saved_before_login(self):
         secret = b"synthetic-hidden-hash-pty"

@@ -19,6 +19,7 @@ from telyx.peers import describe_peer, iter_dialog_identities, peer_id
 from telyx.scenario import SCENARIO_ACTIONS
 from telyx.surface import PUBLIC_METHODS
 from fixture_peers import GROUP, CHANNEL, SUPERGROUP, BOT
+from fixture_chats import full_chat
 
 ACTOR = 101
 PHOTO = types.ChatPhotoEmpty()
@@ -34,11 +35,6 @@ def basic_chat(**flags):
     return types.Chat(id=GROUP.id,title="Synthetic group",photo=PHOTO,
                       participants_count=2,date=None,version=4,**flags)
 
-
-def full_chat(chat, participants):
-    return types.messages.ChatFull(
-        types.ChatFull(id=chat.id,about="",participants=participants,
-                       notify_settings=types.PeerNotifySettings()),[chat],[])
 
 
 class PeerIdentityTests(unittest.TestCase):

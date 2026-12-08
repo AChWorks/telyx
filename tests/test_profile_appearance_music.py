@@ -9,7 +9,7 @@ import base64
 import unittest
 from datetime import datetime,timezone
 
-from telethon import errors,functions,types,utils
+from telethon import errors, functions, types
 from telyx.config import AccountAccess
 from telyx.peers import peer_id
 import fixture_peers as ctx

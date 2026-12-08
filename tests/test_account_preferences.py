@@ -7,7 +7,6 @@
 import copy
 from datetime import datetime,timezone
 from inspect import signature
-import json
 import unittest
 
 from telethon import functions,types,errors

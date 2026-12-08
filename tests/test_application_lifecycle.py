@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
-from telyx.config import FileLease, TelyxError
+from telyx.config import FileLease
 from telyx.enrollment import enroll_existing
 from telyx.local_api import ResponseMismatch, verify_response
 from telyx.operator import Operator
@@ -22,14 +22,12 @@ from telyx.scenario import SCENARIO_ACTIONS
 from telyx.surface import PUBLIC_METHODS
 from fixture_terminal import scripted
 from fixture_core import send
-import test_live_account_registration as registration
+from fixture_live_accounts import LiveAccountFixture
 
 METHOD = "operator_application_remove"
 
 
-class ApplicationLifecycleTests(unittest.IsolatedAsyncioTestCase):
-    asyncSetUp = registration.LiveAccountTests.asyncSetUp
-    asyncTearDown = registration.LiveAccountTests.asyncTearDown
+class ApplicationLifecycleTests(LiveAccountFixture, unittest.IsolatedAsyncioTestCase):
 
     def new_application(self):
         self.files=CredentialFiles(self.state)

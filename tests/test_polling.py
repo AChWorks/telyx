@@ -12,8 +12,6 @@ from unittest.mock import MagicMock, patch
 
 from telyx.bot_api import BotAPI
 from telyx.polling import consume_updates
-from telyx.models import BotActorUpdates
-from telyx.config import TelyxError
 
 SCOPE={"network":"main","account":"lab","target":"fixture"}
 OPTIONS={**SCOPE,"wait_seconds":7}

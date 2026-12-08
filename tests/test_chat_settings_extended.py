@@ -7,7 +7,6 @@ import unittest
 
 from telethon import functions,types,errors
 from telyx.config import AccountAccess
-from telyx.native_participants import banned_fields
 from telyx.peers import peer_id
 from fixture_peers import ContextFixture,SUPERGROUP,GROUP
 from fixture_chats import channel_full,basic_full,PHOTO
