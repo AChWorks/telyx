@@ -15,7 +15,7 @@ from telyx.models import SendAlbum,SendMedia
 from telyx.peers import peer_id
 from telyx.store import digest,encode
 from fixture_peers import ContextFixture,SUPERGROUP
-from test_topic_interactions import message
+from fixture_topics import message
 from fixture_media import CONTENT,CONTENT64,document
 
 STAMP=datetime(2026,12,3,tzinfo=timezone.utc)

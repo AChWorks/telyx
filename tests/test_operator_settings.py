@@ -21,8 +21,8 @@ from telyx.operator import Operator
 from telyx.operator_settings import BotSettingsMenu, LABELS
 from telyx.terminal import Back
 from fixture_core import config, private_write
-from test_extended_settings import ExtendedProvider
-from test_lifecycle import LifecycleSession
+from fixture_bot_settings import ExtendedProvider
+from fixture_lifecycle import LifecycleSession
 from fixture_terminal import scripted
 
 

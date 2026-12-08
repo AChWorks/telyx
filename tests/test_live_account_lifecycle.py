@@ -18,8 +18,8 @@ from telyx.scenario import SCENARIO_ACTIONS
 from telyx.store import binding_scope, encode
 from telyx.surface import PUBLIC_METHODS
 from fixture_core import private_write, send, FakeSession
-import test_live_account_registration as registration
-from test_live_account_registration import FileLeaseContext
+from fixture_live_accounts import LiveAccountFixture
+from fixture_live_accounts import FileLeaseContext
 from fixture_terminal import scripted
 
 
@@ -28,13 +28,7 @@ REASSIGN = "operator_applications_reassign"
 REPLACE = "operator_account_replace_session"
 
 
-# Reuse the existing isolated registry/core fixture without inheriting its
-# independent test cases into the test discovery count.
-class AccountLifecycleTests(unittest.IsolatedAsyncioTestCase):
-    asyncSetUp = registration.LiveAccountTests.asyncSetUp
-    asyncTearDown = registration.LiveAccountTests.asyncTearDown
-    payload = registration.LiveAccountTests.payload
-    add = registration.LiveAccountTests.add
+class AccountLifecycleTests(LiveAccountFixture, unittest.IsolatedAsyncioTestCase):
 
     def transition(self, method, *, alias="alice", assignments=None):
         raw=(self.state/"config.json").read_bytes()

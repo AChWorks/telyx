@@ -264,8 +264,8 @@ class NativeContentUtilityTests(ContextFixture, unittest.IsolatedAsyncioTestCase
         self.assertEqual(result["progress"]["stage"],"native_transcription_submitting")
 
     async def test_forum_translation_and_transcription_update_route(self):
-        from test_topic_interactions import TopicInteractions
-        messages, calls = TopicInteractions.fixture(self)
+        from fixture_topics import topic_fixture
+        messages, calls = topic_fixture(self)
         self.client.is_connected = Mock(return_value=True)
         self.client._no_updates = False
         entity = copy.deepcopy(SUPERGROUP)
@@ -300,8 +300,8 @@ class NativeContentUtilityTests(ContextFixture, unittest.IsolatedAsyncioTestCase
         self.assertEqual(result["result"]["topic_id"],2)
 
     async def test_monoforum_content_authority_and_update_isolation(self):
-        from test_monoforum_management import MonoforumManagementTests
-        alias,mid,_,mono,users,_,_,_,enable=await MonoforumManagementTests.fixture(self,count=2)
+        from fixture_monoforum import monoforum_fixture
+        alias,mid,_,mono,users,_,_,_,enable=await monoforum_fixture(self,count=2)
         enable()
         self.client.is_connected=Mock(return_value=True)
         self.client._no_updates=False

@@ -28,13 +28,14 @@ class ValidationPlanTests(unittest.TestCase):
         self.git("init", "--quiet")
         files = {
             "README.md": "# Project\n", "docs/Guide.md": "# Guide\n", "qualification/README.md": "# Probe\n",
-            "pyproject.toml": "[project]\nname='demo'\n", "MANIFEST.in": "include README.md\n",
+            "pyproject.toml": "[build-system]\nrequires=['setuptools']\nbuild-backend='setuptools.build_meta'\n[project]\nname='demo'\nversion='1.2.3'\ndependencies=['example>=1']\n", "MANIFEST.in": "include README.md\n",
             ci.WORKFLOW: "name: Validation\n", "scripts/ci_plan.py": "pass\n",
             "install.sh": "echo install\n", "bootstrap.sh": "echo bootstrap\n",
             "scripts/launcher.py": "print('launcher')\n", "scripts/build-release-installer.sh": "echo release\n",
             "src/telyx/core.py": "def execute():\n    return 'native'\n",
             "src/telyx/models.py": "x = 1\n",
             "src/telyx/operator.py": "def render(t):\n    t.line('Title', 'title')\n    return t.choice(['One', 'Two'], prompt='Choose')\n",
+            "src/telyx/presentation.py": "ERRORS = {'failed': 'Failure'}\nSCENARIO_SUMMARIES = {'passed': ('Done', 'success')}\n",
             "src/telyx/operator_tasks.py": "PROFILE = (('Read profile', 'account_profile'), ('Edit profile', 'account_profile_update'))\n",
             "src/telyx/operator_settings.py": "LABELS = {'name': 'Name', 'commands': 'Commands'}\n",
             "tests/fixture_core.py": "def fixture():\n    return 1\n",
@@ -44,12 +45,21 @@ class ValidationPlanTests(unittest.TestCase):
             "tests/test_leaf.py": "def test():\n    assert True\n",
             "tests/test_operator.py": "from telyx.operator import render\n",
             "tests/test_bootstrap.py": "pass\n", "tests/test_installer.py": "pass\n", "tests/test_launcher.py": "pass\n",
-            "tests/test_backend.py": "from qualification.probe_bot import publish\n",
+            "tests/test_release_metadata.py": "pass\n",
+            "tests/test_provider_catalog.py": "pass\n",
+            "tests/test_backup.py": "pass\n",
+            "tests/test_presentation.py": "from telyx.presentation import ERRORS\n",
+            "tests/test_backend.py": "from qualification.probe_bot import publish\nfrom qualification.hosted_plan import reference\n",
             "tests/test_adapters.py": "from test_backend import publish\n",
             "qualification/probe_bot.py": "def publish():\n    return 1\n",
             "qualification/probe_runtime.py": "from probe_bot import publish\n",
             "qualification/test_probe_bot.py": "from probe_bot import publish\n",
-            "qualification/test_probe_runtime.py": "from probe_runtime import publish\n",
+            "qualification/test_probe_runtime.py": "from probe_runtime import publish\nfrom hosted_plan import reference\n",
+            "qualification/hosted_plan.py": "def reference():\n    return 1\n",
+            "qualification/media_plan.py": "from hosted_plan import reference\n",
+            "qualification/transient_plan.py": "from hosted_plan import reference\n",
+            "qualification/test_media_plan.py": "from media_plan import reference\n",
+            "qualification/test_transient_plan.py": "from transient_plan import reference\n",
         }
         for path, value in files.items():
             self.write(path, value)
@@ -141,6 +151,53 @@ class ValidationPlanTests(unittest.TestCase):
                                     "tests/fixture_core.py": "def fixture():\n    return 2\n"})["main"],
                          ["tests/test_consumer.py", "tests/test_core.py", "tests/test_leaf.py", "tests/test_shared.py"])
         self.assertEqual(self.mode({"tests/test_new.py": "from test_leaf import test\n"})["main"], ["tests/test_new.py"])
+
+    def test_static_version_metadata_and_mixed_changes(self):
+        old = Path("pyproject.toml").read_text()
+        version = old.replace("1.2.3", "1.2.4")
+        self.assertEqual(self.mode({"pyproject.toml": old.replace("name='demo'", "name = 'demo' # note")})["mode"], "none")
+        result = self.mode({"pyproject.toml": version})
+        self.assertEqual(result["mode"], "targeted")
+        self.assertEqual(result["versions"], ci.VERSIONS)
+        self.assertEqual(set(result["main"]), ci.VERSION_TESTS)
+        result = self.mode({"pyproject.toml": version, "tests/test_leaf.py": "def test(): pass\n"})
+        self.assertEqual(set(result["main"]), ci.VERSION_TESTS | {"tests/test_leaf.py"})
+        for changes in (
+                {"pyproject.toml": version.replace("example>=1", "example>=2")},
+                {"pyproject.toml": version + "dynamic=['readme']\n"},
+                {"pyproject.toml": version.replace("setuptools.build_meta", "custom.backend")},
+                {"pyproject.toml": old.replace("1.2.3", "1.2.4rc1")},
+                {"pyproject.toml": version, "setup.py": "pass\n"},
+                {"pyproject.toml": version, "src/telyx/core.py": "x = 1\n"},
+                {"pyproject.toml": version, ci.WORKFLOW: "name: Changed\n"}):
+            with self.subTest(changes=changes):
+                self.assertEqual(self.mode(changes)["mode"], "full")
+
+    def test_qualification_plan_transitive_consumers_and_uncovered_support(self):
+        result = self.mode({"qualification/hosted_plan.py": "def reference():\n    return 2\n"})
+        self.assertEqual(result["mode"], "targeted")
+        self.assertEqual(result["main"], ["tests/test_adapters.py", "tests/test_backend.py"])
+        self.assertEqual(result["qualification"], ["qualification/test_media_plan.py",
+                                                   "qualification/test_probe_runtime.py",
+                                                   "qualification/test_transient_plan.py"])
+        for name in ("media", "transient"):
+            result = self.mode({f"qualification/{name}_plan.py": "from hosted_plan import reference\nx=1\n"})
+            self.assertEqual(result["main"], [])
+            self.assertEqual(result["qualification"], [f"qualification/test_{name}_plan.py"])
+        for path in ("qualification/orphan_plan.py", "tests/fixture_orphan.py"):
+            self.assertEqual(self.mode({path: "pass\n"})["mode"], "full")
+            self.assertEqual(self.mode({path: "pass\n", "tests/test_leaf.py": "def test(): pass\n"})["mode"], "full")
+
+    def test_presentation_copy_and_role_changes(self):
+        old = Path("src/telyx/presentation.py").read_text()
+        for new in (old.replace("Failure", "Not completed"), old.replace("Done", "Passed")):
+            result = self.mode({"src/telyx/presentation.py": new})
+            self.assertEqual(result["mode"], "targeted")
+            self.assertEqual(result["versions"], ["3.13"])
+            self.assertEqual(result["main"], ["tests/test_operator.py", "tests/test_presentation.py"])
+        for new in (old.replace("'failed'", "'other'"), old.replace("'success'", "'warning'"),
+                    old.replace("'Failure'", "dynamic_text()")):
+            self.assertEqual(self.mode({"src/telyx/presentation.py": new})["mode"], "full")
 
     def test_installer_and_unknown_dynamic_dependency(self):
         value = self.mode({"install.sh": "echo update\n"})

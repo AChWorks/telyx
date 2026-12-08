@@ -15,9 +15,8 @@ from telethon import types
 from telyx.config import AccountAccess
 from telyx.core import Core
 from telyx.peers import peer_id
-from telyx.store import encode
 from fixture_peers import ContextFixture,NativeContextSession,HUMAN,GROUP,CHANNEL,SUPERGROUP,native_message
-from fixture_chats import ACCOUNT,PHOTO
+from fixture_chats import ACCOUNT
 
 NOW=datetime(2026,12,3,tzinfo=timezone.utc)
 CID=peer_id(CHANNEL)

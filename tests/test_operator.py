@@ -24,11 +24,11 @@ from telyx.config import FileLease, TelyxError, configure
 from telyx.enrollment import enroll_existing, TEST_DC
 from telyx.operator import Operator
 from telyx.recovery import Recovery
-from telyx.terminal import Back, Terminal, safe_text, wrap, cell_width
+from telyx.terminal import Back, Terminal, wrap, cell_width
 from fixture_core import private_write
 
 
-from fixture_terminal import TTY, scripted, pty_run, interactive_script
+from fixture_terminal import scripted, pty_run, interactive_script
 
 
 class TerminalTests(unittest.TestCase):

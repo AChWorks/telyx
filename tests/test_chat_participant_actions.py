@@ -4,7 +4,6 @@
 # Additional attribution terms: see NOTICE.
 
 """Single-subject invitation/removal and native restriction transitions."""
-import asyncio
 import unittest
 from datetime import datetime, timezone
 
@@ -13,7 +12,7 @@ from telyx.config import AccountAccess
 from telyx.peers import peer_id
 from telyx.native_participants import banned_fields
 from fixture_peers import ContextFixture, HUMAN, GROUP, CHANNEL
-from test_native_membership import full_chat
+from fixture_chats import full_chat
 
 
 class ParticipantActionTests(ContextFixture, unittest.IsolatedAsyncioTestCase):

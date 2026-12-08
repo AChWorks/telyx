@@ -235,7 +235,7 @@ class AccountManagementTests(ContextFixture, unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(functions.messages.ImportChatInviteRequest,calls)
 
     async def test_actual_terminal_private_invite_pending_and_recovery(self):
-        from test_operator_credentials import CredentialTests
+        from fixture_terminal import cli_pty
         from telyx.local_api import PrivateSocket, api_app
         from telyx.recovery import Recovery
         import uvicorn
@@ -259,7 +259,7 @@ class AccountManagementTests(ContextFixture, unittest.IsolatedAsyncioTestCase):
                     self.assertFalse(any(task.done() for task in tasks))
                     await asyncio.sleep(.02)
             transcript = await asyncio.to_thread(
-                CredentialTests.cli_pty, self, "interactive", [
+                cli_pty, self, "interactive", [
                     (b"Peers & membership", b"10\n1\n5\n"),
                     (b"Private invitation link or hash (hidden) (Enter to cancel): ", INVITE.encode() + b"\n"),
                     (b"Join using this invitation", b"1\n"),

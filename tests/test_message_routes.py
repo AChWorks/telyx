@@ -7,7 +7,6 @@
 import copy
 import unittest
 from datetime import datetime,timezone
-from unittest.mock import Mock
 from telethon import functions,types,utils
 from telyx.config import AccountAccess
 from telyx.peers import peer_id

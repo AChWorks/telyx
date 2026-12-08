@@ -11,7 +11,7 @@ from telethon import errors,functions,types
 from telyx.config import AccountAccess
 from telyx.peers import peer_id
 from fixture_peers import ContextFixture,SUPERGROUP,OTHER_CHANNEL
-from test_topic_interactions import message
+from fixture_topics import message
 
 STAMP=datetime(2026,12,3,tzinfo=timezone.utc)
 

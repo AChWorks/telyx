@@ -10,7 +10,7 @@ from telethon import functions, types
 from telyx.bot_api import read_token
 from telyx.config import AccountAccess, TelyxError
 from telyx.store import encode
-from test_lifecycle import LifecycleFixture, synthetic_token
+from fixture_lifecycle import LifecycleFixture, synthetic_token
 
 
 class ManagedNative:

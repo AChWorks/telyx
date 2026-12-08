@@ -12,7 +12,6 @@ from datetime import datetime,timezone
 from telethon import functions,types,utils,errors
 from telyx.config import AccountAccess
 from telyx.core import Core
-from telyx.models import FolderInviteInspect,normalize_folder_invite
 from telyx.operator_scenarios import display_plan
 from telyx.peers import peer_id
 from fixture_peers import ContextFixture,NativeContextSession,GROUP,CHANNEL,SUPERGROUP,OTHER_CHANNEL

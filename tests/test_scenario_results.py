@@ -15,7 +15,7 @@ from telyx.local_api import ResponseMismatch, verify_response
 from telyx.scenario import ScenarioRun, ScenarioRunRequest, operation_id, plan_fingerprint
 from telyx.surface import PUBLIC_METHODS, method_schema
 from telyx.store import binding_scope
-from fixture_core import config, SCOPE
+from fixture_core import config
 from fixture_scenarios import JourneySession, step
 
 

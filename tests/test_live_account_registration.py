@@ -5,11 +5,8 @@
 
 """Existing Core owns new session leases without interrupting other accounts."""
 import asyncio
-import hashlib
 import json
 import os
-from pathlib import Path
-import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -20,32 +17,12 @@ from telyx.operator import Operator
 from telyx.recovery import Recovery
 from telyx.surface import PUBLIC_METHODS
 from telyx.scenario import SCENARIO_ACTIONS
-from fixture_core import config,private_write,FakeSession,send
+from fixture_core import config, FakeSession, send
 from fixture_terminal import scripted
+from fixture_live_accounts import LiveAccountFixture, FileLeaseContext
 
 
-class LiveAccountTests(unittest.IsolatedAsyncioTestCase):
-    async def asyncSetUp(self):
-        self.temp=tempfile.TemporaryDirectory()
-        self.state=Path(self.temp.name)
-        config(self.state)
-        self.core=Core(self.state,adapter=FakeSession)
-
-    async def asyncTearDown(self):
-        await self.core.close()
-        self.temp.cleanup()
-
-    def payload(self,alias="charlie",network="test"):
-        path=self.state/(alias+".session")
-        path.touch(mode=0o600,exist_ok=True)
-        return {"network":network,"account":alias,"api_file":"alice.json",
-                "session_file":path.name,"user_id":101,
-                "expected_registry_sha256":hashlib.sha256(
-                    (self.state/"config.json").read_bytes()).hexdigest()}
-
-    async def add(self,p):
-        return await self.core.dispatch("operator_account_add",p,trusted_caller="operator")
-
+class LiveAccountTests(LiveAccountFixture, unittest.IsolatedAsyncioTestCase):
     async def test_live_add_during_existing_mutation_and_restart(self):
         prior=dict(self.core.sessions)
         before=self.core.accounts["alice"]
@@ -268,12 +245,3 @@ class LiveAccountTests(unittest.IsolatedAsyncioTestCase):
                         ("native_identity_verified",True),("basis","remote")):
             with self.assertRaises(ResponseMismatch):
                 verify_response("operator_account_add",p,200,{"ok":True,"result":{**good["result"],key:bad}})
-
-
-class FileLeaseContext:
-    def __init__(self,path,*,create=False):
-        self.lease=FileLease(path,create=create)
-    def __enter__(self):
-        return self.lease
-    def __exit__(self,*args):
-        self.lease.close()

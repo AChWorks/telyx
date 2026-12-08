@@ -11,12 +11,12 @@ import hashlib
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from telyx.peers import NativePeer,ResolvedNativePeer
-from telyx.native_bot_membership import ADMIN_FIELDS,PERMISSION_FIELDS,effective_admin,effective_permissions
+from telyx.native_bot_membership import ADMIN_FIELDS, effective_admin, effective_permissions
 
 from telyx.config import AccountAccess, TelyxError
 from telyx.store import encode
 from fixture_core import SCOPE
-from test_lifecycle import LifecycleFixture
+from fixture_lifecycle import LifecycleFixture
 
 
 class BotActorTests(LifecycleFixture):

@@ -20,3 +20,9 @@ def basic_full(entity, about, members):
     full=types.ChatFull(entity.id,about,
         types.ChatParticipants(entity.id,members,entity.version),types.PeerNotifySettings())
     return types.messages.ChatFull(full,[entity],[])
+
+
+def full_chat(chat, participants):
+    return types.messages.ChatFull(
+        types.ChatFull(id=chat.id,about="",participants=participants,
+                       notify_settings=types.PeerNotifySettings()),[chat],[])

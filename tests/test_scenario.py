@@ -16,7 +16,7 @@ from telyx.scenario import ScenarioRun, operation_id
 from telyx.operator_scenarios import quick_bot_plan
 from telyx.bot_api import contains_token
 from telyx.store import encode
-from fixture_core import config, private_write, FakeSession, SCOPE
+from fixture_core import config, private_write, SCOPE
 
 
 from fixture_scenarios import ref, step, journey, JourneySession

@@ -17,24 +17,17 @@ from telethon import errors,functions,types
 from telyx.config import AccountAccess
 from telyx.peers import peer_id
 from telyx.core import Core
-from telyx.native_interactions import option_ref
 import fixture_peers
 from fixture_peers import NativeContextSession,HUMAN,OTHER_CHANNEL,native_message
-from fixture_chats import ACCOUNT,PHOTO
+from fixture_chats import ACCOUNT
 from fixture_scenarios import ref,step
 
-STAMP=datetime(2026,12,3,tzinfo=timezone.utc)
+from fixture_native_messages import STAMP, page, updates
 PEER=types.PeerUser(HUMAN.id)
 SCOPE={**ACCOUNT,"target":"human"}
 DUE=(datetime.now(timezone.utc)+timedelta(days=1)).replace(microsecond=0)
 
 
-def page(rows):
-    return types.messages.Messages(rows,[],[],[])
-
-
-def updates(*rows):
-    return types.Updates(list(rows),[],[],STAMP,1)
 
 
 class NativeInteractionTests(fixture_peers.ContextFixture, unittest.IsolatedAsyncioTestCase):
