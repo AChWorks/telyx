@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -199,6 +200,31 @@ class ValidationPlanTests(unittest.TestCase):
                     old.replace("'Failure'", "dynamic_text()")):
             self.assertEqual(self.mode({"src/telyx/presentation.py": new})["mode"], "full")
 
+    def test_display_consumers_through_shared_helpers(self):
+        old = Path("src/telyx/presentation.py").read_text()
+        result = self.mode({
+            "src/telyx/presentation.py": old.replace("Failure", "Not completed"),
+            "tests/fixture_report.py": "from telyx.presentation import ERRORS\n",
+            "tests/fixture_report_outer.py": "from fixture_report import ERRORS\n",
+            "tests/test_report_consumer.py": "from fixture_report_outer import ERRORS\n",
+        })
+        self.assertEqual(result["mode"], "targeted")
+        self.assertIn("tests/test_report_consumer.py", result["main"])
+        # Existing helper chain, only a presentation change. A mixed-change
+        # result alone would not prove reverse propagation of display seeds.
+        established = self.change({
+            "tests/fixture_report.py": "from telyx.presentation import ERRORS\n",
+            "tests/fixture_report_outer.py": "from fixture_report import ERRORS\n",
+            "tests/test_report_consumer.py": "from fixture_report_outer import ERRORS\n",
+        })
+        self.write("src/telyx/presentation.py", old.replace("Failure", "Not completed"))
+        candidate = self.commit("display only")
+        result = ci.plan(established, candidate)
+        self.assertEqual(result["mode"], "targeted")
+        self.assertEqual(result["versions"], ["3.13"])
+        self.assertEqual(result["main"], ["tests/test_operator.py", "tests/test_presentation.py",
+                                          "tests/test_report_consumer.py"])
+
     def test_installer_and_unknown_dynamic_dependency(self):
         value = self.mode({"install.sh": "echo update\n"})
         self.assertEqual(value["mode"], "targeted")
@@ -355,6 +381,27 @@ class ValidationPlanTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             ci.run_tests({"mode": "targeted", "main": [], "qualification": []})
 
+    def test_runner_rejects_zero_test_modules_and_empty_suites(self):
+        self.write("tests/test_empty.py", "pass\n")
+        self.write("tests/test_leaf.py", "import unittest\nclass T(unittest.TestCase):\n"
+                   "    def test_real(self): pass\n")
+        def run(plan):
+            return subprocess.run([sys.executable, str(Path(ci.__file__).resolve()),
+                                   "run", json.dumps(plan)], capture_output=True, text=True)
+        for paths in (["tests/test_empty.py"], ["tests/test_leaf.py", "tests/test_empty.py"]):
+            with self.subTest(paths=paths):
+                result = run({"mode": "targeted", "main": paths, "qualification": []})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("selected test module collected zero tests: tests/test_empty.py", result.stderr)
+        # Full-mode discovery on Python 3.11 can exit successfully for an
+        # empty suite. Neither validation interpreter may report it as PASS.
+        with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp):
+            self.write("tests/test_real.py", "import unittest\nclass T(unittest.TestCase):\n"
+                       "    def test_real(self): pass\n")
+            self.write("qualification/test_empty.py", "pass\n")
+            result = run(ci.full("fixture"))
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("test suite collected zero tests: qualification", result.stderr)
 
 if __name__ == "__main__":
     unittest.main()

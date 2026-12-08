@@ -231,7 +231,7 @@ def selected_tests(head, seeds, presentation):
                 raise ValueError("ambiguous test module name")
             names[key] = path
     dependencies = {}
-    display_tests = set()
+    display_consumers = set()
     for path in modules:
         src = git("show", f"{head}:{path}")
         parsed = ast.parse(src, filename=path)
@@ -250,15 +250,17 @@ def selected_tests(head, seeds, presentation):
                     raise ValueError("dynamic test import needs full validation")
                 imported.add(node.args[0].value)
         dependencies[path] = {names[name] for name in imported if name in names}
-        if presentation and test_file(path) and (
-                any(name.startswith(("telyx.operator", "telyx.terminal")) or name == "fixture_terminal"
+        # The direct consumer may be a shared helper, not a collected
+        # test. Follow the same reverse dependency closure for presentation.
+        if presentation and (
+                any(name.startswith(("telyx.operator", "telyx.terminal"))
                     or ("src/telyx/presentation.py" in presentation and name == "telyx.presentation")
                     for name in imported)
                 or b"pty.openpty" in src or (b"telyx.cli" in src and b"interactive" in src)):
-            display_tests.add(path)
+            display_consumers.add(path)
     if not seeds <= set(modules):
         raise ValueError("missing selected test or fixture")
-    affected = seeds | display_tests
+    affected = seeds | display_consumers
     while True:
         added = {p for p, deps in dependencies.items() if deps & affected} - affected
         if not added:
@@ -470,10 +472,47 @@ def github_plan():
     return full("manual, merge queue or other explicit validation")
 
 
+def run_suite(directory, paths):
+    """Load and execute once, proving selected modules actually contain tests."""
+    import importlib
+    import unittest
+
+    root = Path.cwd()
+    directory = Path(directory)
+    sys.path.insert(0, str(root))
+    sys.path.insert(0, str(directory.resolve()))
+    loader = unittest.TestLoader()
+    if paths:
+        suite = unittest.TestSuite()
+        for path in paths:
+            path = Path(path)
+            if not test_file(path.as_posix()) or path.parent != directory or not path.is_file():
+                raise ValueError(f"invalid selected test path: {path}")
+            module = importlib.import_module(path.stem)
+            if Path(module.__file__).resolve() != path.resolve():
+                raise ValueError(f"selected test module resolved to another file: {path}")
+            selected = loader.loadTestsFromModule(module)
+            if not selected.countTestCases():
+                raise ValueError(f"selected test module collected zero tests: {path}")
+            suite.addTests(selected)
+    else:
+        suite = loader.discover(str(directory))
+    if loader.errors:
+        raise ValueError("test discovery failed: " + "\n".join(loader.errors))
+    if not suite.countTestCases():
+        raise ValueError(f"test suite collected zero tests: {directory}")
+    if not unittest.TextTestRunner(verbosity=0, buffer=True,
+                                   warnings="default" if not sys.warnoptions else None).run(suite).wasSuccessful():
+        raise SystemExit(1)
+
+
 def run_tests(value):
+    # Separate processes preserve unittest discovery isolation between the
+    # main and qualification trees (including their sys.path/module caches).
+    command = [sys.executable, str(Path(__file__).resolve()), "suite"]
     if value["mode"] == "full":
         for directory in ("tests", "qualification"):
-            subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", directory, "-q", "-b"], check=True)
+            subprocess.run([*command, directory], check=True)
     elif value["mode"] == "targeted":
         count = 0
         for field, directory in (("main", "tests"), ("qualification", "qualification")):
@@ -483,7 +522,7 @@ def run_tests(value):
             if paths:
                 env = dict(os.environ)
                 env["PYTHONPATH"] = os.pathsep.join((str(Path(directory).resolve()), env.get("PYTHONPATH", "")))
-                subprocess.run([sys.executable, "-m", "unittest", "-q", "-b", *(PurePosixPath(p).stem for p in paths)], env=env, check=True)
+                subprocess.run([*command, directory, *paths], env=env, check=True)
                 count += len(paths)
         if count == 0:
             raise ValueError("empty targeted plan")
@@ -500,7 +539,13 @@ def main():
     sub.add_parser("github")
     runner = sub.add_parser("run")
     runner.add_argument("plan")
+    suite = sub.add_parser("suite", help="Run one isolated unittest tree or selected modules")
+    suite.add_argument("directory", choices=("tests", "qualification"))
+    suite.add_argument("paths", nargs="*")
     args = parser.parse_args()
+    if args.command == "suite":
+        run_suite(args.directory, args.paths)
+        return
     if args.command == "run":
         run_tests(json.loads(args.plan))
         return
